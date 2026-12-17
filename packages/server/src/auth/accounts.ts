@@ -167,21 +167,29 @@ export class Accounts {
 
   /**
    * Merges an SSO-only duplicate row that an earlier Moyai created for a password account's email into that
-   * account, so deployments that hit the duplicate-user bug heal on the person's next SSO sign-in. Either
-   * row's disabled state still blocks the sign-in; nothing is re-enabled by merging.
+   * account, so deployments that hit the duplicate-user bug heal on the person's next SSO sign-in. Only a
+   * row that already carried the account's email is that bug: an email changed at the identity provider
+   * must not absorb another person's account. A disabled password account still absorbs its duplicate so no
+   * SSO session outlives the block, but the sign-in stays rejected; nothing is re-enabled by merging.
    */
   private async reconcileDuplicate(user: DirectoryUser, identity: AuthUser): Promise<DirectoryUser> {
+    const email = identity.email.trim().toLowerCase()
     if (this.config.authMode !== "accounts" || user.passwordHash || user.disabled) return user
-    if (!identity.emailVerified || !identity.email.trim()) return user
+    if (!identity.emailVerified || !email || user.email.trim().toLowerCase() !== email) return user
     if (!(await this.store.findSignInAccount(identity.email))) return user
-    return this.store.withDirectoryLock(async store => {
+    const result = await this.store.withDirectoryLock(async (store): Promise<{ user: DirectoryUser; removed: DirectoryUser | null }> => {
       const duplicate = await store.getUser(user.id)
       const account = await store.findSignInAccount(identity.email)
-      if (!account || !duplicate || account.id === duplicate.id) return duplicate ?? account ?? user
-      if (duplicate.disabled || account.disabled) return account.disabled ? account : duplicate
-      // Keep admin when either row held it, so removing the duplicate can never drop the last admin.
+      if (!account || !duplicate || account.id === duplicate.id) return { user: duplicate ?? account ?? user, removed: null }
+      if (duplicate.disabled || duplicate.email.trim().toLowerCase() !== email) return { user: duplicate, removed: null }
+      // Absorbing the duplicate into a disabled account must not remove the last active admin.
+      if (account.disabled && duplicate.role === "admin"
+          && !(await store.listUsers()).some(other => other.id !== duplicate.id && isActiveAdmin(other))) {
+        return { user: account, removed: null }
+      }
+      // Keep admin when either enabled row held it, so removing the duplicate can never drop the last admin.
       let merged = account
-      if (duplicate.role === "admin" && account.role !== "admin") {
+      if (!account.disabled && duplicate.role === "admin" && account.role !== "admin") {
         merged = (await store.updateUser(account.id, { role: "admin" })) ?? merged
       }
       for (const grantId of new Set([duplicate.id, ...duplicate.grantIds, directoryId(identity)])) {
@@ -189,8 +197,11 @@ export class Accounts {
         merged = (await store.updateUser(account.id, { addGrantId: grantId })) ?? merged
       }
       await store.deleteUser(duplicate.id)
-      return merged
+      return { user: merged, removed: account.disabled ? duplicate : null }
     })
+    // The duplicate's sessions must not outlive the disabled account it merged into.
+    if (result.removed) await this.revokeGrants(result.removed)
+    return result.user
   }
 
   async listUsers(): Promise<MoyaiUser[]> {

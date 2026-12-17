@@ -961,7 +961,22 @@ describe("accounts, roles and settings", () => {
       [await accounts.isActive("oidc-mo"), await accounts.isActive("oidc-mo-old"), await accounts.isActive("oidc-mo-alpha")],
       [true, true, true])
 
-    // A disabled password account blocks the sign-in instead of merging or re-enabling anything.
+    // An SSO row whose stored email differs is not merged when the IdP email changes to a password account's.
+    await store.ensureUser({
+      id: "oidc-sam", email: "sam@example.test", name: "Sam", role: "member", teamId: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await accounts.recordSignIn({
+      id: "oidc-sam-alpha", subject: "oidc-sam", email: "mo@example.test", name: "Sam",
+      role: "member", teamId: null, emailVerified: true,
+    })
+    assert.ok(await store.getUser("oidc-sam"))
+    assert.deepEqual((await store.getUser("user-mo"))?.grantIds?.sort(), ["oidc-mo", "oidc-mo-alpha", "oidc-mo-old"])
+    assert.equal((await accounts.listUsers()).length, 2)
+
+    // A disabled password account absorbs its duplicate so no SSO session outlives the block,
+    // but the sign-in stays rejected and nothing is re-enabled.
     await store.createUser({
       id: "user-ada", email: "ada@example.test", name: "Ada", role: "member", teamId: null,
       passwordHash: await hashPassword(adminPassword), disabled: true, sessionEpoch: 0, grantIds: [],
@@ -969,18 +984,44 @@ describe("accounts, roles and settings", () => {
     })
     await store.ensureUser({
       id: "oidc-ada", email: "ada@example.test", name: "Ada IdP", role: "member", teamId: null,
-      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [],
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: ["oidc-ada-old"],
       createdAt: new Date().toISOString(), lastSignInAt: null,
     })
+    await store.updateGatewayGrant("oidc-ada-old", async () => "sealed-old-grant")
     await store.updateGatewayGrant("oidc-ada-alpha", async () => "sealed-grant")
     await assert.rejects(accounts.recordSignIn({
       id: "oidc-ada-alpha", subject: "oidc-ada", email: "ada@example.test", name: "Ada IdP",
       role: "member", teamId: null, emailVerified: true,
     }), { statusCode: 403 })
-    assert.equal(await store.getGatewayGrant("oidc-ada-alpha"), null)
+    assert.equal(await store.getUser("oidc-ada"), null)
     assert.deepEqual(
-      [(await store.getUser("oidc-ada"))?.disabled, (await store.getUser("user-ada"))?.disabled],
-      [false, true])
+      [await store.getGatewayGrant("oidc-ada-old"), await store.getGatewayGrant("oidc-ada-alpha")],
+      [null, null])
+    const ada = await store.getUser("user-ada")
+    assert.deepEqual([ada?.disabled, ada?.role, ada?.grantIds?.sort()], [true, "member", ["oidc-ada", "oidc-ada-old"]])
+    assert.equal(await accounts.isActive("oidc-ada"), false)
+    assert.equal((await accounts.listUsers()).length, 3)
+
+    // The duplicate survives when absorbing it into the disabled account would drop the last active admin.
+    const store2 = new MemoryStore()
+    const accounts2 = new Accounts(config, store2)
+    await store2.createUser({
+      id: "user-eve", email: "eve@example.test", name: "Eve", role: "member", teamId: null,
+      passwordHash: await hashPassword(memberPassword), disabled: true, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await store2.ensureUser({
+      id: "oidc-eve", email: "eve@example.test", name: "Eve IdP", role: "admin", teamId: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await assert.rejects(accounts2.recordSignIn({
+      id: "oidc-eve-alpha", subject: "oidc-eve", email: "eve@example.test", name: "Eve IdP",
+      role: "member", teamId: null, emailVerified: true,
+    }), { statusCode: 403 })
+    assert.deepEqual(
+      [(await store2.getUser("oidc-eve"))?.role, (await store2.getUser("user-eve"))?.grantIds],
+      ["admin", []])
   })
 
   it("finds a linked password account by subject or team-scoped sign-in ID across teams, disabling and deletion", async () => {
