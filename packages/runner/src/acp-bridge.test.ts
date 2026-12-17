@@ -259,7 +259,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
         const toolCallId = "outcome-" + i
         const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
         update({ sessionUpdate: "tool_call", name, title: name, kind: progress ? "execute" : "other", status: "pending" })
-        if (progress) update({ sessionUpdate: "tool_call_update", status: "in_progress", rawOutput: progress })
+        for (const rawOutput of (Array.isArray(progress) ? progress : progress ? [progress] : [])) {
+          update({ sessionUpdate: "tool_call_update", status: "in_progress", rawOutput })
+        }
         update({ sessionUpdate: "tool_call_update", status: "failed", ...terminal })
       }
     }
@@ -2350,6 +2352,9 @@ describe("ACP process reuse", () => {
         terminal: { content: [{ type: "content", content: { type: "text", text: 42 } }] } },
       { name: "long-output", reason: "request timed out",
         terminal: { rawOutput: "x".repeat(9000) + "\n" + output("Deadline exceeded") } },
+      { name: "stderr-tail", reason: "network error",
+        progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
+        terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },

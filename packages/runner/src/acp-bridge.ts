@@ -112,13 +112,23 @@ function integerField(value: unknown, key: string) {
   if (typeof candidate === "number" && Number.isSafeInteger(candidate)) return candidate
 }
 
+const FAILURE_SIGNAL_WINDOW = 4096
+
 export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
   private streamedDelta = false
+  private tail?: string
+
+  constructor(retainTail = false) {
+    if (retainTail) this.tail = ""
+  }
+
+  get failureTail() { return this.tail }
 
   append(data: string) {
+    if (this.tail !== undefined) this.tail = (this.tail + data.slice(-FAILURE_SIGNAL_WINDOW)).slice(-FAILURE_SIGNAL_WINDOW)
     if (this.truncated || !data) return
     const limit = TOOL_ACTIVITY_LIMITS.output
     this.buffer ??= Buffer.alloc(limit)
@@ -143,6 +153,7 @@ export class ToolActivityOutput {
     if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
+      if (this.tail !== undefined) this.tail = ""
     }
     this.append(data)
   }
@@ -248,7 +259,9 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
-function toolCallFailureReason(update: ToolCall | ToolCallUpdate, details?: ToolActivityDetails, permissionDenial?: string) {
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}, permissionDenial?: string) {
   if (permissionDenial) return "permission denied"
   const raw = update.rawOutput
   const error = field(raw, "error")
@@ -268,9 +281,10 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, details?: Tool
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
-  signals.push(textField(raw, "output"), textField(raw, "stdout"), details?.stderr, details?.output)
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   for (const signal of signals) {
-    const text = signal && (signal.length > 8192 ? signal.slice(-4096) + "\n" + signal.slice(0, 4096) : signal)
+    const text = signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
     if (!text) continue
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return `HTTP ${httpStatus}`
@@ -1657,7 +1671,7 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const stderrBuffer = computerName ? undefined : new ToolActivityOutput()
+                const stderrBuffer = computerName ? undefined : new ToolActivityOutput(true)
                 const inlineOutput = computerName ? undefined : new ToolActivityOutput()
                 const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, stderrBuffer, inlineOutput)
                 const name = computerName ?? activityText(
@@ -1737,7 +1751,7 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool.details, denial)
+                  const reason = toolCallFailureReason(update, tool, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {
