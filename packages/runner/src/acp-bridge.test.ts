@@ -14,6 +14,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
@@ -510,6 +511,27 @@ describe("ACP process reuse", () => {
       const resumed = { ...req, nativeSessionId, runId: "follow-up", prompt: "Follow-up request." }
       await turn(bridge, resumed, root, `${resumed.workspaceInstructions}\n\n${resumed.prompt}`)
     }
+  })
+
+  it("sends Codex the launch-keepalive background wait recipe and other harnesses the generic one", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const wait = { url: "http://127.0.0.1:9/background-wait/mcp", token: "<WAIT_GRANT>" }
+    const env = { ACP_TEST_LOG: join(root, "wait-instructions.log") }
+    const promptFor = async (harness: typeof claude) => {
+      const events: RunnerStreamEvent[] = []
+      await bridge.runTurn({ ...request(), harness, additionalServers: { wait }, env },
+        root, new AbortController().signal, event => events.push(event))
+      return events.find(event => event.type === "complete")?.text ?? ""
+    }
+    assert.equal(await promptFor(claude), `${BACKGROUND_WAIT_INSTRUCTIONS}\n\nhello`)
+    // Codex reclaims a '&'-detached job once the launching exec shell exits,
+    // before the status file is written, so its recipe must keep the launcher
+    // alive with a trailing wait rather than point at a detached background mode.
+    const codexPrompt = await promptFor(codex)
+    assert.ok(codexPrompt.endsWith("\n\nhello"))
+    assert.ok(codexPrompt.includes("& echo bg-started; wait"))
+    assert.ok(!codexPrompt.includes("shell's background mode"))
   })
 
   it("omits workspace execution instructions from the text-only gateway fallback", async t => {

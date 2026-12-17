@@ -13,6 +13,34 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
   "to pause until the command exits, the pattern appears, or the bounded timeout lapses."
 
+// Codex reclaims every process an exec call launched once that call's own
+// shell exits: a job detached with a bare '&' (setsid and nohup do not escape
+// the cleanup) is ended before it can write its status file, the launch still
+// echoes success, and the later wait can only time out. The Codex recipe keeps
+// the launching shell alive for the job's whole lifetime instead.
+export const CODEX_BACKGROUND_WAIT_EXAMPLE =
+  "( (cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status ) & echo bg-started; wait"
+
+export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
+  "Never monitor a background shell command with fixed sleeps or repeated polling commands. " +
+  "Your exec tool ends every process a call launched once that call's shell exits: a job detached with a bare '&' " +
+  "(setsid or nohup does not keep it alive either) is reclaimed before it can write its exit-status file, the launch " +
+  "still looks successful, and a later wait can only time out. Keep the launching shell alive for the job's whole " +
+  "lifetime: background the wrapped command with fresh workspace paths for the log and atomic exit-status file, " +
+  "confirm the launch, and hold the shell with a trailing wait, for example: " +
+  CODEX_BACKGROUND_WAIT_EXAMPLE + ". " +
+  "Run that wrapper with your exec tool's managed background mode when it offers one, so the call yields while the " +
+  "wrapper keeps running; otherwise run it in the foreground and let the call return when the job ends. " +
+  "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
+  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " +
+  "A healthy quiet job writes no status until it exits, so a missing status file or an empty log is not a failure " +
+  "by itself. Treat the launch as failed only once the exec call that ran the wrapper has itself returned without " +
+  "leaving the status file; then relaunch with the wrapper above instead of retrying the wait."
+
+export function backgroundWaitInstructions(harnessCommand: string) {
+  return harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+}
+
 const POLL_MS = 250
 const STATUS_BYTES = 256
 const SCAN_BYTES = 256 * 1024
