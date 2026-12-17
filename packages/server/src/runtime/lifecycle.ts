@@ -21,8 +21,11 @@ import {
   SESSION_GIT_PATCH_LIMITS,
   canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
+  SessionGitChanges,
   SessionGitFilePatch,
   SessionGitStatus,
+  SessionWorkspaceFile,
+  SessionWorkspaceListing,
   type SessionEvent,
   type SessionEventKind,
   Mentions,
@@ -1355,11 +1358,12 @@ export class SessionOrchestrator {
     return { ...parsed.data, repositories }
   }
 
-  async gitFilePatch(session: Session, path: string, file: string): Promise<Buffer> {
-    if (!session.sandboxId || !session.sandboxEndpoint || !["idle", "failed"].includes(session.status)) {
+  async gitFilePatch(session: Session, path: string, file: string, from?: string): Promise<Buffer> {
+    // The Workspace panel reads diffs during a turn too; the runner fences stale reads.
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
-    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file })
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file, ...(from === undefined ? {} : { from }) })
     const body = await this.gitRequest(session, `/git/patch?${query}`)
     const parsed = SessionGitFilePatch.safeParse(body)
     const patch = parsed.success ? Buffer.from(parsed.data.patch, "base64") : null
@@ -1367,6 +1371,33 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("The session workspace returned an invalid file patch.")
     }
     return patch
+  }
+
+  private async workspaceRead<T>(session: Session, path: string, schema: { safeParse(body: unknown): { success: boolean; data?: T } }): Promise<T> {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
+      throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
+    }
+    const body = await this.gitRequest(session, path)
+    const parsed = schema.safeParse(body)
+    if (!parsed.success || parsed.data === undefined) {
+      throw new GitHubAccessError("The session workspace returned an invalid response.")
+    }
+    return parsed.data
+  }
+
+  async gitChanges(session: Session, path: string): Promise<SessionGitChanges> {
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path })
+    return this.workspaceRead(session, `/git/changes?${query}`, SessionGitChanges)
+  }
+
+  async workspaceListing(session: Session, dir: string): Promise<SessionWorkspaceListing> {
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), dir })
+    return this.workspaceRead(session, `/workspace/list?${query}`, SessionWorkspaceListing)
+  }
+
+  async workspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
+    return this.workspaceRead(session, `/workspace/file?${query}`, SessionWorkspaceFile)
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
