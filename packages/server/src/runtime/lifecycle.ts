@@ -525,7 +525,8 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        const json = JSON.stringify(sessions)
+        // The web client refreshes the sidebar on a frame, including folder-only edits.
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
