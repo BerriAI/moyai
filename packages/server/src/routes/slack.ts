@@ -60,9 +60,30 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!isRecord(body)) return { ok: true }
       // Acknowledge only after the inbox or action write succeeds, so Slack can retry.
       if (request.routeOptions.url === interactive) {
-        if (!settings?.botToken || typeof body.payload !== "string") return { ok: true }
+        if (typeof body.payload !== "string") return { ok: true }
         let payload: unknown
-        try { payload = JSON.parse(body.payload) } catch { return { ok: true } }
+        try {
+          payload = JSON.parse(body.payload)
+        } catch {
+          return { ok: true }
+        }
+        if (isRecord(payload) && payload.type === "block_suggestion") {
+          if (!settings?.botToken) return { options: [] }
+          // Slack needs suggestions inline within three seconds. A slow catalog
+          // can finish warming for the next keystroke after this response.
+          let timer: NodeJS.Timeout | undefined
+          try {
+            return await Promise.race([
+              slack.suggestOptions(payload, settings),
+              new Promise(resolve => { timer = setTimeout(() => resolve({ options: [] }), 2500) }),
+            ])
+          } catch {
+            return { options: [] }
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+        if (!settings?.botToken) return { ok: true }
         try {
           await slack.acceptInteraction(payload, settings)
         } catch {
