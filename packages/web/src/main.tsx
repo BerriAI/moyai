@@ -29,7 +29,7 @@ import {
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -141,9 +141,8 @@ function App({ account, onAccountChange }: {
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  // A new session starts on the draft's model, else the one this person last picked, while their gateway still offers it.
-  const offered = (id?: string) => models.find(model => model.id === id)?.id
-  const draft = { ...draftChoice, modelId: offered(draftChoice?.modelId) ?? offered(account?.preferredModelId) }
+  // A new session starts on the model this person last picked, while their gateway still offers it.
+  const draft = resolveDraftChoice(models, draftChoice, account?.preferredModelId)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
@@ -159,7 +158,7 @@ function App({ account, onAccountChange }: {
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
-    else setDraftChoice(previous => selectDraftHarness(models, harness, previous ?? draft))
+    else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
   const setSelectedModel = (modelId: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
@@ -167,7 +166,8 @@ function App({ account, onAccountChange }: {
     setDraftChoice(current => ({ ...current, modelId }))
     if (!account) return
     onAccountChange({ preferredModelId: modelId })
-    api.saveModelPreference(modelId).catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
+    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
+      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 

@@ -1,6 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+
+test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
+  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]
+  const [haiku, gpt] = models.map(model => model.id)
+  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }, haiku), { modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }, haiku), { modelId: haiku })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }, haiku), { harnessId: "codex", modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }, haiku), { harnessId: "hermes", modelId: haiku })
+  assert.deepEqual(resolveDraftChoice(models, undefined, "gone"), { modelId: undefined })
+})
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
   const models = [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }]

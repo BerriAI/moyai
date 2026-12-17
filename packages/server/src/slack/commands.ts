@@ -534,9 +534,10 @@ export class SlackSessionCommands {
   private async setModel(sessionId: string, currentModelId: string, modelId: string, picker?: SenderProfile) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
+    // Saved before the thread changes: a retry after a failure completes both, and a repeat of a finished switch saves nothing.
+    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."
-    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`/model\` to check.`
   }
 }

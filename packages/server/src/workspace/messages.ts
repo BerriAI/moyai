@@ -718,6 +718,8 @@ export class WorkspaceMessages {
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false)) return
         if (typeof selection === "string") return selection
+        // Opening with only a model named is the person's own pick; saved first so a retry completes both.
+        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
           ...defaults,
@@ -728,8 +730,6 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
-        // Opening with only a model named is the person's own pick, so it becomes their default.
-        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         if (route.configure) {
           const saved = await readBinding()
           if (saved && saved.openingMessageId !== message.id) {

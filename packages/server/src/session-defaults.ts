@@ -10,7 +10,7 @@ export const SESSION_DEFAULTS_KEY = "session_defaults"
 const HarnessId = z.string().trim().refine(id => !id || DEFAULT_HARNESSES.some(harness => harness.id === id))
 const ModelId = z.string().trim().max(512)
 
-export const ModelPreferenceInput = z.object({ modelId: ModelId.min(1) })
+export const ModelPreferenceInput = z.object({ accountId: z.string().min(1), modelId: ModelId.min(1) })
 
 /** Where a person's last model pick is kept. Their web and Slack sign-in IDs resolve to one directory row. */
 async function modelPreferenceKey(store: Store, id: string) {
@@ -19,7 +19,7 @@ async function modelPreferenceKey(store: Store, id: string) {
 
 /** The model this person last picked on the web or in Slack. */
 export async function preferredModel(store: Store, id: string) {
-  return ModelPreferenceInput.safeParse((await store.getSetting(await modelPreferenceKey(store, id)))?.value).data?.modelId
+  return ModelId.min(1).safeParse((await store.getSetting(await modelPreferenceKey(store, id)))?.value.modelId).data
 }
 
 /** Makes a model this person picked their starting model for new sessions. */

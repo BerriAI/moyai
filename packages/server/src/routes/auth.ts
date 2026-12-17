@@ -66,7 +66,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   if (store) app.put("/api/me/model-preference", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    await rememberModel(store, directoryId(user), ModelPreferenceInput.parse(request.body).modelId)
+    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    // Another tab may have signed this browser in as someone else since the page loaded.
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
+    await rememberModel(store, owner, modelId)
     return { ok: true }
   })
 

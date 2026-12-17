@@ -1713,8 +1713,10 @@ for (const { winningTs, harness } of [
     const creating = new Promise<void>(resolve => { entered = resolve })
     const gate = new Promise<void>(resolve => { resume = resolve })
     const createSession = turns.createSession
+    let held = false
     t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
-      if (params.modelId === modelId) {
+      if (params.modelId === modelId && !held) {
+        held = true
         entered()
         await gate
       }
@@ -1728,13 +1730,14 @@ for (const { winningTs, harness } of [
       const deadline = Date.now() + 2000
       while (!starts.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
       assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
-      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, config.defaultModel)
+      // A model named alone is saved as the owner's default before its session opens, so the winning mention starts on it.
+      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
       if (harness) await store.updateSession(starts[0].sessionId, { status: "running" })
     } finally {
       resume()
     }
     const deadline = Date.now() + 2000
-    const reply = harness ? "This session is busy." : "Switching to"
+    const reply = harness ? "This session is busy." : "Already using"
     while (!delivered.some(({ text }) => text.includes(reply)) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
@@ -1744,7 +1747,7 @@ for (const { winningTs, harness } of [
       assert.equal(busy.target.senderId, "U2")
       assert.match(busy.text, /Try again after the current turn finishes/)
     } else {
-      assert.ok(delivered.some(({ text }) => text.includes(`Switching to \`${modelId}\``)))
+      assert.ok(delivered.some(({ text }) => text.includes(`Already using \`${modelId}\``)))
     }
     assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
     assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
@@ -2686,6 +2689,10 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  // A save that fails leaves the thread unchanged, so sending the command again completes both.
+  t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })
+  await send(reply("1700.1061", "/model test/model-y", "U2")).catch(() => undefined)
+  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
   assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
