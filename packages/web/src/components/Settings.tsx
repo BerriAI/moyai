@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
+import { Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -12,11 +12,12 @@ import { SidebarPane } from "./Sidebar"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
+import { teamLabel, userSearchText } from "../teamDisplay"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -41,6 +42,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
+    ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
@@ -72,6 +74,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
+        {active === "teams" && admin && <TeamsSettings />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
@@ -147,7 +150,9 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
         required maxLength={160} /></Field>}
       <dl className="profile-details">
-        <div><dt>Team</dt><dd>{account?.teamId || "No team"}</dd></div>
+        <div><dt>Team</dt><dd>{account?.teamId
+          ? <>{account.teamAlias ?? account.teamId}{account.teamAlias && <small className="settings-team-id">{account.teamId}</small>}</>
+          : "No team"}</dd></div>
         <div><dt>Role</dt><dd>{account && ROLE_LABEL[account.role]}</dd></div>
         <div><dt>Sign-in</dt><dd>{password ? "Password" : "Single sign-on"}</dd></div>
       </dl>
@@ -191,7 +196,9 @@ function TeamSettings() {
   const shown = team?.members.filter(member =>
     `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   return <section className="settings-section">
-    <PanelHeader title="Team members">{team?.id && <span className="management-muted">{team.id}</span>}</PanelHeader>
+    <PanelHeader title="Team members">{team?.id && <span className="management-muted">
+      {team.alias ?? team.id}{team.alias && <> · {team.id}</>}
+    </span>}</PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {!team && !error && <p role="status">Loading team…</p>}
     {team && !team.id && <EmptyState icon={Users} title="No team assigned"
@@ -250,8 +257,9 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   const [dialog, setDialog] = React.useState<UserDialog | null>(null)
   const [actionError, setActionError] = React.useState("")
   const users = data?.users ?? []
+  const teamAliases = data?.teamAliases ?? {}
   const query = search.trim().toLowerCase()
-  const shown = users.filter(user => `${user.name} ${user.email} ${user.teamId ?? ""}`.toLowerCase().includes(query))
+  const shown = users.filter(user => userSearchText(user, teamAliases).includes(query))
   const teams = [...new Set(users.map(user => user.teamId).filter((team): team is string => Boolean(team)))].sort()
 
   async function change(user: MoyaiUser, update: Parameters<typeof api.updateUser>[1]) {
@@ -276,7 +284,10 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
         <thead><tr><th>Name</th><th>Team</th><th>Role</th><th>Sign-in</th><th>Last active</th><th><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{shown.map(user => <tr key={user.id} className={user.disabled ? "settings-disabled" : undefined}>
           <td><Person user={user} you={user.id === currentUserId} /></td>
-          <td className="settings-mono-cell">{user.teamId ?? <span className="settings-muted-cell">None</span>}</td>
+          <td>{user.teamId
+            ? <span className="settings-team">{teamLabel(user.teamId, teamAliases)}
+                {teamAliases[user.teamId] && <small className="settings-team-id">{user.teamId}</small>}</span>
+            : <span className="settings-muted-cell">None</span>}</td>
           <td>
             <SearchSelect<UserRole> compact label={`Role for ${user.name}`} value={user.role}
               options={roles} onChange={role => void change(user, { role })} />
@@ -301,7 +312,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
         </tr>)}</tbody>
       </table>
     </div> : <EmptyState icon={UsersRound} title="No matching users" description="Try another name, email, or team." />)}
-    <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} />)}</datalist>
+    <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} label={teamAliases[team]} />)}</datalist>
     {dialog?.kind === "add" && <UserEditor passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
     {dialog?.kind === "edit" && <UserEditor user={dialog.user} passwordAccounts={passwordAccounts} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
     {dialog?.kind === "remove" && <RemoveUser user={dialog.user} onClose={() => setDialog(null)} onRemoved={() => { setDialog(null); void refresh() }} />}
@@ -367,6 +378,52 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
     footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Removing…" : "Remove user"}</Button></>}>
     {error ? <ErrorNotice>{error}</ErrorNotice> : <Person user={user} />}
   </ManagementDialog>
+}
+
+function TeamsSettings() {
+  const { data, error, refresh } = useLoad(api.listTeams)
+  const teams = data?.teams ?? []
+  return <section className="settings-section">
+    <PanelHeader title="Teams"
+      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
+    {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
+      description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
+    {teams.length > 0 && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Alias</th><th>Team ID</th><th>Members</th></tr></thead>
+        <tbody>{teams.map(team => <TeamAliasRow key={team.id} team={team} onSaved={refresh} />)}</tbody>
+      </table>
+    </div>}
+  </section>
+}
+
+function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: () => Promise<void> | void }) {
+  const [alias, setAlias] = React.useState(team.alias ?? "")
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const changed = alias.trim() !== (team.alias ?? "")
+  async function save(event: React.FormEvent) {
+    event.preventDefault()
+    if (!changed || busy) return
+    setBusy(true); setError("")
+    try {
+      await api.saveTeamAlias(team.id, alias.trim() || null)
+      await onSaved()
+    } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
+  }
+  return <tr>
+    <td>
+      <form className="settings-alias-form" onSubmit={save}>
+        <input className="management-input" aria-label={`Alias for ${team.id}`} value={alias} maxLength={120}
+          placeholder="No alias — shows the team ID" onChange={event => { setAlias(event.target.value); setError("") }} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !changed}>{busy ? "Saving…" : "Save"}</Button>
+      </form>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+    </td>
+    <td className="settings-mono-cell">{team.id}</td>
+    <td className="settings-muted-cell">{team.memberCount}</td>
+  </tr>
 }
 
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {

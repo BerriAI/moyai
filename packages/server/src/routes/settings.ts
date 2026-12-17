@@ -9,9 +9,11 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
+import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
+const TeamIdentifier = z.string().trim().min(1).max(255)
 const NewUser = z.object({ email: Email, name: DisplayName, role: Role, teamId: TeamId.default(null), password: Password })
 const UserChange = z.object({
   name: DisplayName.optional(),
@@ -52,6 +54,21 @@ export function registerSettingsRoutes(
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
+    routes.get("/api/admin/teams", async () => {
+      const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
+      const counts = new Map<string, number>()
+      for (const user of users) if (user.teamId) counts.set(user.teamId, (counts.get(user.teamId) ?? 0) + 1)
+      const ids = [...new Set([...counts.keys(), ...Object.keys(aliases)])].sort()
+      return { teams: ids.map(id => ({ id, alias: aliases[id] ?? null, memberCount: counts.get(id) ?? 0 })) }
+    })
+
+    routes.put<{ Params: { teamId: string } }>("/api/admin/teams/:teamId/alias", async request => {
+      const teamId = TeamIdentifier.parse(request.params.teamId)
+      const { alias } = TeamAliasInput.parse(request.body)
+      await writeTeamAlias(store, teamId, alias)
+      return { team: { id: teamId, alias } }
+    })
+
     routes.patch("/api/settings/profile", async request => {
       const { name } = Profile.parse(request.body)
       return { user: await accounts.updateProfile(getRequestUser(request, config)!.id, name) }
@@ -64,7 +81,10 @@ export function registerSettingsRoutes(
       return { ok: true }
     })
 
-    routes.get("/api/admin/users", async () => ({ users: await accounts.listUsers() }))
+    routes.get("/api/admin/users", async () => ({
+      users: await accounts.listUsers(),
+      teamAliases: await readTeamAliases(store),
+    }))
 
     routes.post("/api/admin/users", async (request, reply) => {
       const user = await accounts.createUser(NewUser.parse(request.body))
