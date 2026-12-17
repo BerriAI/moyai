@@ -36,7 +36,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     return { user, session }
   }
 
-  // A question belongs to the turn that asked it. It ends when the owner starts another turn.
+  // A question belongs to the turn that asked it. Any newer turn in the session ends it, the owner's or an automatic one.
   async function pending(session: Session) {
     const { request, attached } = await credentials.read(session.id)
     const [latest] = request ? await store.listRuns(session.id) : []
@@ -54,7 +54,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   }
 
   // The agent ends its turn to wait for the owner. The next turn starts once that turn has closed, and only if it completed
-  // and is still the latest: a turn the owner stopped or followed with another, or one that failed, is not picked up again.
+  // and is still the session's latest. After a stop, a failure, or any newer turn, the owner continues with a message.
   async function resume(session: Session, request: CredentialRequest) {
     let asked = await store.getRun(request.run)
     while (asked && !asked.finishedAt) {
