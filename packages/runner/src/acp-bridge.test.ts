@@ -525,9 +525,9 @@ describe("ACP process reuse", () => {
       return events.find(event => event.type === "complete")?.text ?? ""
     }
     assert.equal(await promptFor(claude), `${BACKGROUND_WAIT_INSTRUCTIONS}\n\nhello`)
-    // Codex reclaims a '&'-detached job once the launching exec shell exits,
-    // before the status file is written, so its recipe must keep the launcher
-    // alive with a trailing wait rather than point at a detached background mode.
+    // A '&'-detached job was observed not to survive the launching exec shell
+    // on Codex, so its recipe must keep the launcher alive with a trailing
+    // wait rather than point at a detached background mode.
     const codexPrompt = await promptFor(codex)
     assert.ok(codexPrompt.endsWith("\n\nhello"))
     assert.ok(codexPrompt.includes("& echo bg-started; wait"))

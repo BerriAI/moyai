@@ -138,16 +138,19 @@ it("keeps the Codex launch recipe alive until the status file is written, generi
   assert.match(codex, /wait_for_task/)
   assert.match(codex, /sleep/i)
   assert.ok(codex.includes(CODEX_BACKGROUND_WAIT_EXAMPLE))
-  // Codex reclaims a job detached with '&' (setsid and nohup included) once
-  // the launching exec shell exits, before the job can write its status file,
-  // so the Codex recipe must not point at the generic detached background mode.
+  // Jobs detached with a bare '&' or under setsid were observed not to
+  // survive the launching exec shell on Codex, so the Codex recipe must not
+  // point at the generic detached background mode.
   assert.match(codex, /setsid/)
-  assert.match(codex, /nohup/)
   assert.ok(!codex.includes("shell's background mode"))
-  // A healthy quiet job writes nothing until it exits: no fail-fast on a
-  // missing status file alone, and no blind re-waits on an unconfirmed launch.
+  // A healthy quiet job writes nothing until it exits, a yielding exec call
+  // is not a terminated one, and a job whose status write was lost may still
+  // have run: no fail-fast on a missing status file alone, no blind re-waits,
+  // and no automatic rerun of a command whose outcome was never verified.
   assert.match(codex, /not a failure by itself/)
-  assert.match(codex, /instead of retrying the wait/)
+  assert.match(codex, /yielded with the wrapper still running has not ended/)
+  assert.match(codex, /confirmed to have exited/)
+  assert.match(codex, /never automatically rerun a command whose outcome you have not verified/)
   execFileSync("bash", ["-n", "-c", CODEX_BACKGROUND_WAIT_EXAMPLE])
 
   // The documented wrapper, run exactly as written with a short deterministic
