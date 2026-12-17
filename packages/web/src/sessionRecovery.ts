@@ -48,8 +48,10 @@ const REDIRECT_COOLDOWN_MS = 10_000
  */
 export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
   let active = false
+  let generation = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   const reset = () => {
+    generation++
     if (timer !== undefined) {
       clearTimeout(timer)
       timer = undefined
@@ -59,12 +61,23 @@ export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
   const recover = async (deps: SessionRecoveryDeps): Promise<void> => {
     if (active) return
     active = true
-    const redirected = await recoverEndedSession(deps)
+    const run = generation
+    const redirected = await recoverEndedSession({
+      ...deps,
+      replace: url => {
+        if (run === generation) deps.replace(url)
+      },
+      showLogin: () => {
+        if (run === generation) deps.showLogin()
+      },
+    })
+    if (run !== generation) return
     if (!redirected) {
       active = false
       return
     }
     timer = setTimeout(() => {
+      if (run !== generation) return
       timer = undefined
       active = false
     }, cooldownMs)

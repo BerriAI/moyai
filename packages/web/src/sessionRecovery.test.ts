@@ -96,4 +96,28 @@ test("concurrent session-ended events only start one OIDC sign-in flow and allow
     "https://idp.example.test/authorize?state=second",
   ])
   recovery.reset()
+
+  // Resetting while a recovery is in flight invalidates the stale call so it cannot clear a newer guard.
+  const resolvers: Array<{ resolve: (v: { url: string }) => void; reject: (e: Error) => void }> = []
+  let inflightStarts = 0
+  const staleCheck = fakeDeps({
+    startOidcLogin: () => {
+      inflightStarts++
+      return new Promise((resolve, reject) => { resolvers.push({ resolve, reject }) })
+    },
+  })
+  const guarded = createSessionRecovery(10_000)
+  const stale = guarded.recover(staleCheck.deps)
+  guarded.reset()
+  const current = guarded.recover(staleCheck.deps)
+  resolvers[0].reject(new Error("stale failed"))
+  await stale
+  // The stale failure must not clear the guard for `current`.
+  await guarded.recover(staleCheck.deps)
+  assert.equal(inflightStarts, 2)
+  assert.equal(staleCheck.calls.logins, 0)
+  resolvers[1].resolve({ url: "https://idp.example.test/authorize?state=current" })
+  await current
+  assert.deepEqual(staleCheck.calls.replaced, ["https://idp.example.test/authorize?state=current"])
+  guarded.reset()
 })
