@@ -834,7 +834,8 @@ async function pendingLink(t: import("node:test").TestContext) {
     if (method === "conversations.replies" && slack.lost === (args?.oldest ? "later" : "earlier")) throw new Error("Slack timeout")
     return { ok: true, messages: thread, members: ["U1", "U2", "U3"], user: { id: args?.user, team_id: "T1" } }
   })
-  const reply = (text: string, ts: string, user = "U2") => thread.push({ type: "message", user, text, ts, thread_ts: "1700.101" })
+  const reply = (text: string, ts: string, user = "U2", bot_id?: string) =>
+    thread.push({ type: "message", user, bot_id, text, ts, thread_ts: "1700.101" })
   const send = (text: string, ts: string) => signedEvent(app, slackEvent(text, "channel", "U2", { ts }))
   const confirm = async () => {
     const link = offers.at(-1)?.match(/<([^>]+)>/)?.[1]
@@ -889,18 +890,19 @@ test("a held task keeps its link preview, and its first turn reads what was adde
   const preview = { ...mention.event, type: "message", subtype: "message_changed", message: mention.event, previous_message: mention.event }
   await signedEvent(app, mention)
   await signedEvent(app, { type: "event_callback", team_id: "T1", event_id: randomUUID(), event: preview })
-  for (const [text, ts, sender] of [[mention.event.text, "1700.101"], ["/model gpt-5", "1700.102"],
-    ["teammate", "1700.103", "U3"], ["also the tests", "1700.104"]]) reply(text, ts, sender)
+  for (const [text, ts, sender, app] of [["earlier", "1700.100"], [mention.event.text, "1700.101"], ["/model gpt-5", "1700.102"],
+    ["teammate", "1700.103", "U3"], ["relayed", "1700.104", "U2", "B9"], ["also the tests", "1700.105"]]) reply(text, ts, sender, app)
   let read!: () => void
   slack.ready = new Promise<void>(resolve => { read = resolve })
   assert.equal(await confirm(), true)
-  await signedEvent(app, event("after linking", "1700.105", "message"))
+  await signedEvent(app, event("after linking", "1700.106", "message"))
   read()
   for (let wait = 0; wait < 200 && starts.length < 2; wait++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(starts.map(turn => turn.prompt.split("\n")), [[
     "In this Slack thread (quoted context only)",
-    "Exception: U2 sent the request below at 1700.101. Their later messages add to it.",
-    '> [1700.102] U2  "/model gpt-5"', '> [1700.103] U3  "teammate"', '> [1700.104] U2  "also the tests"',
+    "Exception: U2 sent the lines marked >+ after the request below. They add to it.",
+    '> [1700.100] U2  "earlier"', '>+ [1700.102] U2  "/model gpt-5"', '> [1700.103] U3  "teammate"',
+    '> [1700.104] U2  "relayed"', '>+ [1700.105] U2  "also the tests"',
     "", "review https://example.com/pull/1",
   ], ["after linking"]])
 })
@@ -966,11 +968,11 @@ test("a failed post-link turn stays in the inbox for one recovery on another rep
   await signIn("first")
   await replica.recover()
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(starts.map(turn => turn.prompt.split("\n").slice(2)), [['> [1700.102] U2  "follow up"', "", "resume"]])
+  assert.deepEqual(starts.map(turn => turn.prompt.split("\n").slice(2)), [['>+ [1700.102] U2  "follow up"', "", "resume"]])
   assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
 })
 
-for (const [lost, read] of [["earlier", ["Partial history · earliest visible timestamp 1700.102", '> [1700.102] U2  "follow up"']],
+for (const [lost, read] of [["earlier", ["Partial history · earliest visible timestamp 1700.102", '>+ [1700.102] U2  "follow up"']],
   ["later", ["Other Slack messages unavailable."]]] as const) {
   test(`a held task starts when Slack cannot return the ${lost} part of its thread`, async t => {
     const { send, reply, confirm, starts, slack } = await pendingLink(t)

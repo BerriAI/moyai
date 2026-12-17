@@ -260,17 +260,18 @@ export async function slackThreadContext(
       user?.profile?.display_name || user?.real_name || user?.name || senderId,
     ).catch(() => senderId))
   }
+  // An app can post under the sender's ID. Only what they typed after the request adds to it.
+  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
   const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
-  if ([...messages.values()].some(message => message.senderId === waited && Number(message.ts) > Number(messageTs))) {
-    lines.push(`Exception: ${waited} sent the request below at ${messageTs}. Their later messages add to it.`)
-  }
+  if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
-  for (const { ts, author, senderId, text, files } of messages.values()) {
+  for (const message of messages.values()) {
+    const { ts, author, senderId, text, files } = message
     const name = await names.get(senderId) ?? author
     const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
     // Quote every untrusted value so a multiline message cannot introduce another speaker.
     const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
-    lines.push(`> [${ts}] ${speaker}  ${content}`)
+    lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")
 }
