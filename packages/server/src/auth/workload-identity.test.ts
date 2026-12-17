@@ -21,10 +21,10 @@ function testConfig(env: Record<string, string> = {}) {
   })
 }
 
-async function activeTurnFixture(store: Store, { sessionId = "sess-1", runId = "run-1" } = {}) {
+async function activeTurnFixture(store: Store, { sessionId = "sess-1", runId = "run-1", userId = "alex" } = {}) {
   const now = new Date().toISOString()
   await store.createSession({
-    id: sessionId, title: "t", userId: "alex", teamId: null, folderId: null, parentSessionId: null,
+    id: sessionId, title: "t", userId, teamId: null, folderId: null, parentSessionId: null,
     linkedFromSessionId: null, botId: null, harnessId: "claude-code", blueprintId: "default", modelId: "m",
     runtimeProfile: "portable", status: "running", nativeSessionId: null, sandboxId: "sb-1", sandboxEndpoint: null,
     writerEpoch: 2, latestCheckpointKey: null, latestEventSeq: 0, lastActiveAt: now, createdAt: now, updatedAt: now,
@@ -84,6 +84,20 @@ describe("workload identity issuer", () => {
     await assert.rejects(identity.save({ enabled: true, targets: [] }), WorkloadSettingsError)
     // Saving targets while staying disabled is fine: admins can prepare first.
     await identity.save({ enabled: false, targets: [] })
+  })
+
+  it("keeps the saved intent visible when a requirement lapses, so edits cannot clobber it", async () => {
+    const store = new MemoryStore()
+    await new WorkloadIdentity(testConfig(), store).save({ enabled: true, targets: [] })
+    // The deployment later loses its https public URL.
+    const lapsed = new WorkloadIdentity(loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "http://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
+    }), store)
+    assert.equal(await lapsed.enabled(), false, "no tokens while the requirement is unmet")
+    assert.equal((await lapsed.view()).enabled, true, "the view reports the admin's saved intent")
+    // Round-tripping the view through save (a target edit) is rejected, not silently disabled.
+    await assert.rejects(lapsed.save({ enabled: true, targets: [] }), WorkloadSettingsError)
+    assert.equal((await lapsed.view()).enabled, true)
   })
 
   it("lets admin settings override the environment default and gate token issuing", async () => {
@@ -321,6 +335,21 @@ describe("workload identity issuer", () => {
     assert.equal(second.claims.sub, "team_id:team-b")
     await store.updateUser("alex", { disabled: true })
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+  })
+
+  it("claims the stable directory id when the session is keyed by a sign-in grant", async () => {
+    const store = new MemoryStore()
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const identity = new WorkloadIdentity(config, store)
+    await activeTurnFixture(store, { userId: "grant-alex" })
+    await store.createUser({
+      id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: null, passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: ["grant-alex"], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    const { capability } = identity.turnGrant({ ...binding, userId: "grant-alex" })
+    const issued = await identity.issueTurnToken(capability, "aud")
+    assert.equal(issued.claims.sub, "user_id:alex")
+    assert.equal(issued.claims.user_id, "alex")
   })
 
   it("serves public discovery, JWKS and the capability-authenticated token endpoint", async t => {

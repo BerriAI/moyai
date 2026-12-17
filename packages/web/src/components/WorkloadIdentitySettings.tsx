@@ -64,7 +64,7 @@ export function WorkloadIdentitySettings() {
   return <section className="settings-section">
     <PanelHeader title="Cloud access"
       description="Give sessions federated access to your clouds with short-lived OIDC workload identity tokens — no stored cloud keys. Targets you add here are announced to sessions automatically, so nobody writes role ARNs into prompts.">
-      {settings?.enabled && <span className="management-status active">Enabled</span>}
+      {settings?.enabled && !settings.requirement && <span className="management-status active">Enabled</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!settings && !error && <p role="status">Loading cloud access settings…</p>}

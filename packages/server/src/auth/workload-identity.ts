@@ -156,7 +156,10 @@ export class WorkloadIdentity {
   async view(): Promise<WorkloadIdentitySettingsView> {
     const stored = await this.settings()
     return {
-      enabled: await this.enabled(),
+      // The admin's saved intent, not the effective state: a deployment whose
+      // requirements lapsed keeps "enabled" so a target edit cannot silently
+      // save it off (enabling over an unmet requirement is still rejected).
+      enabled: stored ? stored.settings.enabled : this.config.workloadIdentity,
       requirement: this.requirement,
       issuer: this.issuer,
       discoveryUrl: this.issuer && `${this.issuer}/.well-known/openid-configuration`,
@@ -278,7 +281,9 @@ export class WorkloadIdentity {
       // or disabling them takes effect on the next token, not the next session.
       const owner = await findDirectoryUser(this.store, grant.userId)
       if (!owner || owner.disabled) throw new WorkloadTokenDenied("Workload identity token request denied")
-      binding = { ...grant, userEmail: owner.email || undefined, teamId: owner.teamId ?? undefined }
+      // Sessions can be keyed by a sign-in grant id; claims use the stable
+      // directory id so trust policies and audit logs see one id per person.
+      binding = { ...grant, userId: owner.id, userEmail: owner.email || undefined, teamId: owner.teamId ?? undefined }
     }
     return this.mint(binding, audience, subjectKeys ?? DEFAULT_WORKLOAD_SUBJECT_KEYS)
   }
