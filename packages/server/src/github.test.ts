@@ -674,6 +674,7 @@ describe("organization GitHub App access", () => {
     assert.ok(!JSON.stringify(first.workspaceFiles).includes(first.env.GH_TOKEN!))
     assert.ok(!first.promptPrefix.includes(first.env.GH_TOKEN!))
     assert.match(first.promptPrefix, /find authorized repos/)
+    assert.match(first.promptPrefix, /attach that evidence to the PR/)
     assert.match(first.promptPrefix, /Co-Authored-By: commit-test\[bot\] <424242\+commit-test\[bot\]@users\.noreply\.github\.com>/)
     assert.match(first.promptPrefix, /Generated with \[Commit\]\(https:\/\/github\.com\/BerriAI\/commit\)/)
     assert.equal(calls.filter(call => call.url.includes("/installation/repositories?")).length, 2)
