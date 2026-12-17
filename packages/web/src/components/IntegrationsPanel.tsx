@@ -187,8 +187,8 @@ export function IntegrationsPanel({
           <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
           {selectedServer?.authStatus && selectedServer.authStatus !== "connected" &&
-            <Button asChild><a href={`/api/integrations/connectors/${encodeURIComponent(selectedServer.id)}/oauth/start`}
-              target="_blank" rel="noreferrer">Connect {selectedServer.name}<ExternalLink /></a></Button>}
+            <Button asChild><a href={`/api/integrations/connectors/${encodeURIComponent(selectedServer.id)}/oauth/start`}>
+              Connect {selectedServer.name}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
           {selectedServer.authStatus === "connected" &&

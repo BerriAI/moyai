@@ -35,8 +35,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // The page a connector OAuth hand-off lands on. Plain HTML with no external
-// resources: the person usually arrives from Slack and just closes the tab.
-function connectorResultPage(heading: string, detail: string, ok: boolean): string {
+// resources: from Slack the person just closes the tab, from the web app the
+// link leads back.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string): string {
   const esc = (value: string) => value.replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
@@ -44,8 +45,10 @@ function connectorResultPage(heading: string, detail: string, ok: boolean): stri
 body{font-family:system-ui,sans-serif;background:#101114;color:#e8e9eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
 main{text-align:center;max-width:26rem;padding:2rem}
 .badge{width:56px;height:56px;border-radius:50%;margin:0 auto 1rem;display:flex;align-items:center;justify-content:center;font-size:26px;background:${ok ? "#173527;color:#3fcf8e" : "#3a1d1d;color:#f08080"}}
-p{color:#9a9ba1;font-size:.92rem;line-height:1.5}</style></head>
-<body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p></main></body></html>`
+p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
+a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
+<body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
+<a href="${esc(backUrl)}">Back to Moyai</a></main></body></html>`
 }
 
 export function registerIntegrationRoutes(
@@ -73,12 +76,14 @@ export function registerIntegrationRoutes(
   })
 
   if (connectorOAuth) {
+    const page = (heading: string, detail: string, ok: boolean) =>
+      connectorResultPage(heading, detail, ok, config.publicUrl.replace(/\/+$/, ""))
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) {
-        return reply.status(401).type("text/html").send(connectorResultPage(
+        return reply.status(401).type("text/html").send(page(
           "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const { serverId } = request.params as { serverId: string }
@@ -87,7 +92,7 @@ export function registerIntegrationRoutes(
       } catch (error) {
         if (error instanceof SignInRequired) throw error
         const known = error instanceof ConnectorOAuthError
-        return reply.status(known ? error.statusCode : 502).type("text/html").send(connectorResultPage(
+        return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
           false))
@@ -97,12 +102,12 @@ export function registerIntegrationRoutes(
     app.get(connectorOAuth.callbackPath, async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) {
-        return reply.status(401).type("text/html").send(connectorResultPage(
+        return reply.status(401).type("text/html").send(page(
           "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const query = request.query as Record<string, unknown>
       const sendError = (status: number, detail: string) =>
-        reply.status(status).type("text/html").send(connectorResultPage("Connector not connected", detail, false))
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false))
       if (typeof query.error === "string" && query.error) {
         return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
       }
@@ -112,7 +117,7 @@ export function registerIntegrationRoutes(
       }
       try {
         const { server } = await connectorOAuth.complete(user.id, query.code, query.state)
-        return reply.type("text/html").send(connectorResultPage(
+        return reply.type("text/html").send(page(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
