@@ -216,7 +216,7 @@ export interface Store {
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
 
-  // Session feedback (/feedback reports; rows outlive their session)
+  // Session feedback (/flag reports; rows outlive their session)
   recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback>
   listSessionFeedback(): Promise<SessionFeedbackSummary[]>
   getSessionFeedback(id: string): Promise<SessionFeedback | null>
@@ -2492,8 +2492,12 @@ export class MemoryStore implements Store {
     return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
   }
 
-  async withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
-    return fn(this)
+  private directoryUpdates: Promise<void> = Promise.resolve()
+
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = this.directoryUpdates.then(() => fn(this))
+    this.directoryUpdates = result.then(() => {}, () => {})
+    return result
   }
 
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {

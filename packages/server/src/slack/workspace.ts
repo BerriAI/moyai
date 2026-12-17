@@ -7,7 +7,7 @@ import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { SlackPendingMentions } from "./pending.js"
-import { harnessLogoUrl, parseSlackClick, SlackProfiles, type SlackClick } from "./profiles.js"
+import { harnessLogoUrl, parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -899,18 +899,36 @@ export class SlackWorkspace {
     return this.interactions.receive(settings.installation, click)
   }
 
+  private async pickerOwner(installation: string, target: Pick<SlackClick, "userId" | "channel" | "threadTs">) {
+    const sender = await this.messages.profile(installation, target.userId)
+    if (!sender) return "Link your Slack profile to Moyai first, then mention me in this thread."
+    const session = await this.messages.conversationSession(
+      installation, target.userId, sender.account.userId, `${target.channel}:${target.threadTs}`)
+    if (!session || session.teamId !== sender.account.teamId) {
+      return "Only the session owner can use these controls in their own thread."
+    }
+    return { sender, session }
+  }
+
+  async suggestOptions(payload: Record<string, unknown>, verified: SlackSettings) {
+    const search = parseSlackSuggestion(payload)
+    if (!search || search.teamId !== verified.workspaceId) return { options: [] }
+    const settings = await this.current()
+    if (!settings?.botToken || settings.installation !== verified.installation ||
+      settings.signingSecret !== verified.signingSecret || settings.workspaceId !== search.teamId) return { options: [] }
+    const owner = await this.pickerOwner(settings.installation, search)
+    if (typeof owner === "string") return { options: [] }
+    return this.commands.suggestions(settings.installation, owner.sender, search.control.kind, search.query)
+  }
+
   private async applyInteraction(installation: string, click: SlackClick) {
     const settings = await this.current()
     if (!settings?.botToken || settings.installation !== installation || settings.workspaceId !== click.teamId) return
     const responseUrl = click.responseUrl
     const respond = (text: string) => responseUrl ? () => this.respondInteraction(responseUrl, text) : undefined
-    const sender = await this.messages.profile(settings.installation, click.userId)
-    if (!sender) return respond("Link your Slack profile to Moyai first, then mention me in this thread.")
-    const session = await this.messages.conversationSession(
-      settings.installation, click.userId, sender.account.userId, `${click.channel}:${click.threadTs}`)
-    if (!session || session.teamId !== sender.account.teamId) {
-      return respond("Only the session owner can use these controls in their own thread.")
-    }
+    const owner = await this.pickerOwner(installation, click)
+    if (typeof owner === "string") return respond(owner)
+    const { sender, session } = owner
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")

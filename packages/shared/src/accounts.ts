@@ -14,7 +14,15 @@ export interface MoyaiUser {
 
 export interface TeamView {
   id: string | null
+  /** Admin-set display name. The raw team id stays the identifier; the alias is display only. */
+  alias: string | null
   members: MoyaiUser[]
+}
+
+export interface TeamSummary {
+  id: string
+  alias: string | null
+  memberCount: number
 }
 
 export interface SsoSettingsView {

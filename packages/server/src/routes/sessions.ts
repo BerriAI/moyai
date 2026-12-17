@@ -325,7 +325,7 @@ export function registerSessionRoutes(
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
-  // The /feedback command: freezes the session so far and files it for admin review.
+  // The /flag command: freezes the session so far and files it for admin review.
   app.post("/api/sessions/:id/feedback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
