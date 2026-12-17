@@ -31,6 +31,8 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-tags": z.string().optional(),
+  "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
   tracestate: z.string().optional(),
 })
@@ -48,7 +50,7 @@ export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.stri
 export const imageFailureReasons = {
   catalog: "LiteLLM could not list the available image models. No image request was sent.",
   catalog_timeout: "The LiteLLM model lookup timed out. No image request was sent.",
-  no_model: "No authorized model advertises the requested image operation. Check the model catalog and access.",
+  no_model: "Moyai couldn’t find a model that supports this image operation in the available catalog. No image request was sent.",
   no_image: "The Responses endpoint returned no image generation result. Check the model’s image tool support.",
   invalid_image: "LiteLLM returned an unreadable image. Expected inline PNG, JPEG or WebP data.",
   invalid_reference: "Use a PNG, JPEG or WebP reference image.",
@@ -135,6 +137,7 @@ export function workspacePreparationPayload(
   return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
 }
 
+export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"

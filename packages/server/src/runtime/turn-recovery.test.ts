@@ -7,6 +7,7 @@ import pg from "pg"
 import type { Run } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -14,7 +15,10 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 // Deterministic regressions for recovered turns racing a delivered Stop, and for a
 // disconnected turn whose runner never acknowledged the fence. Both paths otherwise
 // surface only as timing-dependent timeouts in the full Temporal suite.
-async function fixture(t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void) {
+async function fixture(
+  t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
+  taskOrigin?: { parentRunId: string | null },
+) {
   const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
   await admin.query(`CREATE DATABASE "${database}"`)
@@ -39,7 +43,7 @@ async function fixture(t: TestContext, runner: (req: { method?: string; url?: st
     requests.push(`${req.method} ${req.url}`)
     runner(req, (status, body) => {
       res.writeHead(status, { "content-type": "application/json" })
-      res.end(JSON.stringify(body))
+      res.end(JSON.stringify(body) + "\n")
     })
   })
   server.listen(0, "127.0.0.1")
@@ -91,7 +95,7 @@ async function fixture(t: TestContext, runner: (req: { method?: string; url?: st
     finishedAt: null,
   }
   await store.createRun(run)
-  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
+  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId, taskOrigin })
   const turn: SessionCommand = { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }
   await store.enqueue(turn, session.userId, null)
   return { store, sessions, session, run, turn, requests, runnerAccess }
@@ -116,6 +120,66 @@ it("finishes a recovered turn as interrupted when its Stop was already delivered
   assert.equal(runnerAccess.mock.callCount(), 0, "a stopped turn must not request gateway credentials")
   const events = await store.listEvents(session.id)
   assert.equal(events.filter(event => event.runId === run.id && event.payload.status === "interrupted").length, 1)
+})
+
+for (const when of ["after queueing", "while building the runner request"]) {
+  it(`refuses an unsubmitted turn if its harness is disabled ${when}`, { skip: !databaseUrl }, async t => {
+    const { store, sessions, run, turn, requests, runnerAccess } = await fixture(t, (_req, respond) => respond(500, {}))
+    const disable = () => store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: [run.harnessId] })
+    await store.updateRun(run.id, { status: "queued" })
+    if (when === "after queueing") await disable()
+    else {
+      runnerAccess.mock.mockImplementationOnce(async () => {
+        await disable()
+        return { gatewayBaseUrl: "https://gateway.test/v1", gatewayApiKey: "test-key", teamId: null }
+      })
+    }
+    await sessions.recoverTurn(turn, new AbortController().signal)
+    const finished = await store.getRun(run.id)
+    assert.equal(finished?.status, "failed")
+    assert.ok(finished.finishedAt)
+    assert.equal(finished.error, "The Claude Code agent is disabled by an administrator.")
+    assert.deepEqual(requests, [])
+    assert.equal(await store.hasCommand(turn), false)
+    assert.equal(runnerAccess.mock.callCount(), when === "after queueing" ? 0 : 1)
+  })
+}
+
+it("recovers an admitted turn but fences it rather than replaying it if the runner never started it", { skip: !databaseUrl }, async t => {
+  for (const started of [true, false]) {
+    const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+      if (req.method === "GET") respond(started ? 200 : 404, started ? { type: "complete", text: "Done." } : {})
+      else respond(req.url?.endsWith("/interrupt") ? 200 : 500, { ok: false })
+    })
+    await store.claimTurn(run.id, randomUUID())
+    await store.markSubmitted(run.id, "scope-1", false)
+    await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: [run.harnessId] })
+    await sessions.recoverTurn(turn, new AbortController().signal)
+    const finished = await store.getRun(run.id)
+    assert.equal(finished?.status, started ? "completed" : "failed")
+    assert.equal(finished?.error, started ? null : "The Claude Code agent is disabled by an administrator.")
+    assert.deepEqual(requests.map(request => request.split("?")[0]), [
+      `GET /turns/${run.id}/events`, ...(started ? [] : [`POST /turns/${run.id}/interrupt`]),
+    ])
+  }
+})
+
+it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
+  const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>
+    respond(200, { type: "complete", text: "Found a missing assertion." }), { parentRunId: null })
+  const parent = await sessions.createSession({ userId: session.userId, harnessId: "codex", title: "Parent" })
+  await store.updateSession(session.id, { parentSessionId: parent.id, taskKey: run.operationKey })
+  await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: [parent.harnessId] })
+
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.deepEqual(requests, ["POST /turns"])
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "completed")
+  assert.ok(finished.finishedAt)
+  assert.equal(await store.hasCommand(turn), false)
+  const result = (await store.listEvents(parent.id)).find(event => event.kind === "task_result")
+  assert.equal(result?.payload.text, "Found a missing assertion.")
+  assert.deepEqual(await store.listRuns(parent.id), [])
 })
 
 it("does not record a disconnected turn as failed until the runner acknowledges the fence", { skip: !databaseUrl }, async t => {

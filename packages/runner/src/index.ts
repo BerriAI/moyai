@@ -14,6 +14,7 @@ import {
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
+  RUNNER_SANDBOX_ID_HEADER,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
@@ -135,6 +136,8 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
+
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
   const publicPem = options.bindPublicKey ?? process.env.MOYAI_RUNNER_BIND_PUBLIC_KEY
@@ -158,6 +161,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const sandboxId = process.env.OPENSANDBOX_ID
+  const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
+  if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  app.addHook("onRequest", async request => {
+    const route = request.routeOptions.url
+    const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
+    if (!sandboxId || route === "/health" || target === sandboxId) return
+    if (target === undefined && !requireSandboxId) return
+    const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
+    if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
+    throw new StaleWriterError("Request is addressed to another sandbox")
+  })
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)

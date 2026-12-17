@@ -4,6 +4,7 @@ import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
+import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
@@ -154,9 +155,13 @@ export class Accounts {
   }
 
   async team(teamId: string | null): Promise<TeamView> {
-    if (!teamId) return { id: null, members: [] }
+    if (!teamId) return { id: null, alias: null, members: [] }
     const users = await this.store.listUsers()
-    return { id: teamId, members: users.filter(user => user.teamId === teamId).map(publicUser) }
+    return {
+      id: teamId,
+      alias: await teamAlias(this.store, teamId),
+      members: users.filter(user => user.teamId === teamId).map(publicUser),
+    }
   }
 
   async createUser(input: NewUser): Promise<MoyaiUser> {

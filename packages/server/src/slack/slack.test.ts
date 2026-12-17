@@ -2499,6 +2499,25 @@ test("the owner can switch the agent and the thread follows the linked session",
   assert.match((await send(reply("1700.108", "/agent claude-code", "U2")))!, /busy/)
 })
 
+test("Slack pickers and switches skip harnesses an admin disabled", async t => {
+  const { send, reply, store, starts, sessions, turns, delivered, root } = await sharedThread(t)
+  turns.listHarnesses = sessions.listHarnesses.bind(sessions)
+  turns.listEnabledHarnesses = sessions.listEnabledHarnesses.bind(sessions)
+  turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
+  await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
+  assert.match((await send(reply("1700.101", "/agent codex", "U2")))!,
+    /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `custom`\./)
+  assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex agent is disabled by an administrator/)
+  assert.match((await send(reply("1700.103", "/agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `custom`\./)
+  const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
+  const [select] = picker.elements as Array<{ options: Array<{ value: string }> }>
+  assert.deepEqual(select.options.map(option => option.value), ["claude-code", "hermes", "custom"])
+  // Re-enabling restores the full catalog without a restart.
+  await store.putSetting("disabled_harnesses", null)
+  assert.match((await send(reply("1700.104", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `custom`\./)
+  assert.equal(starts.length, 1)
+})
+
 test("the owner saves, lists, applies and deletes agent × model profiles", async t => {
   const { send, reply, store, starts, turns, delivered, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!

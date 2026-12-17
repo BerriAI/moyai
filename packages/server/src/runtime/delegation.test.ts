@@ -123,7 +123,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
 
     const regressions = durable ? ["durable-cancel"] : pool
       ? ["restart", "restart-child", "restart-child-on-turn", "restart-queued", "restart-claimed", "switch"] : ["switch"]
-    for (const scenario of ["continue", "cancel", "delete", ...regressions]) {
+    for (const scenario of ["continue", "child-release", "cancel", "delete", ...regressions]) {
       const userId = randomUUID()
       const now = new Date().toISOString()
       const bot = BotSchema.parse({ id: randomUUID(), ownerId: userId, name: "Reviewer", createdAt: now, updatedAt: now })
@@ -139,6 +139,28 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       cleanup.sessions.push(first.session.id)
       assert.equal((await sessions.startTask(input))?.run.id, first.run.id)
       const childTurn = await submit(first.run)
+
+      if (scenario === "child-release") {
+        parentTurn.finish({ type: "complete", text: "Initial response." })
+        await finished(origin.id)
+        config.blueprintIdleTimeouts = { "portable-default": 0 }
+        childTurn.finish({ type: "complete", text: "Found a missing assertion." })
+        await finished(first.run.id)
+        const continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
+        try {
+          const finishCheckpoint = await eventually(async () => checkpoint)
+          finishCheckpoint()
+          await eventually(async () => (await store.listEvents(first.session.id)).find(event => event.kind === "sandbox_released"))
+          assert.equal((await store.getSession(first.session.id))?.status, "paused")
+        } finally {
+          delete config.blueprintIdleTimeouts
+          checkpoint = undefined
+        }
+        const followup = await submit(continuation)
+        followup.finish({ type: "complete", text: "Fixed it." })
+        await finished(continuation.id)
+        continue
+      }
 
       if (scenario === "cancel") {
         assert.equal(await sessions.interruptSession(parent.id), true)
