@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from 
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -129,11 +129,11 @@ async function inspectRepo(
   }
 }
 
-function invalidRelativePath(path: string) {
+export function invalidRelativePath(path: string) {
   return isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")
 }
 
-async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
+export async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
   const actualRoot = await realpath(root).catch(() => undefined)
   if (!actualRoot) return
   const prefix = actualRoot.endsWith(sep) ? actualRoot : actualRoot + sep
@@ -210,9 +210,83 @@ export class GitPatchError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
 }
 
-const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--binary"]
+/** Reads the path that follows a porcelain v2 entry's fixed-width fields; paths may contain spaces. */
+function entryPath(entry: string, fixedFields: number): string | undefined {
+  let index = 0
+  for (let field = 0; field < fixedFields; field++) {
+    index = entry.indexOf(" ", index) + 1
+    if (index === 0) return
+  }
+  return entry.slice(index) || undefined
+}
 
-async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise<Buffer> {
+const CHANGE_PATH_MAX = 1024
+
+export function parseChangedFiles(output: string): SessionGitChanges {
+  const files: SessionGitChange[] = []
+  let truncated = false
+  // A path longer than the shared schema allows is dropped as truncation, never sent to fail the whole response.
+  const push = (file: string | undefined, status: SessionGitChange["status"], from?: string) => {
+    if (!file) return
+    if (file.length > CHANGE_PATH_MAX || (from !== undefined && from.length > CHANGE_PATH_MAX)) {
+      truncated = true
+      return
+    }
+    files.push({ file, status, ...(from === undefined ? {} : { from }) })
+  }
+  const fields = output.split("\0")
+  for (let i = 0; i < fields.length; i++) {
+    const entry = fields[i]
+    if (!entry || entry.startsWith("# ") || entry.startsWith("! ")) continue
+    if (files.length >= SESSION_WORKSPACE_LIMITS.changedFiles) {
+      truncated = true
+      break
+    }
+    if (entry.startsWith("? ")) {
+      push(entry.slice(2), "untracked")
+    } else if (entry.startsWith("1 ")) {
+      const xy = entry.slice(2, 4)
+      push(entryPath(entry, 8), xy.includes("D") ? "deleted" : xy.includes("A") ? "added" : "modified")
+    } else if (entry.startsWith("2 ")) {
+      // A rename or copy entry carries its original path as the following NUL-separated field.
+      const xy = entry.slice(2, 4)
+      const file = entryPath(entry, 9)
+      const from = fields[++i] || undefined
+      // A copy leaves the original in place, so the destination is a new file, not a rename.
+      if (xy.includes("C")) push(file, "added")
+      else push(file, "renamed", from)
+    } else if (entry.startsWith("u ")) {
+      push(entryPath(entry, 10), "modified")
+    }
+  }
+  return { files, truncated }
+}
+
+/** Lists a checkout's changed files, or undefined when the path is not a Git checkout anymore. */
+export async function checkoutChanges(root: string, path: string): Promise<SessionGitChanges | undefined> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  return withCheckout(root, path, async cwd => {
+    if (!await repositoryIdentity(cwd, signal).catch(() => undefined)) return undefined
+    let output: string
+    try {
+      output = await git(cwd, [
+        "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=dirty",
+      ], gitEnv, undefined, signal)
+    } catch (error) {
+      // A worktree with more changes than the status buffer holds still reports, just incompletely.
+      const failure = error as { code?: unknown; stdout?: unknown }
+      if (failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error
+      const partial = typeof failure.stdout === "string" ? failure.stdout : ""
+      return { ...parseChangedFiles(partial.slice(0, partial.lastIndexOf("\0") + 1)), truncated: true }
+    }
+    return parseChangedFiles(output)
+  })
+}
+
+const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--binary"]
+const RENAME_DIFF_FLAGS = [...PATCH_DIFF_FLAGS.filter(flag => flag !== "--no-renames"), "--find-renames"]
+
+async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: string): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
     try {
       const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
@@ -238,7 +312,12 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
   const index = await read(["rev-parse", "--path-format=absolute", "--git-path", "index"])
   return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index.toString().trimEnd() }
-    const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`, `:(exclude,literal)${file}/`], env)
+    // A rename request pairs both paths so the patch shows the actual edits, not a full addition.
+    const flags = from ? RENAME_DIFF_FLAGS : PATCH_DIFF_FLAGS
+    const paths = from
+      ? [`:(literal)${from}`, `:(literal)${file}`, `:(exclude,literal)${from}/`, `:(exclude,literal)${file}/`]
+      : [`:(literal)${file}`, `:(exclude,literal)${file}/`]
+    const tracked = await read(["diff", ...flags, base, "--", ...paths], env)
     if (tracked.length) return tracked
     // Keep the original exclude rules, but do not let core.worktree redirect the lookup.
     const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`], {
@@ -252,13 +331,14 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
   }, signal)
 }
 
-export async function workspaceFilePatch(root: string, path: string, file: string): Promise<Buffer> {
+export async function workspaceFilePatch(root: string, path: string, file: string, from?: string): Promise<Buffer> {
   if (file.length > 1024 || invalidRelativePath(file)) throw new GitPatchError("Invalid file path.", 400)
+  if (from !== undefined && (from.length > 1024 || invalidRelativePath(from))) throw new GitPatchError("Invalid file path.", 400)
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   let patch: Buffer | undefined
   try {
     patch = await withCheckout(root, path, async cwd =>
-      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal) : undefined)
+      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal, from) : undefined)
   } catch (error) {
     if (error instanceof GitPatchError) throw error
     throw new GitPatchError("Couldn't read the file's changes; try again.", 503)

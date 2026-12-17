@@ -4,7 +4,6 @@ import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
 import { fileURLToPath } from "node:url"
-import { setTimeout as delay } from "node:timers/promises"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import fastifyCors from "@fastify/cors"
@@ -18,7 +17,7 @@ import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -31,9 +30,11 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
+import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -150,18 +151,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
-  let pendingWorker: Promise<void> | undefined
+  const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
-    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes)
-    if (config.openSandboxReadyReserve) {
-      pendingWorker = (async () => {
-        while (!workerStartup.signal.aborted && !await isReady()) {
-          await delay(200, undefined, { signal: workerStartup.signal, ref: false }).catch(() => {})
-        }
-        if (!workerStartup.signal.aborted) stopWorker = await start()
+    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
+    if (deferWorkerStart) {
+      void (async () => {
+        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        const stop = await start()
+        if (workerStartup.signal.aborted) await stop?.()
+        else stopWorker = stop
       })().catch(error => {
-        if (workerStartup.signal.aborted) return
+        if (workerStartup.signal.aborted) {
+          console.error("Temporal session worker failed to clean up after shutdown", error)
+          return
+        }
         console.error("Temporal session worker failed to start", error)
         process.exitCode = 1
         process.kill(process.pid, "SIGTERM")
@@ -173,7 +177,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   const app = Fastify({ logger: false, return503OnClosing: false })
   app.get("/readyz", async (_request, reply) => {
-    const ready = await isReady() && (!pendingWorker || Boolean(stopWorker))
+    const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
   })
   if (config.otelEndpoint) {
@@ -225,14 +229,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerBotRoutes(app, config, store, orchestrator)
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   registerDelegation(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
@@ -249,6 +255,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
+    orchestrator.wakes.start()
     void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
   })
 
@@ -312,6 +319,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
+    await orchestrator.wakes.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()
@@ -322,7 +330,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     } finally {
       clearTimeout(timeout)
     }
-    await pendingWorker
     await stopWorker?.()
     await sandboxes.close()
     await store.close()

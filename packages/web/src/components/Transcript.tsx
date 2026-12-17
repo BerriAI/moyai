@@ -9,7 +9,7 @@ import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
-import type { SessionTimeline } from "./sessionTimeline"
+import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 
 function CopyResponse({ text }: { text: string }) {
@@ -37,6 +37,24 @@ const ResponseText = React.memo(function ResponseText({ text, sessionId, media }
   </div>
 })
 
+function CompactionBanner({ startedAt }: { startedAt: string }) {
+  const elapsedSinceStart = () => Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000))
+  const [elapsed, setElapsed] = React.useState(elapsedSinceStart)
+  React.useEffect(() => {
+    const timer = setInterval(() =>
+      setElapsed(Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000))), 1000)
+    return () => clearInterval(timer)
+  }, [startedAt])
+  return (
+    <div className="working">
+      <LoaderCircle size={15} className="spinning" aria-hidden />
+      <span><span role="status">Compacting conversation</span>
+        <span className="compaction-elapsed" aria-hidden> · {elapsed}s</span>
+      </span>
+    </div>
+  )
+}
+
 function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }) {
   const [failed, setFailed] = React.useState(false)
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/images/${name}`
@@ -58,11 +76,15 @@ interface TranscriptProps {
   media?: ComputerMedia[]
   running: boolean
   queued?: boolean
+  followUpRuns?: Array<{ id: string }>
+  activeRunId?: string
+  compactionStartedAt?: string
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, onSelectSession, onDecideApproval }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -72,8 +94,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const pending = approvals.filter(a => a.status === "pending")
   const last = items.at(-1)
   const live = running && !pending.length
-  const active = live && !queued && last?.kind === "activity" && !last.finished &&
-    (last.thinking || last.tools.some(tool => tool.state === "pending")) ? last : undefined
+  const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
 
   function jump() {
@@ -99,12 +120,16 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
+        {session.isBotChat && !items.length && !running && <div className="bot-welcome">
+          <h2>What should {session.title} work on?</h2>
+          <p>Start with a question or describe a task. You can come back to this chat anytime.</p>
+        </div>}
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
-          const { event: { id, kind, payload }, text } = item
+          const { event, event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
             return <article key={id} className="message task-message">
@@ -116,9 +141,21 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             </article>
           }
           if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
-          if (kind === "user_message") return <article key={id} className="message user-message" aria-label="You">
-            <MessageText text={text} mentions={payload.mentions} />
-          </article>
+          if (kind === "user_message") {
+            const queuedRunId = event.runId
+            const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
+            return <article key={id} className="message user-message" aria-label="You">
+              <MessageText text={text} mentions={payload.mentions} />
+              {queuePos >= 0 && <span className="queue-badge" role="status">
+                Queued · {queuePos + 1} of {followUpRuns?.length}
+                {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
+                  className="send-now-action"
+                  onClick={() => onSendNow(activeRunId, queuedRunId)}
+                  aria-label="Send now"
+                >Send now</button>}
+              </span>}
+            </article>
+          }
           if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
             const agentId = String(payload.harnessId ?? session.harnessId)
             const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
@@ -135,9 +172,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
           return <p key={id} className="management-muted">{text || "Agent switched"}</p>
         })}
-        {live && !active && (queued || !streaming) &&
+        {live && !active && (queued || !streaming) && !compactionStartedAt &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
             {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
+        {compactionStartedAt && <CompactionBanner key={compactionStartedAt} startedAt={compactionStartedAt} />}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}
       </div>
     </div>

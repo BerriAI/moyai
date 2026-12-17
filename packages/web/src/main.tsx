@@ -1,5 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -14,7 +15,7 @@ import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
-import { createSessionTimeline } from "./components/sessionTimeline"
+import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   AutomationsPanel,
   BotsPanel,
@@ -22,12 +23,14 @@ import {
 } from "./components/Panels"
 import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
-  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, isTerminalRunEvent,
+  applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
-import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { computeFollowUpRuns } from "./sessionQueue"
+import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -95,12 +98,12 @@ function App({ account, onAccountChange }: {
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    const targetId = selected ? (selected.botId ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
+    const targetId = selected ? (selected.botId && !selected.botPersonalTools ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
     navigateSession(targetId, { pendingSkill: skill })
     setActiveTab("sessions")
   }
   React.useEffect(() => {
-    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId) {
+    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId && !activeSession.botPersonalTools) {
       navigateSession(null, { pendingSkill })
     }
   }, [pendingSkill, activeSession, activeSessionId, navigateSession])
@@ -131,12 +134,19 @@ function App({ account, onAccountChange }: {
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
+    setHarnesses(result.harnesses)
+    setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
+    setDefaults(result.defaults)
+    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
+  }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draftChoice)
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
+  const [feedbackNotice, setFeedbackNotice] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
@@ -241,12 +251,7 @@ function App({ account, onAccountChange }: {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
-      api.harnesses().then(r => {
-        if (cancelled) return
-        setHarnesses(r.harnesses)
-        setQueuesFollowUps(typeof r.queuesFollowUps === "boolean" ? r.queuesFollowUps : undefined)
-        setDefaults(r.defaults)
-      }).catch(failed),
+      refreshHarnessCatalog(() => !cancelled).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
         setModelsLoading(false)
@@ -312,7 +317,7 @@ function App({ account, onAccountChange }: {
       clearRetry()
       unsubscribeSessions?.()
     }
-  }, [refreshSessions, accountId, gatewayRevision])
+  }, [refreshSessions, refreshHarnessCatalog, accountId, gatewayRevision])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -405,7 +410,7 @@ function App({ account, onAccountChange }: {
           dismissApproval(evt.payload.approvalId)
         }
         // A queued turn can still look idle when the user message arrives.
-        // Refresh once the worker starts streaming deltas or using tools.
+        // Durable claims publish a status event; activity is a fallback for older servers.
         const firstActivity = (evt.kind === "tool_call" || evt.kind === "assistant_delta" || evt.kind === "thought_delta" || evt.kind === "plan") && evt.runId !== lastActiveRun
         if (firstActivity) lastActiveRun = evt.runId
         if (
@@ -474,6 +479,19 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
+    // /flag files a report about this session instead of starting a turn.
+    const expectations = feedbackCommand(prompt, mentions)
+    if (expectations !== undefined) {
+      setFeedbackNotice("")
+      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")
+      if (!expectations) throw new Error("Tell us what you expected after /flag.")
+      if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
+        throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
+      }
+      await api.sendSessionFeedback(activeSessionId, expectations)
+      setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      return
+    }
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
@@ -547,9 +565,10 @@ function App({ account, onAccountChange }: {
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
           <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
-        {(modelError || sessionAlert || (activeTab === "sessions" && threadFailed)) && (
+        {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
             {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {feedbackNotice && <div className="action-toast" role="status">{feedbackNotice}<button onClick={() => setFeedbackNotice("")}>Dismiss</button></div>}
             {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
               Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
             </div>}
@@ -579,13 +598,16 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
+            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
+            runningRunId={interruptibleRunId(runs, activeSessionId)}
+            compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.botId)}
+            mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
@@ -629,6 +651,14 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
+              if (!activeSessionId) return
+              try {
+                await api.sendNow(activeSessionId, activeRunId, queuedRunId)
+              } catch {
+                if (activeSessionIdRef.current === activeSessionId) setSessionError("Couldn’t send the queued message now.")
+              }
+            } : undefined}
           />
         </React.Activity>}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
@@ -636,6 +666,7 @@ function App({ account, onAccountChange }: {
           <BotsPanel
             accountId={accountId}
             onOpenSession={(id) => {
+              setSessionsCollapsed(false)
               setActiveTab("sessions")
               navigateSession(id)
               void refreshSessions().catch(() => {})
@@ -665,7 +696,8 @@ function App({ account, onAccountChange }: {
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
-              harnesses={harnesses} models={models} modelsError={modelError} onSessionDefaultsChange={setDefaults}
+              harnesses={harnesses} models={models} modelsError={modelError}
+              onCatalogChange={refreshHarnessCatalog}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({

@@ -3,9 +3,15 @@ import type { z } from "zod"
 import { imageFailureReasons, type ImageRequestSchema } from "@moyai/shared"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
+interface ImageCapabilities {
+  mode?: string
+  blocked?: boolean
+  supported_endpoints?: string[]
+}
+
 interface Deployment {
   model_name: string
-  model_info?: { mode?: string; blocked?: boolean; supported_endpoints?: string[]; key?: string; base_model?: string }
+  model_info?: ImageCapabilities & { key?: string; base_model?: string }
   litellm_params?: { model?: string }
 }
 
@@ -16,7 +22,15 @@ export class ImageError extends Error {
 }
 
 const unavailable = () => new ImageError(502, "invalid_image")
-const denied = () => new ImageError(403, "no_model")
+
+// LiteLLM's /v1/models reports mode but omits supported_endpoints. Only
+// recognize canonical OpenAI models with /images/edits in its price map.
+const imageEditors = new Set([
+  "gpt-image-1", "gpt-image-1-mini", "gpt-image-2", "gpt-image-2-2026-04-21",
+  "gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08",
+  "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08",
+  "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+])
 
 type Request = (path: string, init: RequestInit) => Promise<Response>
 
@@ -44,11 +58,12 @@ async function imageModel(request: Request, chat: string, requested: string | un
       info?.supported_endpoints?.some(path => path === "/v1/responses" || path === "/responses")))
   if (!requested && hosted) return
   const endpoint = edit ? "/images/edits" : "/images/generations"
+  const supportsEndpoint = (paths: string[]) => paths.includes(endpoint) || paths.includes("/v1" + endpoint)
   const candidates = deployments.filter(({ model_info: info }) => {
     if (info?.mode !== "image_generation" || info.blocked) return false
     // Older catalogs only declare the mode. Do not assume they support edits.
     if (!info.supported_endpoints?.length) return !edit
-    return info.supported_endpoints.some(path => path === endpoint || path === "/v1" + endpoint)
+    return supportsEndpoint(info.supported_endpoints)
   })
 
   // /model/info can contain deployments invisible to this identity. Intersect
@@ -58,23 +73,24 @@ async function imageModel(request: Request, chat: string, requested: string | un
     await response.body?.cancel()
     throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
   }
-  const models = (await response.json() as { data: { id: string; mode?: string }[] }).data
+  const models = (await response.json() as { data: Array<ImageCapabilities & { id: string }> }).data
   const known = new Set(deployments.map(d => d.model_name))
-  const selected = models.find(({ id, mode }) => {
-    if (!id || id === "default" || id.includes("*") || (requested && id !== requested)) return false
+  const selected = models.find(({ id, mode, blocked, supported_endpoints }) => {
+    if (!id || blocked || id === "default" || id.includes("*") || (requested && id !== requested)) return false
     // LiteLLM includes per-size price keys alongside callable models.
     if (/(?:^|\/)\d+-x-\d+\//.test(id)) return false
-    // A model list alone proves generation support, never edits. Respect
-    // explicit blocks and endpoint restrictions when metadata exists.
-    if (!known.has(id)) return !edit && mode === "image_generation"
-    return candidates.some(d => d.model_name === id)
+    if (supported_endpoints?.length && !supportsEndpoint(supported_endpoints)) return false
+    if (known.has(id)) return candidates.some(d => d.model_name === id)
+    if (mode !== "image_generation") return false
+    if (!edit || supported_endpoints?.length) return true
+    return info.status === 404 && imageEditors.has(id.replace(/^openai\//, ""))
   })
-  if (!selected) throw denied()
+  if (!selected) throw new ImageError(403, "no_model")
   // The edits adapter forwards response_format even with drop_params.
   // GPT Image always returns bytes and rejects that field, including behind an alias.
-  const inlineOnly = edit && candidates.some(d => d.model_name === selected.id &&
-    [d.model_name, d.model_info?.key, d.model_info?.base_model, d.litellm_params?.model]
-      .some(name => name && /(?:^|\/)gpt-image(?:-|$)/i.test(name)))
+  const isGptImage = (name?: string) => name && /(?:^|\/)gpt-image(?:-|$)/i.test(name)
+  const inlineOnly = edit && (isGptImage(selected.id) || candidates.some(d => d.model_name === selected.id &&
+    [d.model_info?.key, d.model_info?.base_model, d.litellm_params?.model].some(isGptImage)))
   return { id: selected.id, inlineOnly }
 }
 

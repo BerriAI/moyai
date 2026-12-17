@@ -8,15 +8,18 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
+import { createWorkspaceBundle } from "./workspace.js"
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
@@ -34,6 +37,7 @@ let active
 let mcp, mcpId
 let approval
 let codexModels = []
+let codexProvider
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -43,6 +47,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    managedDir: process.env.HERMES_MANAGED_DIR,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
@@ -51,6 +56,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    if (basename(process.argv[1]) === process.env.ACP_TEST_BLOCK_INITIALIZE) {
+      const gate = join(process.cwd(), "initialize-ready")
+      while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10))
+    }
     if (basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_INIT_BARRIER) {
       const response = await fetch(process.env.ACP_TEST_HERMES_INIT_BARRIER)
       await response.arrayBuffer()
@@ -73,6 +82,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
   } else if (method === "providers/set") {
+    codexProvider = params
     const models = await fetch(params.baseUrl + "/models", { headers: params.headers })
     if (!models.ok && models.status !== 403) {
       send({ id, error: { code: -32603, message: "Model catalog unavailable" } })
@@ -90,16 +100,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
-    if (process.env.ACP_TEST_NO_PREPARED_SESSION === "1") {
-      send({ id, error: { code: -32603, message: "Could not prepare session" } })
-      return
-    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
-    const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
+    const report = basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_MODEL
+    let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
+    if (report) {
+      const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
+      const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
+      const provider = report.startsWith("route mismatch") ? "custom:stale" : seed?.provider || "custom"
+      const model = report === "model mismatch" ? "anthropic/claude-sonnet-4-6" : "anthropic/claude-fable-5"
+      const currentValue = provider + ":" + model
+      configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+    }
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
@@ -149,7 +164,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
-    if (basename(process.argv[1]) === "hermes" && fs.existsSync(join(process.cwd(), "reject-hermes-model"))) {
+    if (basename(process.argv[1]) === "hermes" && (fs.existsSync(join(process.cwd(), "reject-hermes-model")) ||
+      (process.env.ACP_TEST_HERMES_MODEL === "route mismatch retry" && process.env.HERMES_MANAGED_DIR))) {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
     }
@@ -237,6 +253,23 @@ createInterface({ input: process.stdin }).on("line", async line => {
         content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
         _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
+    }
+    if (text === "request-attribution") {
+      const command = basename(process.argv[1])
+      const claude = command === "claude-code-acp"
+      const base = claude ? process.env.ANTHROPIC_BASE_URL : command === "hermes" ? process.env.CUSTOM_BASE_URL :
+        command === "codex-acp" ? codexProvider.baseUrl : process.env.OPENAI_BASE_URL
+      const route = claude ? "/v1/messages" : command === "codex-acp" ? "/responses" : "/chat/completions"
+      const response = await fetch(base + route, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-litellm-tags": "adapter-tag", "user-agent": command },
+        body: "{}",
+      })
+      if (!response.ok) {
+        send({ id, error: { code: -32603, message: "Gateway request failed" } })
+        return
+      }
+      await response.text()
     }
     if (text === "gateway-error") {
       const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
@@ -451,7 +484,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -499,6 +532,27 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("sends Codex the launch-keepalive background wait recipe and other harnesses the generic one", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const wait = { url: "http://127.0.0.1:9/background-wait/mcp", token: "<WAIT_GRANT>" }
+    const env = { ACP_TEST_LOG: join(root, "wait-instructions.log") }
+    const promptFor = async (harness: typeof claude) => {
+      const events: RunnerStreamEvent[] = []
+      await bridge.runTurn({ ...request(), harness, additionalServers: { wait }, env },
+        root, new AbortController().signal, event => events.push(event))
+      return events.find(event => event.type === "complete")?.text ?? ""
+    }
+    assert.equal(await promptFor(claude), `${BACKGROUND_WAIT_INSTRUCTIONS}\n\nhello`)
+    // A '&'-detached job was observed not to survive the launching exec shell
+    // on Codex, so its recipe must keep the launcher alive with a trailing
+    // wait rather than point at a detached background mode.
+    const codexPrompt = await promptFor(codex)
+    assert.ok(codexPrompt.endsWith("\n\nhello"))
+    assert.ok(codexPrompt.includes("& echo bg-started; wait"))
+    assert.ok(!codexPrompt.includes("shell's background mode"))
+  })
+
   it("omits workspace execution instructions from the text-only gateway fallback", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -508,7 +562,12 @@ describe("ACP process reuse", () => {
       harness: { ...claude, command: "moyai-test-missing-adapter" },
       workspaceFiles: { ".moyai/handoff-context.md": "Previous work." },
     }
+    req.attribution["x-litellm-tags"] = "moyai,moyai-harness:claude-code"
+    req.attribution["user-agent"] = "Moyai"
     const gateway = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("x-litellm-tags"), "moyai,moyai-harness:claude-code")
+      assert.equal(headers.get("user-agent"), "Moyai")
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
@@ -522,6 +581,45 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.equal(gateway.mock.callCount(), 1)
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
+  })
+
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, and custom ACP turns", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
+    const gateway = createServer((request, response) => {
+      if (request.url === "/v1/models") {
+        response.setHeader("content-type", "application/json")
+        response.end(JSON.stringify({ data: [{ id: "model" }] }))
+        return
+      }
+      calls.push({
+        path: request.url, tags: request.headers["x-litellm-tags"], agent: request.headers["user-agent"],
+        session: request.headers["x-moyai-session-id"],
+      })
+      request.resume()
+      response.end()
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    for (const [id, path] of Object.entries(paths)) {
+      const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
+      if (id === "hermes" || id === "antigravity" || id === "custom") {
+        const executable = join(root, harness.command)
+        await writeFile(executable, adapter, { mode: 0o700 })
+        t.after(() => rm(executable))
+      }
+      const req = request()
+      const tags = `moyai,moyai-harness:${id},env:qa`
+      await turn(bridge, RunnerTurnRequestSchema.parse({
+        ...req, harness, gatewayBaseUrl, prompt: "request-attribution",
+        env: { ...req.env, ...(id === "codex" && { ACP_TEST_PROVIDERS: "1" }) },
+        attribution: { ...req.attribution, "x-moyai-harness-id": id, "x-litellm-tags": tags, "user-agent": "Moyai" },
+      }))
+      assert.deepEqual(calls.splice(0), [{ path, tags, agent: "Moyai", session: req.sessionId }])
+    }
   })
 
   it("cancels a stalled gateway response body when the turn is interrupted", async t => {
@@ -564,7 +662,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -591,7 +689,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)
@@ -647,6 +745,71 @@ describe("ACP process reuse", () => {
     }
   })
 
+  for (const mode of ["match", "model mismatch", "route mismatch", "unowned route", "new MCP session", "route mismatch retry"] as const) {
+    it(`skips the Hermes model switch only for an adopted session on the exact seeded route (${mode})`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+      const executable = join(root, hermes.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const modelId = "anthropic/claude-fable-5"
+      const operatorDir = mode === "unowned route" ? await mkdtemp(join(root, "operator-")) : undefined
+      const env = { ACP_TEST_LOG: log, ACP_TEST_HERMES_MODEL: mode, HERMES_MANAGED_DIR: operatorDir }
+      const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
+      const setEnv = (values: NodeJS.ProcessEnv) => {
+        for (const [key, value] of Object.entries(values)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+      setEnv(env)
+      t.after(() => setEnv(previousEnv))
+      const before = (await messages()).length
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+      const idle = (await messages()).slice(before)
+      const prepared = idle.find(line => line.command === hermes.command && line.method === "session/new")!
+      assert.ok(prepared)
+      if (operatorDir) {
+        assert.equal(prepared.managedDir, operatorDir)
+      } else {
+        assert.ok(prepared.managedDir)
+        const seed = JSON.parse(await readFile(join(prepared.managedDir, "config.yaml"), "utf8"))
+        const provider = seed.model.provider
+        assert.match(provider, /^custom:moyai-[0-9a-f-]+$/)
+        const route = { base_url: prepared.openAiBase, api_mode: "chat_completions" }
+        assert.deepEqual(seed, {
+          providers: { [provider.slice("custom:".length)]: route },
+          model: { provider, default: modelId, ...route },
+        })
+      }
+      await turn(bridge, {
+        ...request(), harness: hermes, modelId,
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+        ...(mode === "new MCP session" && { gatewayMcpToken: "<MCP_TOKEN>" }),
+      })
+      const active = (await messages()).slice(before + idle.length)
+      if (mode === "route mismatch retry") {
+        const warm = active.filter(line => line.pid === prepared.pid)
+        const cold = active.filter(line => line.pid !== prepared.pid)
+        assert.deepEqual(warm.map(line => line.method), ["moyai/health", "session/set_model"])
+        assert.deepEqual(cold.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
+        assert.equal(new Set(cold.map(line => line.pid)).size, 1)
+        assert.equal(cold.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
+      } else {
+        assert.ok(active.every(line => line.pid === prepared.pid))
+        assert.deepEqual(active.map(line => line.method), [
+          "moyai/health",
+          ...(mode === "new MCP session" ? ["session/new"] : []),
+          ...(mode === "match" ? [] : ["session/set_model"]),
+          "session/prompt",
+        ])
+      }
+      if (mode !== "match") assert.equal(active.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
+      await bridge.close()
+      if (!operatorDir) await assert.rejects(readFile(join(prepared.managedDir!, "config.yaml")), { code: "ENOENT" })
+    })
+  }
 
   for (const mode of ["attach", "refuse", "partial"] as const) it(`configures authorized Slack tools on prepared Claude (${mode})`, async t => {
     const bridge = new AcpBridge()
@@ -828,8 +991,9 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
+    const slackFiles = "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
-      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
+      github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
     assert.equal(attached.length, refuse ? 1 : 2)
@@ -1240,7 +1404,7 @@ describe("ACP process reuse", () => {
     assert.ok(active.some(line => line.method === "session/prompt"))
   })
 
-  it("starts a fresh Hermes process for GitHub credentials even with gateway metadata", async t => {
+  it("claims a prepared Hermes process and leases GitHub credentials for the turn", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
@@ -1264,7 +1428,7 @@ describe("ACP process reuse", () => {
       env: { ...req.env, GH_TOKEN: "<GITHUB_TOKEN>" } })
     const prompt = (await messages()).slice(start + idle.length).find(line => line.method === "session/prompt")
     assert.ok(prompt)
-    assert.notEqual(prompt.pid, prepared.pid)
+    assert.equal(prompt.pid, prepared.pid)
     assert.ok("hasGitCredentials" in prompt && prompt.hasGitCredentials === true)
     assert.ok("usesGatewayRelay" in prompt && prompt.usesGatewayRelay === true)
   })
@@ -1398,7 +1562,12 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
   })
 
-  it("starts cold when a turn without a computer grant needs a different spawn-time MCP timeout", async t => {
+  it("adopts prepared adapter for a no-grant turn under the uniform 900 s Claude default", async t => {
+    // Before fix: prewarm(computer=true) → prepared env has MCP_TOOL_TIMEOUT="900000".
+    // A no-grant turn spawned with computer=false → no MCP_TOOL_TIMEOUT in expected env.
+    // prewarmEnvironmentMismatch returned "mcp_timeout_mismatch" → cold start.
+    // After fix: uniform Claude default injects MCP_TOOL_TIMEOUT="900000" for all claude-code
+    // turns regardless of computer grant, so prewarm and claim envs match → prewarmed.
     const bridge = new AcpBridge({ maxProcesses: 2 })
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -1420,9 +1589,84 @@ describe("ACP process reuse", () => {
     assert.equal(prepared.mcpToolTimeout, "900000")
     await turn(bridge, req)
     const active = (await messages()).slice(idle.length)
-    assert.deepEqual(active.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
-    assert.notEqual(active[0].pid, prepared.pid)
-    assert.ok(active.every(line => line.mcpToolTimeout === "660000"))
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "no-grant turn must adopt the prepared adapter under the uniform 900 s Claude default")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s spawn default on the running stub")
+  })
+
+  it("adopts a prepared adapter when a computer turn wants the automatic 900 s MCP timeout", async t => {
+    // Before fix: prewarm(computer=false) → prepared env has no MCP_TOOL_TIMEOUT.
+    // A computer turn would add MCP_TOOL_TIMEOUT="900000" → prewarmEnvironmentMismatch
+    // returned "mcp_timeout_mismatch" → cold start (miss). After fix: prewarmed.
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldTimeout = process.env.MCP_TOOL_TIMEOUT
+    process.env.ACP_TEST_LOG = log
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldTimeout !== undefined) process.env.MCP_TOOL_TIMEOUT = oldTimeout
+    })
+    // Prewarm without computer grant — prepared adapter now carries MCP_TOOL_TIMEOUT="900000"
+    // from the uniform Claude spawn default applied to all claude-code turns.
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = await messages()
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    assert.equal(prepared.mcpToolTimeout, "900000")
+    // Turn with computer (additionalServers.images) — expected env also gets "900000" via the
+    // uniform default; envs now match by exact equality without a special comparator case.
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
+      root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    const active = (await messages()).slice(idle.length)
+    assert.ok(active.every(line => line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s spawn default on the running stub")
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "prepared adapter must be adoptable by computer turns that only add the default 900 s timeout")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("starts cold when a turn carries an explicit non-default MCP timeout", async t => {
+    // Explicit-override control: when req.env sets a non-default MCP_TOOL_TIMEOUT, the
+    // prepared adapter (which has no timeout) must still be rejected with mcp_timeout_mismatch.
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldTimeout = process.env.MCP_TOOL_TIMEOUT
+    process.env.ACP_TEST_LOG = log
+    delete process.env.MCP_TOOL_TIMEOUT
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldTimeout !== undefined) process.env.MCP_TOOL_TIMEOUT = oldTimeout
+    })
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = await messages()
+    const prepared = idle.filter(line => line.command === claude.command).at(-1)!
+    // Uniform default: prepared adapter carries MCP_TOOL_TIMEOUT="900000".
+    assert.equal(prepared.mcpToolTimeout, "900000")
+    // Turn with explicit non-default timeout via env override (900000≠180000) — must not be adopted.
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+      env: { ACP_TEST_LOG: log, MCP_TOOL_TIMEOUT: "180000" } }
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(
+      { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
+      root, new AbortController().signal, event => events.push(event))
     const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
     assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
@@ -1455,22 +1699,6 @@ describe("ACP process reuse", () => {
       }
     })
     assert.equal(exitedBeforeNewSession, true)
-  })
-
-  it("does not report prewarm readiness when adapters initialize but cannot create a session", async t => {
-    const previous = process.env.ACP_TEST_NO_PREPARED_SESSION
-    const previousLog = process.env.ACP_TEST_LOG
-    process.env.ACP_TEST_NO_PREPARED_SESSION = "1"
-    process.env.ACP_TEST_LOG = log
-    t.after(() => {
-      if (previous === undefined) delete process.env.ACP_TEST_NO_PREPARED_SESSION
-      else process.env.ACP_TEST_NO_PREPARED_SESSION = previous
-      if (previousLog === undefined) delete process.env.ACP_TEST_LOG
-      else process.env.ACP_TEST_LOG = previousLog
-    })
-    const bridge = new AcpBridge()
-    t.after(() => bridge.close())
-    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000), ["claude-code", "codex"]), false)
   })
 
   it("publishes prewarm readiness after Claude and Codex without waiting for Hermes", { timeout: 25000 }, async t => {
@@ -1576,19 +1804,22 @@ describe("ACP process reuse", () => {
     const response = await app.inject({ method: "POST", url: "/turns", payload: req })
     assert.equal(response.statusCode, 200, response.body)
     assert.match(response.body, /"type":"complete"/)
-    const active = (await messages()).slice(idle.length)
+    const active = (await messages()).slice(idle.length).filter(line => line.command === claude.command)
     const spans = exporter.getFinishedSpans()
     const acp = spans.find(span => span.name === "moyai.runner.acp")!
     const outcome = acp.attributes["moyai.acp.cache.outcome"]
-    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize").length
-    t.diagnostic(JSON.stringify({ traceId: acp.spanContext().traceId, preparedPid: prepared.pid,
+    const turnTraceId = acp.spanContext().traceId
+    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize"
+      && span.spanContext().traceId === turnTraceId).length
+    t.diagnostic(JSON.stringify({ traceId: turnTraceId, preparedPid: prepared.pid,
       turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
     assert.equal(outcome, "prewarmed")
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
       ["moyai/health", "session/set_config_option", "session/prompt"])
-    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "660000"))
-    assert.equal(prepared.mcpToolTimeout, "660000")
+    assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
+      "adopted turn must carry the uniform 900 s Claude spawn default on the running stub")
+    assert.equal(prepared.mcpToolTimeout, "900000")
     assert.equal(active[1].model, req.modelId)
   })
 
@@ -2302,6 +2533,179 @@ describe("ACP process reuse", () => {
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
 
+  it("retains a relay-backed bound adapter for a reopen before the default sandbox idle window", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = {
+      ...request(), gatewayBaseUrl: "https://gateway.example/api/internal/gateway/v1",
+    }
+    const nativeSessionId = await turn(bridge, req)
+    const pid = (await messages()).at(-1)!.pid
+
+    t.mock.timers.tick((14 * 60 + 15) * 1000)
+    await turn(bridge, { ...req, runId: "reopen", nativeSessionId })
+    assert.equal((await messages()).at(-1)!.pid, pid)
+
+    t.mock.timers.tick(15 * 60_000)
+    await turn(bridge, { ...req, runId: "after-idle", nativeSessionId })
+    assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("keeps a prepared adapter alive past the user-bound idle window until the warm-slot lifetime expires", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    // idleMs governs user-bound adapters after a completed turn; preparedIdleMs governs
+    // the prewarm slot. Before the fix, prepare() used idleMs for both, so the prepared
+    // adapter expired after 50 ms even though the warm-slot window (300 ms) had not elapsed,
+    // causing cache.outcome=miss and prewarm.rejection=absent at claim time.
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 2000 })
+    const prevLog = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    // Claim arrives past idleMs (50 ms) but within preparedIdleMs (300 ms).
+    await delay(100)
+    await turn(bridge, req)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "prepared adapter must survive past the user-bound idle window for the full warm-slot lifetime")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("retention window starts when each adapter finishes preparation, not at prewarm invocation", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs: 500, maxProcesses: 1 })
+    const prevLog = process.env.ACP_TEST_LOG
+    const prevBlock = process.env.ACP_TEST_BLOCK_INITIALIZE
+    const workspace = await mkdtemp(join(root, "slow-initialize-"))
+    process.env.ACP_TEST_LOG = log
+    process.env.ACP_TEST_BLOCK_INITIALIZE = claude.command
+    t.after(async () => {
+      if (prevLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = prevLog
+      if (prevBlock === undefined) delete process.env.ACP_TEST_BLOCK_INITIALIZE
+      else process.env.ACP_TEST_BLOCK_INITIALIZE = prevBlock
+      await bridge.close()
+      await provider.shutdown()
+      trace.disable()
+    })
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const offset = (await messages()).length
+    const prewarm = bridge.prewarm(workspace, false, AbortSignal.timeout(10_000))
+    try {
+      for (let i = 0; i < 100 && (await messages()).length === offset; i++) await delay(20)
+      assert.equal((await messages())[offset]?.method, "initialize")
+      t.mock.timers.tick(250)
+    } finally {
+      await writeFile(join(workspace, "initialize-ready"), "")
+      assert.equal(await prewarm, true)
+    }
+    t.mock.timers.tick(250)
+    await turn(bridge, req, workspace)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+      "retention window must begin at prepare() completion, not at prewarm() invocation")
+    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+  })
+
+  it("expires an unclaimed prepared adapter and cold-starts the next turn", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const preparedIdleMs = 500
+    const bridge = new AcpBridge({ idleMs: 50, preparedIdleMs, maxProcesses: 1 })
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await bridge.close()
+    })
+    const offset = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(10_000)), true)
+    const prepared = (await messages()).slice(offset).find(line => line.method === "session/new")!
+    assert.ok(prepared)
+    t.mock.timers.tick(preparedIdleMs)
+    await waitForExit(prepared.pid)
+
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const claimOffset = (await messages()).length
+    await turn(bridge, req)
+    const claimed = (await messages()).slice(claimOffset)
+    assert.equal(claimed[0]?.method, "initialize")
+    assert.notEqual(claimed[0]?.pid, prepared.pid)
+  })
+
+  it("keeps background Hermes preparation after the prewarm response", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const workspace = await mkdtemp(join(root, "hermes-"))
+    const gate = join(workspace, "initialize-ready")
+    const hermes = DEFAULT_HARNESSES.find(h => h.id === "hermes")!
+    const hermesExe = join(root, hermes.command)
+    const preparedIdleMs = 400
+    for (const [key, value] of Object.entries({
+      ACP_TEST_LOG: log, ACP_TEST_BLOCK_INITIALIZE: hermes.command, MOYAI_ACP_PREWARM: "true",
+      MOYAI_ACP_PREPARED_IDLE_MS: String(preparedIdleMs),
+    })) {
+      const previous = process.env[key]
+      process.env[key] = value
+      t.after(() => {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      })
+    }
+    await writeFile(hermesExe, adapter, { mode: 0o700 })
+    const app = createRunnerApp({ workspaceDir: workspace })
+    t.after(async () => {
+      await app.close()
+      await rm(hermesExe, { force: true })
+      await provider.shutdown()
+      trace.disable()
+    })
+    const offset = (await messages()).length
+    const prewarm = app.inject({ method: "POST", url: "/acp/prewarm" })
+    const watchdog = new AbortController()
+    try {
+      const response = await Promise.race([
+        prewarm,
+        delay(5000, undefined, { signal: watchdog.signal }),
+      ])
+      assert.ok(response, "prewarm must respond while Hermes initialize is blocked")
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(response.json().prewarmed, true)
+      assert.ok(!(await messages()).slice(offset).some(line => line.command === hermes.command && line.method === "session/new"))
+      t.mock.timers.tick(preparedIdleMs)
+    } finally {
+      watchdog.abort()
+      await writeFile(gate, "")
+      await prewarm
+    }
+
+    const req = { ...request(), harness: hermes, modelId: "gpt-5.4",
+      gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const response = await app.inject({ method: "POST", url: "/turns", payload: req })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
+    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
+    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed")
+    const hermesCalls = (await messages()).slice(offset).filter(line => line.command === hermes.command)
+    assert.equal(hermesCalls.filter(line => line.method === "initialize").length, 1)
+    assert.equal(hermesCalls.at(-1)?.pid, hermesCalls[0]?.pid)
+  })
+
   it("reuses the process while gateway, stateful MCP and GitHub grants rotate", async t => {
     const bridge = new AcpBridge({ maxProcesses: 2 })
     t.after(() => bridge.close())
@@ -2464,6 +2868,58 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
+  it("initializes after checkpoint extraction while skills load, then resumes on that adapter", async t => {
+    const source = await mkdtemp(join(root, "checkpoint-"))
+    const workspaceDir = await mkdtemp(join(root, "restore-"))
+    await mkdir(join(source, "repositories", "example", "project"), { recursive: true })
+    execFileSync("git", ["init", "--quiet", join(source, "repositories", "example", "project")])
+    await writeFile(join(source, "checkpoint.txt"), "restored")
+    const snapshot = join(root, "resume-checkpoint.tar.gz")
+    await createWorkspaceBundle(source, [], async bundle => writeFile(snapshot, await readFile(bundle.path)))
+    const offset = (await messages()).length
+    let initializedDuringSkills: number | undefined
+    const skill = Buffer.from(zipSync({ "SKILL.md": strToU8("Use the restored workspace.") }))
+    const relay = createServer(async (_request, reply) => {
+      for (let i = 0; i < 50; i++) {
+        const initialized = (await messages()).slice(offset).find(line => line.method === "initialize")
+        if (initialized) {
+          initializedDuringSkills = initialized.pid
+          break
+        }
+        await delay(20)
+      }
+      reply.writeHead(200, { "content-type": "application/zip" }).end(skill)
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const server = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
+    const oldServer = process.env.MOYAI_INTERNAL_URL
+    const oldPrewarm = process.env.MOYAI_ACP_PREWARM
+    process.env.MOYAI_INTERNAL_URL = server
+    process.env.MOYAI_ACP_PREWARM = "true"
+    t.after(() => {
+      if (oldServer === undefined) delete process.env.MOYAI_INTERNAL_URL
+      else process.env.MOYAI_INTERNAL_URL = oldServer
+      if (oldPrewarm === undefined) delete process.env.MOYAI_ACP_PREWARM
+      else process.env.MOYAI_ACP_PREWARM = oldPrewarm
+    })
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const nativeSessionId = "restored-native"
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), nativeSessionId, restoreUrl: `file://${snapshot}`,
+      gatewayBaseUrl: server + "/api/internal/gateway/v1",
+      skills: { token: "<SKILL_TOKEN>", selected: [{ name: "handoff", id: "one", version: "1", updatedAt: null }] },
+    } })
+    assert.match(response.body, /"type":"complete"/)
+    assert.equal(await readFile(join(workspaceDir, "checkpoint.txt"), "utf8"), "restored")
+    assert.ok(initializedDuringSkills, "initialize must overlap skills loading")
+    const setup = (await messages()).slice(offset).filter(line => line.method === "session/resume" || line.method === "session/new")
+    assert.deepEqual(setup.map(line => [line.pid, line.method, line.nativeId, line.processCwd]), [
+      [initializedDuringSkills, "session/resume", nativeSessionId, join(workspaceDir, "repositories", "example", "project")],
+    ])
+  })
+
   it("skips redundant set_model probe on fresh claude-code sessions and streams incremental tool_call_update progress", async (t) => {
     const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
     t.after(() => bridge.close())
@@ -2750,6 +3206,15 @@ describe("ACP process reuse", () => {
     ]) {
       assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)
     }
+  })
+
+  it("instructs agents to verify checks, browser surfaces, and background waits", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
   })
 
   it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {

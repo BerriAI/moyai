@@ -64,6 +64,20 @@ export const sessionEventsTable = pgTable(
   (t) => [uniqueIndex("session_events_seq_idx").on(t.sessionId, t.seq)],
 )
 
+// No FK to sessions: a feedback record must outlive the session it reports on.
+export const sessionFeedbackTable = pgTable("session_feedback", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull(),
+  sessionTitle: text("session_title").notNull(),
+  reporter: text("reporter").notNull(),
+  surface: text("surface").notNull(),
+  expectations: text("expectations").notNull(),
+  snapshotSeq: integer("snapshot_seq").notNull(),
+  trajectory: jsonb("trajectory").notNull().$type<Record<string, unknown>>(),
+  status: text("status").notNull().default("new"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const approvalsTable = pgTable("approvals", {
   id: text("id").primaryKey(),
   sessionId: text("session_id").notNull(),
@@ -256,6 +270,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
@@ -264,6 +279,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS session_wakeups (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  due_at TIMESTAMPTZ,
+  pull_request TEXT,
+  payload JSONB NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_due ON session_wakeups(due_at) WHERE due_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_session ON session_wakeups(session_id)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_pr ON session_wakeups(pull_request) WHERE pull_request IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_ci ON session_wakeups(split_part(pull_request, '#', 1)) WHERE payload->'watch'->>'event' = 'ci_completed'`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
@@ -354,6 +380,19 @@ CREATE TABLE IF NOT EXISTS session_commands (
   PRIMARY KEY (subject, bucket)
 )`,
 `CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start)`,
+`CREATE TABLE IF NOT EXISTS session_feedback (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  session_title TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  surface TEXT NOT NULL,
+  expectations TEXT NOT NULL,
+  snapshot_seq INTEGER NOT NULL,
+  trajectory JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS session_feedback_created ON session_feedback (created_at DESC)`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

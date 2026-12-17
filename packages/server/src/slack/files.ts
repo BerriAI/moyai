@@ -4,7 +4,7 @@ import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
 import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
@@ -131,6 +131,69 @@ async function serveFile(
   }
 }
 
+const avatarOrigins = new Set([
+  "https://avatars.slack-edge.com", "https://a.slack-edge.com", "https://secure.gravatar.com",
+])
+const avatarLimit = 16 * 1024 * 1024
+
+// Profile pictures live on public CDN hosts. Validate the users.info URL and
+// every redirect against that allowlist, and never send bot credentials.
+async function fetchAvatar(url: URL, signal: AbortSignal) {
+  for (let redirects = 0; ; redirects++) {
+    if (url.protocol !== "https:" || !avatarOrigins.has(url.origin) || url.username || url.password) throw denied()
+    const response = await fetch(url, { redirect: "manual", signal })
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response
+    await response.body?.cancel()
+    const location = response.headers.get("location")
+    if (!location || redirects >= 20 || !URL.canParse(location, url.href)) throw denied()
+    url = new URL(location, url)
+  }
+}
+
+async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyReply) {
+  const request = SlackAvatar.safeParse(input)
+  if (!request.success) return reply.code(400).send()
+  // Linked web chats can look up a profile without a channel. Keep the
+  // membership check for turns that do have a Slack conversation.
+  const authorize = () => access.origin ? access.resolve({}, "read") : access.clients()
+  const { bot } = await authorize()
+  const result = await bot.users.info({ user: request.data.user }).catch(error => {
+    if (error instanceof WebAPIPlatformError && error.data.error === "user_not_found") {
+      throw new WorkspaceError("Unknown Slack user.", 404)
+    }
+    throw error
+  })
+  const user = result.ok ? result.user : undefined
+  if (!user || user.id !== request.data.user) throw denied()
+  const profile = user.profile
+  const source = profile?.image_original ?? profile?.image_1024 ?? profile?.image_512 ?? profile?.image_192
+  if (typeof source !== "string" || !URL.canParse(source)) throw denied()
+  const disconnected = cancellation(reply)
+  const signal = AbortSignal.any([disconnected, AbortSignal.timeout(15_000)])
+  const response = await fetchAvatar(new URL(source), signal)
+  if (!response.ok || !response.body ||
+      (response.headers.has("content-length") && Number(response.headers.get("content-length")) > avatarLimit)) {
+    await response.body?.cancel()
+    throw denied()
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of Readable.fromWeb(response.body, { signal })) {
+    size += (chunk as Buffer).length
+    if (size > avatarLimit) throw denied()
+    chunks.push(chunk as Buffer)
+  }
+  signal.throwIfAborted()
+  const image = Buffer.concat(chunks)
+  const type = imageType(image)
+  if (!type) throw denied()
+  await authorize()
+  disconnected.throwIfAborted()
+  return reply.type(type).header("content-disposition", "inline")
+    .header("x-moyai-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
+    .header("content-length", image.length).send(image)
+}
+
 // Preview raster formats only. Never let Slack names or MIME hints select
 // active content on the application's origin.
 function imageType(head: Buffer) {
@@ -213,6 +276,7 @@ async function upload(
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
+    await access.checkThread(current)
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
@@ -270,6 +334,14 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
         const access = await tools.access(request.headers.authorization)
         if (!access) throw denied()
         return await download(access, request.body, reply)
+      } catch (error) { return fail(reply, error) }
+    })
+    routes.post("/api/internal/slack/avatar", async (request, reply) => {
+      reply.header("cache-control", "private, no-store")
+      try {
+        const access = await tools.access(request.headers.authorization)
+        if (!access) throw denied()
+        return await avatar(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
     routes.post("/api/internal/slack/upload", async (request, reply) => {

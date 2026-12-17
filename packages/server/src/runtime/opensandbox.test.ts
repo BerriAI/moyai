@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig } from "../config.js"
@@ -77,6 +77,84 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
 
+  })
+
+  it("always addresses requests by sandbox ID but stages strict runner enforcement", async t => {
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
+      id: "cold-sandbox",
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+
+    for (const setting of [undefined, "true"]) {
+      const provider = new OpenSandboxProvider(loadConfig({
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+        MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID: setting,
+      }))
+      t.after(() => provider.close())
+      const runner = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+      assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
+      assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
+    }
+  })
+
+  it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {
+    const calls: string[] = []
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => {
+      calls.push("create")
+      return {
+        id: "cold-sandbox",
+        getEndpoint: async () => ({ endpoint: "http://127.0.0.1:8788", headers: {} }),
+        close: async () => {},
+      } as unknown as Sandbox
+    })
+    t.mock.method(globalThis, "fetch", async () => {
+      calls.push("ready")
+      return new Response("ok")
+    })
+    const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async (_id: string, _seconds: number) => {
+      calls.push("renew")
+    })
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "300",
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
+    }))
+    t.after(() => provider.close())
+
+    await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+    assert.equal(create.mock.calls[0]?.arguments[0].timeoutSeconds, 480)
+    assert.deepEqual(renew.mock.calls[0]?.arguments, ["cold-sandbox", 180])
+    assert.deepEqual(calls, ["create", "ready", "renew"])
+  })
+
+  it("keeps a ready cold sandbox when shortening its startup lease fails", async t => {
+    const close = t.mock.fn(async () => {})
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
+      id: "cold-sandbox",
+      getEndpoint: async () => ({ endpoint: "http://127.0.0.1:8788", headers: {} }),
+      close,
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+    const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {
+      throw new Error("Lease service unavailable")
+    })
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
+    }))
+    t.after(() => provider.close())
+
+    const allocation = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
+    assert.equal(allocation.sandboxId, "cold-sandbox")
+    assert.equal(create.mock.calls[0]?.arguments[0].timeoutSeconds, 360)
+    assert.equal(renew.mock.callCount(), 1)
+    assert.equal(kill.mock.callCount(), 0)
+    assert.equal(close.mock.callCount(), 1)
+    assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not shorten the startup lease/)
   })
 })
 
@@ -1030,27 +1108,31 @@ describe("OpenSandbox durable overflow queue", () => {
     assert.ok(coldCreates >= 2)
   })
 
-  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async t => {
-    t.mock.timers.enable({ apis: ["setTimeout"] })
-    const flush = () => new Promise(resolve => setImmediate(resolve))
-    let ready = false
-    const provider = { ready: async () => ready } as unknown as SandboxProvider
+  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async () => {
+    let verify!: (ready: boolean) => void
+    const verified = new Promise<boolean>(resolve => { verify = resolve })
+    const provider = { ready: () => verified } as unknown as SandboxProvider
     const gate = new AbortController()
     const waited = waitForReadyReserve(provider, gate.signal)
-    await flush()
-    ready = true
-    t.mock.timers.tick(1000)
+    verify(true)
     assert.equal(await waited, true)
 
     const aborting = new AbortController()
-    const failing = { ready: async () => { throw new Error("reserve store unreachable") } } as unknown as SandboxProvider
-    const held = waitForReadyReserve(failing, aborting.signal)
-    await flush()
-    t.mock.timers.tick(1000)
-    await flush()
+    let enter!: () => void
+    const entered = new Promise<void>(resolve => { enter = resolve })
+    let finishProbe!: (ready: boolean) => void
+    const pending = new Promise<boolean>(resolve => { finishProbe = resolve })
+    const blocked = {
+      ready: () => {
+        enter()
+        return pending
+      },
+    } as unknown as SandboxProvider
+    const held = waitForReadyReserve(blocked, aborting.signal)
+    await entered
     aborting.abort()
-    t.mock.timers.tick(1000)
-    assert.equal(await held, false, "a failing reserve store keeps the gate closed instead of opening it")
+    assert.equal(await held, false, "shutdown closes the gate even while the readiness probe is pending")
+    finishProbe(true)
 
     assert.equal(await waitForReadyReserve({} as SandboxProvider, new AbortController().signal), true,
       "providers without a ready gate are immediately ready")

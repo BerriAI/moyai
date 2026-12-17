@@ -22,6 +22,17 @@ RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_m
 RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
     /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 
+FROM node AS antigravity
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+# Google Antigravity CLI, pinned to the release the official install.sh manifest
+# (antigravity-cli-auto-updater .../manifests/linux_amd64.json) serves. The tarball
+# ships a single `antigravity` binary; the installer names it `agy` on PATH.
+RUN curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/linux-x64/cli_linux_x64.tar.gz -o /tmp/antigravity.tar.gz && \
+    echo 'f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545  /tmp/antigravity.tar.gz' | sha512sum -c - && \
+    tar -xz -C /tmp -f /tmp/antigravity.tar.gz antigravity && \
+    install -m 0755 /tmp/antigravity /usr/local/bin/agy && \
+    rm /tmp/antigravity.tar.gz /tmp/antigravity
+
 FROM node AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -71,6 +82,7 @@ FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
+COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 ENV PATH="/opt/hermes/bin:${PATH}"
 # Sandbox agents get pip only by bootstrapping a repo-local venv: the default
 # python3 ships without pip, and ensurepip installs it from the wheel bundled

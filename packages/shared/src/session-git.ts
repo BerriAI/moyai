@@ -70,3 +70,45 @@ export const SessionGitFilePatch = z.object({
   patch: z.string().max(Math.ceil(SESSION_GIT_PATCH_LIMITS.maxBytes / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
 })
 export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>
+
+const workspacePath = z.string().min(1).max(1024)
+
+export const SESSION_WORKSPACE_LIMITS = {
+  entries: 500,
+  changedFiles: 500,
+  fileBytes: 256 * 1024,
+}
+
+export const SessionGitChange = z.object({
+  file: workspacePath,
+  status: z.enum(["added", "modified", "deleted", "renamed", "untracked"]),
+  from: workspacePath.optional(),
+})
+export type SessionGitChange = z.infer<typeof SessionGitChange>
+
+export const SessionGitChanges = z.object({
+  files: SessionGitChange.array().max(SESSION_WORKSPACE_LIMITS.changedFiles),
+  truncated: z.boolean(),
+})
+export type SessionGitChanges = z.infer<typeof SessionGitChanges>
+
+export const SessionWorkspaceEntry = z.object({
+  name: z.string().min(1).max(512),
+  kind: z.enum(["dir", "file", "symlink", "other"]),
+  size: z.number().int().nonnegative().optional(),
+})
+export type SessionWorkspaceEntry = z.infer<typeof SessionWorkspaceEntry>
+
+export const SessionWorkspaceListing = z.object({
+  entries: SessionWorkspaceEntry.array().max(SESSION_WORKSPACE_LIMITS.entries),
+  truncated: z.boolean(),
+})
+export type SessionWorkspaceListing = z.infer<typeof SessionWorkspaceListing>
+
+export const SessionWorkspaceFile = z.object({
+  content: z.string().max(Math.ceil(SESSION_WORKSPACE_LIMITS.fileBytes / 3) * 4 + 4).regex(/^(?:[A-Za-z0-9+/]+={0,2})?$/),
+  size: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  binary: z.boolean(),
+})
+export type SessionWorkspaceFile = z.infer<typeof SessionWorkspaceFile>

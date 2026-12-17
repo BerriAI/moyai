@@ -7,6 +7,7 @@ import {
 
 const urls = {
   eventsUrl: "https://moyai.example.test/hooks/slack/events",
+  interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
 
@@ -74,6 +75,7 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   const app = { display_information: { name: "Moyai" } }
   const { updated } = reviewSlackManifest(app, urls)
   assert.equal(updated.settings.socket_mode_enabled, false)
+  assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
   assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))

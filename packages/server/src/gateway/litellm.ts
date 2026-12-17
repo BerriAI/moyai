@@ -10,6 +10,7 @@ import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
+import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 
 export interface ModelEntry {
   id: string
@@ -91,6 +92,10 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
+  private identityHeaders(harnessId?: string): Record<string, string> {
+    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId)
+  }
+
   async endpoints() {
     if (!this.settings) return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl }
     const connection = await this.settings.current()
@@ -123,7 +128,7 @@ export class LiteLLMGateway {
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)
-    const headers = new Headers(injectTraceHeaders())
+    const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
     const beforeRequest = metadata ? () => AbortSignal.timeout(1000) : onUpstreamRequest && (() => {
       signal?.throwIfAborted()
       onUpstreamRequest()
@@ -191,6 +196,7 @@ export class LiteLLMGateway {
       "x-moyai-session-id": params.sessionId,
       "x-moyai-run-id": params.runId,
       "x-moyai-harness-id": params.harnessId,
+      ...this.identityHeaders(params.harnessId),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
       ...(params.tracestate ? { tracestate: params.tracestate } : {}),
     }

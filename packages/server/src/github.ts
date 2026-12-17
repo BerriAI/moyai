@@ -4,7 +4,7 @@ import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@mo
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
-import type { AuthUser } from "./auth/auth.js"
+import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -301,7 +301,7 @@ export class GitHubAccess {
     }
     const installationToken = async () => {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
-      if (!installed.ok) throw pullRequestError(installed.status)
+      if (!installed.ok) throw await pullRequestLookupError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
       if (!installation.success || installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
@@ -374,7 +374,7 @@ export class GitHubAccess {
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
     const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
     const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
-    if (!response.ok) throw pullRequestError(response.status)
+    if (!response.ok) throw await pullRequestLookupError(response)
     const parsed = z.object({
       number: z.number().int().positive(),
       state: z.enum(["open", "closed"]),
@@ -755,7 +755,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
-        await isActiveDirectoryUser(this.store, access.userId) && access.expires > this.now()
+        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
     }
     if (!await active()) return null
     const currentApp = async () => {
@@ -1085,6 +1085,17 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.")
     }
   }
+}
+
+async function pullRequestLookupError(response: Response) {
+  // Secondary limits may only be identified in the response message.
+  if (response.status === 403) {
+    const { headers } = response
+    const limited = headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after") ||
+      /rate limit|abuse detection/i.test(await response.text().catch(() => ""))
+    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429)
+  }
+  return pullRequestError(response.status)
 }
 
 function pullRequestError(status: number, validation = "") {
