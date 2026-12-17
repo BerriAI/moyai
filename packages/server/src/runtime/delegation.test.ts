@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { BotSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@commit/shared"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -11,7 +11,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider, type SandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
   for (let retry = 0; retry < 200; retry++) {
@@ -25,7 +25,7 @@ async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
 it("queues distinct messages that both observed an unstarted child", { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   await store.init()
-  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", MOYAI_CHECKPOINT_STORAGE: "local" })
+  const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "true", COMMIT_CHECKPOINT_STORAGE: "local" })
   const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
     createCheckpointStorage(config), new LiteLLMGateway(config))
   const userId = randomUUID()
@@ -77,7 +77,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       for (const id of cleanup.bots) await store.deleteBot(id)
       await store.close()
     })
-    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: String(durable), MOYAI_CHECKPOINT_STORAGE: "local" })
+    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: String(durable), COMMIT_CHECKPOINT_STORAGE: "local" })
     const sandboxes: SandboxProvider = {
       async allocate(id) { return { sandboxId: id, endpoint: "http://runner.test", fromWarmPool: true, profile: "portable" } },
       async release() {}, async close() {},

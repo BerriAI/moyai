@@ -1,5 +1,5 @@
 import React from "react"
-import type { Skill } from "@moyai/shared"
+import type { Skill } from "@commit/shared"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 

@@ -15,7 +15,7 @@ const gatewayUrl = "https://gateway.example.test"
 function renderTemplate(template, sets = [], flags = []) {
   return execFileSync(
     "helm",
-    ["template", "moyai", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s]), ...flags],
+    ["template", "commit", chartDir, ...(template ? ["--show-only", `templates/${template}.yaml`] : []), ...sets.flatMap((s) => ["--set", s]), ...flags],
     { encoding: "utf8" },
   )
 }
@@ -25,50 +25,50 @@ function renderDeployment(sets) {
 }
 
 it("renders default and operator-configured gateway attribution", () => {
-  assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
-  assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
-  assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)
+  assert.match(renderDeployment([]), /name: COMMIT_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
+  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: COMMIT_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
+  const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:commit}"])
+  assert.match(deployment, /name: COMMIT_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
+  assert.match(deployment, /name: COMMIT_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:commit"/)
 })
 
 it("references an existing runner bind signing Secret only when configured", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
+  assert.doesNotMatch(renderDeployment([]), /COMMIT_RUNNER_BIND_PRIVATE_KEY/)
   assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),
-    /MOYAI_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)
+    /COMMIT_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)
 })
 
 it("renders the database pool environment value only when configured", () => {
-  assert.match(renderDeployment(["database.poolMax=24"]), /name: MOYAI_DATABASE_POOL_MAX\n\s+value: "24"/)
-  assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
+  assert.match(renderDeployment(["database.poolMax=24"]), /name: COMMIT_DATABASE_POOL_MAX\n\s+value: "24"/)
+  assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /COMMIT_DATABASE_POOL_MAX/)
 })
 
 it("makes strict OpenSandbox runner identity opt-in", () => {
   const domain = "opensandbox.domain=opensandbox.example.test"
-  assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
+  assert.match(renderDeployment([domain]), /name: COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
   assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
-    /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
+    /name: COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
 })
 
 it("renders blueprint idle timeouts including zero", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
+  assert.doesNotMatch(renderDeployment([]), /COMMIT_BLUEPRINT_IDLE_TIMEOUTS/)
   assert.match(
     renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
-    /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
+    /name: COMMIT_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
   )
 })
 
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
   assert.doesNotMatch(renderDeployment([]), /database-tls/)
-  const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
+  const sets = ["auth.mode=accounts", "database.existingSecret=commit-db", "database.caSecretName=commit-db"]
   assert.match(renderDeployment(sets), /items:\n\s+- key: "ca\.pem"\n\s+path: ca\.pem/)
   const deployment = renderDeployment([...sets, "database.caSecretKey=global-bundle.pem"])
-  assert.match(deployment, /volumes:\n\s+- name: database-tls\n\s+secret:\n\s+secretName: "moyai-db"\n\s+items:\n\s+- key: "global-bundle\.pem"\n\s+path: ca\.pem/)
-  assert.match(deployment, /volumeMounts:\n\s+- name: database-tls\n\s+mountPath: \/etc\/moyai\/database-tls\n\s+readOnly: true/)
+  assert.match(deployment, /volumes:\n\s+- name: database-tls\n\s+secret:\n\s+secretName: "commit-db"\n\s+items:\n\s+- key: "global-bundle\.pem"\n\s+path: ca\.pem/)
+  assert.match(deployment, /volumeMounts:\n\s+- name: database-tls\n\s+mountPath: \/etc\/commit\/database-tls\n\s+readOnly: true/)
 })
 
-describe("Moyai Helm chart node drain protection", () => {
-  const serverSelector = /matchLabels:\n\s+app\.kubernetes\.io\/name: moyai\n\s+app\.kubernetes\.io\/instance: moyai\n\s+app\.kubernetes\.io\/component: server/
+describe("Commit Helm chart node drain protection", () => {
+  const serverSelector = /matchLabels:\n\s+app\.kubernetes\.io\/name: commit\n\s+app\.kubernetes\.io\/instance: commit\n\s+app\.kubernetes\.io\/component: server/
 
   it("blocks voluntary eviction of a single server without restricting its placement", () => {
     const budget = renderTemplate("poddisruptionbudget")
@@ -78,7 +78,7 @@ describe("Moyai Helm chart node drain protection", () => {
   })
 
   it("allows one evacuation with multiple replicas and spreads replicas across eligible nodes", () => {
-    const sets = ["replicaCount=3", "storage.s3Bucket=moyai-checkpoints"]
+    const sets = ["replicaCount=3", "storage.s3Bucket=commit-checkpoints"]
     const budget = renderTemplate("poddisruptionbudget", sets)
     assert.match(budget, /minAvailable: 2\n/)
     assert.match(budget, serverSelector)
@@ -94,7 +94,7 @@ describe("Moyai Helm chart node drain protection", () => {
   })
 })
 
-describe("Moyai Helm chart image wiring", () => {
+describe("Commit Helm chart image wiring", () => {
   it("keeps production mode on the server instead of inheriting it in sandbox shells", () => {
     const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8")
     assert.doesNotMatch(dockerfile, /^ENV\b[^\n]*\bNODE_ENV(?:=|\s)/m)
@@ -104,32 +104,32 @@ describe("Moyai Helm chart image wiring", () => {
 
   it("selects the server command and passes the same image to OpenSandbox by default", () => {
     const defaults = renderDeployment([])
-    const image = defaults.match(/image: "(ghcr\.io\/berriai\/moyai:[^"]+)"/)?.[1]
+    const image = defaults.match(/image: "(ghcr\.io\/berriai\/commit:[^"]+)"/)?.[1]
     assert.ok(image)
     assert.match(defaults, /command: \["node", "\/app\/packages\/server\/dist\/index\.js"\]/)
-    assert.equal(defaults.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1], image)
+    assert.equal(defaults.match(/name: COMMIT_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1], image)
 
-    const custom = renderDeployment(["image.repository=registry.example.test/moyai", "image.tag=canary"])
-    assert.match(custom, /image: "registry\.example\.test\/moyai:canary"/)
-    assert.match(custom, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/moyai:canary"/)
+    const custom = renderDeployment(["image.repository=registry.example.test/commit", "image.tag=canary"])
+    assert.match(custom, /image: "registry\.example\.test\/commit:canary"/)
+    assert.match(custom, /name: COMMIT_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/commit:canary"/)
   })
 
   it("preserves explicit sandbox image overrides", () => {
     const custom = renderDeployment(["opensandbox.sandboxImage=registry.example.test/custom-sandbox:canary"])
-    assert.match(custom, /image: "ghcr\.io\/berriai\/moyai:/)
-    assert.match(custom, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/custom-sandbox:canary"/)
+    assert.match(custom, /image: "ghcr\.io\/berriai\/commit:/)
+    assert.match(custom, /name: COMMIT_SANDBOX_IMAGE\n\s+value: "registry\.example\.test\/custom-sandbox:canary"/)
   })
 
   it("uses a numeric image tag for both roles", () => {
     const numericTag = renderDeployment(["image.tag=42"])
-    assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
-    assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
+    assert.match(numericTag, /image: "ghcr\.io\/berriai\/commit:42"/)
+    assert.match(numericTag, /name: COMMIT_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/commit:42"/)
   })
 })
 
-describe("Moyai Helm chart sandbox image pre-pull", () => {
+describe("Commit Helm chart sandbox image pre-pull", () => {
   const enabled = "sandboxImagePrepull.enabled=true"
-  const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
+  const sandboxImage = deployment => deployment.match(/name: COMMIT_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
   const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
 
   it("does not render a DaemonSet by default", () => {
@@ -143,11 +143,11 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   })
 
   it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
-    const fallback = ["image.repository=registry.example.test/moyai", "image.tag=canary"]
+    const fallback = ["image.repository=registry.example.test/commit", "image.tag=canary"]
     const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"a".repeat(64)}`
     const before = renderTemplate("sandbox-image-prepull", [enabled, ...fallback])
     const after = renderTemplate("sandbox-image-prepull", [enabled, ...fallback, override])
-    assert.equal(initImage(before), "registry.example.test/moyai:canary")
+    assert.equal(initImage(before), "registry.example.test/commit:canary")
     assert.equal(initImage(before), sandboxImage(renderDeployment(fallback)))
     assert.equal(initImage(after), override.split("=")[1])
     assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
@@ -227,9 +227,9 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/sandbox-prepull"/)
     assert.match(rendered, /name: NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName/)
     // Credentials: projected token only, bound to get/patch on nodes.
-    assert.match(rendered, /serviceAccountName: moyai-sandbox-prepull\n\s+automountServiceAccountToken: false/)
+    assert.match(rendered, /serviceAccountName: commit-sandbox-prepull\n\s+automountServiceAccountToken: false/)
     assert.match(rendered, /kind: ClusterRole[\s\S]+resources: \["nodes"\]\n\s+verbs: \["get", "patch"\]/)
-    assert.match(rendered, /kind: ClusterRoleBinding[\s\S]+- kind: ServiceAccount\n\s+name: moyai-sandbox-prepull/)
+    assert.match(rendered, /kind: ClusterRoleBinding[\s\S]+- kind: ServiceAccount\n\s+name: commit-sandbox-prepull/)
     assert.match(rendered, /projected:\n\s+sources:\n\s+- serviceAccountToken:/)
   })
 
@@ -255,14 +255,14 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   })
 })
 
-describe("Moyai Helm chart rolling availability", () => {
+describe("Commit Helm chart rolling availability", () => {
   it("requires a Kubernetes version that enables lifecycle sleep by default", () => {
     assert.throws(() => renderTemplate("deployment", [], ["--kube-version", "1.29.9"]), /incompatible with Kubernetes/)
     assert.match(renderTemplate("deployment", [], ["--kube-version", "v1.30.0-eks-test"]), /preStop:\s+sleep:/)
   })
 
   it("keeps the old replica serving while its replacement starts and allows time to drain", () => {
-    const deployment = renderDeployment(["auth.mode=accounts", "database.existingSecret=moyai-database"])
+    const deployment = renderDeployment(["auth.mode=accounts", "database.existingSecret=commit-database"])
     assert.match(deployment, /type: RollingUpdate\s+rollingUpdate:\s+maxSurge: 1\s+maxUnavailable: 0/)
     assert.match(deployment, /minReadySeconds: 10/)
     assert.match(deployment, /terminationGracePeriodSeconds: 100/)
@@ -278,19 +278,19 @@ describe("Moyai Helm chart rolling availability", () => {
 
   it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: Ingress/)
-    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const sets = ["ingress.enabled=true", "ingress.host=commit.example.test"]
     const ingress = renderTemplate("ingress", sets)
     assert.match(ingress, /target-type: ip/)
     assert.match(ingress, /healthcheck-path: \/api\/health/)
     assert.match(ingress, /healthcheck-interval-seconds: "10"/)
     assert.match(ingress, /target-group-attributes: deregistration_delay.timeout_seconds=30/)
-    assert.match(ingress, /service:\s+name: moyai\s+port:\s+name: http/)
+    assert.match(ingress, /service:\s+name: commit\s+port:\s+name: http/)
     assert.throws(() => renderTemplate("ingress", [...sets, "rollout.preStopSeconds=30"]), /preStopSeconds must exceed/)
   })
 
   it("passes the configured HTTP drain timeout and reserves time for cleanup", () => {
     const sets = ["rollout.preStopSeconds=35", "rollout.drainSeconds=20"]
-    assert.match(renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=65"]), /name: MOYAI_HTTP_DRAIN_SECONDS\s+value: "20"/)
+    assert.match(renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=65"]), /name: COMMIT_HTTP_DRAIN_SECONDS\s+value: "20"/)
     assert.throws(() => renderDeployment([...sets, "rollout.terminationGracePeriodSeconds=64"]), /10 seconds for cleanup/)
   })
 
@@ -298,7 +298,7 @@ describe("Moyai Helm chart rolling availability", () => {
     const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/target-group-attributes"
     const ingress = renderTemplate("ingress", [
       "ingress.enabled=true",
-      "ingress.host=moyai.example.test",
+      "ingress.host=commit.example.test",
       "ingress.alb.deregistrationDelaySeconds=20",
     ], ["--set-string", `${annotation}=stickiness.enabled=true\\, deregistration_delay.timeout_seconds=90\\,load_balancing.algorithm.type=least_outstanding_requests`])
     const attributes = ingress.match(/target-group-attributes: (.+)/)?.[1].split(",")
@@ -310,10 +310,10 @@ describe("Moyai Helm chart rolling availability", () => {
   })
 })
 
-describe("Moyai Helm chart autoscaling", () => {
+describe("Commit Helm chart autoscaling", () => {
   it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
-    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=moyai-checkpoints"]
+    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=commit-checkpoints"]
     const hpa = renderTemplate("hpa", sets)
     assert.match(hpa, /apiVersion: autoscaling\/v2/)
     assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
@@ -327,12 +327,12 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 
   it("renders the configured replica count when it exceeds the HPA minimum and no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=moyai-checkpoints"])
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=commit-checkpoints"])
     assert.match(deployment, /\breplicas: 4\n/)
   })
 
   it("caps replicas at the HPA maximum when no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=moyai-checkpoints"])
+    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=commit-checkpoints"])
     assert.match(deployment, /\breplicas: 5\n/)
   })
 
@@ -352,12 +352,12 @@ describe("Moyai Helm chart autoscaling", () => {
         "/apis/apps/v1": resources("apps/v1", { deployments: "Deployment" }),
         "/apis/policy/v1": resources("policy/v1", { poddisruptionbudgets: "PodDisruptionBudget" }),
         "/apis/autoscaling/v2": resources("autoscaling/v2", { horizontalpodautoscalers: "HorizontalPodAutoscaler" }),
-        "/apis/apps/v1/namespaces/default/deployments/moyai": {
+        "/apis/apps/v1/namespaces/default/deployments/commit": {
           apiVersion: "apps/v1", kind: "Deployment",
           metadata: {
-            name: "moyai", namespace: "default",
+            name: "commit", namespace: "default",
             labels: { "app.kubernetes.io/managed-by": "Helm" },
-            annotations: { "meta.helm.sh/release-name": "moyai", "meta.helm.sh/release-namespace": "default" },
+            annotations: { "meta.helm.sh/release-name": "commit", "meta.helm.sh/release-namespace": "default" },
           },
           spec: { replicas },
         },
@@ -370,23 +370,23 @@ describe("Moyai Helm chart autoscaling", () => {
     for (const [live, expected] of [[0, 2], [3, 3], [7, 5]]) {
       replicas = live
       const { stdout } = await promisify(execFile)("helm", [
-        "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
+        "template", "commit", chartDir, "--show-only", "templates/deployment.yaml",
         "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
         "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
-        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
+        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=commit-checkpoints",
       ])
       assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
     }
   })
 
   it("rejects missing resource requests", () => {
-    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "storage.s3Bucket=commit-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
   })
 })
-describe("Moyai Helm chart gateway env wiring", () => {
+describe("Commit Helm chart gateway env wiring", () => {
   it("defaults the model to Anthropic Fable 5 and supports overriding it", () => {
-    assert.match(renderDeployment(["auth.mode=accounts"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
-    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
+    assert.match(renderDeployment(["auth.mode=accounts"]), /name: COMMIT_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
+    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: COMMIT_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
   })
 
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
@@ -422,48 +422,48 @@ describe("Moyai Helm chart gateway env wiring", () => {
   })
 })
 
-describe("Moyai Helm chart single sign-on", () => {
+describe("Commit Helm chart single sign-on", () => {
   it("passes single sign-on settings to accounts mode only", () => {
     const sso = [
       "auth.sso.issuer=https://example.okta.com",
-      "auth.sso.clientId=moyai-web",
+      "auth.sso.clientId=commit-web",
       "auth.sso.clientSecretExistingSecret=okta-client",
-      "auth.sso.clientSecretKey=MOYAI_OIDC_CLIENT_SECRET",
+      "auth.sso.clientSecretKey=COMMIT_OIDC_CLIENT_SECRET",
       "auth.sso.teamClaim=teams",
     ]
     const accounts = renderDeployment(["auth.mode=accounts", ...sso])
-    assert.match(accounts, /name: MOYAI_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
-    assert.match(accounts, /name: MOYAI_SSO_CLIENT_ID\n\s+value: "moyai-web"/)
-    assert.match(accounts, /name: MOYAI_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "MOYAI_OIDC_CLIENT_SECRET"/)
-    assert.match(accounts, /name: MOYAI_SSO_TEAM_CLAIM\n\s+value: "teams"/)
-    assert.doesNotMatch(accounts, /MOYAI_SSO_SCOPES|MOYAI_SSO_AUDIENCE/)
+    assert.match(accounts, /name: COMMIT_SSO_ISSUER\n\s+value: "https:\/\/example\.okta\.com"/)
+    assert.match(accounts, /name: COMMIT_SSO_CLIENT_ID\n\s+value: "commit-web"/)
+    assert.match(accounts, /name: COMMIT_SSO_CLIENT_SECRET\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "okta-client"\n\s+key: "COMMIT_OIDC_CLIENT_SECRET"/)
+    assert.match(accounts, /name: COMMIT_SSO_TEAM_CLAIM\n\s+value: "teams"/)
+    assert.doesNotMatch(accounts, /COMMIT_SSO_SCOPES|COMMIT_SSO_AUDIENCE/)
 
-    assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /MOYAI_SSO_/)
-    assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /MOYAI_SSO_/)
+    assert.doesNotMatch(renderDeployment(["auth.mode=accounts"]), /COMMIT_SSO_/)
+    assert.doesNotMatch(renderDeployment(["auth.mode=litellm", `gateway.apiBase=${gatewayUrl}`, ...sso]), /COMMIT_SSO_/)
     assert.throws(() => renderDeployment(["auth.mode=accounts", "auth.sso.issuer=https://example.okta.com"]), /requires auth\.sso\.clientId/)
   })
 })
 
-describe("Moyai Helm chart checkpoint storage", () => {
-  const backend = (sets = []) => renderDeployment(sets).match(/name: MOYAI_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
-  const database = ["auth.mode=accounts", "database.existingSecret=moyai-database"]
+describe("Commit Helm chart checkpoint storage", () => {
+  const backend = (sets = []) => renderDeployment(sets).match(/name: COMMIT_CHECKPOINT_STORAGE\n\s+value: "([^"]+)"/)?.[1]
+  const database = ["auth.mode=accounts", "database.existingSecret=commit-database"]
 
   it("selects local for a default install, PostgreSQL with a database, and S3 with a bucket", () => {
     assert.equal(backend(), "local")
-    assert.doesNotMatch(renderDeployment([]), /MOYAI_S3_BUCKET/)
+    assert.doesNotMatch(renderDeployment([]), /COMMIT_S3_BUCKET/)
     assert.equal(backend(database), "postgres")
-    assert.equal(backend(["auth.mode=accounts", "database.url=postgresql://database.example.test/moyai"]), "postgres")
-    assert.equal(backend([...database, "storage.s3Bucket=moyai-checkpoints"]), "s3")
-    assert.match(renderDeployment(["storage.s3Bucket=moyai-checkpoints"]), /name: MOYAI_S3_BUCKET\n\s+value: "moyai-checkpoints"/)
+    assert.equal(backend(["auth.mode=accounts", "database.url=postgresql://database.example.test/commit"]), "postgres")
+    assert.equal(backend([...database, "storage.s3Bucket=commit-checkpoints"]), "s3")
+    assert.match(renderDeployment(["storage.s3Bucket=commit-checkpoints"]), /name: COMMIT_S3_BUCKET\n\s+value: "commit-checkpoints"/)
     assert.equal(backend([...database, "storage.backend=postgres", "replicaCount=2"]), "postgres")
     assert.equal(backend(["storage.backend=local"]), "local")
   })
 
   it("rejects PostgreSQL checkpoints without a database or a supported signing mode", () => {
     assert.throws(() => renderDeployment(["storage.backend=postgres", "auth.mode=accounts"]), /requires database\.existingSecret or database\.url/)
-    assert.throws(() => renderDeployment(["database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
-    assert.throws(() => renderDeployment(["storage.backend=postgres", "database.existingSecret=moyai-database"]), /auth\.mode=dev is not supported/)
-    assert.throws(() => renderDeployment(["auth.mode=local", "database.existingSecret=moyai-database"]), /requires auth\.mode=proxy, litellm, or accounts.*auth\.mode=local is not supported/)
+    assert.throws(() => renderDeployment(["database.existingSecret=commit-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["storage.backend=postgres", "database.existingSecret=commit-database"]), /auth\.mode=dev is not supported/)
+    assert.throws(() => renderDeployment(["auth.mode=local", "database.existingSecret=commit-database"]), /requires auth\.mode=proxy, litellm, or accounts.*auth\.mode=local is not supported/)
   })
 
   it("rejects pod-local checkpoints with several replicas and invalid backends", () => {
@@ -603,16 +603,16 @@ describe("remove-startup-taint helper behavior", () => {
   })
 })
 
-describe("Moyai Helm chart sandbox test services", () => {
+describe("Commit Helm chart sandbox test services", () => {
   const sets = [
-    "testServices.existingSecret=moyai-test-services",
+    "testServices.existingSecret=commit-test-services",
     "testServices.blueprints={fast-sandbox-kvm}",
     "testServices.bots={bot-qa}",
   ]
 
   it("stays absent by default and requires explicit blueprint and QA bot opt-ins", () => {
-    assert.doesNotMatch(renderDeployment([]), /MOYAI_SANDBOX_TEST/)
-    assert.throws(() => renderDeployment(["testServices.existingSecret=moyai-test-services"]),
+    assert.doesNotMatch(renderDeployment([]), /COMMIT_SANDBOX_TEST/)
+    assert.throws(() => renderDeployment(["testServices.existingSecret=commit-test-services"]),
       /testServices\.blueprints and testServices\.bots/)
     assert.throws(() => renderDeployment(sets.slice(0, 2)), /testServices\.bots/)
     assert.throws(() => renderDeployment([sets[0], sets[2]]), /testServices\.blueprints/)
@@ -620,10 +620,10 @@ describe("Moyai Helm chart sandbox test services", () => {
 
   it("references the existing Secret for both test service values without plaintext", () => {
     const deployment = renderDeployment(sets)
-    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS\n\s+value: "fast-sandbox-kvm"/)
-    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_SERVICES_BOTS\n\s+value: "bot-qa"/)
-    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_DATABASE_URL"\n\s+optional: true/)
-    assert.match(deployment, /name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
-    assert.doesNotMatch(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
+    assert.match(deployment, /name: COMMIT_SANDBOX_TEST_SERVICES_BLUEPRINTS\n\s+value: "fast-sandbox-kvm"/)
+    assert.match(deployment, /name: COMMIT_SANDBOX_TEST_SERVICES_BOTS\n\s+value: "bot-qa"/)
+    assert.match(deployment, /name: COMMIT_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "commit-test-services"\n\s+key: "COMMIT_TEST_DATABASE_URL"\n\s+optional: true/)
+    assert.match(deployment, /name: COMMIT_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "commit-test-services"\n\s+key: "COMMIT_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
+    assert.doesNotMatch(deployment, /name: COMMIT_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
   })
 })

@@ -1,9 +1,9 @@
 import React from "react"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, UserRole } from "@moyai/shared"
+import type { AuthOptions, UserRole } from "@commit/shared"
 import { Button } from "@/components/ui/button"
-import { MoyaiBrand } from "../brand"
+import { CommitBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
@@ -38,7 +38,7 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
+  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
@@ -112,10 +112,10 @@ export function GatewaySignIn({ children }: {
         showLogin: () => setStatus("login"),
       })
     }
-    window.addEventListener("moyai-session-ended", onSessionEnded)
+    window.addEventListener("commit-session-ended", onSessionEnded)
     window.addEventListener("pageshow", recovery.reset)
     return () => {
-      window.removeEventListener("moyai-session-ended", onSessionEnded)
+      window.removeEventListener("commit-session-ended", onSessionEnded)
       window.removeEventListener("pageshow", recovery.reset)
       recovery.dispose()
     }
@@ -150,17 +150,17 @@ export function GatewaySignIn({ children }: {
   }
 
   if (status === "ready") return children(account, updateAccount)
-  if (status === "loading") return <main className="center" aria-busy="true"><MoyaiBrand /></main>
+  if (status === "loading") return <main className="center" aria-busy="true"><CommitBrand /></main>
   if (status === "error") return <main className="center"><div className="login">
-    <MoyaiBrand />
+    <CommitBrand />
     <p role="alert">Could not load your session.</p>
     <Button onClick={() => location.reload()}>Try again</Button>
   </div></main>
 
   if (status === "setup") return <main className="center"><div className="login">
-    <MoyaiBrand />
+    <CommitBrand />
     <div className="login-heading">
-      <h1>Set up Moyai</h1>
+      <h1>Set up Commit</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>
@@ -193,7 +193,7 @@ export function GatewaySignIn({ children }: {
   return <main className="sign-in">
     <section className="sign-in-content">
       <header>
-        <h1><MoyaiBrand /></h1>
+        <h1><CommitBrand /></h1>
         {signedOut && <p className="muted">You’re signed out.</p>}
         {!sso && !password
           ? <p className="muted">Sign in through your organization’s access proxy.</p>
@@ -224,8 +224,8 @@ export function GatewaySignIn({ children }: {
     </section>
     <footer>
       Powered by
-      <img className="moyai-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
-      <img className="moyai-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
+      <img className="commit-brand-mark-dark" src={liteLLMWhite} alt="LiteLLM" />
+      <img className="commit-brand-mark-light" src={liteLLMBlue} alt="LiteLLM" />
     </footer>
   </main>
 }

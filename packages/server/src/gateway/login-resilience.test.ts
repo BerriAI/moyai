@@ -11,14 +11,14 @@ import { GatewayLogin, SignInRequired } from "./login.js"
 // heals it — including a sign-in that lands on a different team-scoped account.
 
 const issuer = "https://gateway.example.test"
-const publicUrl = "https://moyai.example.test"
+const publicUrl = "https://commit.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
-  MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
-  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+  COMMIT_CHECKPOINT_STORAGE: "local",
+  COMMIT_TEMPORAL_ENABLED: "false",
+  COMMIT_AUTH_MODE: "litellm", COMMIT_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
+  COMMIT_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
+  COMMIT_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
   }),
 })
@@ -75,7 +75,7 @@ describe("sender grant resilience", () => {
   it("a crash between token rotation and the store commit reads as an interrupted refresh, not a revoked account", async (t) => {
     const store = new MemoryStore()
     // Simulate a deploy killing the process after the gateway rotated the
-    // single-use refresh token but before Moyai persisted the new one.
+    // single-use refresh token but before Commit persisted the new one.
     let armed = false
     let changedWrites = 0
     const crashing = new Proxy(store, {
@@ -163,7 +163,7 @@ describe("sender grant resilience", () => {
     await assert.rejects(login.account(first.id, senderRevision, "sender"), SignInRequired)
 
     // The user does what the old message said — signs in with the same account —
-    // but their team changed, which creates a new team-scoped Moyai account.
+    // but their team changed, which creates a new team-scoped Commit account.
     team = "sales"
     const second = await login.identify(await signIn())
     assert.notEqual(second.id, first.id)

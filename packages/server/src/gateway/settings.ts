@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
-import type { GatewaySettingsView } from "@moyai/shared"
+import type { GatewaySettingsView } from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { AccountError } from "../auth/accounts.js"
@@ -40,8 +40,8 @@ export class GatewaySettings {
   private cached?: { result: Promise<Connection | null>; until: number }
 
   constructor(private readonly config: AppConfig, private readonly store: Store) {
-    this.box = new SecretBox(config.sessionSecret, "moyai-ai-gateway-v1")
-    this.seedBox = new SecretBox(config.sessionSecret, "moyai-ai-gateway-seed-v1")
+    this.box = new SecretBox(config.sessionSecret, "commit-ai-gateway-v1")
+    this.seedBox = new SecretBox(config.sessionSecret, "commit-ai-gateway-seed-v1")
   }
 
   current({ fresh = false } = {}): Promise<Connection | null> {

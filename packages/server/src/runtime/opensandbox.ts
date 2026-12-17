@@ -9,14 +9,14 @@ import {
   SandboxApiException,
   type SandboxInfo,
 } from "@alibaba-group/opensandbox"
-import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
-import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
+import type { Blueprint, RunnerActivity, RuntimeProfile } from "@commit/shared"
+import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type RunnerReset } from "@commit/shared"
 import type { AppConfig } from "../config.js"
-import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { injectTraceHeaders, commitMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
-const CREATE_ID_LABEL = "moyai.create-id"
+const CREATE_ID_LABEL = "commit.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
 const WARM_ATTACH_TIMEOUT_MS = 10_000
 const TRANSITIONAL_SANDBOX_STATES = new Set(["Creating", "Pending", "Resuming", "Pausing", "Stopping"])
@@ -61,7 +61,7 @@ function isTransient(error: unknown): boolean {
 const quotaMessage = /exceeded quota|quota exceeded|resourcequota/i
 
 const oomStatus = /\boom[\s_-]?kill(?:ed|er)?\b|\bout of memory\b/i
-const memoryLimitMetadata = "moyai.memory-limit"
+const memoryLimitMetadata = "commit.memory-limit"
 
 export interface SandboxFailureDiagnosis {
   kind: "oom"
@@ -164,7 +164,7 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
     }
     const create = stack.sandboxes.createSandbox.bind(stack.sandboxes)
     stack.sandboxes.createSandbox = (request, signal) =>
-      withSpan("moyai.sandbox.control_plane_create", {}, async () => {
+      withSpan("commit.sandbox.control_plane_create", {}, async () => {
         const createId = randomUUID()
         const metadata = { [CREATE_ID_LABEL]: createId }
         try {
@@ -459,8 +459,8 @@ export class OpenSandboxProvider implements SandboxProvider {
         resourceRequests: { cpu: blueprint.cpuRequest, memory: blueprint.memoryLimit },
       }),
       metadata: {
-        "moyai.blueprint": blueprint.id,
-        "moyai.profile": blueprint.runtimeProfile,
+        "commit.blueprint": blueprint.id,
+        "commit.profile": blueprint.runtimeProfile,
         [memoryLimitMetadata]: blueprint.memoryLimit,
       },
       env: {
@@ -470,16 +470,16 @@ export class OpenSandboxProvider implements SandboxProvider {
           ? {
               OTEL_EXPORTER_OTLP_ENDPOINT: this.config.otelEndpoint,
               OTEL_METRICS_EXPORTER: "none",
-              OTEL_SERVICE_NAME: "moyai-runner",
+              OTEL_SERVICE_NAME: "commit-runner",
             }
           : {}),
         ...blueprint.env,
-        MOYAI_PUBLIC_URL: this.config.publicUrl,
-        MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
-        MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
-        MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
-        MOYAI_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
-        ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
+        COMMIT_PUBLIC_URL: this.config.publicUrl,
+        COMMIT_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
+        COMMIT_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
+        COMMIT_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
+        COMMIT_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
+        ...(this.prewarmsAcp ? { COMMIT_ACP_PREWARM: "true" } : {}),
       },
     }
   }
@@ -491,7 +491,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private create(blueprint: Blueprint, seconds: number, signal?: AbortSignal) {
     const budget = this.sandboxBudget(signal)
-    return withSpan("moyai.sandbox.create", {}, async () => {
+    return withSpan("commit.sandbox.create", {}, async () => {
       const spec = await this.creationSpec(blueprint)
       return this.adapterFactory.budget.run(budget, () => Sandbox.create({
         ...spec,
@@ -507,9 +507,9 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async readyRunner(sandbox: Sandbox, signal?: AbortSignal) {
     const budget = this.sandboxBudget(signal)
-    const runner = await withSpan("moyai.sandbox.runner_endpoint", {},
+    const runner = await withSpan("commit.sandbox.runner_endpoint", {},
       () => this.adapterFactory.budget.run(budget, () => this.resolveRunner(sandbox)))
-    await withSpan("moyai.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, budget))
+    await withSpan("commit.sandbox.runner_ready", {}, () => this.waitForRunnerReady(runner, budget))
     return runner
   }
 
@@ -555,7 +555,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async prewarmRunner({ endpoint, headers }: RunnerEndpoint): Promise<void> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000)])
-    await withSpan("moyai.sandbox.acp_prewarm", {}, async span => {
+    await withSpan("commit.sandbox.acp_prewarm", {}, async span => {
       try {
         const response = await fetch(`${endpoint}/acp/prewarm`, {
           method: "POST", headers: injectTraceHeaders(headers), signal, redirect: "error",
@@ -566,9 +566,9 @@ export class OpenSandboxProvider implements SandboxProvider {
         }
         const result = await response.json() as { prewarmed?: boolean } | null
         if (result?.prewarmed !== true) throw new Error("Sandbox ACP prewarm did not prepare a session")
-        span.setAttribute("moyai.acp.prewarmed", true)
+        span.setAttribute("commit.acp.prewarmed", true)
       } catch (error) {
-        span.setAttribute("moyai.acp.prewarmed", false)
+        span.setAttribute("commit.acp.prewarmed", false)
         throw error
       }
     })
@@ -588,12 +588,12 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   async allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox> {
     return withSpan(
-      "moyai.sandbox.allocate",
+      "commit.sandbox.allocate",
       {
-        "moyai.session_id": sessionId,
-        "moyai.blueprint_id": blueprint.id,
-        "moyai.runtime_profile": blueprint.runtimeProfile,
-        "moyai.sandbox.provider": "opensandbox",
+        "commit.session_id": sessionId,
+        "commit.blueprint_id": blueprint.id,
+        "commit.runtime_profile": blueprint.runtimeProfile,
+        "commit.sandbox.provider": "opensandbox",
       },
       async (span) => {
         if (this.closed) throw new Error("Sandbox provider is closed")
@@ -624,7 +624,7 @@ export class OpenSandboxProvider implements SandboxProvider {
             for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS) && !deadline.aborted; attempt++) {
               let entry: WarmSlot | undefined
               try {
-                entry = await withSpan("moyai.sandbox.take_warm_slot", {},
+                entry = await withSpan("commit.sandbox.take_warm_slot", {},
                   () => slots.take(max, compatibility))
               } catch {
                 reason = "pool_unavailable"
@@ -632,7 +632,7 @@ export class OpenSandboxProvider implements SandboxProvider {
               if (attempt === 0 || entry) this.requestRefill()
               if (!entry) break
               try {
-                const runner = await withSpan("moyai.sandbox.attach_warm", {}, async () => {
+                const runner = await withSpan("commit.sandbox.attach_warm", {}, async () => {
                   const runner = await this.connect(entry.sandboxId, deadline)
                   if (!(await this.probeRunner(runner, deadline))) throw new Error("Warm sandbox runner is no longer healthy")
                   const activity = await this.checkActivity(runner.endpoint, runner.headers, deadline)
@@ -643,9 +643,9 @@ export class OpenSandboxProvider implements SandboxProvider {
                   deadline.throwIfAborted()
                   return runner
                 })
-                moyaiMetrics.warmPoolHits.add(1, metric)
-                span.setAttribute("moyai.sandbox.id", entry.sandboxId)
-                span.setAttribute("moyai.sandbox.from_warm_pool", true)
+                commitMetrics.warmPoolHits.add(1, metric)
+                span.setAttribute("commit.sandbox.id", entry.sandboxId)
+                span.setAttribute("commit.sandbox.from_warm_pool", true)
                 return {
                   ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile, leaseRenewed: true,
                 }
@@ -657,15 +657,15 @@ export class OpenSandboxProvider implements SandboxProvider {
               }
             }
             if (waitForWarm) {
-              span.setAttribute("moyai.sandbox.warm_pool_waiting", true)
+              span.setAttribute("commit.sandbox.warm_pool_waiting", true)
               await delay(200, undefined, { signal: waitSignal })
             }
           } while (waitForWarm)
         }
         waitSignal.throwIfAborted()
-        span.setAttribute("moyai.sandbox.from_warm_pool", false)
-        span.setAttribute("moyai.sandbox.warm_pool_miss_reason", reason)
-        moyaiMetrics.warmPoolMisses.add(1, metric)
+        span.setAttribute("commit.sandbox.from_warm_pool", false)
+        span.setAttribute("commit.sandbox.warm_pool_miss_reason", reason)
+        commitMetrics.warmPoolMisses.add(1, metric)
         // An enabled, started pool that warms this blueprint keeps overflow off
         // the cold-create path when the caller can queue the turn durably. A
         // ready reserve never creates per turn, so there every miss parks; a
@@ -673,12 +673,12 @@ export class OpenSandboxProvider implements SandboxProvider {
         // fallback when an idle runner is rejected at attach time.
         const queueReasons = reserve ? ["empty", "unhealthy_idle", "pool_unavailable"] : ["empty"]
         if (queueOverflow && queueReasons.includes(reason)) {
-          span.setAttribute("moyai.sandbox.overflow_queued", true)
+          span.setAttribute("commit.sandbox.overflow_queued", true)
           throw new WarmPoolExhausted(reason)
         }
         const { sandbox, runner } = await this.createReady(blueprint, leaseSeconds(blueprint, this.config))
         await sandbox.close()
-        span.setAttribute("moyai.sandbox.id", sandbox.id)
+        span.setAttribute("commit.sandbox.id", sandbox.id)
         return { ...runner, sandboxId: sandbox.id, fromWarmPool: false, profile: blueprint.runtimeProfile }
       },
     )
@@ -753,8 +753,8 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   async release(sandboxId: string) {
     await withSpan(
-      "moyai.sandbox.release",
-      { "moyai.sandbox.id": sandboxId, "moyai.sandbox.provider": "opensandbox" },
+      "commit.sandbox.release",
+      { "commit.sandbox.id": sandboxId, "commit.sandbox.provider": "opensandbox" },
       async () => {
         await this.manager.killSandbox(sandboxId)
       },
@@ -807,7 +807,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
 /**
  * Warm-endpoint pool provider for Kubernetes namespaces without OpenSandbox CRDs
- * (e.g. dev/sandbox namespaces with a StatefulSet of prewarmed @moyai/runner Pods)
+ * (e.g. dev/sandbox namespaces with a StatefulSet of prewarmed @commit/runner Pods)
  * and local development/tests.
  */
 export class WarmEndpointPoolProvider implements SandboxProvider {
@@ -861,12 +861,12 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
 
   async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
     return withSpan(
-      "moyai.sandbox.allocate",
+      "commit.sandbox.allocate",
       {
-        "moyai.session_id": sessionId,
-        "moyai.blueprint_id": blueprint.id,
-        "moyai.runtime_profile": this.profile,
-        "moyai.sandbox.provider": "warm-endpoints",
+        "commit.session_id": sessionId,
+        "commit.blueprint_id": blueprint.id,
+        "commit.runtime_profile": this.profile,
+        "commit.sandbox.provider": "warm-endpoints",
       },
       async (span) => {
         for (const endpoint of this.allEndpoints) {
@@ -874,13 +874,13 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
           if (!response?.ok) continue
           const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
           if (!this.countBound) this.bound.set(sandboxId, endpoint)
-          moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
-          span.setAttribute("moyai.sandbox.id", sandboxId)
-          span.setAttribute("moyai.sandbox.from_warm_pool", true)
+          commitMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
+          span.setAttribute("commit.sandbox.id", sandboxId)
+          span.setAttribute("commit.sandbox.from_warm_pool", true)
           return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
         }
-        moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
-        throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
+        commitMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+        throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or COMMIT_SANDBOX_ENDPOINTS.")
       },
     )
   }
@@ -888,8 +888,8 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
   async release(sandboxId: string, endpoint = this.bound.get(sandboxId), sessionId?: string): Promise<void> {
     if (!endpoint) return
     await withSpan(
-      "moyai.sandbox.release",
-      { "moyai.sandbox.id": sandboxId, "moyai.sandbox.provider": "warm-endpoints" },
+      "commit.sandbox.release",
+      { "commit.sandbox.id": sandboxId, "commit.sandbox.provider": "warm-endpoints" },
       async () => {
         const response = await this.reset(endpoint, "release", sessionId)
         if (!response.ok) throw new Error(`Runner reset failed (${response.status})`)

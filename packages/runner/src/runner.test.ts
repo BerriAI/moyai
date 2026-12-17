@@ -11,9 +11,9 @@ import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
-import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { COMMIT_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
 import { createRunnerApp, type ComputerHandle } from "./index.js"
@@ -21,19 +21,19 @@ import { createRunnerApp, type ComputerHandle } from "./index.js"
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
-describe("@moyai/runner", () => {
+describe("@commit/runner", () => {
   it("rejects workspace requests addressed to a different OpenSandbox before handling them", async t => {
     const sandboxId = randomUUID()
-    const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }
+    const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID }
     process.env.OPENSANDBOX_ID = sandboxId
-    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "true"
+    process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID = "true"
     const app = createRunnerApp({ computer: true })
     t.after(async () => {
       await app.close()
       if (previous.sandboxId === undefined) delete process.env.OPENSANDBOX_ID
       else process.env.OPENSANDBOX_ID = previous.sandboxId
-      if (previous.fence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
-      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previous.fence
+      if (previous.fence === undefined) delete process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID = previous.fence
     })
     for (const target of [undefined, randomUUID()]) {
       const result = await app.inject({
@@ -70,14 +70,14 @@ describe("@moyai/runner", () => {
   it("allows a headerless server during a staged rollout without accepting a wrong sandbox ID", async t => {
     const sandboxId = randomUUID()
     const previousId = process.env.OPENSANDBOX_ID
-    const previousFence = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+    const previousFence = process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID
     process.env.OPENSANDBOX_ID = sandboxId
-    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "false"
+    process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID = "false"
     t.after(() => {
       if (previousId === undefined) delete process.env.OPENSANDBOX_ID
       else process.env.OPENSANDBOX_ID = previousId
-      if (previousFence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
-      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previousFence
+      if (previousFence === undefined) delete process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID = previousFence
     })
     const app = createRunnerApp()
     t.after(() => app.close())
@@ -114,14 +114,14 @@ describe("@moyai/runner", () => {
   })
 
   it("does not publish a native session ID before initial model configuration succeeds", async t => {
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-acp-setup-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-acp-setup-"))
     const originalPath = process.env.PATH
     t.after(async () => {
       if (originalPath === undefined) delete process.env.PATH
       else process.env.PATH = originalPath
       await rm(workspace, { recursive: true, force: true })
     })
-    await writeFile(join(workspace, "moyai-custom-acp"), `#!${process.execPath}
+    await writeFile(join(workspace, "commit-custom-acp"), `#!${process.execPath}
 const { createInterface } = require("node:readline")
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method } = JSON.parse(line)
@@ -146,7 +146,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       sessionId: "session", runId: "run", writerEpoch: 1, prompt: "Start a turn", modelId: "chosen",
       harness: DEFAULT_HARNESSES.find(h => h.id === "custom"), gatewayBaseUrl: "https://gateway.example",
       gatewayApiKey: "",
-      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "custom" },
     })
     const events: RunnerStreamEvent[] = []
     await assert.rejects(
@@ -157,7 +157,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("offers the delegated relay only to HTTP-capable ACP adapters", () => {
-    const gatewayBaseUrl = "https://moyai.example.test/prefix/api/internal/gateway/v1/"
+    const gatewayBaseUrl = "https://commit.example.test/prefix/api/internal/gateway/v1/"
     const request = { gatewayBaseUrl, gatewayMcpToken: "mcp-credential" }
     const http = { mcpCapabilities: { http: true } }
     assert.deepEqual(gatewayMcpServers({ gatewayBaseUrl }, http), [])
@@ -165,23 +165,23 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.deepEqual(gatewayMcpServers(request, { mcpCapabilities: { sse: true } }), [])
     assert.deepEqual(gatewayMcpServers({ ...request, gatewayBaseUrl: "https://gateway.example.test/v1" }, http), [])
     assert.deepEqual(gatewayMcpServers(request, http), [{
-      type: "http", name: "litellm", url: "https://moyai.example.test/prefix/api/internal/gateway/mcp",
+      type: "http", name: "litellm", url: "https://commit.example.test/prefix/api/internal/gateway/mcp",
       headers: [{ name: "Authorization", value: "Bearer mcp-credential" }],
     }])
   })
 
-  it("allows internal delegation MCP even when MOYAI_ALLOWED_GATEWAY_HOSTS is set", () => {
-    const previous = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
-    process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test,hindsight.example.test"
+  it("allows internal delegation MCP even when COMMIT_ALLOWED_GATEWAY_HOSTS is set", () => {
+    const previous = process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
+    process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = "gateway.example.test,hindsight.example.test"
     try {
       const http = { mcpCapabilities: { http: true } }
       const servers = turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
-        delegation: { url: "https://moyai.example.test/api/internal/delegation/run-1", token: "del-tok" },
+        delegation: { url: "https://commit.example.test/api/internal/delegation/run-1", token: "del-tok" },
         hindsight: { url: "https://hindsight.example.test/mcp/bank-1/", token: "hs-tok" },
       }, http)
       assert.deepEqual(servers, [
-        { type: "http", name: "moyai", url: "https://moyai.example.test/api/internal/delegation/run-1", headers: [{ name: "Authorization", value: "Bearer del-tok" }] },
+        { type: "http", name: "commit", url: "https://commit.example.test/api/internal/delegation/run-1", headers: [{ name: "Authorization", value: "Bearer del-tok" }] },
         { type: "http", name: "hindsight", url: "https://hindsight.example.test/mcp/bank-1/", headers: [{ name: "Authorization", value: "Bearer hs-tok" }] },
       ])
       assert.throws(() => turnMcpServers({
@@ -191,10 +191,10 @@ createInterface({ input: process.stdin }).on("line", line => {
       assert.throws(() => turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
         hindsight: { url: "https://unlisted.example.test/mcp/bank-1/", token: "hs-tok" },
-      }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
+      }, http), /COMMIT_ALLOWED_GATEWAY_HOSTS/)
     } finally {
-      if (previous === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
-      else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous
+      if (previous === undefined) delete process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
+      else process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = previous
     }
   })
 
@@ -213,8 +213,8 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("excludes secret files when bundling and restoring workspaces", async () => {
-    const srcDir = await mkdtemp(join(tmpdir(), "moyai-ws-src-"))
-    const dstDir = await mkdtemp(join(tmpdir(), "moyai-ws-dst-"))
+    const srcDir = await mkdtemp(join(tmpdir(), "commit-ws-src-"))
+    const dstDir = await mkdtemp(join(tmpdir(), "commit-ws-dst-"))
     try {
       await writeFile(join(srcDir, "index.ts"), "export const ok = true\n")
       await writeFile(join(srcDir, ".env"), "SECRET_VALUE=should_not_persist\n")
@@ -239,7 +239,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("checkpoints a tracked source file alongside unusable Git repositories", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-broken-git-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-broken-git-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const repo = join(src, "repo")
@@ -265,7 +265,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("applies hard exclusions to tracked files and their parent directories", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tracked-excludes-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tracked-excludes-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -311,7 +311,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("keeps tracked files in a repository beneath a dotenv-named workspace directory", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-env-ancestor-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-env-ancestor-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const repo = join(src, ".env.local", "repo")
@@ -329,7 +329,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("keeps the Git markers found before an unreadable directory", { skip: process.getuid?.() === 0 }, async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-find-partial-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-find-partial-"))
     const src = join(root, "source")
     const repo = join(src, "repo")
     const unreadable = join(src, "unreadable")
@@ -350,7 +350,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("round-trips raw non-UTF-8 bytes in tracked repository and source paths", { skip: process.platform !== "linux" }, async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-byte-paths-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-byte-paths-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const repo = join(src, "repo")
@@ -369,7 +369,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("ignores the workspace home Git config when finding tracked files", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-git-config-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-git-config-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -390,7 +390,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("keeps staged empty files but excludes intent-to-add credential paths", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-intent-to-add-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -409,7 +409,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("fails the checkpoint if intent-to-add detection fails after reading the index", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-intent-to-add-error-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-intent-to-add-error-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const bin = join(root, "bin")
@@ -462,7 +462,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     script: string,
     run: () => Promise<T>,
   ): Promise<{ result: T; attempts: number }> {
-    const bin = await mkdtemp(join(tmpdir(), "moyai-tar-stub-"))
+    const bin = await mkdtemp(join(tmpdir(), "commit-tar-stub-"))
     await writeFile(join(bin, "tar"), script, { mode: 0o700 })
     const path = process.env.PATH
     process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
@@ -476,7 +476,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
 
   it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-changed-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -488,7 +488,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("fails the checkpoint after bounded retries when a file keeps changing while archived", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-keeps-changing-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-keeps-changing-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -502,7 +502,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("keeps the tar error when another attempt is unlikely to fit the archive deadline", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-no-retry-time-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-no-retry-time-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -521,7 +521,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("still archives on the first attempt when the retry budget is exhausted", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-expired-retry-budget-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -535,7 +535,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("retries successfully when the archive deadline allows another attempt", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-retry-with-budget-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-retry-with-budget-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -549,7 +549,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("skips a retry when backoff runs past the archive deadline", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-overdue-backoff-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-overdue-backoff-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -582,7 +582,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   ]
 
   it("retries when benign socket warnings accompany a directory changed-while-read warning", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-hermes-dir-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-hermes-dir-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -608,7 +608,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("does not retry exit status 1 without the changed-while-read diagnostic", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-status-only-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-status-only-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -633,7 +633,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("does not retry exit status 2 with the changed-while-read diagnostic", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-diagnostic-only-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-diagnostic-only-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -647,7 +647,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("does not retry checkpoint archive failures other than changed-while-read", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-fatal-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-tar-fatal-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
@@ -672,7 +672,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("finds tracked files behind a symlinked Git marker", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-git-marker-link-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     const restored = join(root, "restored")
@@ -689,7 +689,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("uploads and restores a file-backed checkpoint over HTTP", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-http-checkpoint-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-http-checkpoint-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const source = join(root, "source")
     const target = join(root, "target")
@@ -717,7 +717,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("uploads with a deadline just past the relay's and no undici header/body timeout", async t => {
-    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-"))
+    const dir = await mkdtemp(join(tmpdir(), "commit-upload-"))
     t.after(() => rm(dir, { recursive: true, force: true }))
     const path = join(dir, "bundle.tgz")
     await writeFile(path, "archive")
@@ -776,7 +776,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const s3 = await listen()
     const unrelated = await listen()
     const allowed = checkpointOrigins([relay, s3])
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-test-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-checkpoint-test-"))
     t.after(() => rm(workspace, { recursive: true, force: true }))
     const source = join(workspace, "source")
     await writeFile(source, body)
@@ -804,7 +804,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
     const allowed = checkpointOrigins([origin])
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-checkpoint-url-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-checkpoint-url-"))
     t.after(() => rm(workspace, { recursive: true, force: true }))
     const source = join(workspace, "source")
     await writeFile(source, "x")
@@ -819,7 +819,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("requires a fresh signature covering the whole runner bind", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-bind-"))
     const keys = generateKeyPairSync("ed25519")
     const other = generateKeyPairSync("ed25519")
     const app = createRunnerApp({ workspaceDir, bindPublicKey: keys.publicKey.export({ format: "pem", type: "spki" }).toString() })
@@ -844,7 +844,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("replays only the matching turn and rejects a second execution or another session's reset", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-replay-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-replay-"))
     const { privateKey, publicKey } = generateKeyPairSync("ed25519")
     const app = createRunnerApp({ workspaceDir, bindPublicKey: publicKey.export({ format: "pem", type: "spki" }).toString() })
     t.after(async () => {
@@ -857,7 +857,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       // Trigger a runner error that echoes the credential before replay.
       gatewayMcpToken: "test-mcp-token",
       restoreUrl: "test-mcp-token://restore",
-      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "claude-code" },
     }
     const first = await app.inject({ method: "POST", url: "/turns", payload })
     assert.equal(first.json().type, "error")
@@ -896,20 +896,20 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("redacts database URL environment values echoed by the harness", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-dburl-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-dburl-"))
     const originalPath = process.env.PATH
     t.after(async () => {
       if (originalPath === undefined) delete process.env.PATH
       else process.env.PATH = originalPath
       await rm(workspaceDir, { recursive: true, force: true })
     })
-    await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
+    await writeFile(join(workspaceDir, "commit-custom-acp"), `#!${process.execPath}
 const { createInterface } = require("node:readline")
 createInterface({ input: process.stdin }).on("line", line => {
   const { id } = JSON.parse(line)
   process.stdout.write(JSON.stringify({
     jsonrpc: "2.0", id,
-    error: { code: -32603, message: "Adapter failed: " + process.env.MOYAI_TEST_DATABASE_URL },
+    error: { code: -32603, message: "Adapter failed: " + process.env.COMMIT_TEST_DATABASE_URL },
   }) + "\\n")
 })
 `, { mode: 0o700 })
@@ -918,7 +918,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     t.after(() => app.close())
     // Composed at runtime so the fixture never commits a credential-shaped literal.
     const databasePassword = `redact-${randomUUID()}`
-    const databaseUrl = `postgres://moyai:${databasePassword}@qa-db.example.test:5432/moyai_test`
+    const databaseUrl = `postgres://commit:${databasePassword}@qa-db.example.test:5432/commit_test`
     const response = await app.inject({
       method: "POST",
       url: "/turns",
@@ -926,8 +926,8 @@ createInterface({ input: process.stdin }).on("line", line => {
         sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
         gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
-        env: { MOYAI_TEST_DATABASE_URL: databaseUrl },
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+        env: { COMMIT_TEST_DATABASE_URL: databaseUrl },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "custom" },
       },
     })
     const events = response.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
@@ -937,8 +937,8 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("restores tracked env examples from nested repositories without restoring local env files", async t => {
-    const source = await mkdtemp(join(tmpdir(), "moyai-env-src-"))
-    const restored = await mkdtemp(join(tmpdir(), "moyai-env-dst-"))
+    const source = await mkdtemp(join(tmpdir(), "commit-env-src-"))
+    const restored = await mkdtemp(join(tmpdir(), "commit-env-dst-"))
     t.after(async () => {
       await rm(source, { recursive: true, force: true })
       await rm(restored, { recursive: true, force: true })
@@ -990,7 +990,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   type Cleanup = { after: (fn: () => void | Promise<void>) => void }
 
   async function installReportingAdapter(t: Cleanup): Promise<void> {
-    const bin = await mkdtemp(join(tmpdir(), "moyai-restore-bin-"))
+    const bin = await mkdtemp(join(tmpdir(), "commit-restore-bin-"))
     const originalPath = process.env.PATH
     process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
     t.after(async () => {
@@ -998,11 +998,11 @@ createInterface({ input: process.stdin }).on("line", line => {
       else process.env.PATH = originalPath
       await rm(bin, { recursive: true, force: true })
     })
-    await writeFile(join(bin, "moyai-custom-acp"), reportingAdapter, { mode: 0o700 })
+    await writeFile(join(bin, "commit-custom-acp"), reportingAdapter, { mode: 0o700 })
   }
 
   async function checkpointBundleUrl(t: Cleanup, dir: string): Promise<string> {
-    const source = await mkdtemp(join(tmpdir(), "moyai-restore-src-"))
+    const source = await mkdtemp(join(tmpdir(), "commit-restore-src-"))
     t.after(() => rm(source, { recursive: true, force: true }))
     await writeFile(join(source, "restored.txt"), "checkpoint-content")
     const bundlePath = join(dir, "checkpoint.tar.gz")
@@ -1015,8 +1015,8 @@ createInterface({ input: process.stdin }).on("line", line => {
     harness: DEFAULT_HARNESSES.find(h => h.id === "custom")!,
     gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
     restoreUrl,
-    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
-      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+    attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session",
+      "x-commit-run-id": runId, "x-commit-harness-id": "custom" },
   })
 
   const lateWriteEnotempty = (dir: string) => Object.assign(
@@ -1025,7 +1025,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   )
 
   it("retries restore cleanup when a late write makes recursive rm fail with ENOTEMPTY", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-cleanup-"))
     t.after(() => rm(workspaceDir, { recursive: true, force: true }))
     const hermes = join(workspaceDir, ".hermes")
     await mkdir(hermes)
@@ -1047,7 +1047,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("preserves the restore cleanup failure when retries are exhausted or the error is permanent", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-fail-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-cleanup-fail-"))
     t.after(() => rm(workspaceDir, { recursive: true, force: true }))
     await mkdir(join(workspaceDir, ".hermes"))
     const failure = (code: string) => Object.assign(new Error(`${code}: cleanup failed`), { code })
@@ -1067,8 +1067,8 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("completes restore cleanup after a transient failure and hands the restored checkpoint to the turn", async t => {
     await installReportingAdapter(t)
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-ws-"))
-    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-cp-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-restore-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "commit-restore-cp-"))
     t.after(async () => {
       await rm(workspaceDir, { recursive: true, force: true })
       await rm(checkpoints, { recursive: true, force: true })
@@ -1108,8 +1108,8 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
     await installReportingAdapter(t)
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))
-    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-cp-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-restore-stuck-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "commit-restore-stuck-cp-"))
     t.after(async () => {
       await rm(workspaceDir, { recursive: true, force: true })
       await rm(checkpoints, { recursive: true, force: true })
@@ -1142,8 +1142,8 @@ createInterface({ input: process.stdin }).on("line", line => {
   })
 
   it("acknowledges an interrupt only after the turn releases the workspace", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
-    const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-interrupt-release-"))
+    const binDir = await mkdtemp(join(tmpdir(), "commit-interrupt-bin-"))
     const originalPath = process.env.PATH
     t.after(async () => {
       if (originalPath === undefined) delete process.env.PATH
@@ -1153,7 +1153,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     })
     // An adapter that ignores SIGTERM keeps the workspace occupied until the
     // bridge escalates to SIGKILL, so the turn demonstrably outlives the abort.
-    await writeFile(join(binDir, "moyai-custom-acp"), `#!${process.execPath}
+    await writeFile(join(binDir, "commit-custom-acp"), `#!${process.execPath}
 process.on("SIGTERM", () => {})
 require("node:fs").writeFileSync("adapter-started", "1")
 setInterval(() => {}, 1000)
@@ -1174,7 +1174,7 @@ setInterval(() => {}, 1000)
       sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
       harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
       gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
-      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+      attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "custom" },
     }
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
@@ -1192,7 +1192,7 @@ setInterval(() => {}, 1000)
     assert.deepEqual(stop.json(), { ok: true })
     const retry = await app.inject({
       method: "POST", url: "/turns",
-      payload: { ...payload, runId: "retry", harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" } },
+      payload: { ...payload, runId: "retry", harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" } },
     })
     assert.equal(retry.statusCode, 200, "a retry turn admitted right after an acknowledged interrupt must start")
     const terminal = (body: string) => JSON.parse(body.trim().split("\n").at(-1)!)
@@ -1201,7 +1201,7 @@ setInterval(() => {}, 1000)
   })
 
   it("distinguishes sandbox shutdown from an explicit turn interrupt", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-shutdown-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-shutdown-"))
     let started!: () => void
     let reachedGateway = new Promise<void>(resolve => { started = resolve })
     const gateway = createServer(() => started())
@@ -1215,9 +1215,9 @@ setInterval(() => {}, 1000)
     assert.ok(address && typeof address !== "string")
     const payload = {
       sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
-      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" },
       gatewayBaseUrl: `http://127.0.0.1:${address.port}/v1`, gatewayApiKey: "",
-      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "claude-code" },
     }
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
@@ -1238,7 +1238,7 @@ setInterval(() => {}, 1000)
   })
 
   it("rejects a turn admitted after an interrupt found it inactive", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-late-admission-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-late-admission-"))
     const app = createRunnerApp({ workspaceDir })
     t.after(async () => {
       await app.close()
@@ -1251,14 +1251,14 @@ setInterval(() => {}, 1000)
       payload: {
         sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
         harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "http://127.0.0.1:1/v1", gatewayApiKey: "",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "claude-code" },
       },
     })
     assert.equal(response.statusCode, 409)
   })
 
   it("sends the product context as the gateway-direct system message with preserved handoff context", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-gateway-direct-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-gateway-direct-"))
     t.after(() => rm(workspaceDir, { recursive: true, force: true }))
     let body: { messages?: Array<{ role: string; content: string }> } | undefined
     const gateway = createServer(async (req, res) => {
@@ -1273,14 +1273,14 @@ setInterval(() => {}, 1000)
     const { port } = gateway.address() as { port: number }
     const request = RunnerTurnRequestSchema.parse({
       sessionId: "session", runId: "run", writerEpoch: 1, prompt: "current request", modelId: "model",
-      harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+      harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" },
       gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
-      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+      attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "claude-code" },
       history: [
         { role: "user", content: "earlier question" },
         { role: "assistant", content: "earlier answer" },
       ],
-      workspaceFiles: { ".moyai/handoff-context.md": "Earlier harness summary" },
+      workspaceFiles: { ".commit/handoff-context.md": "Earlier harness summary" },
     })
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -1289,7 +1289,7 @@ setInterval(() => {}, 1000)
     assert.deepEqual(body?.messages, [
       {
         role: "system",
-        content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
+        content: `${COMMIT_PRODUCT_PROMPT}\n\nThe ${request.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nEarlier harness summary`,
       },
       { role: "user", content: "earlier question" },
       { role: "assistant", content: "earlier answer" },
@@ -1316,7 +1316,7 @@ setInterval(() => {}, 1000)
   })
 
   it("allows browser and agent pushes during a turn and rejects stale callers", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-push-guard-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
     const gateway = createServer(req => { runStarted(); req.resume() })
@@ -1344,9 +1344,9 @@ setInterval(() => {}, 1000)
       method: "POST", url: "/turns",
       payload: {
         sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
-        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" },
         gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": sessionId, "x-commit-run-id": runId, "x-commit-harness-id": "claude-code" },
       },
     })
     await turnReachedGateway  // turn is in-flight → canRelease is false
@@ -1381,7 +1381,7 @@ setInterval(() => {}, 1000)
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-concurrent-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-push-concurrent-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
     const gateway = createServer(req => { runStarted(); req.resume() })
@@ -1409,9 +1409,9 @@ setInterval(() => {}, 1000)
       method: "POST", url: "/turns",
       payload: {
         sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
-        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" },
         gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": sessionId, "x-commit-run-id": runId, "x-commit-harness-id": "claude-code" },
       },
     })
     await turnReachedGateway
@@ -1432,7 +1432,7 @@ setInterval(() => {}, 1000)
   })
 
   it("same-active-run push: passive desktop viewer passes guard; human control blocks with retryable error", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-desktop-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-push-desktop-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
     const gateway = createServer(req => { runStarted(); req.resume() })
@@ -1471,9 +1471,9 @@ setInterval(() => {}, 1000)
       method: "POST", url: "/turns",
       payload: {
         sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
-        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        harness: { ...DEFAULT_HARNESSES[0], command: "commit-test-nonexistent-adapter" },
         gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": sessionId, "x-commit-run-id": runId, "x-commit-harness-id": "claude-code" },
       },
     })
     await turnReachedGateway

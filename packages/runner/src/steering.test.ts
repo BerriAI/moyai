@@ -4,13 +4,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { test } from "node:test"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@commit/shared"
 import Fastify from "fastify"
 import { AcpBridge } from "./acp-bridge.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 
 for (const images of [false, true]) test(`ACP negotiates image inputs (${images}) and hands a racing correction back to the host`, { timeout: 5000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-steering-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-steering-"))
   const path = process.env.PATH
   const controller = new AbortController()
   t.after(async () => {
@@ -18,7 +18,7 @@ for (const images of [false, true]) test(`ACP negotiates image inputs (${images}
     process.env.PATH = path
     await rm(root, { recursive: true, force: true })
   })
-  await writeFile(join(root, "moyai-custom-acp"), `#!${process.execPath}
+  await writeFile(join(root, "commit-custom-acp"), `#!${process.execPath}
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
 let promptId
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
@@ -59,7 +59,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     sessionId: "session", runId: "run", writerEpoch: 1, prompt: "begin", modelId: "example", streamMessages: true,
     harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
     gatewayBaseUrl: "https://gateway.example.test", gatewayApiKey: randomUUID(),
-    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "custom" },
+    attribution: { "x-commit-user-id": "owner", "x-commit-session-id": "session", "x-commit-run-id": "run", "x-commit-harness-id": "custom" },
   })
   const inputImages = [{ type: "image" as const, mimeType: "image/png", data: Buffer.from("sample").toString("base64") }]
   const steering = new TurnSteering(req, async prompt => ({ prompt, inputImages }))
@@ -86,7 +86,7 @@ test("steering is bound to an active turn and retries share the same adapter res
   const input = new TurnSteering(turn)
   registerSteering(app, () => input)
   const submit = (change = {}, key = turn.steeringKey, runId = "run") => app.inject({
-    method: "POST", url: `/turns/${runId}/steer`, headers: { "x-moyai-steering": key },
+    method: "POST", url: `/turns/${runId}/steer`, headers: { "x-commit-steering": key },
     payload: { sessionId: turn.sessionId, writerEpoch: 2, text: "update", operationKey: "reply", ...change },
   })
   assert.equal((await submit({}, randomUUID())).statusCode, 403)

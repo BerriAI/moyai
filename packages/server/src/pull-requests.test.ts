@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { it } from "node:test"
-import { OpenSessionPullRequest } from "@moyai/shared"
+import { OpenSessionPullRequest } from "@commit/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { GitHubAccess, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
+import { GitHubAccess, COMMIT_PR_ATTRIBUTION, withCommitPrAttribution } from "./github.js"
 
-const origin = "https://moyai.example.com"
+const origin = "https://commit.example.com"
 const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
 const input = { path: "repositories/Example/project", repository: "Example/project", branch: "feature/docs",
   commit: "0".repeat(40), title: "Improve docs", body: "Describe the workflow." }
@@ -132,19 +132,19 @@ it("looks up the existing PR against the explicit base on a retry", async () => 
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("credits Moyai on published pull requests whichever harness wrote the description", () => {
-  assert.equal(withMoyaiPrAttribution("Fix the bug."), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
-  assert.equal(withMoyaiPrAttribution(""), MOYAI_PR_ATTRIBUTION)
+it("credits Commit on published pull requests whichever harness wrote the description", () => {
+  assert.equal(withCommitPrAttribution("Fix the bug."), `Fix the bug.\n\n${COMMIT_PR_ATTRIBUTION}`)
+  assert.equal(withCommitPrAttribution(""), COMMIT_PR_ATTRIBUTION)
   assert.equal(
-    withMoyaiPrAttribution("Fix the bug.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"),
-    `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
+    withCommitPrAttribution("Fix the bug.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"),
+    `Fix the bug.\n\n${COMMIT_PR_ATTRIBUTION}`,
   )
-  assert.equal(withMoyaiPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
-  // An existing Moyai footer is kept as-is, and prose mentioning a harness is not a footer.
-  assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  assert.equal(withCommitPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${COMMIT_PR_ATTRIBUTION}`)
+  // An existing Commit footer is kept as-is, and prose mentioning a harness is not a footer.
+  assert.equal(withCommitPrAttribution(`Fix the bug.\n\n${COMMIT_PR_ATTRIBUTION}`), `Fix the bug.\n\n${COMMIT_PR_ATTRIBUTION}`)
   assert.equal(
-    withMoyaiPrAttribution("The docs say this file was generated with Claude Code at build time."),
-    `The docs say this file was generated with Claude Code at build time.\n\n${MOYAI_PR_ATTRIBUTION}`,
+    withCommitPrAttribution("The docs say this file was generated with Claude Code at build time."),
+    `The docs say this file was generated with Claude Code at build time.\n\n${COMMIT_PR_ATTRIBUTION}`,
   )
 })
 
@@ -165,8 +165,8 @@ async function setup(status = 200, validation = "", {
   const calls: string[] = []
   const store = new MemoryStore()
   const config = {
-    MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin,
-    MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+    COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: origin,
+    COMMIT_SESSION_SECRET: randomBytes(32).toString("base64url"),
     GITHUB_ORGANIZATION: "Example",
   }
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
@@ -180,7 +180,7 @@ async function setup(status = 200, validation = "", {
   const github = new GitHubAccess(loadConfig({
     ...config,
     GITHUB_USER_APP_CLIENT_ID: "client-id", GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("base64url"),
-    GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "moyai-test", GITHUB_APP_PRIVATE_KEY: pem,
+    GITHUB_APP_ID: "42", GITHUB_APP_SLUG: "commit-test", GITHUB_APP_PRIVATE_KEY: pem,
   }), async (resource, init) => {
     switch (new URL(String(resource)).pathname) {
       case "/login/oauth/access_token": return Response.json({ access_token: token })
@@ -219,7 +219,7 @@ async function setup(status = 200, validation = "", {
         assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${actorToken}`)
         assert.equal(init?.method, "POST")
         assert.deepEqual(JSON.parse(String(init?.body)), {
-          title: input.title, body: `${input.body}\n\n${MOYAI_PR_ATTRIBUTION}`, head: input.branch, base, draft,
+          title: input.title, body: `${input.body}\n\n${COMMIT_PR_ATTRIBUTION}`, head: input.branch, base, draft,
         })
         return status === 422 ? Response.json({ errors: [{ message: validation }] }, { status }) : Response.json({ number: 19 }, { status: 201 })
       default: throw new Error("Unexpected GitHub path")

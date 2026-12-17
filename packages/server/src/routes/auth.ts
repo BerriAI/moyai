@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import type { AuthOptions } from "@moyai/shared"
+import type { AuthOptions } from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
@@ -66,11 +66,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       return reply.status(403).send({ error: "Development login is disabled. Sign in through your organization's access provider." })
     }
     const body = (request.body ?? {}) as { email?: string; name?: string }
-    const email = body.email?.trim() || "dev@moyai.local"
+    const email = body.email?.trim() || "dev@commit.local"
     const user = {
       id: `user-${Buffer.from(email).toString("hex").slice(0, 12)}`,
       email,
-      name: body.name?.trim() || email.split("@")[0] || "Moyai User",
+      name: body.name?.trim() || email.split("@")[0] || "Commit User",
       role: "admin" as const,
       teamId: "team-default",
     }
@@ -113,7 +113,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   }
 
   if (login && ssoOptions) {
-    const flowBase = config.authMode === "litellm" ? "moyai_gateway_login" : "moyai_oidc_login"
+    const flowBase = config.authMode === "litellm" ? "commit_gateway_login" : "commit_oidc_login"
     const cookie = ssoOptions.secure ? `__Host-${flowBase}` : flowBase
     const unavailableError = config.authMode === "litellm"
       ? "LiteLLM Gateway sign-in is temporarily unavailable."

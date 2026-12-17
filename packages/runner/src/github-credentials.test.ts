@@ -5,7 +5,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@commit/shared"
 import { AcpBridge } from "./acp-bridge.js"
 import { GitHubCredentialLease, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials } from "./github-credentials.js"
 import { workspaceRepositories } from "./session-git.js"
@@ -17,7 +17,7 @@ delete isolatedEnv.GIT_CONFIG_COUNT
 
 describe("GitHub credentials for a harness turn", () => {
   it("refreshes the credential on the next Git lookup after an active lease expires", async () => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-git-refresh-test-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-git-refresh-test-"))
     const lease = new GitHubCredentialLease(root)
     let clock = Date.now()
     const initialExpiry = clock + 60_000
@@ -30,7 +30,7 @@ describe("GitHub credentials for a harness turn", () => {
           error ? reject(error) : resolve(stdout))
         child.stdin!.end("protocol=https\nhost=github.com\npath=example/repo.git\n\n")
       })
-      const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }
+      const turnEnv = { COMMIT_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }
       const refresh = { expiresAt: initialExpiry, now: () => clock, refresh: async (repository: string) => {
         assert.equal(repository, "example/repo")
         return ++calls === 1 ? { token: fresh, expiresAt: clock + 60_000 } : null
@@ -50,7 +50,7 @@ describe("GitHub credentials for a harness turn", () => {
   })
 
   it("pushes a throwaway branch through the Git helper after forced expiry", async () => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-push-refresh-test-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-push-refresh-test-"))
     const lease = new GitHubCredentialLease(root)
     const remote = join(root, "example", "repo.git")
     const fresh = token + "-fresh"
@@ -101,7 +101,7 @@ describe("GitHub credentials for a harness turn", () => {
       for (const key of Object.keys(env)) {
         if (key.startsWith("GIT_CONFIG_KEY_")) env[key] = env[key]?.replace("https://github.com", origin)
       }
-      await lease.begin({ MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }, {
+      await lease.begin({ COMMIT_GITHUB_REPO_TOKENS: JSON.stringify({ "example/repo": token }) }, {
         expiresAt, now: () => clock,
         refresh: async repo => {
           assert.equal(repo, "example/repo")
@@ -149,7 +149,7 @@ describe("GitHub credentials for a harness turn", () => {
   it("matches scoped credentials by GitHub repository and refuses unapproved repositories", async () => {
     const otherToken = `${token}-other`
     const turnEnv = {
-      MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
+      COMMIT_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token, "other-approved/second": otherToken }),
     }
     await withGitHubCredentialFile(turnEnv, files => {
       const env = withGitHubCredentials(isolatedEnv, turnEnv, files)
@@ -166,17 +166,17 @@ describe("GitHub credentials for a harness turn", () => {
   })
 
   it("keeps large grants out of the child environment and removes the private credential file", async () => {
-    const turnEnv = { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify(Object.fromEntries(
+    const turnEnv = { COMMIT_GITHUB_REPO_TOKENS: JSON.stringify(Object.fromEntries(
       Array.from({ length: 4000 }, (_, i) => [`approved/repository-${i}`, `${token}-${Math.floor(i / 500)}`]),
     )) }
-    assert.ok(Buffer.byteLength(turnEnv.MOYAI_GITHUB_REPO_TOKENS) > 128 * 1024)
+    assert.ok(Buffer.byteLength(turnEnv.COMMIT_GITHUB_REPO_TOKENS) > 128 * 1024)
     let credentialFile: string | undefined
     await withGitHubCredentialFile(turnEnv, async files => {
       assert.ok(files?.credentials)
       credentialFile = files.credentials
       assert.equal((await stat(files.credentials)).mode & 0o777, 0o600)
       const env = withGitHubCredentials({ ...isolatedEnv, ...turnEnv }, turnEnv, files)
-      assert.equal(env.MOYAI_GITHUB_REPO_TOKENS, undefined)
+      assert.equal(env.COMMIT_GITHUB_REPO_TOKENS, undefined)
       const result = execFileSync("git", ["credential", "fill"], {
         env, input: "protocol=https\nhost=github.com\npath=approved/repository-3999.git\n\n", encoding: "utf8",
       })
@@ -186,7 +186,7 @@ describe("GitHub credentials for a harness turn", () => {
   })
 
   it("gives cold Hermes an ephemeral GitHub CLI config independent of token environment variables", async () => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-hermes-gh-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-hermes-gh-"))
     const originalPath = process.env.PATH
     const bridge = new AcpBridge()
     const configPathFile = join(root, "gh-config-path")
@@ -222,8 +222,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         sessionId: "session-hermes", runId: "run-hermes", writerEpoch: 1, prompt: "Use an approved repository.",
         harness: DEFAULT_HARNESSES.find((item) => item.id === "hermes"), modelId: "test-model",
         gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "test-gateway-key",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session-hermes", "x-moyai-run-id": "run-hermes", "x-moyai-harness-id": "hermes" },
-        env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token }) },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session-hermes", "x-commit-run-id": "run-hermes", "x-commit-harness-id": "hermes" },
+        env: { COMMIT_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": token }) },
       })
       await bridge.runTurn(request, root, new AbortController().signal, () => {})
       const dir = await readFile(configPathFile, "utf8")
@@ -237,10 +237,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   })
 
   it("refreshes ephemeral Git authentication in the actual ACP harness on native session resume", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-github-acp-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-github-acp-"))
     const originalPath = process.env.PATH
     try {
-      await writeFile(join(root, "moyai-custom-acp"), `#!${process.execPath}
+      await writeFile(join(root, "commit-custom-acp"), `#!${process.execPath}
 const { createInterface } = require("node:readline")
 const { execFileSync } = require("node:child_process")
 const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n")
@@ -254,7 +254,7 @@ const finish = (id) => {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
   if (request.id === "permission-probe" && request.result) {
-    if (process.env.MOYAI_RUN_ID === "persistent-only" && request.result.outcome.outcome === "cancelled") finish(promptRequestId)
+    if (process.env.COMMIT_RUN_ID === "persistent-only" && request.result.outcome.outcome === "cancelled") finish(promptRequestId)
     else if (request.result.outcome.optionId !== "once-option") send({ jsonrpc: "2.0", id: promptRequestId, error: { message: "Permission was broader than one-time approval" } })
     else finish(promptRequestId)
   }
@@ -265,34 +265,34 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   else if (request.method === "session/new") send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "native-test" } })
   else if (request.method === "session/load") {
-    if (process.env.MOYAI_RUN_ID === "exit-on-load") return process.exit(1)
+    if (process.env.COMMIT_RUN_ID === "exit-on-load") return process.exit(1)
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-test", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Prior replay must not stream." } } } })
     send({ jsonrpc: "2.0", id: request.id, result: {} })
   }
   else if (request.method === "session/set_model") {
-    if (process.env.MOYAI_RUN_ID === "exit-on-model") return process.exit(1)
+    if (process.env.COMMIT_RUN_ID === "exit-on-model") return process.exit(1)
     selectedModel = request.params.modelId
     send({ jsonrpc: "2.0", id: request.id, result: {} })
   }
   else if (request.method === "session/prompt") {
     try {
-      if (process.env.MOYAI_RUN_ID.startsWith("refresh-endpoint-")) {
+      if (process.env.COMMIT_RUN_ID.startsWith("refresh-endpoint-")) {
         let refreshed = false
         try {
           const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\npath=example/repo\\n\\n", encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] })
           refreshed = credentials.includes("-refreshed")
         } catch {}
-        if (refreshed !== (process.env.MOYAI_RUN_ID === "refresh-endpoint-configured")) throw new Error("Unexpected credential refresh result")
+        if (refreshed !== (process.env.COMMIT_RUN_ID === "refresh-endpoint-configured")) throw new Error("Unexpected credential refresh result")
         return finish(request.id)
       }
-      if (!authenticated || selectedModel !== process.env.MOYAI_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
+      if (!authenticated || selectedModel !== process.env.COMMIT_MODEL_ID || selectedModel !== process.env.OPENAI_MODEL || selectedModel !== process.env.ANTHROPIC_MODEL) throw new Error("Missing ACP authentication or model selection")
       const credentials = execFileSync("git", ["credential", "fill"], { input: "protocol=https\\nhost=github.com\\n\\n", encoding: "utf8" })
       if (!process.env.GITHUB_TOKEN || process.env.GH_TOKEN !== process.env.GITHUB_TOKEN || !credentials.includes("password=" + process.env.GITHUB_TOKEN)) throw new Error("Missing GitHub credential")
-      if (process.env.MOYAI_RUN_ID === "run-github-resume" && !process.env.GITHUB_TOKEN.endsWith("-refreshed")) throw new Error("Stale GitHub credential")
-      if (["persistent-only", "permission-once"].includes(process.env.MOYAI_RUN_ID)) {
+      if (process.env.COMMIT_RUN_ID === "run-github-resume" && !process.env.GITHUB_TOKEN.endsWith("-refreshed")) throw new Error("Stale GitHub credential")
+      if (["persistent-only", "permission-once"].includes(process.env.COMMIT_RUN_ID)) {
         promptRequestId = request.id
         const options = [{ optionId: "always-option", name: "Always", kind: "allow_always" }]
-        if (process.env.MOYAI_RUN_ID === "permission-once") options.push({ optionId: "once-option", name: "Once", kind: "allow_once" })
+        if (process.env.COMMIT_RUN_ID === "permission-once") options.push({ optionId: "once-option", name: "Once", kind: "allow_once" })
         send({ jsonrpc: "2.0", id: "permission-probe", method: "session/request_permission", params: { sessionId: "native-test", toolCall: { toolCallId: "clone-1", title: "Clone repository" }, options } })
       } else finish(request.id)
     } catch { send({ jsonrpc: "2.0", id: request.id, error: { message: "Harness Git authentication failed" } }) }
@@ -304,7 +304,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         sessionId: "session-github", runId: "run-github", writerEpoch: 1, prompt: "Use an approved repository.",
         harness: DEFAULT_HARNESSES.find((item) => item.id === "custom"), modelId: "test-model",
         gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "test-gateway-key",
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session-github", "x-moyai-run-id": "run-github", "x-moyai-harness-id": "custom" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": "session-github", "x-commit-run-id": "run-github", "x-commit-harness-id": "custom" },
         env: { GITHUB_TOKEN: token, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
       })
       const events: RunnerStreamEvent[] = []
@@ -318,7 +318,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       assert.ok(!JSON.stringify(resumedEvents).includes(token))
       assert.ok(!JSON.stringify(resumedEvents).includes("Prior replay"))
 
-      const { MOYAI_INTERNAL_URL: originalInternal, MOYAI_PUBLIC_URL: originalPublic } = process.env
+      const { COMMIT_INTERNAL_URL: originalInternal, COMMIT_PUBLIC_URL: originalPublic } = process.env
       const requests: string[] = []
       const fetch = t.mock.method(globalThis, "fetch", async (input: URL) => {
         requests.push(input.href)
@@ -329,19 +329,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           ...request,
           gitHubRefresh: { capability: "<CAPABILITY>", expiresAt: Date.now() - 1, repositories: ["example/repo"] },
         }
-        delete process.env.MOYAI_INTERNAL_URL
-        delete process.env.MOYAI_PUBLIC_URL
+        delete process.env.COMMIT_INTERNAL_URL
+        delete process.env.COMMIT_PUBLIC_URL
         await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-unconfigured" }, root, new AbortController().signal, () => {})
         assert.deepEqual(requests, [], "an unconfigured runner must not request refresh")
-        process.env.MOYAI_INTERNAL_URL = "https://moyai.example"
+        process.env.COMMIT_INTERNAL_URL = "https://commit.example"
         await new AcpBridge().runTurn({ ...refresh, runId: "refresh-endpoint-configured" }, root, new AbortController().signal, () => {})
-        assert.deepEqual(requests, ["https://moyai.example/api/internal/github/credential"])
+        assert.deepEqual(requests, ["https://commit.example/api/internal/github/credential"])
       } finally {
         fetch.mock.restore()
-        if (originalInternal === undefined) delete process.env.MOYAI_INTERNAL_URL
-        else process.env.MOYAI_INTERNAL_URL = originalInternal
-        if (originalPublic === undefined) delete process.env.MOYAI_PUBLIC_URL
-        else process.env.MOYAI_PUBLIC_URL = originalPublic
+        if (originalInternal === undefined) delete process.env.COMMIT_INTERNAL_URL
+        else process.env.COMMIT_INTERNAL_URL = originalInternal
+        if (originalPublic === undefined) delete process.env.COMMIT_PUBLIC_URL
+        else process.env.COMMIT_PUBLIC_URL = originalPublic
       }
 
       const permissionBridge = new AcpBridge()
@@ -381,12 +381,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const grant = { capability: "<CAPABILITY>", expiresAt: Date.now(), repositories: ["example/repo"] }
     const schema = RunnerTurnRequestSchema.shape.gitHubRefresh
     assert.deepEqual(schema.parse(grant), grant)
-    assert.deepEqual(schema.parse({ ...grant, url: "https://moyai.example/api/internal/github/credential" }), grant)
+    assert.deepEqual(schema.parse({ ...grant, url: "https://commit.example/api/internal/github/credential" }), grant)
   })
 
   it("keeps credentials out of repository config, credential stores, and checkpoints", async () => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-github-auth-"))
-    const restored = await mkdtemp(join(tmpdir(), "moyai-github-restored-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-github-auth-"))
+    const restored = await mkdtemp(join(tmpdir(), "commit-github-restored-"))
     try {
       const credentialPath = join(root, "stored-credentials")
       const env = withGitHubCredentials({ ...isolatedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: `store --file=${credentialPath}` }, { GITHUB_TOKEN: token })
@@ -408,12 +408,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 })
 
 describe("Sandbox Git identity", () => {
-  const identity = { name: "moyai-test[bot]", email: "424242+moyai-test[bot]@users.noreply.github.com" }
+  const identity = { name: "commit-test[bot]", email: "424242+commit-test[bot]@users.noreply.github.com" }
   const grantedIdent = `${identity.name} <${identity.email}>`
   const imageConfig = "[user]\n\tname = Image Default\n\temail = image@example.test\n[core]\n\tautocrlf = false\n"
 
   async function identityFreeHome() {
-    const home = await mkdtemp(join(tmpdir(), "moyai-identity-home-"))
+    const home = await mkdtemp(join(tmpdir(), "commit-identity-home-"))
     const env: NodeJS.ProcessEnv = { ...isolatedEnv, HOME: home }
     for (const key of ["GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "EMAIL",
       "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) delete env[key]
@@ -421,7 +421,7 @@ describe("Sandbox Git identity", () => {
   }
 
   async function initRepo(env: NodeJS.ProcessEnv) {
-    const repo = await mkdtemp(join(tmpdir(), "moyai-identity-repo-"))
+    const repo = await mkdtemp(join(tmpdir(), "commit-identity-repo-"))
     execFileSync("git", ["init", "--quiet"], { cwd: repo, env })
     return repo
   }
@@ -438,7 +438,7 @@ describe("Sandbox Git identity", () => {
     let repo: string | undefined
     try {
       const env = lease.environment(base)
-      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
       repo = await initRepo(env)
       assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
       assert.equal(execFileSync("git", ["config", "--get", "core.autocrlf"], { cwd: repo, env, encoding: "utf8" }).trim(), "false",
@@ -475,12 +475,12 @@ describe("Sandbox Git identity", () => {
     try {
       const env = lease.environment(base)
       repo = await initRepo(env)
-      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
       assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
       lease.end()
       assert.equal(commit(repo, env, "idle"), imageIdent, "an expired lease does not keep the previous grant's identity")
-      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
-      assert.throws(() => lease.begin({ MOYAI_GITHUB_REPO_TOKENS: "{}", MOYAI_GIT_COMMITTER: JSON.stringify(identity) }))
+      lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
+      assert.throws(() => lease.begin({ COMMIT_GITHUB_REPO_TOKENS: "{}", COMMIT_GIT_COMMITTER: JSON.stringify(identity) }))
       assert.equal(commit(repo, env, "failed"), imageIdent, "a failed grant applies neither its own nor the previous identity")
       lease.close()
       lease.end()
@@ -499,7 +499,7 @@ describe("Sandbox Git identity", () => {
     try {
       const env = lease.environment(base)
       repo = await initRepo(env)
-      const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+      const turnEnv = { GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) }
       lease.begin(turnEnv)
       execFileSync("git", ["config", "--global", "core.editor", "session-editor"], { cwd: repo, env })
       execFileSync("git", ["config", "--global", "user.email", "saved@example.test"], { cwd: repo, env })
@@ -524,8 +524,8 @@ describe("Sandbox Git identity", () => {
 
   it("preserves workspace Git settings across lease replacement and checkpoint restore without saving the grant", async t => {
     const { home, env: base } = await identityFreeHome()
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-workspace-"))
-    const restored = await mkdtemp(join(tmpdir(), "moyai-git-restored-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-git-workspace-"))
+    const restored = await mkdtemp(join(tmpdir(), "commit-git-restored-"))
     const repo = await initRepo(base)
     t.after(async () => {
       await Promise.all([home, workspace, restored, repo].map(path => rm(path, { recursive: true, force: true })))
@@ -536,7 +536,7 @@ describe("Sandbox Git identity", () => {
     try {
       const env = lease.environment(base)
       configPath = env.GIT_CONFIG_GLOBAL!
-      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
       execFileSync("git", ["config", "--global", "core.editor", "restored-editor"], { cwd: repo, env })
       const config = await readFile(configPath, "utf8")
       assert.match(config, /restored-editor/)
@@ -588,7 +588,7 @@ describe("Sandbox Git identity", () => {
 
   it("sets up the lease when the workspace holds an empty .git directory instead of a checkout", async t => {
     const { home, env: base } = await identityFreeHome()
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-nonrepo-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-git-nonrepo-"))
     await mkdir(join(workspace, ".git"))
     const lease = new GitHubCredentialLease(workspace)
     let repo: string | undefined
@@ -597,7 +597,7 @@ describe("Sandbox Git identity", () => {
       await Promise.all([home, workspace, ...(repo ? [repo] : [])].map(path => rm(path, { recursive: true, force: true })))
     })
     const env = lease.environment(base)
-    lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+    lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
     repo = await initRepo(env)
     assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`,
       "invalid workspace Git metadata does not block the turn's Git environment")
@@ -606,7 +606,7 @@ describe("Sandbox Git identity", () => {
 
   it("starts the next turn when an empty .git directory appears after environment setup", async t => {
     const { home, env: base } = await identityFreeHome()
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-git-nonrepo-late-"))
+    const workspace = await mkdtemp(join(tmpdir(), "commit-git-nonrepo-late-"))
     const lease = new GitHubCredentialLease(workspace)
     let repo: string | undefined
     t.after(async () => {
@@ -614,7 +614,7 @@ describe("Sandbox Git identity", () => {
       await Promise.all([home, workspace, ...(repo ? [repo] : [])].map(path => rm(path, { recursive: true, force: true })))
     })
     const env = lease.environment(base)
-    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    const turnEnv = { GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) }
     lease.begin(turnEnv)
     repo = await initRepo(env)
     assert.equal(commit(repo, env, "first turn"), `${grantedIdent}|${grantedIdent}`)
@@ -639,7 +639,7 @@ describe("Sandbox Git identity", () => {
       lease.begin({ GITHUB_TOKEN: token })
       repo = await initRepo(env)
       assert.equal(commit(repo, env, "xdg"), "Xdg Default <xdg@example.test>|Xdg Default <xdg@example.test>")
-      lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) })
+      lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) })
       assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`,
         "the granted identity replaces a baked-in default identity")
     } finally {
@@ -651,7 +651,7 @@ describe("Sandbox Git identity", () => {
 
   it("writes the identity for a turn-scoped harness and discards it with the turn", async () => {
     const { home, env: base } = await identityFreeHome()
-    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    const turnEnv = { GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) }
     let gitConfigFile: string | undefined
     let repo: string | undefined
     try {
@@ -659,7 +659,7 @@ describe("Sandbox Git identity", () => {
         assert.ok(files?.gitConfig, "expected a turn-scoped Git identity file")
         gitConfigFile = files.gitConfig
         const env = withGitHubCredentials({ ...base, ...turnEnv }, turnEnv, files)
-        assert.equal(env.MOYAI_GIT_COMMITTER, undefined)
+        assert.equal(env.COMMIT_GIT_COMMITTER, undefined)
         repo = await initRepo(env)
         execFileSync("git", ["config", "author.email", "repository-author@example.test"], { cwd: repo, env })
         assert.equal(commit(repo, env, "granted"), `${grantedIdent}|${grantedIdent}`)
@@ -674,7 +674,7 @@ describe("Sandbox Git identity", () => {
   it("preserves Git settings saved by a turn-scoped harness for later turns of the same session", async () => {
     const { home, env: base } = await identityFreeHome()
     await writeFile(join(home, ".gitconfig"), imageConfig)
-    const turnEnv = { GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: JSON.stringify(identity) }
+    const turnEnv = { GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: JSON.stringify(identity) }
     let repo: string | undefined
     try {
       await withGitHubCredentialFile(turnEnv, async files => {
@@ -714,7 +714,7 @@ describe("Sandbox Git identity", () => {
       repo = await initRepo(env)
       for (const value of ["{", JSON.stringify({ name: "a\nb", email: "a@example.test" }),
         JSON.stringify({ name: "a <b>", email: "a@example.test" }), JSON.stringify({ name: "ok", email: "not an email" })]) {
-        lease.begin({ GITHUB_TOKEN: token, MOYAI_GIT_COMMITTER: value })
+        lease.begin({ GITHUB_TOKEN: token, COMMIT_GIT_COMMITTER: value })
         assert.throws(() => commit(repo!, env, "invalid"))
       }
     } finally {
@@ -725,8 +725,8 @@ describe("Sandbox Git identity", () => {
   })
 
   it("keeps the identity grant out of recycled runner environments", () => {
-    const env = withoutGitHubCredentials({ ...isolatedEnv, MOYAI_GIT_COMMITTER: JSON.stringify(identity), GITHUB_TOKEN: token })
-    assert.equal(env.MOYAI_GIT_COMMITTER, undefined)
+    const env = withoutGitHubCredentials({ ...isolatedEnv, COMMIT_GIT_COMMITTER: JSON.stringify(identity), GITHUB_TOKEN: token })
+    assert.equal(env.COMMIT_GIT_COMMITTER, undefined)
     assert.equal(env.GITHUB_TOKEN, undefined)
   })
 })

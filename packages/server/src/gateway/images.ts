@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { z } from "zod"
-import { imageFailureReasons, type ImageRequestSchema } from "@moyai/shared"
+import { imageFailureReasons, type ImageRequestSchema } from "@commit/shared"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
 interface ImageCapabilities {

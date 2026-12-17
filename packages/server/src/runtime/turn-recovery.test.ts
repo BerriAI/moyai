@@ -4,13 +4,13 @@ import { createServer, type Server } from "node:http"
 import { once } from "node:events"
 import { it, type TestContext } from "node:test"
 import pg from "pg"
-import type { Run } from "@moyai/shared"
+import type { Run } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 // Deterministic regressions for recovered turns racing a delivered Stop, and for a
 // disconnected turn whose runner never acknowledged the fence. Both paths otherwise
@@ -19,7 +19,7 @@ async function fixture(
   t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
   taskOrigin?: { parentRunId: string | null },
 ) {
-  const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
+  const database = `commit_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
   await admin.query(`CREATE DATABASE "${database}"`)
   const isolatedUrl = new URL(databaseUrl!)
@@ -53,7 +53,7 @@ async function fixture(
   const runnerAccess = t.mock.fn(async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }))
 
   const sessions = new SessionOrchestrator(
-    loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true" }),
+    loadConfig({ DATABASE_URL: isolatedUrl.toString(), COMMIT_TEMPORAL_ENABLED: "true" }),
     store,
     {
       allocate: async () => assert.fail("Unexpected sandbox allocation"),

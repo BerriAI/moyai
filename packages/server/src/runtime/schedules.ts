@@ -82,7 +82,7 @@ export function startScheduleRelay(client: Client, taskQueue: string, store: Pos
       try {
         await client.connection.withDeadline(Date.now() + 5000, () => sync(id))
       } catch (error) {
-        console.warn(`Moyai will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
+        console.warn(`Commit will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }

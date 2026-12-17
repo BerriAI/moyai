@@ -1,4 +1,4 @@
-import type { Session } from "@moyai/shared"
+import type { Session } from "@commit/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox } from "../workspace/messages.js"
 import type { SlackSettings } from "./workspace.js"

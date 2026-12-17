@@ -20,37 +20,37 @@ import {
   CHECKPOINT_RECOVERY_MARGIN_MS, CHECKPOINT_RUNNER_BUDGET_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
-const baseUrl = "https://moyai.example.test"
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const baseUrl = "https://commit.example.test"
 const relativeUrl = (url: string) => { const parsed = new URL(url, baseUrl); return parsed.pathname + parsed.search }
 const newKey = () => `checkpoints/${randomUUID()}/epoch-1-${Date.now()}.tar.gz`
 const read = async (stream: Readable) => { const parts: Buffer[] = []; for await (const part of stream) parts.push(part as Buffer); return Buffer.concat(parts) }
 
 describe("checkpoint backend selection", () => {
   it("keeps S3 when configured, defaults to PostgreSQL and makes local an explicit choice", () => {
-    assert.equal(checkpointBackend(loadConfig({ MOYAI_S3_BUCKET: "bucket" })), "s3")
+    assert.equal(checkpointBackend(loadConfig({ COMMIT_S3_BUCKET: "bucket" })), "s3")
     assert.equal(checkpointBackend(loadConfig({})), "postgres")
-    assert.equal(checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })), "local")
-    assert.equal(checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_S3_BUCKET: "bucket" })), "local")
-    assert.throws(() => checkpointBackend(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "s3" })), /requires MOYAI_S3_BUCKET/)
-    assert.throws(() => loadConfig({ MOYAI_CHECKPOINT_STORAGE: "disk" }), /checkpointStorage/)
+    assert.equal(checkpointBackend(loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local" })), "local")
+    assert.equal(checkpointBackend(loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_S3_BUCKET: "bucket" })), "local")
+    assert.throws(() => checkpointBackend(loadConfig({ COMMIT_CHECKPOINT_STORAGE: "s3" })), /requires COMMIT_S3_BUCKET/)
+    assert.throws(() => loadConfig({ COMMIT_CHECKPOINT_STORAGE: "disk" }), /checkpointStorage/)
   })
 
   it("fails startup for PostgreSQL storage without a database or signed transfers instead of falling back", async () => {
     const secret = randomBytes(32).toString("hex")
-    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl, MOYAI_TEMPORAL_ENABLED: "false" }
+    const proxy = { COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: baseUrl, COMMIT_TEMPORAL_ENABLED: "false" }
     assert.throws(() => createCheckpointStorage(loadConfig(proxy)), /requires DATABASE_URL/)
     await assert.rejects(createServer({ config: loadConfig(proxy) }), /requires DATABASE_URL/)
-    const dev = loadConfig({ DATABASE_URL: "postgres://unused.invalid/db", MOYAI_TEMPORAL_ENABLED: "false" })
+    const dev = loadConfig({ DATABASE_URL: "postgres://unused.invalid/db", COMMIT_TEMPORAL_ENABLED: "false" })
     assert.throws(() => createCheckpointStorage(dev), /signed transfers/)
     await assert.rejects(createServer({ config: dev }), /signed transfers/)
     const storage = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
-    assert.match(await storage.getUploadUrl("checkpoints/a/b.tar.gz"), /^https:\/\/moyai\.example\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
+    assert.match(await storage.getUploadUrl("checkpoints/a/b.tar.gz"), /^https:\/\/commit\.example\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
   })
 
   it("budgets the runner and abandonment window for every transfer the relay accepts, and only for it", () => {
     const secret = randomBytes(32).toString("hex")
-    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl, MOYAI_TEMPORAL_ENABLED: "false" }
+    const proxy = { COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: baseUrl, COMMIT_TEMPORAL_ENABLED: "false" }
     const relay = createCheckpointStorage(loadConfig({ ...proxy, DATABASE_URL: "postgres://unused.invalid/db" }))
     assert.equal(relay.checkpointTransferTimeoutMs, CHECKPOINT_TRANSFER_TIMEOUT_MS)
     // 512 MiB at 5 MiB/s is under the relay deadline (and under the 1 GiB cap) but beyond the old 90s budget.
@@ -67,7 +67,7 @@ describe("checkpoint backend selection", () => {
     assert.ok(checkpointRunnerBudgetMs(relay) < CHECKPOINT_URL_TTL_MS)
     // Backends without a relay deadline keep the original budget.
     assert.equal(checkpointRunnerBudgetMs({}), CHECKPOINT_RUNNER_BUDGET_MS)
-    const local = createCheckpointStorage(loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" }))
+    const local = createCheckpointStorage(loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local" }))
     assert.equal(local.checkpointTransferTimeoutMs, undefined)
     assert.equal(checkpointRunnerBudgetMs(local), CHECKPOINT_RUNNER_BUDGET_MS)
   })
@@ -87,7 +87,7 @@ describe("checkpoint migration CLI", () => {
   })
 
   it("runs through a symlinked entry point", async t => {
-    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cli-"))
+    const directory = await mkdtemp(join(tmpdir(), "commit-checkpoint-cli-"))
     t.after(() => rm(directory, { recursive: true, force: true }))
     const entry = join(directory, "checkpoint-migrate-local.ts")
     await symlink(fileURLToPath(new URL("./checkpoint-migrate-local.ts", import.meta.url)), entry)
@@ -125,7 +125,7 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
 
   it("copies each referenced local archive once under the same key and verifies the stored bytes", async t => {
     const { pool, track, rows } = await connect(t)
-    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-stage-"))
+    const root = await mkdtemp(join(tmpdir(), "commit-checkpoint-stage-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const key = track()
     const absent = track()
@@ -163,8 +163,8 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
   it("serves a signed PUT on one server and the exact bytes from a GET on another", async t => {
     const secret = randomBytes(32).toString("hex")
     const config = loadConfig({
-      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret,
-      MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", MOYAI_STATIC_DIR: join(tmpdir(), "moyai-no-static"),
+      DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "false", COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: secret,
+      COMMIT_PUBLIC_URL: baseUrl, COMMIT_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", COMMIT_STATIC_DIR: join(tmpdir(), "commit-no-static"),
     })
     const { track, rows } = await connect(t)
     const a = await createServer({ config })
@@ -233,9 +233,9 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     const megabyte = 1024 * 1024
     const bytes = 65 * megabyte
     const config = loadConfig({
-      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_PUBLIC_URL: baseUrl,
-      MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
-      MOYAI_CHECKPOINT_MAX_BYTES: String(bytes),
+      DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "false", COMMIT_PUBLIC_URL: baseUrl,
+      COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
+      COMMIT_CHECKPOINT_MAX_BYTES: String(bytes),
     })
     const server = await createServer({ config })
     t.after(() => server.close())

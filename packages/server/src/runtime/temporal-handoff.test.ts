@@ -9,9 +9,9 @@ import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { after, it, type TestContext } from "node:test"
-import { createRunnerApp } from "@moyai/runner"
+import { createRunnerApp } from "@commit/runner"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
-import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@moyai/shared"
+import type { Run, RunnerTurnRequest, Session, SessionEvent } from "@commit/shared"
 import { Client, Connection, defaultPayloadConverter, WorkflowNotFoundError } from "@temporalio/client"
 import { bundleWorkflowCode, NativeConnection, Worker } from "@temporalio/worker"
 import pg from "pg"
@@ -19,8 +19,8 @@ import { loadConfig } from "../config.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand } from "../db/store.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
-const temporalAddress = process.env.MOYAI_TEST_TEMPORAL_ADDRESS
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const temporalAddress = process.env.COMMIT_TEST_TEMPORAL_ADDRESS
 const enabled = Boolean(databaseUrl && temporalAddress)
 
 // Webpack-bundling the workflow code on every Worker.create dominates replica
@@ -32,7 +32,7 @@ function prebundledWorkflows(): Promise<string> {
     const { code } = await bundleWorkflowCode({
       workflowsPath: fileURLToPath(new URL("./session-workflow.ts", import.meta.url)),
     })
-    workflowBundleDir = await mkdtemp(join(tmpdir(), "moyai-workflow-bundle-"))
+    workflowBundleDir = await mkdtemp(join(tmpdir(), "commit-workflow-bundle-"))
     const codePath = join(workflowBundleDir, "session-workflow.bundle.js")
     await writeFile(codePath, code)
     return codePath
@@ -47,7 +47,7 @@ after(async () => {
 async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResult = false, stallFirstStream = false,
   allocationGate?: Promise<void>, address = temporalAddress,
 ) {
-  const database = `moyai_handoff_${randomUUID().replaceAll("-", "")}`
+  const database = `commit_handoff_${randomUUID().replaceAll("-", "")}`
   const isolatedUrl = new URL(databaseUrl!)
   if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
   else isolatedUrl.pathname = `/${database}`
@@ -94,7 +94,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       return
     }
     req.resume()
-    executions.push(String(req.headers["x-moyai-run-id"]))
+    executions.push(String(req.headers["x-commit-run-id"]))
     res.writeHead(200, { "content-type": "text/event-stream" })
     if (holdFirstExecution && executions.length === 1) {
       res.write('data: {"choices":[{"delta":{"content":"interrupted output"}}]}\n\n')
@@ -105,7 +105,7 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
   t.after(() => { gateway.closeAllConnections(); gateway.close() })
   const gatewayPort = (gateway.address() as { port: number }).port
-  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-temporal-test-"))
+  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-temporal-test-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runner = createRunnerApp({ workspaceDir, computer: false, bindPublicKey: publicKey })
   const admissions: string[] = []
@@ -147,15 +147,15 @@ async function fixture(t: TestContext, holdFirstExecution = false, loseFirstResu
       execArgv: ["--import", "tsx"],
       env: {
         ...process.env,
-        MOYAI_TEST_DATABASE_URL: connectionString,
-        MOYAI_TEST_TASK_QUEUE: queue,
-        MOYAI_TEST_TEMPORAL_ADDRESS: address,
-        MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED: commandSequenceEnabled ? "true" : undefined,
-        MOYAI_TEST_RUNNER_URL: runnerUrl,
-        MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
-        MOYAI_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
-        MOYAI_TEST_CRASH_BEFORE_ADMISSION: String(crashBeforeAdmission),
-        MOYAI_TEST_WORKFLOW_BUNDLE: await prebundledWorkflows(),
+        COMMIT_TEST_DATABASE_URL: connectionString,
+        COMMIT_TEST_TASK_QUEUE: queue,
+        COMMIT_TEST_TEMPORAL_ADDRESS: address,
+        COMMIT_TEMPORAL_COMMAND_SEQUENCE_ENABLED: commandSequenceEnabled ? "true" : undefined,
+        COMMIT_TEST_RUNNER_URL: runnerUrl,
+        COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+        COMMIT_TEST_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/v1`,
+        COMMIT_TEST_CRASH_BEFORE_ADMISSION: String(crashBeforeAdmission),
+        COMMIT_TEST_WORKFLOW_BUNDLE: await prebundledWorkflows(),
       },
     })
     const exited = once(child, "exit")
@@ -198,7 +198,7 @@ async function strandedTurnFixture(t: TestContext, checkpoint?: { endpoint: stri
   t.after(() => store.close())
   await store.init()
   const sessions = new SessionOrchestrator(
-    loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" }),
+    loadConfig({ DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "true" }),
     store,
     checkpoint ? {
       allocate: async () => assert.fail("Unexpected sandbox allocation"),

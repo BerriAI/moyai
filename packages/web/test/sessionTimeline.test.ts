@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { SessionEvent } from "@moyai/shared"
+import type { SessionEvent } from "@commit/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
@@ -56,13 +56,13 @@ test("incrementally pairs normalized details without leaking legacy payloads", (
   const call = event("tool_call", { callId: "shell", name: "Bash", details: { kind: "execute", command: "cat greeting.js" } })
   const timeline = createSessionTimeline([call, event("tool_call", { callId: "edit", name: "Edit" })])
   const pending = timeline.snapshot()
-  const edit = { path: "greeting.js", oldText: "Hello, world!", newText: "Hello, Moyai!" }
+  const edit = { path: "greeting.js", oldText: "Hello, world!", newText: "Hello, Commit!" }
   timeline.append(event("tool_result", { callId: "edit", details: { kind: "edit", edits: [edit] }, isError: false }))
-  timeline.append(event("tool_result", { callId: "shell", details: { output: "Hello, Moyai!" }, output: "legacy payload", isError: false }))
+  timeline.append(event("tool_result", { callId: "shell", details: { output: "Hello, Commit!" }, output: "legacy payload", isError: false }))
   const final = timeline.snapshot()
   const [activity] = final.items
   assert.ok(activity.kind === "activity")
-  assert.deepEqual(activity.tools[0].details, { kind: "execute", command: "cat greeting.js", output: "Hello, Moyai!" })
+  assert.deepEqual(activity.tools[0].details, { kind: "execute", command: "cat greeting.js", output: "Hello, Commit!" })
   assert.deepEqual(activity.tools[1].details?.edits, [edit])
   assert.deepEqual(final.files, ["greeting.js"])
   assert.doesNotMatch(JSON.stringify(final), /legacy payload/)

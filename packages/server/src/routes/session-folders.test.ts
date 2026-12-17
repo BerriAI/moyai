@@ -7,14 +7,14 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 for (const backend of ["memory", "postgres"]) {
   it(`${backend} keeps session edits private and preserves sessions when a folder is deleted`, {
     skip: backend === "postgres" && !databaseUrl,
   }, async t => {
     const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
     const { app, orchestrator, close } = await createServer({
-      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
       store, sandboxes: new WarmEndpointPoolProvider([]),
     })
     const name = randomUUID()

@@ -58,7 +58,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.put("/api/admin/integrations/github", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Commit administrator can configure GitHub." })
     const body = z.object({
       clientId: z.string().trim().min(1).max(128),
       clientSecret: z.string().trim().min(1).max(256),

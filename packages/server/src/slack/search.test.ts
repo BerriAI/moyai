@@ -75,7 +75,7 @@ test("search follows empty pages and preserves earlier thread roots when the par
   assert.equal(requests[2].params.get("ts"), "15.2")
   assert.equal(requests[2].params.get("oldest"), "15.2")
   assert.equal(requests[2].params.get("latest"), "15.5")
-  assert.deepEqual(replies.matches.map((m: { author: string }) => m.author), ["Moyai"])
+  assert.deepEqual(replies.matches.map((m: { author: string }) => m.author), ["Commit"])
   assert.equal(replies.matches[0].url, "https://slack.com/archives/C1/p153?thread_ts=15.2&cid=C1")
 })
 

@@ -1,5 +1,5 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
-import type { HarnessEntry, Session } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@commit/shared"
+import type { HarnessEntry, Session } from "@commit/shared"
 import type { Store } from "../db/store.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -17,7 +17,7 @@ export type SlackWorkspaceSessions = WorkspaceSessions
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
-  "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
+  "Commands for this thread (send them bare, like `/model`, or tagged, like `@Commit /model`):",
   "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
   "• `/model <model-id>` — use another model from the next turn",
   "• `/agent` — pick an agent from a dropdown and tap Save to switch (alias `/harness`)",
@@ -27,7 +27,7 @@ export const slackCommandHelp = [
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
   "• `/flag <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
-  "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
+  "Send `@Commit sleep` to pause replies in this thread. Mention me again to resume.",
   "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
 ].join("\n")
 
@@ -361,7 +361,7 @@ export class SlackSessionCommands {
       // A mentioned /model, /agent or /profile opens the session instead (openingCommand).
       if (!command || (request.isMention && opensSession(command))) return
       return opensSession(command)
-        ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+        ? "Start a session in this thread first, or mention me with the command (like `@Commit /model`) to start one."
         : "Start a session in this thread first."
     }
     const catalog = await this.harnessCatalog()
@@ -418,7 +418,7 @@ export class SlackSessionCommands {
       installation, senderId, session.userId, `${channel}:${threadTs}`, session.id, linked.id,
     )
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
-    const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
+    const suffix = rebound ? " This thread now continues there." : ` Follow it in Commit; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
   }
 

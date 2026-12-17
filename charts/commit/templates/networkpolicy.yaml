@@ -2,13 +2,13 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "moyai.fullname" . }}
+  name: {{ include "commit.fullname" . }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
+    {{- include "commit.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "moyai.selectorLabels" . | nindent 6 }}
+      {{- include "commit.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: server
   policyTypes:
     - Ingress
@@ -27,10 +27,10 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "moyai.fullname" . }}-sandbox-acp
+  name: {{ include "commit.fullname" . }}-sandbox-acp
   namespace: {{ .Values.networkPolicy.sandbox.namespace | default .Release.Namespace }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
+    {{- include "commit.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -47,14 +47,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
-    # Moyai control plane to sandbox runner traffic
+    # Commit control plane to sandbox runner traffic
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
           podSelector:
             matchLabels:
-              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              {{- include "commit.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: server
       ports:
         - protocol: TCP
@@ -73,7 +73,7 @@ spec:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
           podSelector:
             matchLabels:
-              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              {{- include "commit.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: server
       ports:
         - protocol: TCP

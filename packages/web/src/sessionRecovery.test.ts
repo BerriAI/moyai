@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { AuthOptions } from "@moyai/shared"
+import type { AuthOptions } from "@commit/shared"
 import { createSessionRecovery, recoverEndedSession, straightToSso, type SessionRecoveryDeps } from "./sessionRecovery"
 
 const ssoOptions: AuthOptions = { mode: "accounts", setupRequired: false, passwordSignIn: true, ssoSignIn: true }

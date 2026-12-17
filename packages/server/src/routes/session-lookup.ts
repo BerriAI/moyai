@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import type { Session } from "@moyai/shared"
+import type { Session } from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import { botContext } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
@@ -50,7 +50,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
     server.registerTool("search_sessions", {
-      description: "Search the session owner's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Results stay within what the owner can already see.",
+      description: "Search the session owner's Commit sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Results stay within what the owner can already see.",
       inputSchema: {
         query: z.string().trim().min(1).max(200).optional(),
         limit: z.number().int().min(1).max(50).optional(),

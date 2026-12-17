@@ -1,7 +1,7 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
-import { feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
+import { feedbackCommand } from "@commit/shared"
+import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@commit/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
@@ -136,7 +136,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+    document.title = session ? `${session.title} · Commit` : "New session · Commit"
   }, [session])
 
   React.useEffect(() => {

@@ -1,4 +1,4 @@
-import type { Run, Session, SessionEvent } from "@moyai/shared"
+import type { Run, Session, SessionEvent } from "@commit/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"

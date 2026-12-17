@@ -1,17 +1,17 @@
 /**
- * moyai-oidc: workload identity CLI available on PATH inside Moyai sandboxes.
+ * commit-oidc: workload identity CLI available on PATH inside Commit sandboxes.
  *
- * `moyai-oidc token --audience <aud>` prints a short-lived identity JWT signed
- * by this deployment's Moyai server. `moyai-oidc aws-credential-process
+ * `commit-oidc token --audience <aud>` prints a short-lived identity JWT signed
+ * by this deployment's Commit server. `commit-oidc aws-credential-process
  * --role-arn <arn>` exchanges one with AWS STS AssumeRoleWithWebIdentity and
  * prints AWS credential_process JSON. Both read the per-turn grant file the
- * runner maintains at $MOYAI_OIDC_GRANT_FILE; tokens are only issued while the
+ * runner maintains at $COMMIT_OIDC_GRANT_FILE; tokens are only issued while the
  * session's current turn is active.
  */
 import { readFileSync, realpathSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 
-export const GRANT_FILE_ENV = "MOYAI_OIDC_GRANT_FILE"
+export const GRANT_FILE_ENV = "COMMIT_OIDC_GRANT_FILE"
 export const DEFAULT_AWS_AUDIENCE = "sts.amazonaws.com"
 
 export interface WorkloadIdentityGrant {
@@ -23,13 +23,13 @@ export interface WorkloadIdentityGrant {
 export class CliError extends Error {}
 
 const USAGE = `Usage:
-  moyai-oidc token --audience <audience> [--subject-keys "user_id session_id"]
-  moyai-oidc aws-credential-process --role-arn <arn> [--audience ${DEFAULT_AWS_AUDIENCE}]
-      [--session-name moyai] [--duration-seconds 3600] [--region <region>]
+  commit-oidc token --audience <audience> [--subject-keys "user_id session_id"]
+  commit-oidc aws-credential-process --role-arn <arn> [--audience ${DEFAULT_AWS_AUDIENCE}]
+      [--session-name commit] [--duration-seconds 3600] [--region <region>]
       [--subject-keys "user_id"]
 
 Prints a workload identity token, or AWS credential_process JSON for use in
-~/.aws/config:  credential_process = moyai-oidc aws-credential-process --role-arn <arn>`
+~/.aws/config:  credential_process = commit-oidc aws-credential-process --role-arn <arn>`
 
 export function parseFlags(argv: readonly string[], allowed: readonly string[]): Record<string, string> {
   const flags: Record<string, string> = {}
@@ -54,7 +54,7 @@ export function parseSubjectKeys(raw: string | undefined): string[] | undefined 
 
 export function readGrant(env: Record<string, string | undefined> = process.env): WorkloadIdentityGrant {
   const file = env[GRANT_FILE_ENV]
-  if (!file) throw new CliError("Workload identity is not enabled for this sandbox (set MOYAI_WORKLOAD_IDENTITY=true on the Moyai server).")
+  if (!file) throw new CliError("Workload identity is not enabled for this sandbox (set COMMIT_WORKLOAD_IDENTITY=true on the Commit server).")
   let parsed: unknown
   try {
     parsed = JSON.parse(readFileSync(file, "utf8"))
@@ -84,7 +84,7 @@ export async function fetchIdentityToken(
       redirect: "error",
     })
   } catch {
-    throw new CliError("The Moyai server could not be reached to mint an identity token.")
+    throw new CliError("The Commit server could not be reached to mint an identity token.")
   }
   const body = await response.json().catch(() => null) as { token?: unknown; error?: unknown } | null
   if (!response.ok || typeof body?.token !== "string") {
@@ -198,7 +198,7 @@ export async function assumeRoleWithWebIdentity(
   if (!response.ok) {
     const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1]
       ?? /"Code"\s*:\s*"([^"]+)"/.exec(text)?.[1]
-    throw new CliError(`AWS STS rejected the request (${code ?? `status ${response.status}`}). Check the role's trust policy for this Moyai deployment's OIDC provider.`)
+    throw new CliError(`AWS STS rejected the request (${code ?? `status ${response.status}`}). Check the role's trust policy for this Commit deployment's OIDC provider.`)
   }
   return parseStsCredentials(text)
 }
@@ -221,7 +221,7 @@ export async function run(argv: readonly string[], fetcher: typeof fetch = fetch
     const body = buildStsBody({
       roleArn: flags["role-arn"],
       token,
-      sessionName: flags["session-name"] ?? "moyai",
+      sessionName: flags["session-name"] ?? "commit",
       durationSeconds: Number(duration),
     })
     const credentials = await assumeRoleWithWebIdentity(stsEndpoint(flags.region, flags["sts-endpoint"]), body, fetcher)

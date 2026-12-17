@@ -1,15 +1,15 @@
-{{- $minReplicas := int (include "moyai.minReplicas" .) -}}
+{{- $minReplicas := int (include "commit.minReplicas" .) -}}
 {{- if gt $minReplicas 0 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "moyai.fullname" . }}
+  name: {{ include "commit.fullname" . }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
+    {{- include "commit.labels" . | nindent 4 }}
 spec:
   minAvailable: {{ max 1 (sub $minReplicas 1) }}
   selector:
     matchLabels:
-      {{- include "moyai.selectorLabels" . | nindent 6 }}
+      {{- include "commit.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: server
 {{- end }}

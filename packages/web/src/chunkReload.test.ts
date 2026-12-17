@@ -10,7 +10,7 @@ import {
 function fakeDeps(overrides: Partial<ChunkReloadDeps> = {}) {
   const map = new Map<string, string>()
   const calls = { reloads: 0 }
-  const state = { now: 1_700_000_000_000, href: "https://moyai.example.com/sessions/sess-1" }
+  const state = { now: 1_700_000_000_000, href: "https://commit.example.com/sessions/sess-1" }
   const deps: ChunkReloadDeps = {
     storage: {
       getItem: key => map.get(key) ?? null,
@@ -37,7 +37,7 @@ test("reloads once for a chunk error and refuses to loop on repeats", () => {
 test("allows a fresh attempt on a different URL or after the window expires", () => {
   const { deps, calls, state } = fakeDeps()
   assert.equal(reloadOnceOnChunkError(deps), true)
-  state.href = "https://moyai.example.com/settings"
+  state.href = "https://commit.example.com/settings"
   assert.equal(reloadOnceOnChunkError(deps), true)
   assert.equal(reloadOnceOnChunkError(deps), false)
   state.now += 61_000
@@ -58,7 +58,7 @@ test("does not reload at all when sessionStorage is unavailable", () => {
 
 test("tolerates corrupt stored state by treating it as a first failure", () => {
   const { deps, calls, map } = fakeDeps()
-  map.set("moyai:chunk-reload", "{not json")
+  map.set("commit:chunk-reload", "{not json")
   assert.equal(reloadOnceOnChunkError(deps), true)
   assert.equal(calls.reloads, 1)
 })

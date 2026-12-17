@@ -64,7 +64,7 @@ export class GitHubConnections {
     private readonly now: () => number,
   ) {
     this.secret = githubDeploymentSecret(config, store)
-    this.box = new SecretBox(this.secret, "moyai-github-v1")
+    this.box = new SecretBox(this.secret, "commit-github-v1")
   }
 
   get legacyApp(): AppKey | null {
@@ -93,7 +93,7 @@ export class GitHubConnections {
 
   private assertCanManage(user: AuthUser, settings: AppSettings | null): void {
     if (!this.canManage(user.id, user.role === "admin", settings)) {
-      throw new GitHubAccessError("Only the connection owner or a Moyai administrator can manage GitHub.", 403)
+      throw new GitHubAccessError("Only the connection owner or a Commit administrator can manage GitHub.", 403)
     }
   }
 
@@ -153,7 +153,7 @@ export class GitHubConnections {
   }
 
   private stateSignature(payload: string): string {
-    return createHmac("sha256", this.secret).update("moyai-github-state:").update(payload).digest("base64url")
+    return createHmac("sha256", this.secret).update("commit-github-state:").update(payload).digest("base64url")
   }
 
   state(value: string | undefined, user: AuthUser, origin: string, kinds: State["kind"][]): State {
@@ -175,7 +175,7 @@ export class GitHubConnections {
   }
 
   async saveApp(user: AuthUser, loadApp: () => Promise<Pick<AppSettings, "app" | "installations">>): Promise<void> {
-    if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
+    if (user.role !== "admin") throw new GitHubAccessError("Only a Commit administrator can configure GitHub.", 403)
     if (this.legacyApp || this.legacyClient) {
       throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }
@@ -304,7 +304,7 @@ export class GitHubConnections {
     try {
       response = await this.fetcher(url, {
         ...init, redirect: "error", signal: AbortSignal.timeout(10_000),
-        headers: { accept: "application/json", "content-type": "application/json", "user-agent": "Moyai", ...init.headers },
+        headers: { accept: "application/json", "content-type": "application/json", "user-agent": "Commit", ...init.headers },
       })
       raw = await response.json()
     } catch {

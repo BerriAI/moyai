@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { Run } from "@moyai/shared"
+import type { Run } from "@commit/shared"
 import { computeFollowUpRuns } from "../src/sessionQueue"
 
 function run(id: string, startedAt: string, status: Run["status"] = "queued", sessionId = "s1"): Run {

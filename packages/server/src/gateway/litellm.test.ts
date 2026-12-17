@@ -12,7 +12,7 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 
-const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
 
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
@@ -24,17 +24,17 @@ describe("gateway request identity", () => {
       agents.push(headers.get("user-agent"))
       return Response.json({ data: [] })
     })
-    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ MOYAI_AUTH_MODE: "dev", ...env }))
-    const extra = { MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , moyai, env:qa, project:tools " }
+    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ COMMIT_AUTH_MODE: "dev", ...env }))
+    const extra = { COMMIT_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , commit, env:qa, project:tools " }
     await build(extra).listModels()
-    await build({ ...extra, MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
+    await build({ ...extra, COMMIT_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
     await build({ ...extra, LITELLM_API_BASE: "https://api.openai.com/v1" }).listModels()
-    assert.deepEqual(tags, ["moyai,env:qa,project:tools", null, null])
-    assert.deepEqual(agents, ["Moyai", null, null])
+    assert.deepEqual(tags, ["commit,env:qa,project:tools", null, null])
+    assert.deepEqual(agents, ["Commit", null, null])
   })
 
   it("rejects tags that cannot be sent in an HTTP header", () => {
-    assert.throws(() => loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
+    assert.throws(() => loadConfig({ COMMIT_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
   })
 })
 
@@ -67,10 +67,10 @@ describe("gateway model discovery diagnostics", () => {
         message: "Could not load your LiteLLM models.", statusCode: 502,
       })
       const span = exporter.getFinishedSpans().at(-1)
-      assert.equal(span?.name, "moyai.gateway.list_models")
-      assert.equal(span.attributes["moyai.gateway.error_source"], scenario.source)
+      assert.equal(span?.name, "commit.gateway.list_models")
+      assert.equal(span.attributes["commit.gateway.error_source"], scenario.source)
       assert.equal(span.attributes["error.type"], scenario.type)
-      assert.equal(span.attributes["moyai.gateway.error_status"], scenario.status)
+      assert.equal(span.attributes["commit.gateway.error_status"], scenario.status)
       assert.doesNotMatch(JSON.stringify(span.events), /sensitive diagnostic detail/)
       const log = warn.mock.calls.at(-1)?.arguments
       assert.deepEqual(log?.[1], { source: scenario.source, type: scenario.type, status: scenario.status })
@@ -97,7 +97,7 @@ describe("gateway model discovery diagnostics", () => {
       message: "Could not load your LiteLLM models.", statusCode: 502,
     })
     const span = exporter.getFinishedSpans().at(-1)
-    assert.equal(span?.attributes["moyai.gateway.error_source"], "local")
+    assert.equal(span?.attributes["commit.gateway.error_source"], "local")
     assert.equal(span?.attributes["error.type"], "TimeoutError")
     assert.deepEqual(warn.mock.calls.at(-1)?.arguments[1], { source: "local", type: "TimeoutError", status: undefined })
     assert.equal(fetch.mock.callCount(), 0)
@@ -241,7 +241,7 @@ describe("gateway MCP registry", () => {
 
 describe("internal sandbox callback URL", () => {
   const login = {
-    publicUrl: "https://moyai.example.test",
+    publicUrl: "https://commit.example.test",
     account: async (userId: string) => ({
       revision: "rev-1",
       user: { id: userId, email: "u@example.test", name: "User", role: "member" as const, teamId: null },
@@ -256,32 +256,32 @@ describe("internal sandbox callback URL", () => {
     assert.equal((await deploymentGateway.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
   })
 
-  it("uses MOYAI_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
+  it("uses COMMIT_INTERNAL_URL for sandbox relay, delegation, and checkpoint callbacks when set", async () => {
     const internalConfig = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_AUTH_MODE: "accounts",
-      MOYAI_PUBLIC_URL: "https://moyai.example.test",
-      MOYAI_INTERNAL_URL: "http://moyai-v2.moyai.svc.cluster.local:8787/",
-      MOYAI_SESSION_SECRET: "a".repeat(32),
+      COMMIT_CHECKPOINT_STORAGE: "local",
+      COMMIT_AUTH_MODE: "accounts",
+      COMMIT_PUBLIC_URL: "https://commit.example.test",
+      COMMIT_INTERNAL_URL: "http://commit-v2.commit.svc.cluster.local:8787/",
+      COMMIT_SESSION_SECRET: "a".repeat(32),
       OPENSANDBOX_DOMAIN: "opensandbox.devin.svc.cluster.local",
     })
     const access = await new LiteLLMGateway(internalConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
-    assert.equal(access.gatewayBaseUrl, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/gateway/v1")
-    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
+    assert.equal(access.gatewayBaseUrl, "http://commit-v2.commit.svc.cluster.local:8787/api/internal/gateway/v1")
+    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://commit-v2.commit.svc.cluster.local:8787/api/internal/delegation/run-1")
     const uploadUrl = await createCheckpointStorage(internalConfig).getUploadUrl("sess-1/cp.tar.gz")
-    assert.ok(uploadUrl.startsWith("http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/checkpoints/"))
+    assert.ok(uploadUrl.startsWith("http://commit-v2.commit.svc.cluster.local:8787/api/internal/checkpoints/"))
   })
 
-  it("falls back to MOYAI_PUBLIC_URL when MOYAI_INTERNAL_URL is unset", async () => {
+  it("falls back to COMMIT_PUBLIC_URL when COMMIT_INTERNAL_URL is unset", async () => {
     const fallbackConfig = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_AUTH_MODE: "accounts",
-      MOYAI_PUBLIC_URL: "https://moyai.example.test/",
-      MOYAI_SESSION_SECRET: "a".repeat(32),
+      COMMIT_CHECKPOINT_STORAGE: "local",
+      COMMIT_AUTH_MODE: "accounts",
+      COMMIT_PUBLIC_URL: "https://commit.example.test/",
+      COMMIT_SESSION_SECRET: "a".repeat(32),
       OPENSANDBOX_DOMAIN: "opensandbox.devin.svc.cluster.local",
     })
     const access = await new LiteLLMGateway(fallbackConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
-    assert.equal(access.gatewayBaseUrl, "https://moyai.example.test/api/internal/gateway/v1")
-    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
+    assert.equal(access.gatewayBaseUrl, "https://commit.example.test/api/internal/gateway/v1")
+    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://commit.example.test/api/internal/delegation/run-1")
   })
 })

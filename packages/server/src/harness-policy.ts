@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES, type HarnessEntry } from "@moyai/shared"
+import { DEFAULT_HARNESSES, type HarnessEntry } from "@commit/shared"
 import { z } from "zod"
 import type { Store } from "./db/store.js"
 

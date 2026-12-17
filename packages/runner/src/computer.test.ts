@@ -7,7 +7,7 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@commit/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
 import { Capture } from "./computer/capture.js"
@@ -22,7 +22,7 @@ const req = RunnerTurnRequestSchema.parse({
   sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
   harness: DEFAULT_HARNESSES[0], modelId: "test", computerKey: randomUUID(),
   gatewayBaseUrl: "https://gateway.example.test/v1", gatewayApiKey: "example",
-  attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "session", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  attribution: { "x-commit-user-id": "sample", "x-commit-session-id": "session", "x-commit-run-id": "first", "x-commit-harness-id": "claude-code" },
 })
 
 it("allows MCP discovery only inside the current turn and never starts a desktop for discovery", async t => {
@@ -46,7 +46,7 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.match(tools.find(t => t.name === "request_handoff")?.description ?? "", /only the user can perform/)
   await client.close()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers })).statusCode, 403)
-  const owner = { "x-moyai-computer": req.computerKey! }
+  const owner = { "x-commit-computer": req.computerKey! }
   const state = await app.inject({ method: "GET", url: "/computer", headers: owner })
   assert.equal(state.json().running, false)
   const probe = () => app.inject({ method: "POST", url: "/computer/mcp", headers, payload: {} })
@@ -76,7 +76,7 @@ it("only a turn with computer access can attach a published desktop capture", as
     return { data, path }
   })
   const first = desktop.begin(req, new AbortController().signal)!
-  const capture = await app.inject({ method: "POST", url: "/computer", headers: { "x-moyai-computer": req.computerKey! },
+  const capture = await app.inject({ method: "POST", url: "/computer", headers: { "x-commit-computer": req.computerKey! },
     payload: { action: "screenshot" } })
   assert.equal(capture.statusCode, 200)
   await desktop.end()

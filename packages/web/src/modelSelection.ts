@@ -1,4 +1,4 @@
-import { looksLikeAutoRouterModel } from "@moyai/shared"
+import { looksLikeAutoRouterModel } from "@commit/shared"
 import type { SessionDefaults } from "./v2-api"
 
 const NON_CHAT_MODEL = /(?:^|\/)(?:tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:|sora-|container$)/i

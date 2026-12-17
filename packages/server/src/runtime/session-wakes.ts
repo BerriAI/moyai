@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session } from "@commit/shared"
 import { GitHubAccessError } from "../github.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"

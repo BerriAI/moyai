@@ -2,7 +2,7 @@
 +++ b/dist/v1/acp-agent.js
 @@ -1,3 +1,4 @@
  import { agent as acpAgent, methods, RequestError, } from "@agentclientprotocol/sdk/unstable";
-+import { attachPreparedMcp } from "./moyai-prepared-mcp.mjs";
++import { attachPreparedMcp } from "./commit-prepared-mcp.mjs";
  import { getSessionMessages, listSessions, query, } from "@anthropic-ai/claude-agent-sdk";
  import { GOAL_ACTIONS, GOAL_CONTROL_METHOD, GOAL_EXTENSION_VERSION, goalUpdateFromPrompt, parseGoalRequest, toGoalSnapshot, } from "./goal-extension.js";
 @@ -9508,7 +9509,14 @@
@@ -12,9 +12,9 @@
 -        .onRequest(methods.agent.initialize, (ctx) => agent.initialize(ctx.params))
 +        .onRequest(methods.agent.initialize, async (ctx) => {
 +            const result = await agent.initialize(ctx.params);
-+            return { ...result, _meta: { ...result._meta, moyaiPreparedMcp: true } };
++            return { ...result, _meta: { ...result._meta, commitPreparedMcp: true } };
 +        })
-+        .onRequest("_moyai/attach_prepared_mcp", { parse: params => params }, (ctx) =>
++        .onRequest("_commit/attach_prepared_mcp", { parse: params => params }, (ctx) =>
 +            attachPreparedMcp(agent, ctx.params, {
 +                sdkMcpServers, computeSessionFingerprint, internalError: RequestError.internalError,
 +            }))

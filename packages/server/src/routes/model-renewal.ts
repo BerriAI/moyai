@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises"
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session } from "@commit/shared"
 import type { Store } from "../db/store.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 
@@ -49,7 +49,7 @@ export async function withModelRenewal<T>(
       while (next === null || (error instanceof RenewalUnavailable && next === revision)) {
         await checkOwner()
         if (next === null) {
-          await status("auth_required", "Task paused. Sign back in to Moyai with the same account to continue.")
+          await status("auth_required", "Task paused. Sign back in to Commit with the same account to continue.")
         } else {
           await status("auth_retry", "Your sign-in provider is unavailable. Retrying automatically.")
         }

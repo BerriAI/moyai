@@ -5,19 +5,19 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 
 const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_AUTH_MODE: "accounts",
-  MOYAI_PUBLIC_URL: "https://moyai.example.test",
-  MOYAI_SESSION_SECRET: ["team", "alias", "test", "session", "secret", "32", "chars"].join("-"),
+  COMMIT_CHECKPOINT_STORAGE: "local",
+  COMMIT_AUTH_MODE: "accounts",
+  COMMIT_PUBLIC_URL: "https://commit.example.test",
+  COMMIT_SESSION_SECRET: ["team", "alias", "test", "session", "secret", "32", "chars"].join("-"),
   LITELLM_API_URL: "https://gateway.example.test",
   LITELLM_API_KEY: ["deployment", "gateway", "credential"].join("-"),
-  MOYAI_TEMPORAL_ENABLED: "false",
+  COMMIT_TEMPORAL_ENABLED: "false",
 })
 
 const adminPassword = "correct horse battery"
 const memberPassword = "member password 42"
 
-async function moyai(t: TestContext) {
+async function commit(t: TestContext) {
   const server = await createServer({ config, store: new MemoryStore() })
   t.after(() => server.close())
   const { app } = server
@@ -28,15 +28,15 @@ async function moyai(t: TestContext) {
     assert.ok(cookie, `expected ${name} cookie`)
     return { [name]: cookie.value }
   }
-  const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+  const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
   await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", teamId: "team-alpha", password: memberPassword })
-  const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+  const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-commit_account")
   return { call, admin, member }
 }
 
 describe("team aliases", () => {
   it("lets an admin set, trim, and clear an alias that every team response falls back through", async (t) => {
-    const { call, admin, member } = await moyai(t)
+    const { call, admin, member } = await commit(t)
 
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(),
       { teams: [{ id: "team-alpha", alias: null, memberCount: 1 }] })
@@ -64,7 +64,7 @@ describe("team aliases", () => {
   })
 
   it("rejects alias changes from members and aliases that are empty, blank, or too long", async (t) => {
-    const { call, admin, member } = await moyai(t)
+    const { call, admin, member } = await commit(t)
 
     assert.equal((await call("GET", "/api/admin/teams", member)).statusCode, 403)
     assert.equal((await call("PUT", "/api/admin/teams/alias", member, { teamId: "team-alpha", alias: "Mine now" })).statusCode, 403)
@@ -79,7 +79,7 @@ describe("team aliases", () => {
   })
 
   it("keeps an alias for a team that has no members yet", async (t) => {
-    const { call, admin } = await moyai(t)
+    const { call, admin } = await commit(t)
     assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-beta", alias: "Beta Crew" })).statusCode, 200)
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(), { teams: [
       { id: "team-alpha", alias: null, memberCount: 1 },
@@ -88,7 +88,7 @@ describe("team aliases", () => {
   })
 
   it("preserves aliases from concurrent saves", async (t) => {
-    const { call, admin } = await moyai(t)
+    const { call, admin } = await commit(t)
     const writes = await Promise.all([
       call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: "Alpha" }),
       call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-beta", alias: "Beta" }),
@@ -99,7 +99,7 @@ describe("team aliases", () => {
   })
 
   it("treats object prototype names as literal team IDs", async (t) => {
-    const { call, admin } = await moyai(t)
+    const { call, admin } = await commit(t)
     const me = (await call("GET", "/api/me", admin)).json().user
     for (const teamId of ["constructor", "__proto__"]) {
       assert.equal((await call("PATCH", `/api/admin/users/${me.id}`, admin, { teamId })).statusCode, 200)
@@ -115,7 +115,7 @@ describe("team aliases", () => {
   })
 
   it("saves aliases for team IDs longer than a router parameter permits", async (t) => {
-    const { call, admin } = await moyai(t)
+    const { call, admin } = await commit(t)
     const teamId = "platform/研究".repeat(20)
     const saved = await call("PUT", "/api/admin/teams/alias", admin, { teamId, alias: "Platform" })
     assert.equal(saved.statusCode, 200)

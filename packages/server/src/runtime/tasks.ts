@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
+import type { Automation, Bot, Mention, Run, Session } from "@commit/shared"
 import type { Store } from "../db/store.js"
 
 export interface TaskRequest {

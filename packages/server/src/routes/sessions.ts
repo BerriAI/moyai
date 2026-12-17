@@ -13,7 +13,7 @@ import {
   type Run,
   type Session,
   type SessionEvent,
-} from "@moyai/shared"
+} from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"

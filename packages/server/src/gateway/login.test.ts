@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerTurnRequest } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -19,14 +19,14 @@ import { AccountLogin } from "../auth/account-login.js"
 import type { Store } from "../db/store.js"
 
 const issuer = "https://gateway.example.test"
-const publicUrl = "https://moyai.example.test"
+const publicUrl = "https://commit.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
-  MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
-  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+  COMMIT_CHECKPOINT_STORAGE: "local",
+  COMMIT_TEMPORAL_ENABLED: "false",
+  COMMIT_AUTH_MODE: "litellm", COMMIT_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
+  COMMIT_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
+  COMMIT_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
   }),
 })
@@ -58,7 +58,7 @@ const delegated = (login: GatewayLogin, store: Store) =>
 
 describe("delegated LiteLLM sign-in", () => {
   it("requires an explicit gateway URL when the auth mode is litellm", () => {
-    const env = { MOYAI_AUTH_MODE: "litellm", LITELLM_API_BASE: "https://other.example/v1" }
+    const env = { COMMIT_AUTH_MODE: "litellm", LITELLM_API_BASE: "https://other.example/v1" }
     const invalidUrls = [
       undefined, "  ", "gateway.example", "http://gateway.example",
       "https://user:pass@gateway.example", `${issuer}?key=value`, `${issuer}#fragment`,
@@ -67,24 +67,24 @@ describe("delegated LiteLLM sign-in", () => {
       assert.throws(() => loadConfig({ ...env, LITELLM_API_URL: url }), /LITELLM_API_URL/)
     }
     for (const url of [issuer, `${issuer}/`, `${issuer}/v1/`, ` ${issuer}/v1 `]) {
-      const settings = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: url })
+      const settings = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: url })
       assert.equal(settings.litellmApiBase, `${issuer}/v1`)
     }
-    const local = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: "http://127.0.0.1:4000/proxy/" })
+    const local = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", ...env, LITELLM_API_URL: "http://127.0.0.1:4000/proxy/" })
     assert.equal(local.litellmApiBase, "http://127.0.0.1:4000/proxy/v1")
   })
 
   it("selects sign-in only through the auth mode and prevents a legacy flag from falling through to dev", () => {
     assert.equal(loadConfig({ LITELLM_API_URL: issuer }).authMode, "dev")
     assert.equal(loadConfig({ LITELLM_API_BASE: `${issuer}/v1` }).litellmApiBase, `${issuer}/v1`)
-    assert.throws(() => loadConfig({ MOYAI_GATEWAY_LOGIN: "true" }), /MOYAI_AUTH_MODE=litellm/)
+    assert.throws(() => loadConfig({ COMMIT_GATEWAY_LOGIN: "true" }), /COMMIT_AUTH_MODE=litellm/)
     assert.equal(config.authMode, "litellm")
   })
 
   it("requires a protected deployment and binds the callback to the initiating browser", async () => {
     const store = new MemoryStore()
-    assert.throws(() => new GatewayLogin({ ...config, sessionSecret: "short" }, store), /MOYAI_SESSION_SECRET/)
-    assert.throws(() => new GatewayLogin({ ...config, publicUrl: "http://moyai.example.test" }, store), /HTTPS/)
+    assert.throws(() => new GatewayLogin({ ...config, sessionSecret: "short" }, store), /COMMIT_SESSION_SECRET/)
+    assert.throws(() => new GatewayLogin({ ...config, publicUrl: "http://commit.example.test" }, store), /HTTPS/)
     assert.throws(() => new GatewayLogin({ ...config, publicUrl: "https://another.example.test" }, store), /callback/)
     const login = new GatewayLogin(config, store)
     const first = await login.begin()
@@ -634,7 +634,7 @@ describe("delegated LiteLLM sign-in", () => {
     const key = access.gatewayImageToken!
     const relay = (payload: object = {}, credential = key, path = "/images/generations") => app.inject({
       method: "POST", url: "/api/internal/gateway/v1" + path, payload: { prompt: "A paper boat", ...payload },
-      headers: { authorization: "Bearer " + credential, "x-moyai-team-id": "wrong" },
+      headers: { authorization: "Bearer " + credential, "x-commit-team-id": "wrong" },
     })
     for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, access.skills!.token, sessions.seal("run-images", { expires: 0 })]) {
       assert.equal((await relay({}, other)).statusCode, 401)
@@ -647,16 +647,16 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(image.statusCode, 200)
     assert.equal(image.headers["content-type"], "image/png")
     assert.equal(image.rawPayload.toString("base64"), png)
-    const name = String(image.headers["x-moyai-image"])
+    const name = String(image.headers["x-commit-image"])
     const url = `/api/sessions/${session.id}/images/${name}`
     assert.equal(calls[0].path, "/v1/responses")
     assert.deepEqual(calls[0].body, {
       model: "chat", input: "A paper boat", store: false, tools: [{ type: "image_generation", quality: "low" }],
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,
     })
-    assert.equal(calls[0].headers.get("x-moyai-user-id"), userId)
-    assert.equal(calls[0].headers.get("x-moyai-team-id"), team)
-    assert.equal(calls[0].headers.get("x-moyai-run-id"), run.id)
+    assert.equal(calls[0].headers.get("x-commit-user-id"), userId)
+    assert.equal(calls[0].headers.get("x-commit-team-id"), team)
+    assert.equal(calls[0].headers.get("x-commit-run-id"), run.id)
     const cookies = { [login.sessionCookie]: cookie }
     const preview = await app.inject({ url, cookies })
     assert.equal(preview.rawPayload.toString("base64"), png)
@@ -715,7 +715,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(edited.rawPayload.toString("base64"), png)
     assert.equal(calls[5].path, "/v1/images/edits")
     assert.equal(calls[5].headers.get("content-type"), null, "fetch sets the multipart boundary")
-    assert.equal(calls[5].headers.get("x-moyai-user-id"), userId)
+    assert.equal(calls[5].headers.get("x-commit-user-id"), userId)
     const form = calls[5].body
     assert.ok(form instanceof FormData)
     assert.equal(form.get("model"), "edit")
@@ -755,23 +755,23 @@ describe("delegated LiteLLM sign-in", () => {
     direct = false
     const unavailable = await relay()
     assert.equal(unavailable.statusCode, 403)
-    assert.equal(unavailable.headers["x-moyai-image-error"], "no_model")
+    assert.equal(unavailable.headers["x-commit-image-error"], "no_model")
     assert.equal(calls.length, 11, "never send image requests to chat without capability evidence")
     listOnly = false
     hosted = true
     noImage = true
     const empty = await relay()
     assert.equal(empty.statusCode, 502)
-    assert.equal(empty.headers["x-moyai-image-error"], "no_image")
+    assert.equal(empty.headers["x-commit-image-error"], "no_image")
     assert.doesNotMatch(empty.body, /private text/)
     catalogFailure = "timeout"
     const timedOut = await relay()
     assert.equal(timedOut.statusCode, 504)
-    assert.equal(timedOut.headers["x-moyai-image-error"], "catalog_timeout")
+    assert.equal(timedOut.headers["x-commit-image-error"], "catalog_timeout")
     catalogFailure = "malformed"
     const malformed = await relay()
     assert.equal(malformed.statusCode, 502)
-    assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
+    assert.equal(malformed.headers["x-commit-image-error"], "catalog")
     assert.doesNotMatch(malformed.body, /private details/)
     assert.equal(calls.length, 12, "catalog failures never start generation")
     catalogFailure = undefined
@@ -798,7 +798,7 @@ describe("delegated LiteLLM sign-in", () => {
     refused = true
     const refusedEdit = await relay({ ...reference, image_model: gptImage })
     assert.equal(refusedEdit.statusCode, 403)
-    assert.equal(refusedEdit.headers["x-moyai-image-error"], "denied")
+    assert.equal(refusedEdit.headers["x-commit-image-error"], "denied")
     assert.equal(calls.length, 14, "no retry after an upstream refusal")
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
@@ -822,8 +822,8 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(url, `${issuer}/mcp`)
       proofs.add(checkProof(init, url, token.access_token).jti)
       const headers = new Headers(init.headers)
-      assert.equal(headers.get("x-moyai-team-id"), token.team_id)
-      assert.equal(headers.get("x-moyai-run-id"), "chat")
+      assert.equal(headers.get("x-commit-team-id"), token.team_id)
+      assert.equal(headers.get("x-commit-run-id"), "chat")
       assert.equal(headers.get("x-mcp-servers"), null)
       assert.equal(headers.get("cookie"), null)
       assert.equal(headers.get("mcp-protocol-version"), "2025-11-25")
@@ -865,7 +865,7 @@ describe("delegated LiteLLM sign-in", () => {
       method: method === "DELETE" ? "DELETE" : "POST", url,
       headers: {
         authorization: `Bearer ${key}`, "mcp-protocol-version": "2025-11-25",
-        "x-mcp-servers": "other", "x-moyai-team-id": "other", cookie: "untrusted=value",
+        "x-mcp-servers": "other", "x-commit-team-id": "other", cookie: "untrusted=value",
         ...(sessionId && { "mcp-session-id": sessionId }),
       },
       payload: method === "DELETE" ? undefined : { jsonrpc: "2.0", method, params: { name: "restricted" } },
@@ -1012,7 +1012,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.match(forged.json().error, /invalid/i)
   })
 
-  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+  const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
   it("renews relay access when a durable activity reattaches without replacing the runner credential", { skip: !databaseUrl }, async t => {
     const server = await createServer({ config: { ...config, databaseUrl } })
     t.after(() => server.close())

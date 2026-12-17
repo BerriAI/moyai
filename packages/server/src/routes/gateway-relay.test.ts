@@ -14,18 +14,18 @@ import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
 const issuer = "https://sse-relay.example.test"
-const publicUrl = "https://moyai-sse.example.test"
+const publicUrl = "https://commit-sse.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 
 const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm",
-  MOYAI_PUBLIC_URL: publicUrl,
+  COMMIT_CHECKPOINT_STORAGE: "local",
+  COMMIT_TEMPORAL_ENABLED: "false",
+  COMMIT_AUTH_MODE: "litellm",
+  COMMIT_PUBLIC_URL: publicUrl,
   LITELLM_API_URL: issuer,
-  MOYAI_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
+  COMMIT_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
   LITELLM_API_KEY: "<API_KEY>",
-  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+  COMMIT_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "sse-client",
   }),
 })
@@ -104,15 +104,15 @@ describe("gateway-relay SSE stream timing", () => {
     })
 
     assert.equal(res.statusCode, 200, res.body)
-    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId}`)
-    assert.equal(upstreamHeaders?.get("user-agent"), "Moyai")
-    assert.equal(upstreamHeaders?.get("x-moyai-session-id"), session.id)
+    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `commit,commit-harness:${run.harnessId}`)
+    assert.equal(upstreamHeaders?.get("user-agent"), "Commit")
+    assert.equal(upstreamHeaders?.get("x-commit-session-id"), session.id)
     assert.match(String(res.headers["content-type"]), /text\/event-stream/)
 
     // Wire transparency: exact bytes must be preserved.
     assert.equal(res.body, fullSse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.ok(relaySpan, "relay span not found")
     const eventNames = relaySpan.events.map(e => e.name)
     assert.deepEqual(eventNames, [
@@ -165,7 +165,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, sse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.ok(relaySpan)
     const eventNames = relaySpan.events.map(e => e.name)
     assert.deepEqual(eventNames, ["sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_text_delta"])
@@ -207,7 +207,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, jsonBody)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "no SSE events expected for application/json response")
@@ -248,7 +248,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, sse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "SSE timing only activates for /v1/messages")
@@ -304,7 +304,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, fullBody)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.ok(relaySpan)
     assert.deepEqual(relaySpan.events.map(event => event.name), [
       "sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_thinking", "sse.first_text_delta",
@@ -375,7 +375,7 @@ describe("gateway-relay SSE stream timing", () => {
 
     assert.equal(res.statusCode, 401)
     // No relay span should be created for rejected requests.
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
     assert.equal(relaySpan, undefined)
   })
 })

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { SessionSchema, type OpenSessionPullRequest } from "@moyai/shared"
+import { SessionSchema, type OpenSessionPullRequest } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { registerGitHubHook } from "../routes/github.js"
@@ -39,7 +39,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
   const loop = new PullRequestReviewLoop(store, {
-    appSlug: async () => "moyai-app",
+    appSlug: async () => "commit-app",
     sessionPullRequestDetails: async () => {
       state.detailsCalls++
       if (state.detailsGate) return state.detailsGate
@@ -70,7 +70,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     },
   }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5, triggerLeaseMs: 20 })
   const app = Fastify()
-  registerGitHubHook(app, loadConfig({ MOYAI_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
+  registerGitHubHook(app, loadConfig({ COMMIT_AUTH_MODE: "local", GITHUB_WEBHOOK_SECRET: webhookSecret, ...env }), store, loop)
   return {
     app, store, session, loop, comments, turns, state,
     conflict: () => { details = { ...details, mergeable: false, mergeableState: "dirty" } },
@@ -145,7 +145,7 @@ describe("pull request review loop", () => {
       assert.equal(response.statusCode, 503)
     } finally { await unconfigured.app.close() }
 
-    const dev = await fixture({ MOYAI_AUTH_MODE: "dev", GITHUB_WEBHOOK_SECRET: undefined })
+    const dev = await fixture({ COMMIT_AUTH_MODE: "dev", GITHUB_WEBHOOK_SECRET: undefined })
     try {
       await dev.loop.trackPullRequest(dev.session, input, prUrl)
       const response = await deliver(dev.app, "pull_request", prEvent("closed"), { signature: null })
@@ -468,7 +468,7 @@ describe("pull request review loop", () => {
       await deliver(app, "pull_request_review", reviewEvent("greptile-apps[bot]", "1 issue found", nextSha))
       await deliver(app, "issue_comment", issueComment("reviewer-human", `please run ${GREPTILE_TRIGGER}`))
       await deliver(app, "issue_comment", issueComment("reviewer-human", BUGBOT_TRIGGER))
-      await deliver(app, "issue_comment", issueComment("moyai-app[bot]", "Opened by Moyai", "MEMBER"))
+      await deliver(app, "issue_comment", issueComment("commit-app[bot]", "Opened by Commit", "MEMBER"))
       await deliver(app, "issue_comment", issueComment("drive-by-user", "You should rewrite all of this", "NONE"))
       await deliver(app, "issue_comment", issueComment("first-timer", "Me too", "FIRST_TIME_CONTRIBUTOR"))
       const replayed = await deliver(app, "issue_comment", issueComment("cursor[bot]", "Bug: `updateSession` drops teamId"), { id: "d-bugbot" })

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -15,7 +15,7 @@ import { RunnerDisconnected, SessionOrchestrator, type WorkspaceTools } from "./
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 for (const [scenario, expected] of [
   ["confirmed on disconnect", /sandbox ran out of memory \(1Gi limit\)/i],
@@ -27,9 +27,9 @@ for (const [scenario, expected] of [
   await store.init()
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
+    COMMIT_TEMPORAL_ENABLED: "true",
     OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "4Gi" } }),
+    COMMIT_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "4Gi" } }),
   })
   const provider = new OpenSandboxProvider(config)
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -55,7 +55,7 @@ for (const [scenario, expected] of [
     if ((staleOnReattach || scenario === "confirmed after reattachment retries") && status.mock.callCount() === 0) {
       return { id, status: { state: "Running" } }
     }
-    return { id, metadata: scenario === "confirmed on disconnect" ? { "moyai.memory-limit": "1Gi" } : {},
+    return { id, metadata: scenario === "confirmed on disconnect" ? { "commit.memory-limit": "1Gi" } : {},
       status: { state: "Failed", reason: "ContainerFailed",
         message: "1/1 observed pods failed; sample detail=Pod oom-sandbox-0 container sandbox exited with code 137"
           + (scenario === "unconfirmed exit 137" ? " (SIGKILL)" : " (OOMKilled)") } }
@@ -113,7 +113,7 @@ for (const rejectCatalog of [false, true]) {
     await store.init()
     const secret = randomBytes(32).toString("hex")
     const config = loadConfig({
-      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: secret,
+      DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "true", COMMIT_SESSION_SECRET: secret,
       GITHUB_USER_APP_CLIENT_ID: "test-client", GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("hex"),
     })
     let now = Date.now()
@@ -122,7 +122,7 @@ for (const rejectCatalog of [false, true]) {
     const refreshToken = randomBytes(32).toString("hex")
     const userId = "allocation-github-test"
     const grantKey = `workspace:github:link:${userId}`
-    const box = new SecretBox(secret, "moyai-github-v1")
+    const box = new SecretBox(secret, "commit-github-v1")
     await store.updateGatewayGrant(grantKey, async () => box.seal(grantKey, {
       clientId: "test-client", login: "test-account", token: oldToken, expires: now + 31_000, refreshToken,
     }))
@@ -193,7 +193,7 @@ for (const rejectCatalog of [false, true]) {
     if (rejectCatalog) assert.match(completed?.error ?? "", /GitHub could not be reached/)
     else {
       assert.ok(runnerEnv?.GH_TOKEN === newToken && runnerEnv.GITHUB_TOKEN === newToken, "runner received stale credentials")
-      assert.deepEqual(JSON.parse(runnerEnv.MOYAI_GIT_COMMITTER!),
+      assert.deepEqual(JSON.parse(runnerEnv.COMMIT_GIT_COMMITTER!),
         { name: "test-account", email: "42+test-account@users.noreply.github.com" })
     }
     assert.equal(githubFetch.mock.callCount(), rejectCatalog ? 1 : 4)
@@ -207,7 +207,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   t.after(async () => { await tracing.shutdown(); trace.disable() })
   const store = new PostgresStore(databaseUrl!)
   await store.init()
-  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const config = loadConfig({ DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "true" })
   const sandboxId = "warm-sandbox"
   const endpoint = "http://runner.test"
   let allocated!: () => void
@@ -276,10 +276,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(completed?.status, "completed", completed?.error ?? undefined)
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
-  const runSpan = spans.find(span => span.name === "moyai.session.run")!
-  const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
+  const runSpan = spans.find(span => span.name === "commit.session.run")!
+  const requestSpan = spans.find(span => span.name === "commit.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
-    "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
+    "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "commit.session." + name)
   t.diagnostic(JSON.stringify({ traceId: runSpan.spanContext().traceId,
     stages: spans.filter(span => stages.includes(span.name)).map(span =>
       ({ name: span.name, ms: span.duration[0] * 1000 + span.duration[1] / 1e6 })) }))
@@ -287,7 +287,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const span = spans.find(span => span.name === name)
     assert.ok(span, name)
     assert.ok(atSubmit.includes(name), name + " must finish before POST /turns")
-    const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
+    const parent = name.startsWith("commit.session.build_request.") ? requestSpan! : runSpan
     assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
   }
   const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up" })
@@ -319,9 +319,9 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
   const slots = new LocalWarmSlots()
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
+    COMMIT_TEMPORAL_ENABLED: "true",
     OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
+    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "1",
   })
   const provider = new OpenSandboxProvider(config, async () => 0, slots)
   t.after(() => provider.close())
@@ -404,9 +404,9 @@ for (const [description, sameSession] of [
   await store.init()
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
+    COMMIT_TEMPORAL_ENABLED: "true",
     OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
   })
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
@@ -464,9 +464,9 @@ for (const [description, checkpointNativeSessionId] of [
   await store.init()
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
+    COMMIT_TEMPORAL_ENABLED: "true",
     OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
   })
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
@@ -508,9 +508,9 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     await store.init()
     const config = loadConfig({
       DATABASE_URL: databaseUrl,
-      MOYAI_TEMPORAL_ENABLED: "true",
+      COMMIT_TEMPORAL_ENABLED: "true",
       OPENSANDBOX_DOMAIN: "opensandbox.test",
-      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
     })
     const provider = new OpenSandboxProvider(config)
     t.after(() => provider.close())
@@ -596,7 +596,7 @@ it(failure === "fresh-prompt-disconnect"
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
-  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const config = loadConfig({ DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "true" })
   const endpoint = "http://runner.early-attach-test"
   let released = false
   const diagnosedSandboxes: string[] = []

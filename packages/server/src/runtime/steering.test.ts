@@ -5,8 +5,8 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { createRunnerApp } from "@moyai/runner"
-import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { createRunnerApp } from "@commit/runner"
+import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -17,7 +17,7 @@ import { createCheckpointStorage } from "./storage.js"
 import { steer, steeringPending, type Direction } from "./steering.js"
 
 async function historyFixture(t: TestContext) {
-  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
+  const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SESSION_SECRET: randomUUID() })
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
   t.after(() => sandboxes.close())
@@ -69,7 +69,7 @@ test("history and harness handoff keep stopped work but exclude directions rejec
   assert.deepEqual(turns[1].history, [
     { role: "user", content: "started work" }, { role: "user", content: "attachment F123\nreview it" },
   ])
-  const handoff = turns[1].workspaceFiles[".moyai/handoff-context.md"]
+  const handoff = turns[1].workspaceFiles[".commit/handoff-context.md"]
   assert.match(handoff, /started work/)
   assert.match(handoff, /attachment F123/)
   assert.doesNotMatch(handoff, /revoked/)
@@ -93,7 +93,7 @@ test("history and harness handoff never split a correction from its speaker", as
     await run(switched.id, "continue", "completed")
     const turn = turns.at(-1)!
     const history = turn.history.map(m => m.content).join("\n")
-    const handoff = turn.workspaceFiles[".moyai/handoff-context.md"]
+    const handoff = turn.workspaceFiles[".commit/handoff-context.md"]
     for (const transcript of [history, handoff, turn.prompt]) {
       assert.ok(transcript.includes("recent"))
       assert.ok(!transcript.includes(correction) || transcript.includes(prompt), "correction lost its speaker")
@@ -277,10 +277,10 @@ test("interactive steer is a no-op when the turn has already ended", async t => 
   assert.equal(posts.mock.callCount(), 0)
 })
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 test("a web turn accepts a follow-up through the runner steering endpoint", { timeout: 10_000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-web-steering-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-web-steering-"))
   const path = process.env.PATH
   const runner = createRunnerApp({ workspaceDir: root })
   t.after(async () => {
@@ -291,7 +291,7 @@ test("a web turn accepts a follow-up through the runner steering endpoint", { ti
       await rm(root, { recursive: true, force: true })
     }
   })
-  await writeFile(join(root, "moyai-custom-acp"), `#!${process.execPath}
+  await writeFile(join(root, "commit-custom-acp"), `#!${process.execPath}
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
 let promptId
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
@@ -316,8 +316,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 `, { mode: 0o700 })
   process.env.PATH = root + delimiter + path
   const endpoint = await runner.listen({ host: "127.0.0.1", port: 0 })
-  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_SESSION_SECRET: randomUUID(), MOYAI_SANDBOX_ENDPOINTS: endpoint })
+  const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_SESSION_SECRET: randomUUID(), COMMIT_SANDBOX_ENDPOINTS: endpoint })
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
   t.after(() => sandboxes.close())
@@ -357,8 +357,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 })
 
 async function queuedTurnFixture(t: TestContext) {
-  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: randomUUID() })
+  const config = loadConfig({ DATABASE_URL: databaseUrl, COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: "true", COMMIT_SESSION_SECRET: randomUUID() })
   const store = new PostgresStore(databaseUrl!)
   const sandboxes = createSandboxProvider(config)
   let sessionId: string | undefined

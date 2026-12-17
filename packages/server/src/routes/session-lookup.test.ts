@@ -1,19 +1,19 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
-import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import type { RunnerTurnRequest, Session } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { sessionLookupAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 function fixture(mode = "dev") {
   return createServer({
-    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: mode, MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_AUTH_PROXY_SECRET: "test-only-session-lookup-fixture-32" }),
+    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: mode, COMMIT_TEMPORAL_ENABLED: "false",
+      COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_AUTH_PROXY_SECRET: "test-only-session-lookup-fixture-32" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }

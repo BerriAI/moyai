@@ -28,7 +28,7 @@ test("renders a session's events as an ATIF v1.8 trajectory", () => {
 
   assert.equal(trajectory.schema_version, "ATIF-v1.8")
   assert.equal(trajectory.session_id, "sess-1")
-  assert.deepEqual(trajectory.agent, { name: "moyai", version: "claude-code", model_name: "anthropic/claude-fable-5" })
+  assert.deepEqual(trajectory.agent, { name: "commit", version: "claude-code", model_name: "anthropic/claude-fable-5" })
   assert.deepEqual(trajectory.steps.map(step => [step.step_id, step.source]), [[1, "user"], [2, "agent"], [3, "user"], [4, "agent"]])
 
   const [ask, turn, followUp, failure] = trajectory.steps
@@ -45,7 +45,7 @@ test("renders a session's events as an ATIF v1.8 trajectory", () => {
   assert.deepEqual(failure.extra, { error: "Interrupted by server restart", status: "failed" })
 
   assert.deepEqual(trajectory.final_metrics, { total_prompt_tokens: 120, total_completion_tokens: 30 })
-  const extra = trajectory.extra?.moyai as { session_title: string; feedback: Record<string, string> }
+  const extra = trajectory.extra?.commit as { session_title: string; feedback: Record<string, string> }
   assert.equal(extra.session_title, "Fix the flaky test")
   assert.deepEqual(extra.feedback, {
     expectations: "It should have fixed the test", reporter: "U7", surface: "slack", reported_at: "2026-12-16T00:10:00.000Z",

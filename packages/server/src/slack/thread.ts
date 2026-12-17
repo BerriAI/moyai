@@ -1,4 +1,4 @@
-import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
+import { SlackFileRef, type SlackThreadMessage } from "@commit/shared"
 import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
@@ -174,7 +174,7 @@ export function threadMessage(message: SlackMessage, botUserId: string): SlackTh
   if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
   const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Commit" : senderId || "Unknown")
   return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }

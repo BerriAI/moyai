@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerTurnRequest } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
@@ -14,12 +14,12 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 function fixture(mode = "dev", endpoints: string[] = []) {
   return createServer({
     config: loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_AUTH_MODE: mode,
-      MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_PUBLIC_URL: "https://moyai.example.test",
-      MOYAI_AUTH_PROXY_SECRET: randomBytes(24).toString("hex"),
-      MOYAI_SESSION_SECRET: randomBytes(24).toString("hex"),
+      COMMIT_CHECKPOINT_STORAGE: "local",
+      COMMIT_AUTH_MODE: mode,
+      COMMIT_TEMPORAL_ENABLED: "false",
+      COMMIT_PUBLIC_URL: "https://commit.example.test",
+      COMMIT_AUTH_PROXY_SECRET: randomBytes(24).toString("hex"),
+      COMMIT_SESSION_SECRET: randomBytes(24).toString("hex"),
     }),
     sandboxes: new WarmEndpointPoolProvider(endpoints),
   })

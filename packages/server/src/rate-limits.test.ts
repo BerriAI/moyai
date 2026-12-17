@@ -11,7 +11,7 @@ import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 it("isolates same-IP user budgets for metadata, SSE, and turns while limiting anonymous traffic", async t => {
   t.mock.method(Date, "now", () => 60_000)
   const proxySecret = randomUUID()
-  const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret })
+  const config = loadConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: proxySecret })
   const app = Fastify()
   t.after(() => app.close())
   await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
@@ -24,7 +24,7 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
   app.post("/api/sessions", async () => ({}))
   app.post("/api/sessions/:id/messages", async () => ({}))
   const user = (name: string) => ({
-    "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": `${name}@example.test`,
+    "x-commit-auth-secret": proxySecret, "x-commit-user-email": `${name}@example.test`,
   })
   const a = user("a")
   const b = user("b")
@@ -60,7 +60,7 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
   assert.equal((await app.inject({ ...turn, headers: b })).statusCode, 200)
 
   for (let i = 0; i < 600; i++) {
-    const headers = { "x-moyai-user-email": `unverified-${i}@example.test` }
+    const headers = { "x-commit-user-email": `unverified-${i}@example.test` }
     assert.equal((await app.inject({ url: "/api/me", headers })).statusCode, 401)
   }
   const rejected = await app.inject({ url: "/api/me" })
@@ -73,7 +73,7 @@ it("isolates same-IP user budgets for metadata, SSE, and turns while limiting an
 it("charges signed-in unmatched API routes against the user's metadata budget instead of the shared anonymous budget", async t => {
   t.mock.method(Date, "now", () => 60_000)
   const proxySecret = randomUUID()
-  const config = loadConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret })
+  const config = loadConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: proxySecret })
   const app = Fastify()
   t.after(() => app.close())
   await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
@@ -84,8 +84,8 @@ it("charges signed-in unmatched API routes against the user's metadata budget in
   app.get("/api/me", async () => ({}))
 
   const headers = {
-    "x-moyai-auth-secret": proxySecret,
-    "x-moyai-user-email": "signed-in@example.test",
+    "x-commit-auth-secret": proxySecret,
+    "x-commit-user-email": "signed-in@example.test",
   }
   for (let i = 0; i < 2_400; i++) {
     const response = await app.inject({ url: `/api/missing?attempt=${i}`, headers })
@@ -100,8 +100,8 @@ it("charges signed-in unmatched API routes against the user's metadata budget in
 })
 
 it("enforces a single atomic per-user budget across PostgreSQL store instances", async t => {
-  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
-  if (!databaseUrl) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+  if (!databaseUrl) return t.skip("COMMIT_TEST_DATABASE_URL not set")
   const a = new PostgresStore(databaseUrl)
   const b = new PostgresStore(databaseUrl)
   t.after(() => Promise.all([a.close(), b.close()]))

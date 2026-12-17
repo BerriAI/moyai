@@ -7,21 +7,21 @@ import { it } from "node:test"
 import {
   DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS, workspacePreparationPayload, type RunnerStreamEvent,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { AcpBridge } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
 import { createWorkspaceBundle, extractWorkspaceBundle } from "./workspace.js"
 
 it("runs signed preparation before the agent and versions the result in the bound workspace", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-prepare-test-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-prepare-test-"))
   const { privateKey, publicKey } = generateKeyPairSync("ed25519")
   const app = createRunnerApp({ workspaceDir: root, bindPublicKey: publicKey.export({ type: "spki", format: "pem" }).toString() })
-  const prewarm = process.env.MOYAI_ACP_PREWARM
-  process.env.MOYAI_ACP_PREWARM = "true"
+  const prewarm = process.env.COMMIT_ACP_PREWARM
+  process.env.COMMIT_ACP_PREWARM = "true"
   t.after(async () => {
-    if (prewarm === undefined) delete process.env.MOYAI_ACP_PREWARM
-    else process.env.MOYAI_ACP_PREWARM = prewarm
+    if (prewarm === undefined) delete process.env.COMMIT_ACP_PREWARM
+    else process.env.COMMIT_ACP_PREWARM = prewarm
     await app.close()
     await rm(root, { recursive: true, force: true })
   })
@@ -39,7 +39,7 @@ it("runs signed preparation before the agent and versions the result in the boun
 
   const scope = activity.turnAdmissionScope as string
   const sessionId = "bound-session"
-  const commands = ["test -f .moyai/repositories.json", "printf a >> prepared", "printf 'first log\n'", 'printf "%s" "$HOME" > setup-home']
+  const commands = ["test -f .commit/repositories.json", "printf a >> prepared", "printf 'first log\n'", 'printf "%s" "$HOME" > setup-home']
   const submit = (version: string[], tamper = false, env?: Record<string, string>, expiresAt = Date.now() + 10_000) => {
     const turn = { sessionId, runId: randomUUID(), writerEpoch: 1 }
     const signature = sign(null, workspacePreparationPayload(turn, scope, version, expiresAt), privateKey).toString("base64url")
@@ -49,8 +49,8 @@ it("runs signed preparation before the agent and versions the result in the boun
       payload: JSON.stringify({
         ...turn, prompt: "Work on this task.", harness: DEFAULT_HARNESSES[0], modelId: "model",
         gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env,
-        workspaceFiles: { ".moyai/repositories.json": "{}" },
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": turn.runId, "x-moyai-harness-id": "claude-code" },
+        workspaceFiles: { ".commit/repositories.json": "{}" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": sessionId, "x-commit-run-id": turn.runId, "x-commit-harness-id": "claude-code" },
         workspacePreparation: { commands: tamper ? ["printf bad >> prepared"] : version, expiresAt, signature },
       }),
     })
@@ -94,7 +94,7 @@ it("runs signed preparation before the agent and versions the result in the boun
   assert.deepEqual(JSON.parse(await readFile(join(root, workspacePreparationState), "utf8")), {
     sessionId, hash: createHash("sha256").update(JSON.stringify(changed)).digest("hex"), result: "success",
   })
-  const restored = await mkdtemp(join(tmpdir(), "moyai-prepare-restore-"))
+  const restored = await mkdtemp(join(tmpdir(), "commit-prepare-restore-"))
   t.after(() => rm(restored, { recursive: true, force: true }))
   await createWorkspaceBundle(root, [], bundle => extractWorkspaceBundle(restored, bundle))
   assert.equal(await readFile(join(restored, "prepared"), "utf8"), "ab")
@@ -102,7 +102,7 @@ it("runs signed preparation before the agent and versions the result in the boun
 })
 
 it("reports failure and timeout without blocking the agent or leaking turn credentials", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-prepare-failure-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-prepare-failure-"))
   const { privateKey, publicKey } = generateKeyPairSync("ed25519")
   const app = createRunnerApp({
     workspaceDir: root, bindPublicKey: publicKey.export({ type: "spki", format: "pem" }).toString(), preparationTimeoutMs: 500,
@@ -128,7 +128,7 @@ it("reports failure and timeout without blocking the agent or leaking turn crede
       payload: JSON.stringify({
         ...turn, prompt: "Continue my work.", harness: DEFAULT_HARNESSES[0], modelId: "model",
         gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "", env: { GH_TOKEN: credential },
-        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": turn.sessionId, "x-moyai-run-id": turn.runId, "x-moyai-harness-id": "claude-code" },
+        attribution: { "x-commit-user-id": "user", "x-commit-session-id": turn.sessionId, "x-commit-run-id": turn.runId, "x-commit-harness-id": "claude-code" },
         workspacePreparation: { commands, expiresAt, signature },
       }),
     })

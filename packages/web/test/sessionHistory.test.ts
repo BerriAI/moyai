@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionSchema } from "@moyai/shared"
+import { SessionSchema } from "@commit/shared"
 import { filterHistoryRows, historyRows, SessionHistory } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"

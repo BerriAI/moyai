@@ -2,14 +2,14 @@
 .center { align-items: center; justify-content: center; padding: clamp(20px, 4vw, 54px); }
 .login { width: min(100%, 448px); }
 .login, .login-form { display: grid; gap: 20px; }
-.login .moyai-brand { margin-bottom: 12px; }
+.login .commit-brand { margin-bottom: 12px; }
 .login-heading p { margin-top: 8px; }
 .login [data-slot=button] { min-height: 44px; }
 .sign-in { flex-direction: column; gap: 32px; padding: 32px var(--ui-gutter); }
 .sign-in-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100%, 320px); margin: auto; }
 .sign-in-content header { text-align: center; }
-.sign-in-content .moyai-brand { font-size: 34px; gap: 12px; }
-.sign-in-content .moyai-brand img { width: 38px; height: 38px; }
+.sign-in-content .commit-brand { font-size: 34px; gap: 12px; }
+.sign-in-content .commit-brand img { width: 38px; height: 38px; }
 .sign-in-content header p { font-size: 15px; margin-top: 12px; }
 .sign-in-content .management-error { justify-self: center; }
 .sign-in-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }

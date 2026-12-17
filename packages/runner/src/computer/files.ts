@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { constants } from "node:fs"
 import { mkdir, open, readdir, rm } from "node:fs/promises"
 import { join } from "node:path"
-import type { ComputerMedia } from "@moyai/shared"
+import type { ComputerMedia } from "@commit/shared"
 
 // Agents can copy or remove saved captures with their normal filesystem tools.
 // Only files published by this desktop can be downloaded through Computer.

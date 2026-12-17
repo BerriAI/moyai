@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { Run, SessionEvent } from "@moyai/shared"
+import type { Run, SessionEvent } from "@commit/shared"
 import {
   appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,

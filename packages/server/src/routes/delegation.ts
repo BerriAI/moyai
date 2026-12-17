@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { GitHubRepoName, OpenSessionPullRequest } from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
@@ -20,7 +20,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     const parent = await store.getSession(run.sessionId)
     if (!parent) return reply.code(403).send()
 
-    const server = new McpServer({ name: "moyai", version: "1.0.0" })
+    const server = new McpServer({ name: "commit", version: "1.0.0" })
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {

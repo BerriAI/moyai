@@ -30,9 +30,9 @@ describe("workload identity lease", () => {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" }
     lease.install(env)
     const binDir = env.PATH!.split(":")[0]
-    assert.match(binDir, /moyai-oidc-/)
+    assert.match(binDir, /commit-oidc-/)
     assert.equal(env.PATH, `${binDir}:/usr/bin:/bin`)
-    const script = join(binDir, "moyai-oidc")
+    const script = join(binDir, "commit-oidc")
     assert.ok(statSync(script).mode & 0o100, "CLI is executable")
     assert.match(readFileSync(script, "utf8"), /^#!\/bin\/sh\nexec node '/)
 
@@ -43,9 +43,9 @@ describe("workload identity lease", () => {
     const grantFile = env[GRANT_FILE_ENV]!
     assert.ok(grantFile)
     assert.equal(existsSync(grantFile), false)
-    lease.begin({ url: "https://moyai.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123 })
+    lease.begin({ url: "https://commit.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123 })
     assert.deepEqual(readGrant({ [GRANT_FILE_ENV]: grantFile }), {
-      url: "https://moyai.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123,
+      url: "https://commit.example.test/api/internal/workload-identity/token", capability: "cap", expiresAt: 123,
     })
     assert.equal(statSync(grantFile).mode & 0o777, 0o600)
     lease.begin(undefined)
@@ -55,7 +55,7 @@ describe("workload identity lease", () => {
   })
 })
 
-describe("moyai-oidc CLI", () => {
+describe("commit-oidc CLI", () => {
   it("parses flags and subject keys strictly", () => {
     assert.deepEqual(parseFlags(["--audience", "aud"], ["audience"]), { audience: "aud" })
     assert.throws(() => parseFlags(["--nope", "x"], ["audience"]), CliError)
@@ -68,15 +68,15 @@ describe("moyai-oidc CLI", () => {
 
   it("validates STS request inputs", () => {
     const body = buildStsBody({
-      roleArn: "arn:aws:iam::123456789012:role/moyai-sessions", token: "jwt", sessionName: "moyai", durationSeconds: 3600,
+      roleArn: "arn:aws:iam::123456789012:role/commit-sessions", token: "jwt", sessionName: "commit", durationSeconds: 3600,
     })
     assert.equal(body.get("Action"), "AssumeRoleWithWebIdentity")
     assert.equal(body.get("Version"), "2011-06-15")
-    assert.equal(body.get("RoleArn"), "arn:aws:iam::123456789012:role/moyai-sessions")
+    assert.equal(body.get("RoleArn"), "arn:aws:iam::123456789012:role/commit-sessions")
     assert.equal(body.get("WebIdentityToken"), "jwt")
-    assert.throws(() => buildStsBody({ roleArn: "not-an-arn", token: "jwt", sessionName: "moyai", durationSeconds: 3600 }), CliError)
+    assert.throws(() => buildStsBody({ roleArn: "not-an-arn", token: "jwt", sessionName: "commit", durationSeconds: 3600 }), CliError)
     assert.throws(() => buildStsBody({ roleArn: "arn:aws:iam::123456789012:role/x", token: "jwt", sessionName: "bad name", durationSeconds: 3600 }), CliError)
-    assert.throws(() => buildStsBody({ roleArn: "arn:aws:iam::123456789012:role/x", token: "jwt", sessionName: "moyai", durationSeconds: 60 }), CliError)
+    assert.throws(() => buildStsBody({ roleArn: "arn:aws:iam::123456789012:role/x", token: "jwt", sessionName: "commit", durationSeconds: 60 }), CliError)
     assert.equal(stsEndpoint(undefined, undefined), "https://sts.amazonaws.com/")
     assert.equal(stsEndpoint("eu-west-1", undefined), "https://sts.eu-west-1.amazonaws.com/")
     assert.equal(stsEndpoint("cn-north-1", undefined), "https://sts.cn-north-1.amazonaws.com.cn/")
@@ -159,19 +159,19 @@ describe("moyai-oidc CLI", () => {
     assert.deepEqual(JSON.parse(requests[0].body).subjectKeys, ["user_id", "session_id"])
 
     const credentials = JSON.parse(await run([
-      "aws-credential-process", "--role-arn", "arn:aws:iam::123456789012:role/moyai-sessions",
+      "aws-credential-process", "--role-arn", "arn:aws:iam::123456789012:role/commit-sessions",
       "--sts-endpoint", `${base}sts`,
     ], fetch, env))
     assert.equal(credentials.Version, 1)
     assert.equal(credentials.AccessKeyId, "AKIATEST")
     const stsBody = new URLSearchParams(requests.at(-1)!.body)
     assert.equal(stsBody.get("WebIdentityToken"), "jwt-for-sts.amazonaws.com")
-    assert.equal(stsBody.get("RoleSessionName"), "moyai")
+    assert.equal(stsBody.get("RoleSessionName"), "commit")
     assert.equal(stsBody.get("DurationSeconds"), "3600")
 
     // The installed shell shim runs the same flow through a real child process.
     // (Async exec: a sync child would block this process's stub HTTP server.)
-    const viaPath = await promisify(execFile)("moyai-oidc", ["token", "--audience", "shell-api"], {
+    const viaPath = await promisify(execFile)("commit-oidc", ["token", "--audience", "shell-api"], {
       env: { ...env, HOME: process.env.HOME }, encoding: "utf8",
     })
     assert.equal(viaPath.stdout.trim(), "jwt-for-shell-api")

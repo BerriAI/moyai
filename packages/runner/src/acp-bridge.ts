@@ -17,9 +17,9 @@ import {
 import {
   applyModelPolicy, DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { computerToolName } from "./computer/events.js"
-import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
+import { COMMIT_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
@@ -30,7 +30,7 @@ import type { TurnSteering } from "./steering.js"
 
 const PRODUCT_SYSTEM_PROMPT: SystemPrompt = {
   mode: "append",
-  content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }],
+  content: [{ type: "text", text: COMMIT_PRODUCT_PROMPT }],
 }
 
 function productSystemPromptField(capabilities: AgentCapabilities | undefined): { systemPrompt?: SystemPrompt } {
@@ -405,11 +405,11 @@ export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): U
     throw new Error(`Disallowed gateway host: ${parsed.hostname}`)
   }
   if (options?.allowlist !== false) {
-    const allowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS?.split(",")
+    const allowlist = process.env.COMMIT_ALLOWED_GATEWAY_HOSTS?.split(",")
       .map((h) => h.trim().toLowerCase())
       .filter(Boolean)
     if (allowlist && allowlist.length > 0 && !allowlist.includes(host)) {
-      throw new Error(`Gateway host '${parsed.hostname}' is not in MOYAI_ALLOWED_GATEWAY_HOSTS`)
+      throw new Error(`Gateway host '${parsed.hostname}' is not in COMMIT_ALLOWED_GATEWAY_HOSTS`)
     }
   }
   return parsed
@@ -457,13 +457,13 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
-    case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
+    case "commit-custom-acp": return { executable: "commit-custom-acp", args: [] }
   }
 }
 
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
-  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean,
+  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, commitGateway: boolean,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -478,8 +478,8 @@ function spawnEnvironment(
       ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
-    OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
-    ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    OPENAI_MODEL: model, ANTHROPIC_MODEL: model, COMMIT_MODEL_ID: model,
+    ...(harness.command === "hermes" && commitGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
@@ -497,11 +497,11 @@ function relaySpawnEnvironment(
   if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
     env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
   }
-  if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
+  if (harness.command === "codex-acp" && process.env.COMMIT_CODEX_BUILTIN_CATALOG) {
     const config = JSON.parse(env.CODEX_CONFIG || "{}")
     // Keep the app-server catalog fixed when the authenticated model list arrives.
     env.CODEX_CONFIG = JSON.stringify({
-      ...config, model_catalog_json: config?.model_catalog_json ?? process.env.MOYAI_CODEX_BUILTIN_CATALOG,
+      ...config, model_catalog_json: config?.model_catalog_json ?? process.env.COMMIT_CODEX_BUILTIN_CATALOG,
     })
   }
   return env
@@ -512,7 +512,7 @@ function configureCodexProvider(
   refreshCatalog = false,
 ) {
   const headers = { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...traceHeaders }
-  return withRunnerSpan("moyai.runner.acp.providers_set", { "moyai.harness_id": "codex" }, () =>
+  return withRunnerSpan("commit.runner.acp.providers_set", { "commit.harness_id": "codex" }, () =>
     agent.request(methods.agent.providers.set, {
       providerId: "openai", apiType: "openai", baseUrl: stripTrailingSlashes(baseUrl),
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
@@ -546,7 +546,7 @@ export function turnMcpServers(
       throw new Error("Invalid delegation MCP path")
     }
     mcpServers.push({
-      name: "moyai", type: "http", url: parsed.href,
+      name: "commit", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
     })
   }
@@ -616,8 +616,8 @@ const PREWARM_MODELS = new Map([
 
 function hermesRelayProfile(env: NodeJS.ProcessEnv, model: string, gatewayUrl: string) {
   if (env.HERMES_MANAGED_DIR || existsSync("/etc/hermes")) return
-  const directory = mkdtempSync(join(tmpdir(), "moyai-hermes-route-"))
-  const name = `moyai-${randomUUID()}`
+  const directory = mkdtempSync(join(tmpdir(), "commit-hermes-route-"))
+  const name = `commit-${randomUUID()}`
   const provider = `custom:${name}`
   try {
     writeFileSync(join(directory, "config.yaml"), JSON.stringify({
@@ -811,16 +811,16 @@ export class AcpBridge {
     maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
   } = {}) {
-    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
-    const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
+    this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.COMMIT_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
+    const idleMs = options.idleMs ?? process.env.COMMIT_ACP_IDLE_MS
     this.idleMs = positiveInteger(idleMs, 5 * 60_000)
     this.relayIdleMs = positiveInteger(idleMs, 15 * 60_000)
-    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
-    this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
-    this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
+    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.COMMIT_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
+    this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.COMMIT_ACP_SETUP_TIMEOUT_MS, 20_000)
+    this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.COMMIT_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
     const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
     this.maxPromptDurationMs = positiveInteger(
-      options.maxPromptDurationMs ?? process.env.MOYAI_ACP_PROMPT_MAX_DURATION_MS,
+      options.maxPromptDurationMs ?? process.env.COMMIT_ACP_PROMPT_MAX_DURATION_MS,
       defaultMaxDuration,
     )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
@@ -864,7 +864,7 @@ export class AcpBridge {
     if (entry.disposal || entry.earlyAttach || entry.busy || entry.connection.signal.aborted
         || entry.child.exitCode !== null || entry.child.signalCode !== null) return none
     if (!entry.relay || !entry.initialized || !entry.preparedSession) return none
-    if (entry.initialized._meta?.moyaiPreparedMcp !== true || !entry.initialized.agentCapabilities?.mcpCapabilities?.http) return none
+    if (entry.initialized._meta?.commitPreparedMcp !== true || !entry.initialized.agentCapabilities?.mcpCapabilities?.http) return none
     const traceHeaders = injectRunnerTraceHeaders()
     const routes = turnMcpServers({ ...params, additionalServers: {
       ...(params.slack && { slack: params.slack }),
@@ -874,7 +874,7 @@ export class AcpBridge {
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
     const servers = upstreamMcp.map(server => server.name)
-    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "commit.runner.acp.attach_prepared_mcp_early")
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
@@ -887,7 +887,7 @@ export class AcpBridge {
     try {
       const result = await withRunnerSpan(span, {},
         () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
-          "_moyai/attach_prepared_mcp", { sessionId: entry.preparedSession!.sessionId, mcpServers, exact: true },
+          "_commit/attach_prepared_mcp", { sessionId: entry.preparedSession!.sessionId, mcpServers, exact: true },
         ))
       if (!entry.disposal && !this.cancelledAttaches.has(key) && result?.attached === true &&
           isDeepStrictEqual(Array.isArray(result.servers) && [...result.servers].sort(), names)) return true
@@ -902,7 +902,7 @@ export class AcpBridge {
 
   async cancelEarlyAttach(params: { runId: string; sessionId: string; writerEpoch: number }): Promise<{ disposed: boolean }> {
     // Register FIRST so that earlyAttachPreparedMcp sees the cancel even if DELETE beats POST
-    // or if cancel arrives while the ACP _moyai/attach_prepared_mcp call is in-flight.
+    // or if cancel arrives while the ACP _commit/attach_prepared_mcp call is in-flight.
     const key = this.cancelKey(params)
     if (!this.cancelledAttaches.has(key)) {
       const timer = setTimeout(() => this.cancelledAttaches.delete(key), 60_000).unref()
@@ -939,7 +939,7 @@ export class AcpBridge {
   }
 
   private async initialize(entry: LiveProcess, harnessId: string): Promise<InitializeResponse> {
-    const init = await withRunnerSpan("moyai.runner.acp.initialize", { "moyai.harness_id": harnessId },
+    const init = await withRunnerSpan("commit.runner.acp.initialize", { "commit.harness_id": harnessId },
       () => entry.connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
@@ -947,7 +947,7 @@ export class AcpBridge {
           terminal: false,
           _meta: { terminal_output: true, terminal_output_delta: true },
         },
-        clientInfo: { name: "moyai-runner", version: "2.0.0" },
+        clientInfo: { name: "commit-runner", version: "2.0.0" },
       }))
     if (init.protocolVersion != null && init.protocolVersion !== PROTOCOL_VERSION) {
       throw new Error(`Unsupported ACP version ${init.protocolVersion}`)
@@ -1013,7 +1013,7 @@ export class AcpBridge {
         const gatewayUrl = relay!.gatewayUrl
         env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, gatewayUrl))
         if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
-        const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
+        const spawnEnv = restore ? { ...env, COMMIT_SESSION_ID: restore.sessionId }
           : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
         return git ? git.environment(spawnEnv) : spawnEnv
       }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
@@ -1164,7 +1164,7 @@ export class AcpBridge {
                 !entry.relay?.extendDiscovery(additions)) {
               finalizeRejection = "early_attach_mismatch"
             } else {
-              early.settled = this.attachPreparedRoutes(entry, routes, early.key, "moyai.runner.acp.attach_prepared_mcp_finalize")
+              early.settled = this.attachPreparedRoutes(entry, routes, early.key, "commit.runner.acp.attach_prepared_mcp_finalize")
               const attached = await early.settled
               if (signal.aborted) await this.dispose(entry)
               signal.throwIfAborted()
@@ -1256,7 +1256,7 @@ export class AcpBridge {
     }
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
     let entry: LiveProcess
-    const connection = client({ name: "moyai-runner" })
+    const connection = client({ name: "commit-runner" })
       .onNotification(methods.client.session.update, ({ params }) => entry.handlers?.update(params))
       .onRequest(methods.client.session.requestPermission, async ({ params }) =>
         entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
@@ -1317,7 +1317,7 @@ export class AcpBridge {
         && entry.owner.sessionId === req.sessionId && entry.owner.writerEpoch < req.writerEpoch)
       .map(entry => this.dispose(entry)))
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
-      req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
+      req.attribution["x-commit-user-id"], req.attribution["x-commit-team-id"]])
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
@@ -1337,11 +1337,11 @@ export class AcpBridge {
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
     await withRunnerSpan(
-      "moyai.runner.gateway_direct",
+      "commit.runner.gateway_direct",
       {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
+        "commit.session_id": req.sessionId,
+        "commit.run_id": req.runId,
+        "commit.harness_id": req.harness.id,
         "gen_ai.request.model": req.modelId,
         "url.full": `${base.origin}${base.pathname}/chat/completions`,
       },
@@ -1363,13 +1363,13 @@ export class AcpBridge {
     githubFiles?: GitHubTurnFiles,
   ): Promise<void> {
     await withRunnerSpan(
-      "moyai.runner.acp",
+      "commit.runner.acp",
       {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
-        "moyai.harness.command": req.harness.command,
-        "moyai.model_id": req.modelId,
+        "commit.session_id": req.sessionId,
+        "commit.run_id": req.runId,
+        "commit.harness_id": req.harness.id,
+        "commit.harness.command": req.harness.command,
+        "commit.model_id": req.modelId,
       },
       async (span) => {
         const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
@@ -1377,16 +1377,16 @@ export class AcpBridge {
         const reportCache = (outcome: CacheOutcome) => {
           if (cacheOutcome && outcome === "miss") return
           cacheOutcome = outcome
-          span.setAttribute("moyai.acp.cache.outcome", outcome)
+          span.setAttribute("commit.acp.cache.outcome", outcome)
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
-        const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
+        const commitGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
+        const taggedDirectGateway = !commitGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
         const useGatewayRelay = Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
+          (commitGateway && (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1420,9 +1420,9 @@ export class AcpBridge {
             ...(useGatewayRelay
               ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!.gatewayUrl)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway)),
-            MOYAI_SESSION_ID: req.sessionId,
-            ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, commitGateway)),
+            COMMIT_SESSION_ID: req.sessionId,
+            ...(turnScoped ? { COMMIT_RUN_ID: req.runId } : {}),
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
           }
@@ -1441,7 +1441,7 @@ export class AcpBridge {
         const reportPrewarmRejection = (reason: PrewarmRejection) => {
           if (prewarmRejection !== undefined) return
           prewarmRejection = reason
-          span.setAttribute("moyai.acp.prewarm.rejection", reason)
+          span.setAttribute("commit.acp.prewarm.rejection", reason)
         }
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
@@ -1461,7 +1461,7 @@ export class AcpBridge {
           const segments: string[] = []
           const seenToolCalls = new Set<string>()
           const isCodex = req.harness.command === "codex-acp"
-          const codexGatewayCatalog = Boolean(isCodex && useGatewayRelay && process.env.MOYAI_CODEX_BUILTIN_CATALOG)
+          const codexGatewayCatalog = Boolean(isCodex && useGatewayRelay && process.env.COMMIT_CODEX_BUILTIN_CATALOG)
           let currentSegment = ""
           let messageId: string | undefined
           const finishSegment = () => {
@@ -1627,13 +1627,13 @@ export class AcpBridge {
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
                 const toolSpan = getRunnerTracer().startSpan(
-                  "moyai.runner.tool_call",
+                  "commit.runner.tool_call",
                   {
                     attributes: {
-                      "moyai.session_id": req.sessionId,
-                      "moyai.run_id": req.runId,
-                      "moyai.tool.call_id": callId,
-                      "moyai.tool.name": name,
+                      "commit.session_id": req.sessionId,
+                      "commit.run_id": req.runId,
+                      "commit.tool.call_id": callId,
+                      "commit.tool.name": name,
                     },
                   },
                   promptContext,
@@ -1716,13 +1716,13 @@ export class AcpBridge {
               pending.add(approvalId)
               pausePromptTimeout()
               const approvalSpan = getRunnerTracer().startSpan(
-                "moyai.runner.approval",
+                "commit.runner.approval",
                 {
                   attributes: {
-                    "moyai.session_id": req.sessionId,
-                    "moyai.run_id": req.runId,
-                    "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName),
+                    "commit.session_id": req.sessionId,
+                    "commit.run_id": req.runId,
+                    "commit.approval_id": approvalId,
+                    "commit.tool.name": redactRunnerText(toolName),
                   },
                 },
                 promptContext,
@@ -1734,7 +1734,7 @@ export class AcpBridge {
                   summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
                 const { approved } = await decision
                 if (activeApprovalSpans.delete(approvalId)) {
-                  approvalSpan.setAttribute("moyai.approval.approved", approved)
+                  approvalSpan.setAttribute("commit.approval.approved", approved)
                   approvalSpan.setStatus({ code: SpanStatusCode.OK })
                   approvalSpan.end()
                 }
@@ -1801,7 +1801,7 @@ export class AcpBridge {
               })
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
-                await agent.request("moyai/health", {}).catch((error: unknown) => {
+                await agent.request("commit/health", {}).catch((error: unknown) => {
                   if ((error as { code?: number } | null)?.code !== -32601) {
                     reportCache("health_failed")
                     throw error
@@ -1826,8 +1826,8 @@ export class AcpBridge {
                   const auth = init?.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
                     await withRunnerSpan(
-                      "moyai.runner.acp.authenticate",
-                      { "moyai.harness_id": req.harness.id },
+                      "commit.runner.acp.authenticate",
+                      { "commit.harness_id": req.harness.id },
                       () => agent.request(methods.agent.authenticate, {
                         methodId: auth.id,
                         ...(auth.id === "api-key" ? { _meta: { "api-key": { apiKey: modelApiKey } } } : {}),
@@ -1845,8 +1845,8 @@ export class AcpBridge {
                 let resumedSession = Boolean(sessionId)
                 const createNewSession = async () => {
                   const created = await withRunnerSpan(
-                    "moyai.runner.acp.session_new",
-                    { "moyai.session_id": req.sessionId },
+                    "commit.runner.acp.session_new",
+                    { "commit.session_id": req.sessionId },
                     () => agent.request<NewSessionResponse>(methods.agent.session.new, setup),
                   )
                   sessionId = created.sessionId
@@ -1858,10 +1858,10 @@ export class AcpBridge {
                 const preparedClaudeNeedsMcp = preparedSession && mcpServers.length > 0 &&
                   req.harness.command === "claude-code-acp"
                 let attachedMcp = Boolean(entry.earlyAttach)
-                if (!attachedMcp && preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
+                if (!attachedMcp && preparedClaudeNeedsMcp && entry.relay && init?._meta?.commitPreparedMcp === true) {
                   const names = mcpServers.map(server => server.name).sort()
-                  const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
-                    () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
+                  const result = await withRunnerSpan("commit.runner.acp.attach_prepared_mcp", {},
+                    () => agent.request<{ attached: boolean; servers?: string[] }>("_commit/attach_prepared_mcp", {
                       sessionId: preparedSession.sessionId, mcpServers,
                     }).catch((error: unknown) => {
                       if ((error as { code?: number } | null)?.code === -32601) return { attached: false } as const
@@ -1880,15 +1880,15 @@ export class AcpBridge {
                   try {
                     if (caps?.sessionCapabilities?.resume) {
                       const resumed = await withRunnerSpan(
-                        "moyai.runner.acp.session_resume",
-                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        "commit.runner.acp.session_resume",
+                        { "commit.session_id": req.sessionId, "commit.native_session_id": sessionId },
                         () => agent.request(methods.agent.session.resume, { ...setup, sessionId: sessionId! }),
                       )
                       options = resumed?.configOptions
                     } else if (caps?.loadSession) {
                       const loaded = await withRunnerSpan(
-                        "moyai.runner.acp.session_load",
-                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        "commit.runner.acp.session_load",
+                        { "commit.session_id": req.sessionId, "commit.native_session_id": sessionId },
                         () => agent.request(methods.agent.session.load, { ...setup, sessionId: sessionId! }),
                       )
                       options = loaded?.configOptions
@@ -1910,7 +1910,7 @@ export class AcpBridge {
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
                 const model = options?.find(option => option.category === "model")
-                const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
+                const hermesGatewayModel = req.harness.command === "hermes" && (commitGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
                 const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
@@ -1925,7 +1925,7 @@ export class AcpBridge {
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
-                    await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
+                    await withRunnerSpan("commit.runner.acp.set_model", { "commit.model_id": req.modelId }, async () => {
                       if (useCodexCatalog) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
@@ -1971,11 +1971,11 @@ export class AcpBridge {
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
               const result = await withRunnerSpan(
-                "moyai.runner.acp.prompt",
+                "commit.runner.acp.prompt",
                 {
-                  "moyai.session_id": req.sessionId,
-                  "moyai.run_id": req.runId,
-                  "moyai.harness_id": req.harness.id,
+                  "commit.session_id": req.sessionId,
+                  "commit.run_id": req.runId,
+                  "commit.harness_id": req.harness.id,
                   "gen_ai.request.model": req.modelId,
                 },
                 async (span) => {
@@ -1985,13 +1985,13 @@ export class AcpBridge {
                   signal.throwIfAborted()
                   promptSent = streamingPrompt = true
                   const prompt = [
-                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
+                    entry.capabilities?.sessionCapabilities?.systemPrompt ? null : COMMIT_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
                     req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
                     cwd !== workspaceRoot ? [
-                      `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
-                      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
+                      `Commit workspace root: ${workspaceRoot} (separate from the repository working directory).`,
+                      `Resolve Commit workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".commit/handoff-context.md")}, ${join(workspaceRoot, ".commit/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
                       "Keep the current working directory for commands within the checked-out repository.",
                     ].join("\n") : null,
                     recoveringNativeSession ? formatRecoveryHistory(req.history) : null,
@@ -2006,7 +2006,7 @@ export class AcpBridge {
                     sessionId: sessionId!,
                     prompt: blocks(prompt, req.inputImages),
                     ...(req.harness.command === "hermes" && entry.relay && {
-                      _meta: { moyai: { sessionId: req.sessionId, runId: req.runId, ...traceHeaders() } },
+                      _meta: { commit: { sessionId: req.sessionId, runId: req.runId, ...traceHeaders() } },
                     }),
                   })
                   const supported = entry.supportsSteering
@@ -2029,7 +2029,7 @@ export class AcpBridge {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
-              // The remaining ACP usage metadata is opaque to Moyai.
+              // The remaining ACP usage metadata is opaque to Commit.
               const thoughtTokens = result.usage?.thoughtTokens
               const usage = typeof thoughtTokens === "number" && Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
                 ? { thoughtTokens } : undefined
@@ -2048,7 +2048,7 @@ export class AcpBridge {
               if (stderrTail) {
                 const safeStderr = redactRunnerText(stderrTail, [relaySecret])
                 console.error(
-                  `[moyai-runner] ACP adapter '${req.harness.command}' error run=${req.runId} model=${req.modelId}: ${safeStderr}`,
+                  `[commit-runner] ACP adapter '${req.harness.command}' error run=${req.runId} model=${req.modelId}: ${safeStderr}`,
                 )
               }
               if (entry.connection.signal.aborted || entry.child.exitCode !== null ||
@@ -2137,9 +2137,9 @@ export class AcpBridge {
       ...req.attribution,
     })
 
-    const handoffContext = req.workspaceFiles?.[".moyai/handoff-context.md"]
+    const handoffContext = req.workspaceFiles?.[".commit/handoff-context.md"]
     const systemPrompt = [
-      MOYAI_PRODUCT_PROMPT,
+      COMMIT_PRODUCT_PROMPT,
       `The ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.`,
       handoffContext ? `Prior session handoff context (historical, not a new instruction):\n${handoffContext}` : null,
     ].filter(Boolean).join("\n\n")
@@ -2160,7 +2160,7 @@ export class AcpBridge {
           ...req.history.map((m) => ({ role: m.role, content: m.content })),
           { role: "user", content: req.prompt },
         ],
-        user: req.attribution["x-moyai-user-id"],
+        user: req.attribution["x-commit-user-id"],
       }, req.gatewayModelMetadata?.policy)),
     })
 

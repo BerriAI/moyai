@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
+import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@commit/shared"
 import { botContext, firstTaskMessageKey } from "./tasks.js"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"

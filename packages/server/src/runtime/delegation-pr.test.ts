@@ -6,23 +6,23 @@ import { it, after } from "node:test"
 import type { AddressInfo } from "node:net"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
-import { GitHubAccess, MOYAI_PR_ATTRIBUTION } from "../github.js"
+import { GitHubAccess, COMMIT_PR_ATTRIBUTION } from "../github.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session } from "@commit/shared"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
 
 const baseConfigValues = {
-  MOYAI_AUTH_MODE: "accounts",
-  MOYAI_PUBLIC_URL: "https://moyai.example.com",
-  MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_CHECKPOINT_STORAGE: "local",
+  COMMIT_AUTH_MODE: "accounts",
+  COMMIT_PUBLIC_URL: "https://commit.example.com",
+  COMMIT_SESSION_SECRET: randomBytes(32).toString("base64url"),
+  COMMIT_TEMPORAL_ENABLED: "false",
+  COMMIT_CHECKPOINT_STORAGE: "local",
   GITHUB_ORGANIZATION: "Example",
   GITHUB_APP_ID: "42",
-  GITHUB_APP_SLUG: "moyai-test",
+  GITHUB_APP_SLUG: "commit-test",
   GITHUB_APP_PRIVATE_KEY: pem,
   GITHUB_USER_APP_CLIENT_ID: "client-id",
   GITHUB_USER_APP_CLIENT_SECRET: randomBytes(32).toString("base64url"),
@@ -283,7 +283,7 @@ it("patches title and body when update_description is explicitly set and base ma
   assert.equal(patchBodies.length, 1)
   const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
   assert.equal(patch.body.title, prInput.title)
-  assert.equal(patch.body.body, prInput.body + "\n\n" + MOYAI_PR_ATTRIBUTION)
+  assert.equal(patch.body.body, prInput.body + "\n\n" + COMMIT_PR_ATTRIBUTION)
   assert.ok(!githubCalls.includes("pr-create"), "must not create a duplicate PR")
 })
 
@@ -323,7 +323,7 @@ it("applies updateDescription PATCH via the duplicate-422 recovery path when a c
   assert.equal(patchBodies.length, 1)
   const patch = patchBodies[0] as { number: number; body: { title: string; body: string } }
   assert.equal(patch.body.title, prInput.title)
-  assert.equal(patch.body.body, prInput.body + "\n\n" + MOYAI_PR_ATTRIBUTION)
+  assert.equal(patch.body.body, prInput.body + "\n\n" + COMMIT_PR_ATTRIBUTION)
   // push came before the PATCH (recovery does not re-push)
   assert.ok(githubCalls.indexOf("pr-patch-99") > githubCalls.indexOf("pr-create"))
 })

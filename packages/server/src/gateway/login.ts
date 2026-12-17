@@ -210,9 +210,9 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private cached?: { registration: Registration; until: number }
 
   constructor(config: AppConfig, private readonly store: Store) {
-    if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
-    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
-    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
+    if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires COMMIT_SESSION_SECRET with at least 32 characters.")
+    this.publicUrl = signInEndpoint(config.publicUrl, "COMMIT_PUBLIC_URL")
+    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-commit_session" : "commit_session"
     this.callback = `${this.publicUrl}/auth/litellm/callback`
     this.root = gatewayRoot(config.litellmApiBase, "LITELLM_API_URL")
     let issuer = this.root
@@ -221,12 +221,12 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
       if (registration.gateway !== this.root || registration.callback !== this.callback
         || registration.authorize !== `${issuer}/authorize`) {
-        throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
+        throw new Error("The LiteLLM registration must match this gateway and Commit callback.")
       }
       this.configured = registration
     }
     this.issuer = issuer
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "commit-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
     this.subjects = new SubjectIndex(store, this)
   }
 

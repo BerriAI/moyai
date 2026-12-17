@@ -1,8 +1,8 @@
-# Moyai
+# Commit
 
 Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -11,15 +11,15 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
+  web/      # Commit React 19 / Vite / Tailwind / shadcn UI
 charts/
-  moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
+  commit/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
 
 ### Runtime Profiles
 
 - **Portable Kubernetes (`portable`, default)**: Warm Kubernetes Pod pool via OpenSandbox (`@alibaba-group/opensandbox`) or namespace-local StatefulSet warm endpoints. Works on any standard EKS/GKE/AKS cluster without KVM or privileged host access.
-- **Fast Sandbox (`fast-sandbox`, optional)**: Same Moyai control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
+- **Fast Sandbox (`fast-sandbox`, optional)**: Same Commit control plane and runner protocol backed by Firecracker microVM slots (`charts/commit/values-fast-sandbox.yaml`).
 
 ### Core Guarantees
 
@@ -38,16 +38,16 @@ npm test
 npm run build
 ```
 
-Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
+Commit runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
-export DATABASE_URL=postgresql://localhost:5432/moyai
-export MOYAI_CHECKPOINT_STORAGE=local
+export DATABASE_URL=postgresql://localhost:5432/commit
+export COMMIT_CHECKPOINT_STORAGE=local
 npm run dev       # Control plane + built UI on http://127.0.0.1:8787
 npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
-For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+For single-process development, `COMMIT_CHECKPOINT_STORAGE=local COMMIT_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
 ### Computer
 
@@ -55,13 +55,13 @@ In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, t
 
 ### Skills and connectors
 
-Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Moyai.
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Commit.
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
 In a regular chat, Claude Code and Codex can search for a relevant skill even if you don’t name it. A selected skill applies to that message. If a skill is missing, check access for the current LiteLLM team and confirm that the skill has a downloadable `SKILL.md`.
 
-OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static runner, set it to the same HTTPS address as the Moyai server and restart the runner. It must be able to reach Moyai at that address.
+OpenSandbox sets `COMMIT_PUBLIC_URL` on new runners automatically. For a static runner, set it to the same HTTPS address as the Commit server and restart the runner. It must be able to reach Commit at that address.
 
 ### Session lookup
 
@@ -69,17 +69,17 @@ In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` M
 
 ### Bot chats and automations
 
-Open **Bots → Chat** to resume your private conversation with a bot. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
+Open **Bots → Chat** to resume your private conversation with a bot. Commit keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session. Bot instructions apply on each turn.
 
-- **Run in background** starts a separate session with its own workspace. Give it the context it needs. ACP adapters that advertise HTTP MCP can also call `delegate_task` during a bot chat. The runner must be able to reach `MOYAI_PUBLIC_URL`.
+- **Run in background** starts a separate session with its own workspace. Give it the context it needs. ACP adapters that advertise HTTP MCP can also call `delegate_task` during a bot chat. The runner must be able to reach `COMMIT_PUBLIC_URL`.
 - The chat receives the task link and its first turn’s result. Open a task to continue working in its session.
 - Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
 
-With Temporal enabled, Moyai reconciles cron automations into Temporal Schedules on startup and after edits. Grant the worker permission to manage schedules. Use the same timezone, task queue and signing secret across replicas. Replace all process-local schedulers together during an upgrade to avoid duplicate runs. Single-process mode uses Croner locally.
+With Temporal enabled, Commit reconciles cron automations into Temporal Schedules on startup and after edits. Grant the worker permission to manage schedules. Use the same timezone, task queue and signing secret across replicas. Replace all process-local schedulers together during an upgrade to avoid duplicate runs. Single-process mode uses Croner locally.
 
 #### Optional Hindsight memory
 
-To share decisions across a bot's chat, background tasks and automations, connect Hindsight's HTTP MCP server. Set `MOYAI_HINDSIGHT_MCP` on the Moyai server to a JSON object keyed by session user ID and then bot ID. In Helm, set `hindsight.existingSecret` to a Secret containing that key.
+To share decisions across a bot's chat, background tasks and automations, connect Hindsight's HTTP MCP server. Set `COMMIT_HINDSIGHT_MCP` on the Commit server to a JSON object keyed by session user ID and then bot ID. In Helm, set `hindsight.existingSecret` to a Secret containing that key.
 
 ```json
 {
@@ -89,7 +89,7 @@ To share decisions across a bot's chat, background tasks and automations, connec
 }
 ```
 
-Only matching sessions receive the configured endpoint. Use a separate bank per user and bot. The `/mcp/<bank>/` path selects the bank. Enforce access with an isolated tenant or a credential restricted to that bank. The runner receives this credential directly. For self-hosted Hindsight, limit tools with `HINDSIGHT_API_MCP_ENABLED_TOOLS=retain,recall,reflect`. If runners use `MOYAI_ALLOWED_GATEWAY_HOSTS`, include the Hindsight hostname.
+Only matching sessions receive the configured endpoint. Use a separate bank per user and bot. The `/mcp/<bank>/` path selects the bank. Enforce access with an isolated tenant or a credential restricted to that bank. The runner receives this credential directly. For self-hosted Hindsight, limit tools with `HINDSIGHT_API_MCP_ENABLED_TOOLS=retain,recall,reflect`. If runners use `COMMIT_ALLOWED_GATEWAY_HOSTS`, include the Hindsight hostname.
 
 An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is agent-driven. For example, add “Recall relevant decisions from Hindsight before starting work. Retain confirmed decisions and final outcomes. Omit secrets.” to the bot's instructions. Hindsight indexes retained content asynchronously.
 
@@ -97,9 +97,9 @@ An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is
 
 Follow the [deployment guide](docs/deploy.md) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.
 
-Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
+Roll out the version that adds `temporal.commandSequenceEnabled` with the setting left at its default, `false`. After all workers on the task queue have upgraded to that version or later, set `temporal.commandSequenceEnabled: true` (or `COMMIT_TEMPORAL_COMMAND_SEQUENCE_ENABLED=true` outside Helm) to deduplicate retried signals across continue-as-new. After enabling it, do not roll back to workers that predate the setting: turning it back off does not remove deduplication decisions recorded in workflow history.
 
-The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Moyai offline. The budget does not protect against a node failure or forced termination.
+The chart defaults to one server replica. Its PodDisruptionBudget blocks voluntary eviction of that replica, so a node drain must wait rather than take Commit offline. The budget does not protect against a node failure or forced termination.
 
 The chart requires Kubernetes 1.30 or later for the `preStop.sleep` lifecycle hook. On Kubernetes 1.30 through 1.33, the `PodLifecycleSleepAction` feature gate must remain enabled (the default).
 
@@ -113,13 +113,13 @@ For an ALB that registers pod IPs, have the cluster operator label the namespace
 
 Set `ingress.enabled: true` with `ingress.host` for a chart-managed ALB. If the target group binding does not exist yet, first install with `replicaCount: 0` and autoscaling disabled. Wait for the controller to create the IP target group binding for the Service, then upgrade with the intended replica settings. On existing installs with an externally managed ALB, keep it external and configure the same IP target type, `/api/health` health check and deregistration delay there. Verify that new pods have a target health readiness gate before retiring existing pods.
 
-Keep `rollout.preStopSeconds` longer than the target group's deregistration delay. `rollout.drainSeconds` sets the maximum wait for active HTTP requests (45 seconds by default) via `MOYAI_HTTP_DRAIN_SECONDS`. The chart requires `rollout.terminationGracePeriodSeconds` to cover both delays plus at least 10 seconds for worker and resource cleanup. Increase the grace period if cleanup takes longer. Session event streams reconnect using their last received cursor.
+Keep `rollout.preStopSeconds` longer than the target group's deregistration delay. `rollout.drainSeconds` sets the maximum wait for active HTTP requests (45 seconds by default) via `COMMIT_HTTP_DRAIN_SECONDS`. The chart requires `rollout.terminationGracePeriodSeconds` to cover both delays plus at least 10 seconds for worker and resource cleanup. Increase the grace period if cleanup takes longer. Session event streams reconnect using their last received cursor.
 
 For a chart-managed ALB, extra target group attributes in `ingress.annotations` are preserved, but `ingress.alb.deregistrationDelaySeconds` always sets the deregistration delay.
 
-The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
+The chart uses one Commit image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
 
-To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
+To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `commit-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Commit launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
 
 Set `opensandbox.readyReserve` to keep a fixed reserve of ready runners for the default blueprint (17–100). The deployment waits for the new image's reserve before routing traffic to it; budget for two reserves during a rolling upgrade. Turns over reserve capacity queue until a warm runner is available instead of cold-creating. For a 20-runner reserve and a 16-turn burst, budget for 56 sandboxes during an image rollout: 224 GiB of sandbox requests at 4 GiB each, plus existing sessions and cluster headroom. Check CPU quota and schedulable node capacity separately before enabling it.
 
@@ -167,14 +167,14 @@ opensandbox:
 
 A memory-only override keeps the default `500m` CPU request for `portable-default`.
 
-The chart's top-level `resources` sets the Moyai server size. If you use
+The chart's top-level `resources` sets the Commit server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
 For static runner pools, set `runnerBind.existingSecret` and `runnerBind.secretKey` to
 an operator-created Secret and its Ed25519 private PEM key in the server's namespace.
-Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's
+Set `COMMIT_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's
 deployment. Do not give the private key to runners. New OpenSandbox runners receive
-the public key and `MOYAI_ALLOWED_CHECKPOINT_ORIGINS` at creation. A signed bind supplies the origins
+the public key and `COMMIT_ALLOWED_CHECKPOINT_ORIGINS` at creation. A signed bind supplies the origins
 to static runners. Drain and upgrade static pools with the server together: old pool
 servers cannot bind new runners, and new servers with a signing key do not send unsigned
 requests to old runners. Upgrade the OpenSandbox provider before switching the runner
@@ -185,7 +185,7 @@ checkpoint configuration. Local `file:` checkpoints do not require an origin.
 ### Prepare repository workspaces
 
 Operators can set `opensandbox.blueprintPrepareCommands` in Helm (or set
-`MOYAI_BLUEPRINT_PREPARE_COMMANDS` to a JSON object mapping blueprint IDs to command arrays):
+`COMMIT_BLUEPRINT_PREPARE_COMMANDS` to a JSON object mapping blueprint IDs to command arrays):
 
 ```yaml
 opensandbox:
@@ -196,9 +196,9 @@ opensandbox:
 
 Configure a runner binding key as above before enabling setup and use runners that
 have the matching public key and support workspace preparation. Only add trusted
-commands, and never put secrets in the command list. Moyai runs setup from the
+commands, and never put secrets in the command list. Commit runs setup from the
 workspace root in Bash after writing the authorized repository catalog
-(`.moyai/repositories.json`) and before starting the agent. The Git credential helper
+(`.commit/repositories.json`) and before starting the agent. The Git credential helper
 is available if setup needs to clone an authorized repository. Repositories are not
 automatically cloned.
 
@@ -211,35 +211,35 @@ checkpoints can omit installed dependencies.
 
 ### Recover turns after a worker restart
 
-Each Moyai server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
+Each Commit server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.
 
-When `temporal.address` is set in Helm, the task queue defaults to `<release namespace>-<moyai fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. Leaving `temporal.address` empty disables the Temporal worker for single-process development installs.
+When `temporal.address` is set in Helm, the task queue defaults to `<release namespace>-<commit fullname>-sessions`. Use a dedicated queue for each deployment and share it across replicas. Leaving `temporal.address` empty disables the Temporal worker for single-process development installs.
 
-Outside Helm, `MOYAI_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `MOYAI_TEMPORAL_TASK_QUEUE` to `moyai-sessions`. Both setups default `MOYAI_TEMPORAL_NAMESPACE` to `default`.
+Outside Helm, `COMMIT_TEMPORAL_ADDRESS` defaults to `127.0.0.1:7233` and `COMMIT_TEMPORAL_TASK_QUEUE` to `commit-sessions`. Both setups default `COMMIT_TEMPORAL_NAMESPACE` to `default`.
 
-Moyai commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
+Commit commits each run, user message and pending command together. The relay signals one workflow per session. Turns execute in order and approval and interrupt signals can reach the current turn. Temporal receives command identifiers and the action kind. The worker loads credentials at dispatch and reads output from the runner. API replicas serve the committed Postgres event log over SSE. Use shared checkpoint storage and the same session secret across replicas.
 
-After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. If admission never reached the runner, the replacement can submit the same turn against the same runner reservation. An already admitted turn is not started again. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Moyai reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process.
+After a worker exits, a replacement reconnects to the same sandbox and reads from the last committed event. If admission never reached the runner, the replacement can submit the same turn against the same runner reservation. An already admitted turn is not started again. The runner retains up to 8 MiB of the current or most recent turn. If the runner or cursor is gone, Commit reports an uncertain outcome. Check the workspace and external actions before submitting a new turn. A portable checkpoint restores files and native conversation state on a later allocation. It cannot restore an interrupted process.
 
 ### Checkpoint storage
 
-Runners upload and download workspace checkpoints with short-lived signed URLs. Choose the backend with `MOYAI_CHECKPOINT_STORAGE` (Helm: `storage.backend`):
+Runners upload and download workspace checkpoints with short-lived signed URLs. Choose the backend with `COMMIT_CHECKPOINT_STORAGE` (Helm: `storage.backend`):
 
 | Backend | When | Notes |
 | --- | --- | --- |
-| `s3` | Default when `MOYAI_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`MOYAI_S3_REGION`) and optional endpoint (`MOYAI_S3_ENDPOINT`). No size limit from Moyai. |
-| `postgres` | Server default without a bucket; Helm default with a database and no bucket | Moyai relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
-| `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
+| `s3` | Default when `COMMIT_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`COMMIT_S3_REGION`) and optional endpoint (`COMMIT_S3_ENDPOINT`). No size limit from Commit. |
+| `postgres` | Server default without a bucket; Helm default with a database and no bucket | Commit relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
+| `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `COMMIT_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
 
 Helm uses `Recreate` for local storage: updates cause downtime rather than letting two pods serve different local checkpoint sets. Local checkpoints do not survive pod replacement. PostgreSQL and S3 keep `RollingUpdate`.
 
-The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversized, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. PostgreSQL archives are capped at 1 GiB by default; set `MOYAI_CHECKPOINT_MAX_BYTES` to a smaller cap if needed. The local development relay stays at 64 MiB. A PostgreSQL relay transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy). Plan for roughly 5 extra database connections per server replica, archive storage in PostgreSQL, and temporary archive space on each runner. Transfer URLs are bearer credentials, so keep them out of logs.
+The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversized, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. PostgreSQL archives are capped at 1 GiB by default; set `COMMIT_CHECKPOINT_MAX_BYTES` to a smaller cap if needed. The local development relay stays at 64 MiB. A PostgreSQL relay transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy). Plan for roughly 5 extra database connections per server replica, archive storage in PostgreSQL, and temporary archive space on each runner. Transfer URLs are bearer credentials, so keep them out of logs.
 
 Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
 
-**Migrating.** Checkpoints are not copied automatically between backends, and Moyai never reads a pod-local directory as a fallback. Before switching backends, copy existing archives to the destination under the same keys.
+**Migrating.** Checkpoints are not copied automatically between backends, and Commit never reads a pod-local directory as a fallback. Before switching backends, copy existing archives to the destination under the same keys.
 
-For a local-to-PostgreSQL cutover, drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `MOYAI_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Moyai checkout, set `DATABASE_URL` for the session database and set `MOYAI_CHECKPOINT_MAX_BYTES` if the destination uses a smaller cap, then run:
+For a local-to-PostgreSQL cutover, drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `COMMIT_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Commit checkout, set `DATABASE_URL` for the session database and set `COMMIT_CHECKPOINT_MAX_BYTES` if the destination uses a smaller cap, then run:
 
 ```sh
 node packages/server/dist/runtime/checkpoint-migrate-local.js /path/to/staged-checkpoints
@@ -251,80 +251,80 @@ To run the two-replica handoff tests locally, start `temporal server start-dev` 
 
 ```bash
 npm run build
-MOYAI_TEST_DATABASE_URL=postgresql://localhost:5432/moyai_test \
-  MOYAI_TEST_TEMPORAL_ADDRESS=127.0.0.1:7233 npm test -w @moyai/server
+COMMIT_TEST_DATABASE_URL=postgresql://localhost:5432/commit_test \
+  COMMIT_TEST_TEMPORAL_ADDRESS=127.0.0.1:7233 npm test -w @commit/server
 ```
 
-OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`MOYAI_OPENSANDBOX_WARM_POOL_MIN` and `MOYAI_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, must be between 0 and 10, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; legacy 0 alone still disables the pool.
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`COMMIT_OPENSANDBOX_WARM_POOL_MIN` and `COMMIT_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, must be between 0 and 10, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `COMMIT_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; legacy 0 alone still disables the pool.
 
-The pool's refill target rises by one per default-blueprint allocation in the last minute, up to the maximum. As demand falls, refills retire ready idle sandboxes above the target without counting in-progress reservations as ready. The `opensandbox.warmPoolMaxConcurrentCreates` / `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, range 1–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share the pool's demand and capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
+The pool's refill target rises by one per default-blueprint allocation in the last minute, up to the maximum. As demand falls, refills retire ready idle sandboxes above the target without counting in-progress reservations as ready. The `opensandbox.warmPoolMaxConcurrentCreates` / `COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, range 1–10). Replicas using the same PostgreSQL database and `COMMIT_INTERNAL_URL` share the pool's demand and capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
 
-Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
+Commit's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
 ## Sign in with LiteLLM Gateway
 
-To let users sign in through LiteLLM instead of using Moyai accounts and Okta, set `auth.mode=litellm` and point `gateway.apiBase` at a gateway that supports hosted sign-in and publishes `/.well-known/litellm-cli-auth`. Connect Moyai's public HTTPS URL in the LiteLLM dashboard (`moyai_url`). The callback is `/auth/litellm/callback`. Users choose a team during sign-in and use its models and MCP tools without a virtual key.
+To let users sign in through LiteLLM instead of using Commit accounts and Okta, set `auth.mode=litellm` and point `gateway.apiBase` at a gateway that supports hosted sign-in and publishes `/.well-known/litellm-cli-auth`. Connect Commit's public HTTPS URL in the LiteLLM dashboard (`commit_url`). The callback is `/auth/litellm/callback`. Users choose a team during sign-in and use its models and MCP tools without a virtual key.
 
-Outside Helm, set `MOYAI_AUTH_MODE=litellm`, `LITELLM_API_URL`, `MOYAI_PUBLIC_URL`, `MOYAI_SESSION_SECRET`, and `DATABASE_URL`. Moyai accepts the gateway URL with or without `/v1`. It registers automatically or accepts an existing `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback. In-memory mode keeps sign-ins for the lifetime of one process.
+Outside Helm, set `COMMIT_AUTH_MODE=litellm`, `LITELLM_API_URL`, `COMMIT_PUBLIC_URL`, `COMMIT_SESSION_SECRET`, and `DATABASE_URL`. Commit accepts the gateway URL with or without `/v1`. It registers automatically or accepts an existing `COMMIT_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback. In-memory mode keeps sign-ins for the lifetime of one process.
 
-Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
+Commit uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Commit sessions and automations. Signing out ends the grant immediately in Commit and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
 ## Slack workspace bot
 
 Open **Settings → Slack → Connect Slack** and follow [Connect Slack](docs/connect-slack.md) to install and test the workspace bot.
 
-Moyai verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. **Disconnect** removes the stored installation and stops delivery.
+Commit verifies incoming Slack events and stores the app credentials and OAuth tokens encrypted in PostgreSQL. **Disconnect** removes the stored installation and stops delivery.
 
-Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and replies when it needs your input or has a result. Click `[↗︎]` on a reply to follow the work in Moyai. You can ask follow-ups without another mention.
+Mention Commit or send a DM. For longer tasks, Commit acknowledges the request and replies when it needs your input or has a result. Click `[↗︎]` on a reply to follow the work in Commit. You can ask follow-ups without another mention.
 
-To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
+To share files, attach a screenshot and ask Commit to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
-Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `/model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
+Invite Commit to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Commit picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `/model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
 
-Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
+Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Commit allow @teammate` or `@Commit revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
+A thread's session also takes slash commands in a mention. `@Commit /model` shows the session's agent and model, `@Commit /model <model-id>` uses another model from the next turn, and `@Commit /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Commit /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
 
-Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
+Commit replies in the same thread or DM. To start a separate thread, tag a channel you and Commit both belong to, for example `@Commit post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 
-Web chat stays private, even in a session you started in Slack. To share something, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
+Web chat stays private, even in a session you started in Slack. To share something, ask Commit to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
 
-Ask Moyai to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Moyai does not index your workspace or search DMs.
+Ask Commit to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Commit does not index your workspace or search DMs.
 
 For an existing app, open **Settings → Slack → Manage**. Add the `message.channels` and `message.groups` events and the `channels:history`, `groups:history`, `channels:read` and `groups:read` bot scopes, then reinstall the app.
 
-If a mention starts a session in an existing thread, Moyai includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Moyai starts with the mention alone.
+If a mention starts a session in an existing thread, Commit includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Commit starts with the mention alone.
 
-For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
+For deployment operators: the Slack callback needs Commit's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `COMMIT_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Commit.
 
 ## Accounts, roles, and single sign-on
 
 See [Connect Okta](docs/connect-okta.md) for single sign-on and [Add users and teams](docs/users-and-teams.md).
 
-Set `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
+Set `COMMIT_AUTH_MODE=accounts`, `COMMIT_PUBLIC_URL`, a random `COMMIT_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
 
 ```sh
-MOYAI_AUTH_MODE=accounts
+COMMIT_AUTH_MODE=accounts
 ```
 
-On a new install, the first visitor sees **Set up Moyai** and creates the platform admin with an email and password. The setup screen closes once an admin exists. The admin then opens **Settings**.
+On a new install, the first visitor sees **Set up Commit** and creates the platform admin with an email and password. The setup screen closes once an admin exists. The admin then opens **Settings**.
 
-**Settings → AI Gateway** connects LiteLLM. With **Service account token**, everyone uses the gateway permissions of the token, which Moyai stores encrypted in PostgreSQL. With **Token exchange**, Moyai forwards each SSO user's IdP-issued JWT directly to LiteLLM and renews it with the IdP's refresh token. Configure single sign-on before using this method. **Test connection** lists models with the selected credential; for token exchange, save the settings and sign in with SSO before testing. Changing the gateway URL or authentication method requires SSO users to sign in again. Existing `LITELLM_API_URL` and `LITELLM_API_KEY` values seed legacy connections; they do not override settings saved in the UI.
+**Settings → AI Gateway** connects LiteLLM. With **Service account token**, everyone uses the gateway permissions of the token, which Commit stores encrypted in PostgreSQL. With **Token exchange**, Commit forwards each SSO user's IdP-issued JWT directly to LiteLLM and renews it with the IdP's refresh token. Configure single sign-on before using this method. **Test connection** lists models with the selected credential; for token exchange, save the settings and sign in with SSO before testing. Changing the gateway URL or authentication method requires SSO users to sign in again. Existing `LITELLM_API_URL` and `LITELLM_API_KEY` values seed legacy connections; they do not override settings saved in the UI.
 
-**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. Configure your identity provider to include the team claim (default `groups`) in the ID token with the LiteLLM team ID. If discovery advertises a scope with the same name as the claim, Moyai requests it automatically.
+**Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Commit checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Commit goes straight to the identity provider. The password form stays at `/?local` for admins. Commit uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. Configure your identity provider to include the team claim (default `groups`) in the ID token with the LiteLLM team ID. If discovery advertises a scope with the same name as the claim, Commit requests it automatically.
 
-**Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
+**Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Commit always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
 
-Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
+Roles come only from Commit's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 
 In Helm, set `auth.mode=accounts`, `auth.sessionSecretExistingSecret`, `database.existingSecret`, and optionally `gateway.apiBase`.
 
-To start with single sign-on already connected, also set `auth.sso.issuer`, `auth.sso.clientId`, and `auth.sso.clientSecretExistingSecret` (key `auth.sso.clientSecretKey`, default `MOYAI_SSO_CLIENT_SECRET`), plus `auth.sso.scopes`, `auth.sso.teamClaim`, or `auth.sso.audience` when they differ from the defaults. Moyai applies these values on startup whenever they change, so edits made in Settings, including turning single sign-on off, stand until the Helm values change. If the issuer's discovery document can't be read, or the values switch to another issuer while no admin signs in with a password, Moyai logs a warning and doesn't save them. There is no setup screen. When no admin exists, the first person to sign in becomes the admin. Someone signing in for the first time with a verified email (`email_verified`) that belongs to an admin's password account also joins as an admin, and everyone who already has an account keeps their role.
+To start with single sign-on already connected, also set `auth.sso.issuer`, `auth.sso.clientId`, and `auth.sso.clientSecretExistingSecret` (key `auth.sso.clientSecretKey`, default `COMMIT_SSO_CLIENT_SECRET`), plus `auth.sso.scopes`, `auth.sso.teamClaim`, or `auth.sso.audience` when they differ from the defaults. Commit applies these values on startup whenever they change, so edits made in Settings, including turning single sign-on off, stand until the Helm values change. If the issuer's discovery document can't be read, or the values switch to another issuer while no admin signs in with a password, Commit logs a warning and doesn't save them. There is no setup screen. When no admin exists, the first person to sign in becomes the admin. Someone signing in for the first time with a verified email (`email_verified`) that belongs to an admin's password account also joins as an admin, and everyone who already has an account keeps their role.
 
 ## GitHub organization access
 
-A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
+A Commit administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
 
 ## Workload identity (OIDC)
 
-Enabled in **Settings → Cloud access** (or with `MOYAI_WORKLOAD_IDENTITY=true`), the Moyai server becomes an OIDC issuer and every active turn can mint short-lived identity tokens with the `moyai-oidc` CLI on the sandbox PATH. Admins add cloud targets — AWS IAM roles, GCP service accounts, Vault roles — in the same Settings page, and sessions are told about them automatically each turn: no static cloud credentials in sandboxes, no hand-written access prompts, and audit logs that name the session and its owner. See [Workload identity](docs/workload-identity.md).
+Enabled in **Settings → Cloud access** (or with `COMMIT_WORKLOAD_IDENTITY=true`), the Commit server becomes an OIDC issuer and every active turn can mint short-lived identity tokens with the `commit-oidc` CLI on the sandbox PATH. Admins add cloud targets — AWS IAM roles, GCP service accounts, Vault roles — in the same Settings page, and sessions are told about them automatically each turn: no static cloud credentials in sandboxes, no hand-written access prompts, and audit logs that name the session and its owner. See [Workload identity](docs/workload-identity.md).

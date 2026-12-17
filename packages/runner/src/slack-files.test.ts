@@ -14,7 +14,7 @@ import { CaptureFiles } from "./computer/files.js"
 import { registerSlackFiles } from "./slack-files.js"
 
 test("attachments reject traversals, links, hidden state and unpublished captures", async t => {
-  const folder = await mkdtemp(join(tmpdir(), "moyai-attachments-"))
+  const folder = await mkdtemp(join(tmpdir(), "commit-attachments-"))
   t.after(() => rm(folder, { recursive: true, force: true }))
   const root = join(folder, "workspace")
   await mkdir(join(root, "report"), { recursive: true })
@@ -53,7 +53,7 @@ test("attachments reject traversals, links, hidden state and unpublished capture
 })
 
 test("Slack file tools transfer exact bytes without exposing tokens, file contents or download URLs", async t => {
-  const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
+  const workspace = await mkdtemp(join(tmpdir(), "commit-slack-files-"))
   const api = Fastify()
   const runner = Fastify()
   const files = registerSlackFiles(runner, workspace)
@@ -61,28 +61,28 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const calls: unknown[] = []
   let status = 200
   let uploadError: string | undefined
-  api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
+  api.addContentTypeParser("application/vnd.commit.slack-file", (_, stream, done) => done(null, stream))
   api.post("/download", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     calls.push(request.body)
-    return reply.header("x-moyai-extension", ".png").type("application/octet-stream").send(bytes)
+    return reply.header("x-commit-extension", ".png").type("application/octet-stream").send(bytes)
   })
   api.post("/avatar", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     calls.push(request.body)
     if (status === 404) return reply.code(404).send("private details")
-    return reply.header("x-moyai-extension", ".jpg").type("image/jpeg").send(bytes)
+    return reply.header("x-commit-extension", ".jpg").type("image/jpeg").send(bytes)
   })
   api.post("/upload", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     if (status === 403) return reply.code(403).send()
-    const length = Number(request.headers["x-moyai-upload-length"])
+    const length = Number(request.headers["x-commit-upload-length"])
     const body = await buffer(request.body as Readable)
     const meta = JSON.parse(body.subarray(0, length).toString())
     assert.equal(request.headers["content-length"], String(length + bytes.length))
     assert.deepEqual(body.subarray(length), bytes)
     calls.push(meta)
-    if (uploadError) reply.header("x-moyai-slack-upload-error", uploadError)
+    if (uploadError) reply.header("x-commit-slack-upload-error", uploadError)
     if (status !== 200) return reply.code(status).send("private details")
     return { channel: "C1", fileId: "F2" }
   })
@@ -173,10 +173,10 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
 })
 
 test("a live direction stages its inputs once and keeps text when one file fails", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-inputs-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-inputs-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const read = t.mock.fn(async (_messageId: string, id: string) => id === "F1"
-    ? new Response("plot", { headers: { "content-length": "4", "x-moyai-extension": ".png" } })
+    ? new Response("plot", { headers: { "content-length": "4", "x-commit-extension": ".png" } })
     : new Response(null, { status: 424 }))
   const prepare = prepareInputs(root, new AbortController().signal, read)
   const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, prepare)
@@ -216,7 +216,7 @@ test("a stalled attachment cannot block a prompt, while cancelling the turn stil
 })
 
 test("closing a turn cancels all input writes before checkpoint and preserves the direction", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-closing-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-closing-"))
   const run = new AbortController()
   t.after(async () => {
     run.abort()
@@ -262,7 +262,7 @@ test("an interrupted transfer is safe to retry until injection begins", async ()
 })
 
 test("image blocks preserve input order and keep binary data out of the text prompt", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-images-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-images-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) => {
     if (id === "first") await new Promise(resolve => setImmediate(resolve))
@@ -278,7 +278,7 @@ test("image blocks preserve input order and keep binary data out of the text pro
 })
 
 test("only successfully staged images count against one prompt's inline allowance", async t => {
-  const root = await mkdtemp(join(tmpdir(), "moyai-preview-"))
+  const root = await mkdtemp(join(tmpdir(), "commit-preview-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const image = Buffer.alloc(4 * 1024 * 1024, 7)
   const prepare = prepareInputs(root, new AbortController().signal, async (_messageId, id) =>

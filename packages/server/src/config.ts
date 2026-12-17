@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@commit/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -73,26 +73,26 @@ function postgresTarget(connectionString: string): string | undefined {
 }
 
 function sandboxTestServices(env: NodeJS.ProcessEnv) {
-  const databaseUrl = env.MOYAI_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
-  const temporalAddress = env.MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
+  const databaseUrl = env.COMMIT_SANDBOX_TEST_DATABASE_URL?.trim() || undefined
+  const temporalAddress = env.COMMIT_SANDBOX_TEST_TEMPORAL_ADDRESS?.trim() || undefined
   if (!databaseUrl && !temporalAddress) return undefined
-  const blueprints = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)
-  const bots = parseIdList(env.MOYAI_SANDBOX_TEST_SERVICES_BOTS)
+  const blueprints = parseIdList(env.COMMIT_SANDBOX_TEST_SERVICES_BLUEPRINTS)
+  const bots = parseIdList(env.COMMIT_SANDBOX_TEST_SERVICES_BOTS)
   if (!blueprints.length || !bots.length) {
-    throw new Error("Sandbox test services require MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS and MOYAI_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
+    throw new Error("Sandbox test services require COMMIT_SANDBOX_TEST_SERVICES_BLUEPRINTS and COMMIT_SANDBOX_TEST_SERVICES_BOTS to opt in blueprint and QA bot IDs.")
   }
   const controlPlaneUrl = env.DATABASE_URL?.trim()
   if (databaseUrl && controlPlaneUrl) {
     const testTarget = postgresTarget(databaseUrl)
     if (databaseUrl === controlPlaneUrl || (testTarget !== undefined && testTarget === postgresTarget(controlPlaneUrl))) {
-      throw new Error("MOYAI_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
+      throw new Error("COMMIT_SANDBOX_TEST_DATABASE_URL must point at a dedicated test database, never the control-plane DATABASE_URL.")
     }
   }
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
 const HindsightEndpoint = McpEndpointSchema.extend({
-  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
+  url: z.string().transform(value => signInEndpoint(value, "COMMIT_HINDSIGHT_MCP"))
     .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
     .transform(url => `${url}/`),
 })
@@ -106,7 +106,7 @@ function parseJsonSetting(raw: string | undefined, setting: string): unknown {
   }
 }
 
-export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
+export const DEFAULT_SESSION_SECRET = "commit-dev-session-secret"
 
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
@@ -120,7 +120,7 @@ const ConfigSchema = z.object({
   temporalCommandSequenceEnabled: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
   temporalNamespace: z.string().trim().min(1).default("default"),
-  temporalTaskQueue: z.string().trim().min(1).default("moyai-sessions"),
+  temporalTaskQueue: z.string().trim().min(1).default("commit-sessions"),
   temporalWorkflowBundle: z.string().trim().min(1).optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
 
@@ -183,13 +183,13 @@ const ConfigSchema = z.object({
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
   s3Endpoint: z.string().optional(),
-  // postgres (default without S3), s3 (default with MOYAI_S3_BUCKET) or local (development only).
+  // postgres (default without S3), s3 (default with COMMIT_S3_BUCKET) or local (development only).
   checkpointStorage: z.enum(["postgres", "s3", "local"]).optional(),
   checkpointMaxBytes: z.coerce.number().int().positive().max(1024 ** 3).optional(),
-  localCheckpointDir: z.string().default("/tmp/moyai-checkpoints"),
+  localCheckpointDir: z.string().default("/tmp/commit-checkpoints"),
 
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
-  // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
+  // Accounts mode keeps users, roles and single sign-on settings in Commit's database.
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
@@ -208,7 +208,7 @@ const ConfigSchema = z.object({
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
-  otelServiceName: z.string().default("moyai-server"),
+  otelServiceName: z.string().default("commit-server"),
 
   // Static UI directory
   staticDir: z.string().optional(),
@@ -221,35 +221,35 @@ export type AppConfig = z.infer<typeof ConfigSchema>
 export type SsoSeed = NonNullable<AppConfig["ssoSeed"]>
 
 function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
-  const issuer = env.MOYAI_SSO_ISSUER?.trim()
+  const issuer = env.COMMIT_SSO_ISSUER?.trim()
   if (!issuer) return undefined
-  const clientId = env.MOYAI_SSO_CLIENT_ID?.trim()
-  if (!clientId) throw new Error("MOYAI_SSO_ISSUER requires MOYAI_SSO_CLIENT_ID.")
+  const clientId = env.COMMIT_SSO_CLIENT_ID?.trim()
+  if (!clientId) throw new Error("COMMIT_SSO_ISSUER requires COMMIT_SSO_CLIENT_ID.")
   return {
-    issuer: signInEndpoint(issuer, "MOYAI_SSO_ISSUER"),
+    issuer: signInEndpoint(issuer, "COMMIT_SSO_ISSUER"),
     clientId,
-    clientSecret: env.MOYAI_SSO_CLIENT_SECRET?.trim() || undefined,
-    scopes: env.MOYAI_SSO_SCOPES?.trim() || undefined,
-    teamClaim: env.MOYAI_SSO_TEAM_CLAIM?.trim() || undefined,
-    audience: env.MOYAI_SSO_AUDIENCE?.trim() || undefined,
+    clientSecret: env.COMMIT_SSO_CLIENT_SECRET?.trim() || undefined,
+    scopes: env.COMMIT_SSO_SCOPES?.trim() || undefined,
+    teamClaim: env.COMMIT_SSO_TEAM_CLAIM?.trim() || undefined,
+    audience: env.COMMIT_SSO_AUDIENCE?.trim() || undefined,
   }
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
-  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
+  const legacyWarmPoolSize = env.COMMIT_OPENSANDBOX_WARM_POOL_SIZE?.trim()
+  const warmPoolMin = env.COMMIT_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
   let litellmSeedBase: string | undefined
-  if (env.MOYAI_AUTH_MODE === "litellm") {
+  if (env.COMMIT_AUTH_MODE === "litellm") {
     const url = env.LITELLM_API_URL?.trim()
-    if (!url) throw new Error("MOYAI_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
+    if (!url) throw new Error("COMMIT_AUTH_MODE=litellm requires LITELLM_API_URL, e.g. https://gateway.example.com.")
     const gateway = signInEndpoint(url, "LITELLM_API_URL")
     litellmApiUrl = gateway
     litellmApiBase = gateway.endsWith("/v1") ? gateway : `${gateway}/v1`
-  } else if (env.MOYAI_AUTH_MODE === "oidc") {
-    throw new Error("Replace MOYAI_AUTH_MODE=oidc with MOYAI_AUTH_MODE=accounts, then configure single sign-on in Settings.")
-  } else if (env.MOYAI_AUTH_MODE === "accounts") {
+  } else if (env.COMMIT_AUTH_MODE === "oidc") {
+    throw new Error("Replace COMMIT_AUTH_MODE=oidc with COMMIT_AUTH_MODE=accounts, then configure single sign-on in Settings.")
+  } else if (env.COMMIT_AUTH_MODE === "accounts") {
     const url = env.LITELLM_API_URL?.trim()
     if (url) {
       const gateway = gatewayRoot(url, "LITELLM_API_URL", { allowHttp: true })
@@ -258,55 +258,55 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     } else {
       litellmSeedBase = env.LITELLM_API_BASE?.trim() || undefined
     }
-  } else if (env.MOYAI_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
+  } else if (env.COMMIT_GATEWAY_LOGIN?.trim().toLowerCase() === "true") {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
-    throw new Error("Replace MOYAI_GATEWAY_LOGIN with MOYAI_AUTH_MODE=litellm and set LITELLM_API_URL.")
+    throw new Error("Replace COMMIT_GATEWAY_LOGIN with COMMIT_AUTH_MODE=litellm and set LITELLM_API_URL.")
   }
   return ConfigSchema.parse({
     port: env.PORT,
-    httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
+    httpDrainSeconds: env.COMMIT_HTTP_DRAIN_SECONDS,
     host: env.HOST,
-    publicUrl: env.MOYAI_PUBLIC_URL,
-    internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
+    publicUrl: env.COMMIT_PUBLIC_URL,
+    internalUrl: env.COMMIT_INTERNAL_URL?.trim() || env.COMMIT_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
-    databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
-    temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
-    temporalCommandSequenceEnabled: env.MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
-    temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,
-    temporalNamespace: env.MOYAI_TEMPORAL_NAMESPACE,
-    temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
-    temporalWorkflowBundle: env.MOYAI_TEMPORAL_WORKFLOW_BUNDLE,
-    runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
+    databasePoolMax: env.COMMIT_DATABASE_POOL_MAX?.trim() || undefined,
+    temporalEnabled: env.COMMIT_TEMPORAL_ENABLED?.trim().toLowerCase(),
+    temporalCommandSequenceEnabled: env.COMMIT_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
+    temporalAddress: env.COMMIT_TEMPORAL_ADDRESS,
+    temporalNamespace: env.COMMIT_TEMPORAL_NAMESPACE,
+    temporalTaskQueue: env.COMMIT_TEMPORAL_TASK_QUEUE,
+    temporalWorkflowBundle: env.COMMIT_TEMPORAL_WORKFLOW_BUNDLE,
+    runtimeProfile: env.COMMIT_RUNTIME_PROFILE,
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
-    runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
+    runnerBindPrivateKey: env.COMMIT_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
-    openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
-    openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
+    openSandboxReadyTimeoutSeconds: env.COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
+    openSandboxRequireRunnerSandboxId: env.COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
-    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
+    openSandboxWarmPoolMax: env.COMMIT_OPENSANDBOX_WARM_POOL_MAX?.trim()
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
-    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
-    openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
-    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
-    sandboxImage: env.MOYAI_SANDBOX_IMAGE,
-    blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
-    blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
+    openSandboxWarmPoolMaxConcurrentCreates: env.COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
+    openSandboxReadyReserve: env.COMMIT_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
+    openSandboxWarmPoolOverflow: env.COMMIT_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
+    sandboxImage: env.COMMIT_SANDBOX_IMAGE,
+    blueprintResources: parseJsonSetting(env.COMMIT_BLUEPRINT_RESOURCES, "COMMIT_BLUEPRINT_RESOURCES"),
+    blueprintIdleTimeouts: parseJsonSetting(env.COMMIT_BLUEPRINT_IDLE_TIMEOUTS, "COMMIT_BLUEPRINT_IDLE_TIMEOUTS"),
     sandboxTestServices: sandboxTestServices(env),
-    hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
-    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
-    sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
-    sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
-    sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
+    hindsightMcp: parseJsonSetting(env.COMMIT_HINDSIGHT_MCP, "COMMIT_HINDSIGHT_MCP"),
+    blueprintPrepareCommands: parseJsonSetting(env.COMMIT_BLUEPRINT_PREPARE_COMMANDS, "COMMIT_BLUEPRINT_PREPARE_COMMANDS"),
+    sandboxEndpoints: env.COMMIT_SANDBOX_ENDPOINTS,
+    sandboxRunnerPort: env.COMMIT_SANDBOX_RUNNER_PORT,
+    sandboxIdleTimeoutSeconds: env.COMMIT_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
     litellmSeedBase,
-    gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
+    gatewayLoginRegistration: env.COMMIT_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
-    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
-    gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
+    gatewayRequestTagsEnabled: env.COMMIT_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
+    gatewayExtraRequestTags: parseIdList(env.COMMIT_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
-    defaultModel: env.MOYAI_DEFAULT_MODEL,
+    defaultModel: env.COMMIT_DEFAULT_MODEL,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,
@@ -318,20 +318,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
       : undefined,
-    webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
-    s3Bucket: env.MOYAI_S3_BUCKET,
-    s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
-    s3Endpoint: env.MOYAI_S3_ENDPOINT,
-    checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
-    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
-    localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
-    authMode: env.MOYAI_AUTH_MODE,
-    authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
-    sessionSecret: env.MOYAI_SESSION_SECRET,
-    ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
-    workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
+    webhookSecret: env.COMMIT_WEBHOOK_SECRET || undefined,
+    s3Bucket: env.COMMIT_S3_BUCKET,
+    s3Region: env.AWS_REGION ?? env.COMMIT_S3_REGION,
+    s3Endpoint: env.COMMIT_S3_ENDPOINT,
+    checkpointStorage: env.COMMIT_CHECKPOINT_STORAGE?.trim() || undefined,
+    checkpointMaxBytes: env.COMMIT_CHECKPOINT_MAX_BYTES?.trim() || undefined,
+    localCheckpointDir: env.COMMIT_LOCAL_CHECKPOINT_DIR,
+    authMode: env.COMMIT_AUTH_MODE,
+    authProxySecret: env.COMMIT_AUTH_PROXY_SECRET,
+    sessionSecret: env.COMMIT_SESSION_SECRET,
+    ssoSeed: env.COMMIT_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
+    workloadIdentity: env.COMMIT_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
-    staticDir: env.MOYAI_STATIC_DIR,
+    staticDir: env.COMMIT_STATIC_DIR,
   })
 }

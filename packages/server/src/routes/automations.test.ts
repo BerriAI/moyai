@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
-import { AutomationSchema, BotSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type Automation } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -25,7 +25,7 @@ function setup(onStart?: () => Promise<void>) {
   } as unknown as SessionOrchestrator
   const scheduler = new AutomationScheduler(store, orchestrator)
   const app = Fastify()
-  registerAutomationRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
+  registerAutomationRoutes(app, loadConfig({ COMMIT_AUTH_MODE: "dev" }), store, scheduler)
   return { app, store, scheduler, calls, close: async () => { scheduler.stopAll(); await app.close() } }
 }
 

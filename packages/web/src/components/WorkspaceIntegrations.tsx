@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, Slack, RefreshCw } from "lucide-react"
-import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
+import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@commit/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -47,8 +47,8 @@ export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolCh
   }
 
   const subtitle = status?.bot ? `${status.workspace} · @${status.bot}`
-    : status?.state === "pending" ? "Authorize Moyai in Slack to finish setup."
-    : "Mention Moyai to start a session in a Slack thread."
+    : status?.state === "pending" ? "Authorize Commit in Slack to finish setup."
+    : "Mention Commit to start a session in a Slack thread."
 
   return <section className="settings-section">
     <PanelHeader title="Slack">
@@ -91,7 +91,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
   const fields = slackCredentialFormState(status)
   const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, interactiveUrl: status.interactiveUrl, redirectUrl: status.redirectUrl }
-  const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
+  const template = reviewSlackManifest({ display_information: { name: "Commit" } }, urls).updated
   const botRedirect = status.redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
 
@@ -150,12 +150,12 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
         <p>In your Slack app’s OAuth &amp; Permissions, add {slackManagerScopes.join(" and ")} under User Token Scopes.
           Add this redirect URL so bot owners can authorize Slack once and install bots from chat.</p>
         <CopyValue value={botRedirect} label="Bot redirect URL" />
-        <p>Named bots receive only @mentions. Editing or deleting a mention may still leave the original task running. To stop a task, open its session in Moyai.</p>
+        <p>Named bots receive only @mentions. Editing or deleting a mention may still leave the original task running. To stop a task, open its session in Commit.</p>
       </details>}
       {!disconnect && <details className="management-details">
         <summary>Existing app and URL verification</summary>
         <p>Add these permissions and events. After saving, retry URL verification in Slack Event Subscriptions.</p>
-        <CopyValue value={JSON.stringify(template, null, 2)} multiline label="Moyai app settings" />
+        <CopyValue value={JSON.stringify(template, null, 2)} multiline label="Commit app settings" />
       </details>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </div>

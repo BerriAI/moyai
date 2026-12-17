@@ -6,7 +6,7 @@ import {
   type FeedbackSurface,
   type Session,
   type SessionFeedback,
-} from "@moyai/shared"
+} from "@commit/shared"
 import type { Store } from "./db/store.js"
 
 export const FEEDBACK_ACK = "Thanks — this session is flagged for review. Admins can find it under Settings → Feedback."
@@ -57,9 +57,9 @@ export function harborBundle(feedback: SessionFeedback): Record<string, string> 
   const toml = `schema_version = "1.4"
 
 [metadata]
-source = "moyai-feedback"
+source = "commit-feedback"
 feedback_id = ${JSON.stringify(feedback.id)}
-moyai_session_id = ${JSON.stringify(feedback.sessionId)}
+commit_session_id = ${JSON.stringify(feedback.sessionId)}
 session_title = ${JSON.stringify(feedback.sessionTitle)}
 reporter = ${JSON.stringify(feedback.reporter)}
 surface = ${JSON.stringify(feedback.surface)}
@@ -89,8 +89,8 @@ python3 /tests/judge.py /tests/expectations.md > /logs/verifier/reward.txt
   const judge = `"""Did the trial meet the reporter's expectations?
 
 A trial uses its own Harbor trajectory. To include tracked workspace changes,
-set MOYAI_TRIAL_BASE to the starting commit in the verifier environment.
-Only MOYAI_JUDGE_MODE=reference grades the session that produced this task.
+set COMMIT_TRIAL_BASE to the starting commit in the verifier environment.
+Only COMMIT_JUDGE_MODE=reference grades the session that produced this task.
 """
 import json
 import os
@@ -100,7 +100,7 @@ import sys
 import urllib.request
 
 expectations = open(sys.argv[1], encoding="utf-8").read()
-mode = os.environ.get("MOYAI_JUDGE_MODE", "trial")
+mode = os.environ.get("COMMIT_JUDGE_MODE", "trial")
 if mode == "reference":
     with open("/tests/trajectory.json", encoding="utf-8") as trace:
         outcome = trace.read()
@@ -110,10 +110,10 @@ elif mode == "trial":
     if os.path.isfile(trial):
         with open(trial, encoding="utf-8") as trace:
             evidence.append(trace.read())
-    base = os.environ.get("MOYAI_TRIAL_BASE")
+    base = os.environ.get("COMMIT_TRIAL_BASE")
     if base:
         if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
-            raise ValueError("MOYAI_TRIAL_BASE must be a full commit ID")
+            raise ValueError("COMMIT_TRIAL_BASE must be a full commit ID")
         evidence.append(subprocess.run(
             ["git", "-C", "/workspace", "diff", "--no-ext-diff", base, "--"],
             check=True, capture_output=True, text=True,

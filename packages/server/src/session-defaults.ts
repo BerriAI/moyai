@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES, preferredHarness } from "@moyai/shared"
+import { DEFAULT_HARNESSES, preferredHarness } from "@commit/shared"
 import { z } from "zod"
 import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"

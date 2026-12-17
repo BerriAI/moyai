@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useRef } from "react"
 import { Check, ChevronRight, Circle, FileCode, LoaderCircle, Terminal } from "lucide-react"
-import type { PlanEntry } from "@moyai/shared"
+import type { PlanEntry } from "@commit/shared"
 import type { ToolStep } from "./sessionTimeline"
 
 const number = new Intl.NumberFormat()

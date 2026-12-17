@@ -5,13 +5,13 @@ import { it, type TestContext } from "node:test"
 import pg from "pg"
 import { PostgresStore } from "./store.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 // Deadlock regressions: the schema bootstrap must never hold locks on two tables at
 // once. Task admission and checkpoint sweeping take locks in a different order
 // from bootstrap; one bootstrap transaction can therefore form a lock cycle.
 async function isolatedDatabase(t: TestContext) {
-  const database = `moyai_bootstrap_${randomUUID().replaceAll("-", "")}`
+  const database = `commit_bootstrap_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
   await admin.query(`CREATE DATABASE "${database}"`)
   const isolatedUrl = new URL(databaseUrl!)

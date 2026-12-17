@@ -16,7 +16,7 @@ import {
   type UsageAnalyticsUserRow,
   type UsageSessionSizeBucket,
   type UsageSessionSizeCounts,
-} from "@moyai/shared"
+} from "@commit/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
 import type { GatewaySpendFetcher, GatewaySpendLogEntry } from "../gateway/spend.js"
@@ -215,7 +215,7 @@ export class UsageAnalyticsService {
 
       const matchedSession = entry.sessionId ? filteredSessionMap.get(entry.sessionId) : undefined
       const belongsToScope = Boolean(matchedSession) || (
-        isUnfilteredAllScope && this.isMoyaiLog(entry) && !entry.sessionId
+        isUnfilteredAllScope && this.isCommitLog(entry) && !entry.sessionId
       )
       if (!belongsToScope) continue
 
@@ -548,8 +548,8 @@ export class UsageAnalyticsService {
     }
   }
 
-  private isMoyaiLog(entry: GatewaySpendLogEntry): boolean {
-    return entry.tags.some(tag => tag.toLowerCase() === "moyai" || tag.toLowerCase().startsWith("moyai:"))
+  private isCommitLog(entry: GatewaySpendLogEntry): boolean {
+    return entry.tags.some(tag => tag.toLowerCase() === "commit" || tag.toLowerCase().startsWith("commit:"))
   }
 
   private collectFilters(sessions: Session[], teamAliases: Map<string, string>) {

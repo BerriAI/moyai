@@ -13,7 +13,7 @@ export default defineConfig({
   root: __dirname,
   publicDir: resolve(__dirname, "public"),
   plugins: [tailwindcss(), {
-    name: "moyai-precompress",
+    name: "commit-precompress",
     async writeBundle({ dir }, bundle) {
       if (!dir) return
       await Promise.all(Object.keys(bundle).filter(name => /\.(?:html|js|css)$/.test(name)).map(async name => {

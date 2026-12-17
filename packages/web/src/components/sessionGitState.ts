@@ -1,4 +1,4 @@
-import type { SessionGitRepository, SessionGitStatus } from "@moyai/shared"
+import type { SessionGitRepository, SessionGitStatus } from "@commit/shared"
 
 export type GitStatusView = SessionGitStatus & { failed: boolean }
 

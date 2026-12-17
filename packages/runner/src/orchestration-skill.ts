@@ -1,9 +1,9 @@
-export const ORCHESTRATION_SKILL_NAME = "moyai-orchestration"
+export const ORCHESTRATION_SKILL_NAME = "commit-orchestration"
 
 export const ORCHESTRATION_SKILL_DESCRIPTION =
   "Manage child sessions, bots, and direct sandbox-to-sandbox ACP communication within your session’s permissions."
 
-export const ORCHESTRATION_SKILL_CONTENT = `# Moyai Agent Orchestration
+export const ORCHESTRATION_SKILL_CONTENT = `# Commit Agent Orchestration
 
 Every session can coordinate work within its permissions. Bot sessions manage their own descendants.
 

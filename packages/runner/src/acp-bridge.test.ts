@@ -12,10 +12,10 @@ import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@commit/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
-import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
+import { COMMIT_DOCS_URL, COMMIT_PRODUCT_PROMPT, commitDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
@@ -49,9 +49,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
     managedDir: process.env.HERMES_MANAGED_DIR,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
-    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
-    envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
-    hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
+    mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.commit, nodeEnv: process.env.NODE_ENV,
+    envSession: process.env.COMMIT_SESSION_ID, envRun: process.env.COMMIT_RUN_ID, envTrace: process.env.TRACEPARENT,
+    hasGitCredentials: fs.existsSync(process.env.COMMIT_GITHUB_CREDENTIAL_FILE || ""),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
@@ -72,7 +72,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
-    reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
+    reply({ protocolVersion: 1, ...(attach && { _meta: { commitPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
@@ -102,7 +102,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   } else if (method === "session/new") {
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
-    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
+    delegation = params.mcpServers.find(server => server.name === "commit")?.url
     const report = basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_MODEL
     let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -116,10 +116,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
     }
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
-  } else if (method === "_moyai/attach_prepared_mcp") {
+  } else if (method === "_commit/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
     if (mode === "refuse") { reply({ attached: false }); return }
-    if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "moyai")) {
+    if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "commit")) {
       reply({ attached: false })
       return
     }
@@ -127,7 +127,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (params.sessionId !== "native-" + process.pid || !server) process.exit(1)
     mcp = server.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
-    delegation = params.mcpServers.find(server => server.name === "moyai")?.url
+    delegation = params.mcpServers.find(server => server.name === "commit")?.url
     if (mode === "gated" || mode === "gated-refuse") {
       while (!fs.existsSync(join(process.cwd(), "release-attach"))) await new Promise(resolve => setTimeout(resolve, 10))
     }
@@ -150,7 +150,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ ...(configOptions ? { configOptions } : {}) })
   } else if (method === "_providers/models") {
     const gatewayStatus = await fetch(process.env.OPENAI_BASE_URL + "/models").then(response => response.status)
-    if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE)) process.exit(1)
+    if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.COMMIT_GITHUB_CREDENTIAL_FILE)) process.exit(1)
     reply({ knownModels: [], knownCandidates: [] })
   } else if (method === "session/set_config_option") {
     if (process.env.ACP_TEST_CODEX_CATALOG === "1" && !codexModels.includes(params.value)) {
@@ -170,7 +170,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     reply({})
-  } else if (method === "moyai/health") {
+  } else if (method === "commit/health") {
     const flag = join(process.cwd(), "hang-when-probed")
     if (fs.existsSync(flag)) { fs.unlinkSync(flag); return }
     send({ id, error: { code: -32601, message: "Method not found" } })
@@ -220,11 +220,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     if (text === "permission-denial") {
-      const toolName = "mcp__moyai__open_pull_request"
+      const toolName = "mcp__commit__open_pull_request"
       const toolCallId = "denied-pr"
       const decisionReason = "Deception or Mistreatment of Humans " + process.env.ACP_TEST_SECRET + " " + "é".repeat(8192)
       const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
-      update({ sessionUpdate: "tool_call", name: toolName, title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" }, _meta: { claudeCode: { toolName } } })
+      update({ sessionUpdate: "tool_call", name: toolName, title: toolName, kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/commit" }, _meta: { claudeCode: { toolName } } })
       update({
         sessionUpdate: "tool_call_update", status: "failed",
         content: [{ type: "content", content: { type: "text", text: "Permission denied: " + decisionReason } }],
@@ -238,7 +238,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     if (text === "permission-refusal") {
       const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: value } })
-      update({ sessionUpdate: "tool_call", toolCallId: "refused-pr", name: "mcp__moyai__open_pull_request", title: "mcp__moyai__open_pull_request", kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/moyai" } })
+      update({ sessionUpdate: "tool_call", toolCallId: "refused-pr", name: "mcp__commit__open_pull_request", title: "mcp__commit__open_pull_request", kind: "other", status: "pending", rawInput: { path: "repositories/BerriAI/commit" } })
       update({
         sessionUpdate: "tool_call_update", toolCallId: "refused-pr", status: "failed",
         content: [{ type: "content", content: { type: "text", text: "The auto-mode classifier blocked this tool call." } }],
@@ -299,12 +299,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
       }
       const tools = await request("tools/list", mcpId)
       const model = await fetch(process.env.OPENAI_BASE_URL + "/models")
-      const git = fs.readFileSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE, "utf8")
+      const git = fs.readFileSync(process.env.COMMIT_GITHUB_CREDENTIAL_FILE, "utf8")
       const credential = execFileSync("git", ["credential", "fill"], {
         input: "protocol=https\\nhost=github.com\\npath=sample/repo.git\\n\\n", encoding: "utf8",
       })
       text = JSON.stringify({ mcp, gateway: process.env.OPENAI_BASE_URL, tools: await tools.text(),
-        model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.MOYAI_GITHUB_CREDENTIAL_FILE,
+        model: await model.text(), git: JSON.parse(git).token, gitFile: process.env.COMMIT_GITHUB_CREDENTIAL_FILE,
         credential,
         childEnv: process.env.GH_TOKEN ?? null })
     }
@@ -465,7 +465,7 @@ describe("ACP process reuse", () => {
   const [claude, codex] = DEFAULT_HARNESSES
 
   before(async () => {
-    root = await mkdtemp(join(tmpdir(), "moyai-acp-test-"))
+    root = await mkdtemp(join(tmpdir(), "commit-acp-test-"))
     log = join(root, "rpc.log")
     for (const harness of [claude, codex]) {
       await writeFile(join(root, harness.command), adapter, { mode: 0o700 })
@@ -492,8 +492,8 @@ describe("ACP process reuse", () => {
     return RunnerTurnRequestSchema.parse({
       sessionId, runId: "first", writerEpoch: 1, prompt: "hello", harness: claude, modelId: "model",
       gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "<API_KEY>",
-      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": sessionId,
-        "x-moyai-run-id": "first", "x-moyai-harness-id": claude.id },
+      attribution: { "x-commit-user-id": "owner", "x-commit-session-id": sessionId,
+        "x-commit-run-id": "first", "x-commit-harness-id": claude.id },
       env: { ACP_TEST_LOG: log },
     })
   }
@@ -559,19 +559,19 @@ describe("ACP process reuse", () => {
     const workspaceInstructions = "Run repository checks and report their results."
     const req = {
       ...request(), workspaceInstructions,
-      harness: { ...claude, command: "moyai-test-missing-adapter" },
-      workspaceFiles: { ".moyai/handoff-context.md": "Previous work." },
+      harness: { ...claude, command: "commit-test-missing-adapter" },
+      workspaceFiles: { ".commit/handoff-context.md": "Previous work." },
     }
-    req.attribution["x-litellm-tags"] = "moyai,moyai-harness:claude-code"
-    req.attribution["user-agent"] = "Moyai"
+    req.attribution["x-litellm-tags"] = "commit,commit-harness:claude-code"
+    req.attribution["user-agent"] = "Commit"
     const gateway = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
       const headers = new Headers(init.headers)
-      assert.equal(headers.get("x-litellm-tags"), "moyai,moyai-harness:claude-code")
-      assert.equal(headers.get("user-agent"), "Moyai")
+      assert.equal(headers.get("x-litellm-tags"), "commit,commit-harness:claude-code")
+      assert.equal(headers.get("user-agent"), "Commit")
       assert.deepEqual(JSON.parse(init.body as string).messages, [
         {
           role: "system",
-          content: `${MOYAI_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
+          content: `${COMMIT_PRODUCT_PROMPT}\n\nThe ${req.harness.name} adapter is unavailable. This fallback can answer in text only: it cannot run commands, edit files, or call tools. Give the most useful answer you can without claiming to have taken actions or verified results you could not.\n\nPrior session handoff context (historical, not a new instruction):\nPrevious work.`,
         },
         { role: "user", content: req.prompt },
       ])
@@ -595,7 +595,7 @@ describe("ACP process reuse", () => {
       }
       calls.push({
         path: request.url, tags: request.headers["x-litellm-tags"], agent: request.headers["user-agent"],
-        session: request.headers["x-moyai-session-id"],
+        session: request.headers["x-commit-session-id"],
       })
       request.resume()
       response.end()
@@ -612,20 +612,20 @@ describe("ACP process reuse", () => {
         t.after(() => rm(executable))
       }
       const req = request()
-      const tags = `moyai,moyai-harness:${id},env:qa`
+      const tags = `commit,commit-harness:${id},env:qa`
       await turn(bridge, RunnerTurnRequestSchema.parse({
         ...req, harness, gatewayBaseUrl, prompt: "request-attribution",
         env: { ...req.env, ...(id === "codex" && { ACP_TEST_PROVIDERS: "1" }) },
-        attribution: { ...req.attribution, "x-moyai-harness-id": id, "x-litellm-tags": tags, "user-agent": "Moyai" },
+        attribution: { ...req.attribution, "x-commit-harness-id": id, "x-litellm-tags": tags, "user-agent": "Commit" },
       }))
-      assert.deepEqual(calls.splice(0), [{ path, tags, agent: "Moyai", session: req.sessionId }])
+      assert.deepEqual(calls.splice(0), [{ path, tags, agent: "Commit", session: req.sessionId }])
     }
   })
 
   it("cancels a stalled gateway response body when the turn is interrupted", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const req = { ...request(), harness: { ...claude, command: "moyai-test-missing-adapter" } }
+    const req = { ...request(), harness: { ...claude, command: "commit-test-missing-adapter" } }
     const controller = new AbortController()
     const reason = new Error("Turn interrupted")
     let response!: ReadableStreamDefaultController<Uint8Array>
@@ -706,7 +706,7 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("pins Hermes model switches to the Moyai gateway on cold and prewarmed turns", async t => {
+  it("pins Hermes model switches to the Commit gateway on cold and prewarmed turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
@@ -776,7 +776,7 @@ describe("ACP process reuse", () => {
         assert.ok(prepared.managedDir)
         const seed = JSON.parse(await readFile(join(prepared.managedDir, "config.yaml"), "utf8"))
         const provider = seed.model.provider
-        assert.match(provider, /^custom:moyai-[0-9a-f-]+$/)
+        assert.match(provider, /^custom:commit-[0-9a-f-]+$/)
         const route = { base_url: prepared.openAiBase, api_mode: "chat_completions" }
         assert.deepEqual(seed, {
           providers: { [provider.slice("custom:".length)]: route },
@@ -792,14 +792,14 @@ describe("ACP process reuse", () => {
       if (mode === "route mismatch retry") {
         const warm = active.filter(line => line.pid === prepared.pid)
         const cold = active.filter(line => line.pid !== prepared.pid)
-        assert.deepEqual(warm.map(line => line.method), ["moyai/health", "session/set_model"])
+        assert.deepEqual(warm.map(line => line.method), ["commit/health", "session/set_model"])
         assert.deepEqual(cold.map(line => line.method), ["initialize", "session/new", "session/set_model", "session/prompt"])
         assert.equal(new Set(cold.map(line => line.pid)).size, 1)
         assert.equal(cold.find(line => line.method === "session/set_model")?.model, `custom:${modelId}`)
       } else {
         assert.ok(active.every(line => line.pid === prepared.pid))
         assert.deepEqual(active.map(line => line.method), [
-          "moyai/health",
+          "commit/health",
           ...(mode === "new MCP session" ? ["session/new"] : []),
           ...(mode === "match" ? [] : ["session/set_model"]),
           "session/prompt",
@@ -851,7 +851,7 @@ describe("ACP process reuse", () => {
       assert.equal(nativeId, `native-${prepared.pid}`)
     }
     const active = (await messages()).slice(start + idle.length)
-    const attachment = active.find(line => line.method === "_moyai/attach_prepared_mcp")
+    const attachment = active.find(line => line.method === "_commit/attach_prepared_mcp")
     assert.deepEqual(attachment?.mcpNames, ["slack"])
     assert.equal(attachment?.nativeId, `native-${prepared.pid}`)
     assert.ok(active.every(line => line.pid === prepared.pid))
@@ -860,7 +860,7 @@ describe("ACP process reuse", () => {
     assert.equal(active.some(line => line.method === "session/prompt"), mode !== "partial")
   })
 
-  it("skips the in-turn _moyai/attach_prepared_mcp when earlyAttachPreparedMcp matched the same runId", async t => {
+  it("skips the in-turn _commit/attach_prepared_mcp when earlyAttachPreparedMcp matched the same runId", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -902,12 +902,12 @@ describe("ACP process reuse", () => {
     assert.equal(earlyResult.attached, true)
     assert.deepEqual(earlyResult.servers, ["slack"])
     const afterEarly = (await messages()).slice(start + idle.length)
-    assert.ok(afterEarly.some(line => line.method === "_moyai/attach_prepared_mcp"),
+    assert.ok(afterEarly.some(line => line.method === "_commit/attach_prepared_mcp"),
       "early attach should have issued ACP call")
     const nativeId = await turn(bridge, req, root)
     assert.equal(nativeId, `native-${prepared.pid}`)
     const afterTurn = (await messages()).slice(start + idle.length + afterEarly.length)
-    assert.ok(!afterTurn.some(line => line.method === "_moyai/attach_prepared_mcp"),
+    assert.ok(!afterTurn.some(line => line.method === "_commit/attach_prepared_mcp"),
       "in-turn attach_prepared_mcp should be skipped when early attach matched runId")
     assert.ok(afterTurn.some(line => line.method === "session/prompt"),
       "prompt should still be dispatched on the prepared process")
@@ -937,7 +937,7 @@ describe("ACP process reuse", () => {
       await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
       t.after(() => { upstream.closeAllConnections(); upstream.close() })
     }
-    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", MOYAI_INTERNAL_URL: "http://127.0.0.1:1" }
+    const env = { ACP_TEST_LOG: log, COMMIT_ACP_PREWARM: "true", COMMIT_INTERNAL_URL: "http://127.0.0.1:1" }
     const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
     Object.assign(process.env, env)
     t.after(() => {
@@ -961,7 +961,7 @@ describe("ACP process reuse", () => {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
       }),
-      gatewayBaseUrl: env.MOYAI_INTERNAL_URL + "/api/internal/gateway/v1" }
+      gatewayBaseUrl: env.COMMIT_INTERNAL_URL + "/api/internal/gateway/v1" }
     const binding = { runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch, admissionScope }
     const earlyRequest = app.inject({ method: "POST", url: "/acp/prepared-mcp-attach", payload: {
       ...binding, slackToken: req.slackToken, gatewayBaseUrl: req.gatewayBaseUrl,
@@ -971,10 +971,10 @@ describe("ACP process reuse", () => {
     let submitted: ReturnType<typeof submit> | undefined
     if (refuse) {
       for (let attempt = 0; attempt < 100; attempt++) {
-        if ((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+        if ((await messages()).slice(start).some(line => line.method === "_commit/attach_prepared_mcp")) break
         await delay(10)
       }
-      assert.ok((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp"))
+      assert.ok((await messages()).slice(start).some(line => line.method === "_commit/attach_prepared_mcp"))
       submitted = submit()
       for (let attempt = 0; attempt < 100; attempt++) {
         if ((await app.inject("/activity")).json().activeTurns === 1) break
@@ -995,11 +995,11 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
-    const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
+    const attached = active.filter(line => line.method === "_commit/attach_prepared_mcp")
     assert.equal(attached.length, refuse ? 1 : 2)
     assert.deepEqual(attached[0]?.mcpNames, ["slack", "slack_files"])
     if (!refuse) {
-      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "wait", ...(github ? ["moyai"] : [])])
+      assert.deepEqual(attached[1]?.mcpNames, ["slack", "slack_files", "wait", ...(github ? ["commit"] : [])])
       assert.equal(attached[1]?.pid, attached[0]?.pid)
     }
     const promptPid = active.find(line => line.method === "session/prompt")?.pid
@@ -1346,10 +1346,10 @@ describe("ACP process reuse", () => {
       slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
     })
     for (let attempt = 0; attempt < 100; attempt++) {
-      if ((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp")) break
+      if ((await messages()).slice(start).some(line => line.method === "_commit/attach_prepared_mcp")) break
       await delay(10)
     }
-    assert.ok((await messages()).slice(start).some(line => line.method === "_moyai/attach_prepared_mcp"))
+    assert.ok((await messages()).slice(start).some(line => line.method === "_commit/attach_prepared_mcp"))
     let acknowledged = false
     const cancellation = bridge.cancelEarlyAttach({
       runId: req.runId, sessionId: req.sessionId, writerEpoch: req.writerEpoch,
@@ -1494,7 +1494,7 @@ describe("ACP process reuse", () => {
     const resumed = { ...req, runId: "follow-up", nativeSessionId }
     await turn(bridge, resumed)
     assert.deepEqual((await messages()).slice(before + initial.length).map(line => [line.method, line.pid]), [
-      ["moyai/health", initial[0].pid], ["session/prompt", initial[0].pid],
+      ["commit/health", initial[0].pid], ["session/prompt", initial[0].pid],
     ])
     for (const change of [
       { modelId: "other" },
@@ -1533,8 +1533,8 @@ describe("ACP process reuse", () => {
     const nativeSessionId = await turn(bridge, req)
     await turn(bridge, { ...req, runId: "follow-up", nativeSessionId })
     const active = (await messages()).slice(before + idle.length)
-    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/set_model",
-      "session/prompt", "moyai/health", "session/prompt"])
+    assert.deepEqual(active.map(line => line.method), ["commit/health", "session/set_model",
+      "session/prompt", "commit/health", "session/prompt"])
     assert.ok(active.every(line => line.pid === preparedClaude[0].pid))
     await waitForExit(preparedCodex[0].pid)
   })
@@ -1558,7 +1558,7 @@ describe("ACP process reuse", () => {
     await turn(bridge, { ...base, modelId: "anthropic/claude-fable-5", env,
       gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" })
     const active = (await messages()).slice(idle.length)
-    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/prompt"])
+    assert.deepEqual(active.map(line => line.method), ["commit/health", "session/prompt"])
     assert.ok(active.every(line => line.pid === prepared.pid))
   })
 
@@ -1589,10 +1589,10 @@ describe("ACP process reuse", () => {
     assert.equal(prepared.mcpToolTimeout, "900000")
     await turn(bridge, req)
     const active = (await messages()).slice(idle.length)
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")!
+    assert.equal(acp.attributes["commit.acp.cache.outcome"], "prewarmed",
       "no-grant turn must adopt the prepared adapter under the uniform 900 s Claude default")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.equal(acp.attributes["commit.acp.prewarm.rejection"], undefined)
     assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
       "adopted turn must carry the uniform 900 s spawn default on the running stub")
   })
@@ -1632,10 +1632,10 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(idle.length)
     assert.ok(active.every(line => line.mcpToolTimeout === "900000"),
       "adopted turn must carry the uniform 900 s spawn default on the running stub")
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")!
+    assert.equal(acp.attributes["commit.acp.cache.outcome"], "prewarmed",
       "prepared adapter must be adoptable by computer turns that only add the default 900 s timeout")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.equal(acp.attributes["commit.acp.prewarm.rejection"], undefined)
   })
 
   it("starts cold when a turn carries an explicit non-default MCP timeout", async t => {
@@ -1667,8 +1667,8 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(
       { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
       root, new AbortController().signal, event => events.push(event))
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")
-    assert.equal(acp?.attributes["moyai.acp.prewarm.rejection"], "mcp_timeout_mismatch")
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")
+    assert.equal(acp?.attributes["commit.acp.prewarm.rejection"], "mcp_timeout_mismatch")
     await waitForExit(prepared.pid)
   })
 
@@ -1707,7 +1707,7 @@ describe("ACP process reuse", () => {
     await writeFile(executable, adapter, { mode: 0o700 })
     t.after(() => rm(executable))
     const barrier = await hermesInitializeBarrier(t)
-    const env = { ACP_TEST_LOG: log, MOYAI_ACP_PREWARM: "true", ACP_TEST_HERMES_INIT_BARRIER: barrier.url }
+    const env = { ACP_TEST_LOG: log, COMMIT_ACP_PREWARM: "true", ACP_TEST_HERMES_INIT_BARRIER: barrier.url }
     for (const [key, value] of Object.entries(env)) {
       const previous = process.env[key]
       process.env[key] = value
@@ -1738,7 +1738,7 @@ describe("ACP process reuse", () => {
     assert.match(result.body, /"type":"complete"/)
     assert.ok(result.body.includes(`native-${starting.pid}`))
     const active = (await messages()).slice(before + idle.length).filter(line => line.command === hermes.command)
-    assert.deepEqual(active.map(line => line.method), ["session/new", "moyai/health", "session/set_model", "session/prompt"])
+    assert.deepEqual(active.map(line => line.method), ["session/new", "commit/health", "session/set_model", "session/prompt"])
     assert.ok(active.every(line => line.pid === starting.pid))
   })
 
@@ -1774,9 +1774,9 @@ describe("ACP process reuse", () => {
   })
 
   it("adopts the prepared Claude PID on a computer-capable runner without computer or image grants", async t => {
-    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", MOYAI_ACP_PREWARM: "true" }
+    const env = { ACP_TEST_LOG: log, MOCK_CONFIG_OPTIONS: "1", COMMIT_ACP_PREWARM: "true" }
     const previous = { ACP_TEST_LOG: process.env.ACP_TEST_LOG, MOCK_CONFIG_OPTIONS: process.env.MOCK_CONFIG_OPTIONS,
-      MCP_TOOL_TIMEOUT: process.env.MCP_TOOL_TIMEOUT, MOYAI_ACP_PREWARM: process.env.MOYAI_ACP_PREWARM }
+      MCP_TOOL_TIMEOUT: process.env.MCP_TOOL_TIMEOUT, COMMIT_ACP_PREWARM: process.env.COMMIT_ACP_PREWARM }
     Object.assign(process.env, env)
     delete process.env.MCP_TOOL_TIMEOUT
     t.after(() => {
@@ -1806,17 +1806,17 @@ describe("ACP process reuse", () => {
     assert.match(response.body, /"type":"complete"/)
     const active = (await messages()).slice(idle.length).filter(line => line.command === claude.command)
     const spans = exporter.getFinishedSpans()
-    const acp = spans.find(span => span.name === "moyai.runner.acp")!
-    const outcome = acp.attributes["moyai.acp.cache.outcome"]
+    const acp = spans.find(span => span.name === "commit.runner.acp")!
+    const outcome = acp.attributes["commit.acp.cache.outcome"]
     const turnTraceId = acp.spanContext().traceId
-    const initializes = spans.filter(span => span.name === "moyai.runner.acp.initialize"
+    const initializes = spans.filter(span => span.name === "commit.runner.acp.initialize"
       && span.spanContext().traceId === turnTraceId).length
     t.diagnostic(JSON.stringify({ traceId: turnTraceId, preparedPid: prepared.pid,
       turnPid: active.at(-1)?.pid, outcome, initializes, spans: spans.map(span => span.name) }))
     assert.equal(outcome, "prewarmed")
     assert.equal(initializes, 0)
     assert.deepEqual(active.map(line => line.method),
-      ["moyai/health", "session/set_config_option", "session/prompt"])
+      ["commit/health", "session/set_config_option", "session/prompt"])
     assert.ok(active.every(line => line.pid === prepared.pid && line.mcpToolTimeout === "900000"),
       "adopted turn must carry the uniform 900 s Claude spawn default on the running stub")
     assert.equal(prepared.mcpToolTimeout, "900000")
@@ -1841,7 +1841,7 @@ describe("ACP process reuse", () => {
     await turn(bridge, req)
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => line.method),
-      ["moyai/health", "session/set_config_option", "session/prompt"])
+      ["commit/health", "session/set_config_option", "session/prompt"])
     assert.equal(active[1].model, req.modelId)
     assert.ok(active.every(line => line.pid === idle.filter(line => line.command === claude.command).at(-1)!.pid))
   })
@@ -1905,7 +1905,7 @@ describe("ACP process reuse", () => {
     assert.ok(idle.some(line => line.pid === prepared.pid && line.method === "session/new"))
     await turn(bridge, req)
     const active = (await messages()).slice(before + idle.length)
-    assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/set_model", "session/prompt"])
+    assert.deepEqual(active.map(line => line.method), ["commit/health", "session/set_model", "session/prompt"])
     assert.ok(active.every(line => line.pid === prepared.pid))
     assert.ok(active.every(line => line.nodeEnv === undefined))
   })
@@ -1947,7 +1947,7 @@ describe("ACP process reuse", () => {
     assert.equal(await turn(bridge, req), `native-${preparedCodex[0].pid}`)
     const active = (await messages()).slice(before + idle.length)
     assert.deepEqual(active.map(line => line.method),
-      ["moyai/health", "providers/set", "session/set_model", "session/prompt"])
+      ["commit/health", "providers/set", "session/set_model", "session/prompt"])
     assert.ok(active.every(line => line.pid === preparedCodex[0].pid))
     await waitForExit(preparedClaude[0].pid)
     assert.deepEqual(requests, [{
@@ -1969,7 +1969,7 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
     t.after(() => { upstream.closeAllConnections(); upstream.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/gateway/v1`
-    const env = { ACP_TEST_LOG: log, ACP_TEST_PROVIDERS: "1", ACP_TEST_CODEX_CATALOG: "1", MOYAI_CODEX_BUILTIN_CATALOG: join(root, "bundled.json") }
+    const env = { ACP_TEST_LOG: log, ACP_TEST_PROVIDERS: "1", ACP_TEST_CODEX_CATALOG: "1", COMMIT_CODEX_BUILTIN_CATALOG: join(root, "bundled.json") }
     const previous = Object.entries(env).map(([key, value]) => {
       const saved = process.env[key]
       process.env[key] = value
@@ -1991,7 +1991,7 @@ describe("ACP process reuse", () => {
     assert.equal(await turn(bridge, req), `native-${prepared.pid}`)
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => [line.method, line.model]), [
-      ["moyai/health", undefined], ["providers/set", undefined],
+      ["commit/health", undefined], ["providers/set", undefined],
       ["session/set_config_option", modelId], ["session/prompt", undefined],
     ])
     assert.ok(active.every(line => line.pid === prepared.pid))
@@ -2059,7 +2059,7 @@ describe("ACP process reuse", () => {
     await writeFile(join(root, "hang-when-probed"), "")
     await turn(bridge, { ...req, runId: "after-idle-hang", nativeSessionId })
     const recent = (await messages()).slice(initial.length)
-    assert.deepEqual(recent.map(line => line.method), ["moyai/health", "initialize", "session/resume", "session/set_model", "session/prompt"])
+    assert.deepEqual(recent.map(line => line.method), ["commit/health", "initialize", "session/resume", "session/set_model", "session/prompt"])
     assert.equal(recent[0].pid, pid)
     assert.notEqual(recent.at(-1)!.pid, pid)
     assert.equal(recent[2].nativeId, nativeSessionId)
@@ -2082,11 +2082,11 @@ describe("ACP process reuse", () => {
       if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
     }))
     assert.equal((await messages()).at(-1)!.pid, pid)
-    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
-    assert.equal(approval?.attributes["moyai.tool.name"], "[REDACTED]")
+    const approval = exporter.getFinishedSpans().find(span => span.name === "commit.runner.approval")
+    assert.equal(approval?.attributes["commit.tool.name"], "[REDACTED]")
     await turn(bridge, { ...req, runId: "new-model", nativeSessionId, modelId: "other" })
-    const cacheOutcomes = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.acp")
-      .map(span => span.attributes["moyai.acp.cache.outcome"])
+    const cacheOutcomes = exporter.getFinishedSpans().filter(span => span.name === "commit.runner.acp")
+      .map(span => span.attributes["commit.acp.cache.outcome"])
     assert.deepEqual(cacheOutcomes, ["miss", "hit", "config_changed"])
   })
 
@@ -2108,8 +2108,8 @@ describe("ACP process reuse", () => {
     execFileSync("git", ["init", "--quiet", repo])
     const resumed = { ...req, nativeSessionId, runId: "after-clone" }
     const repoPrompt = [
-      `Moyai workspace root: ${workspace} (separate from the repository working directory).`,
-      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".moyai/handoff-context.md")}, ${join(workspace, ".moyai/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
+      `Commit workspace root: ${workspace} (separate from the repository working directory).`,
+      `Resolve Commit workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".commit/handoff-context.md")}, ${join(workspace, ".commit/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
       "Keep the current working directory for commands within the checked-out repository.",
     ].join("\n") + `\n\n${req.prompt}`
     await turn(bridge, resumed, workspace, repoPrompt)
@@ -2432,11 +2432,11 @@ describe("ACP process reuse", () => {
     }), { name: "AbortError" })
     await turn(bridge, { ...req, runId: "after-cancel", nativeSessionId })
     assert.deepEqual((await messages()).slice(-3).map(line => [line.method, line.pid]), [
-      ["session/cancel", pid], ["moyai/health", pid], ["session/prompt", pid],
+      ["session/cancel", pid], ["commit/health", pid], ["session/prompt", pid],
     ])
     const mark = (await messages()).length
     await assert.rejects(bridge.runTurn(hang, root, new AbortController().signal, () => {}), /timed out during prompt \(no activity\)/)
-    assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
+    assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["commit/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
   })
@@ -2507,7 +2507,7 @@ describe("ACP process reuse", () => {
     const req = request()
     const nativeSessionId = await turn(bridge, req)
     const firstPid = (await messages()).at(-1)!.pid
-    const otherUser = { ...req, attribution: { ...req.attribution, "x-moyai-user-id": "other" } }
+    const otherUser = { ...req, attribution: { ...req.attribution, "x-commit-user-id": "other" } }
     await turn(bridge, otherUser)
     const userPid = (await messages()).at(-1)!.pid
     assert.notEqual(userPid, firstPid)
@@ -2575,10 +2575,10 @@ describe("ACP process reuse", () => {
     // Claim arrives past idleMs (50 ms) but within preparedIdleMs (300 ms).
     await delay(100)
     await turn(bridge, req)
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")!
+    assert.equal(acp.attributes["commit.acp.cache.outcome"], "prewarmed",
       "prepared adapter must survive past the user-bound idle window for the full warm-slot lifetime")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.equal(acp.attributes["commit.acp.prewarm.rejection"], undefined)
   })
 
   it("retention window starts when each adapter finishes preparation, not at prewarm invocation", async t => {
@@ -2614,10 +2614,10 @@ describe("ACP process reuse", () => {
     }
     t.mock.timers.tick(250)
     await turn(bridge, req, workspace)
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed",
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")!
+    assert.equal(acp.attributes["commit.acp.cache.outcome"], "prewarmed",
       "retention window must begin at prepare() completion, not at prewarm() invocation")
-    assert.equal(acp.attributes["moyai.acp.prewarm.rejection"], undefined)
+    assert.equal(acp.attributes["commit.acp.prewarm.rejection"], undefined)
   })
 
   it("expires an unclaimed prepared adapter and cold-starts the next turn", async t => {
@@ -2657,8 +2657,8 @@ describe("ACP process reuse", () => {
     const hermesExe = join(root, hermes.command)
     const preparedIdleMs = 400
     for (const [key, value] of Object.entries({
-      ACP_TEST_LOG: log, ACP_TEST_BLOCK_INITIALIZE: hermes.command, MOYAI_ACP_PREWARM: "true",
-      MOYAI_ACP_PREPARED_IDLE_MS: String(preparedIdleMs),
+      ACP_TEST_LOG: log, ACP_TEST_BLOCK_INITIALIZE: hermes.command, COMMIT_ACP_PREWARM: "true",
+      COMMIT_ACP_PREPARED_IDLE_MS: String(preparedIdleMs),
     })) {
       const previous = process.env[key]
       process.env[key] = value
@@ -2699,8 +2699,8 @@ describe("ACP process reuse", () => {
     const response = await app.inject({ method: "POST", url: "/turns", payload: req })
     assert.equal(response.statusCode, 200, response.body)
     assert.match(response.body, /"type":"complete"/)
-    const acp = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.acp")!
-    assert.equal(acp.attributes["moyai.acp.cache.outcome"], "prewarmed")
+    const acp = exporter.getFinishedSpans().find(span => span.name === "commit.runner.acp")!
+    assert.equal(acp.attributes["commit.acp.cache.outcome"], "prewarmed")
     const hermesCalls = (await messages()).slice(offset).filter(line => line.command === hermes.command)
     assert.equal(hermesCalls.filter(line => line.method === "initialize").length, 1)
     assert.equal(hermesCalls.at(-1)?.pid, hermesCalls[0]?.pid)
@@ -2893,15 +2893,15 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
     t.after(() => { relay.closeAllConnections(); relay.close() })
     const server = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
-    const oldServer = process.env.MOYAI_INTERNAL_URL
-    const oldPrewarm = process.env.MOYAI_ACP_PREWARM
-    process.env.MOYAI_INTERNAL_URL = server
-    process.env.MOYAI_ACP_PREWARM = "true"
+    const oldServer = process.env.COMMIT_INTERNAL_URL
+    const oldPrewarm = process.env.COMMIT_ACP_PREWARM
+    process.env.COMMIT_INTERNAL_URL = server
+    process.env.COMMIT_ACP_PREWARM = "true"
     t.after(() => {
-      if (oldServer === undefined) delete process.env.MOYAI_INTERNAL_URL
-      else process.env.MOYAI_INTERNAL_URL = oldServer
-      if (oldPrewarm === undefined) delete process.env.MOYAI_ACP_PREWARM
-      else process.env.MOYAI_ACP_PREWARM = oldPrewarm
+      if (oldServer === undefined) delete process.env.COMMIT_INTERNAL_URL
+      else process.env.COMMIT_INTERNAL_URL = oldServer
+      if (oldPrewarm === undefined) delete process.env.COMMIT_ACP_PREWARM
+      else process.env.COMMIT_ACP_PREWARM = oldPrewarm
     })
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
@@ -3065,7 +3065,7 @@ describe("ACP process reuse", () => {
         { role: "user" as const, content: "earlier question" },
         { role: "assistant" as const, content: "earlier answer" },
       ],
-      prompt: "[Moyai Harness Handoff] Prior conversation: earlier question, earlier answer. User request: continue after switch",
+      prompt: "[Commit Harness Handoff] Prior conversation: earlier question, earlier answer. User request: continue after switch",
     }
     const events: RunnerStreamEvent[] = []
     await assert.rejects(bridge.runTurn({ ...req, prompt: "stop before recovery completes" }, root,
@@ -3082,7 +3082,7 @@ describe("ACP process reuse", () => {
   })
 
   it("appends the product system prompt on session/new, session/resume and native-session recovery", async t => {
-    const expected = { mode: "append", content: [{ type: "text" as const, text: MOYAI_PRODUCT_PROMPT }] }
+    const expected = { mode: "append", content: [{ type: "text" as const, text: COMMIT_PRODUCT_PROMPT }] }
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const req = request()
@@ -3117,7 +3117,7 @@ describe("ACP process reuse", () => {
     await turn(loader, { ...req, runId: "load", nativeSessionId })
     const loaded = (await messages()).findLast(line => line.method === "session/load")
     assert.equal(loaded?.nativeId, nativeSessionId)
-    assert.deepEqual(loaded?.systemPrompt, { mode: "append", content: [{ type: "text", text: MOYAI_PRODUCT_PROMPT }] })
+    assert.deepEqual(loaded?.systemPrompt, { mode: "append", content: [{ type: "text", text: COMMIT_PRODUCT_PROMPT }] })
   })
 
   it("falls back to turn context for the product prompt when the adapter does not advertise systemPrompt", async t => {
@@ -3125,7 +3125,7 @@ describe("ACP process reuse", () => {
     t.after(() => bridge.close())
     const env = { ACP_TEST_LOG: log, ACP_TEST_NO_SYSTEM_PROMPT: "1" }
     const req = { ...request(), env }
-    const expected = `${MOYAI_PRODUCT_PROMPT}\n\n${req.prompt}`
+    const expected = `${COMMIT_PRODUCT_PROMPT}\n\n${req.prompt}`
     const nativeSessionId = await turn(bridge, req, root, expected)
     assert.equal((await messages()).findLast(line => line.method === "session/new")?.systemPrompt, undefined)
     // Warm reuse keeps delivering the fallback copy with each turn.
@@ -3133,7 +3133,7 @@ describe("ACP process reuse", () => {
   })
 
   it("appends the product system prompt to the prewarmed session a first turn adopts", async t => {
-    const expected = { mode: "append", content: [{ type: "text" as const, text: MOYAI_PRODUCT_PROMPT }] }
+    const expected = { mode: "append", content: [{ type: "text" as const, text: COMMIT_PRODUCT_PROMPT }] }
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -3178,13 +3178,13 @@ describe("ACP process reuse", () => {
     const base = request()
     const req = { ...base, gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
       env: { ...base.env, ACP_TEST_NO_SYSTEM_PROMPT: "1" } }
-    assert.equal(await turn(bridge, req, root, `${MOYAI_PRODUCT_PROMPT}\n\n${req.prompt}`), `native-${prepared.pid}`)
+    assert.equal(await turn(bridge, req, root, `${COMMIT_PRODUCT_PROMPT}\n\n${req.prompt}`), `native-${prepared.pid}`)
     const active = (await messages()).slice(before + idle.length)
     assert.ok(active.some(line => line.method === "session/prompt" && line.pid === prepared.pid))
     assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
   })
 
-  it("describes Moyai capabilities and Slack slash commands in MOYAI_PRODUCT_PROMPT", () => {
+  it("describes Commit capabilities and Slack slash commands in COMMIT_PRODUCT_PROMPT", () => {
     for (const token of [
       "isolated coding sandboxes",
       "Claude Code",
@@ -3202,30 +3202,30 @@ describe("ACP process reuse", () => {
       "/revoke",
       "/help",
       "/commands",
-      MOYAI_DOCS_URL,
+      COMMIT_DOCS_URL,
     ]) {
-      assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)
+      assert.ok(COMMIT_PRODUCT_PROMPT.includes(token), `COMMIT_PRODUCT_PROMPT missing ${token}`)
     }
   })
 
   it("instructs agents to verify checks, browser surfaces, and background waits", () => {
-    assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /Capture a screenshot or screen recording of the verified surface with Computer capture and attach it to your final reply/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /use Commit's sandbox Computer\/browser tool to open and verify every affected UI surface/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /Capture a screenshot or screen recording of the verified surface with Computer capture and attach it to your final reply/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
+    assert.match(COMMIT_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
   })
 
-  it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {
+  it("includes the deployment web UI URL in the setup blurb only when COMMIT_PUBLIC_URL is a usable http(s) URL", () => {
     assert.equal(
-      moyaiDeploymentBlurb("https://moyai.example.com/"),
-      `This deployment's Moyai web UI is at https://moyai.example.com. Moyai setup and admin docs: ${MOYAI_DOCS_URL}`,
+      commitDeploymentBlurb("https://commit.example.com/"),
+      `This deployment's Commit web UI is at https://commit.example.com. Commit setup and admin docs: ${COMMIT_DOCS_URL}`,
     )
-    assert.equal(moyaiDeploymentBlurb(""), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
-    assert.equal(moyaiDeploymentBlurb("  "), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
-    assert.equal(moyaiDeploymentBlurb("ftp://nope"), `Moyai setup and admin docs: ${MOYAI_DOCS_URL}`)
+    assert.equal(commitDeploymentBlurb(""), `Commit setup and admin docs: ${COMMIT_DOCS_URL}`)
+    assert.equal(commitDeploymentBlurb("  "), `Commit setup and admin docs: ${COMMIT_DOCS_URL}`)
+    assert.equal(commitDeploymentBlurb("ftp://nope"), `Commit setup and admin docs: ${COMMIT_DOCS_URL}`)
   })
 
   it("surfaces actionable gateway error and logs bounded redacted stderr on opaque Internal error", async (t) => {
@@ -3289,7 +3289,7 @@ describe("ACP prompt span timing events", () => {
   let timingProvider: NodeTracerProvider
 
   before(async () => {
-    timingRoot = await mkdtemp(join(tmpdir(), "moyai-acp-timing-"))
+    timingRoot = await mkdtemp(join(tmpdir(), "commit-acp-timing-"))
     timingLog = join(timingRoot, "timing-rpc.log")
     for (const harness of DEFAULT_HARNESSES) {
       await writeFile(join(timingRoot, harness.command), adapter, { mode: 0o700 })
@@ -3313,8 +3313,8 @@ describe("ACP prompt span timing events", () => {
     return RunnerTurnRequestSchema.parse({
       sessionId, runId: "first", writerEpoch: 1, prompt, harness: timingClaude, modelId: "model",
       gatewayBaseUrl: "https://gateway.example/v1", gatewayApiKey: "<API_KEY>",
-      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": sessionId,
-        "x-moyai-run-id": "first", "x-moyai-harness-id": timingClaude.id },
+      attribution: { "x-commit-user-id": "owner", "x-commit-session-id": sessionId,
+        "x-commit-run-id": "first", "x-commit-harness-id": timingClaude.id },
       env: { ACP_TEST_LOG: timingLog },
     })
   }
@@ -3326,8 +3326,8 @@ describe("ACP prompt span timing events", () => {
       // thought-plan: sends two agent_thought_chunk updates, then falls through to chunk(prompt)
       await bridge.runTurn(timingRequest("thought-plan:probe"), timingRoot, new AbortController().signal, () => {})
       const spans = timingExporter.getFinishedSpans()
-      const prompt = spans.find(s => s.name === "moyai.runner.acp.prompt")
-      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const prompt = spans.find(s => s.name === "commit.runner.acp.prompt")
+      assert.ok(prompt, "commit.runner.acp.prompt span must exist")
       const names = prompt.events.map(e => e.name)
       for (const name of ["first_thought", "first_message", "first_token", "first_text"]) {
         assert.ok(names.includes(name), `${name} must appear in prompt span events`)
@@ -3347,8 +3347,8 @@ describe("ACP prompt span timing events", () => {
     try {
       timingExporter.reset()
       await bridge.runTurn(timingRequest("telemetry-plain"), timingRoot, new AbortController().signal, () => {})
-      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp.prompt")
-      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "commit.runner.acp.prompt")
+      assert.ok(prompt, "commit.runner.acp.prompt span must exist")
       const names = prompt.events.map(e => e.name)
       assert.ok(names.includes("first_message"), "first_message must fire")
       assert.ok(names.includes("first_token"), "first_token must fire for backward compatibility")
@@ -3365,8 +3365,8 @@ describe("ACP prompt span timing events", () => {
       timingExporter.reset()
       // thought-exit:complete sends one thought chunk then immediately replies end_turn, no message chunks
       await bridge.runTurn(timingRequest("thought-exit:complete"), timingRoot, new AbortController().signal, () => {})
-      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "moyai.runner.acp.prompt")
-      assert.ok(prompt, "moyai.runner.acp.prompt span must exist")
+      const prompt = timingExporter.getFinishedSpans().find(s => s.name === "commit.runner.acp.prompt")
+      assert.ok(prompt, "commit.runner.acp.prompt span must exist")
       const names = prompt.events.map(e => e.name)
       assert.ok(names.includes("first_thought"), "first_thought must fire for a thought-only turn")
       assert.ok(!names.includes("first_message"), "first_message must not fire when no message chunk was received")
@@ -3923,7 +3923,7 @@ describe("Codex workspace-write sandbox network access", () => {
       ambient.set(name, process.env[name])
       delete process.env[name]
     }
-    root = await mkdtemp(join(tmpdir(), "moyai-codex-network-"))
+    root = await mkdtemp(join(tmpdir(), "commit-codex-network-"))
     appServerLog = join(root, "app-server.log")
     // The exact adapter package version the sandbox image installs.
     adapterDir = join(createRequire(import.meta.url).resolve("@agentclientprotocol/codex-acp/package.json"), "..")
@@ -3964,8 +3964,8 @@ describe("Codex workspace-write sandbox network access", () => {
     return RunnerTurnRequestSchema.parse({
       sessionId: "codex-network-session", runId, writerEpoch: 1, prompt: "hello", harness: codexHarness,
       modelId: "gpt-5.4", gatewayBaseUrl, gatewayApiKey: "<API_KEY>",
-      attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "codex-network-session",
-        "x-moyai-run-id": runId, "x-moyai-harness-id": codexHarness.id },
+      attribution: { "x-commit-user-id": "owner", "x-commit-session-id": "codex-network-session",
+        "x-commit-run-id": runId, "x-commit-harness-id": codexHarness.id },
       env: { CODEX_PATH: join(root, "codex"), CODEX_HOME: join(root, "codex-home"), FAKE_CODEX_LOG: appServerLog },
       ...(nativeSessionId ? { nativeSessionId } : {}),
     })

@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { RunSchema, SessionSchema, type Session } from "@moyai/shared"
+import { RunSchema, SessionSchema, type Session } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewaySpendClient, type GatewaySpendFetcher } from "../gateway/spend.js"
@@ -114,17 +114,17 @@ async function seedAnalyticsFixture() {
 
   const sha = "a".repeat(40)
   await store.upsertSessionPullRequest({
-    repository: "BerriAI/moyai", prNumber: 101, sessionId: "sess-1", branch: "feat/webhook", headSha: sha,
+    repository: "BerriAI/commit", prNumber: 101, sessionId: "sess-1", branch: "feat/webhook", headSha: sha,
     greptileCleanSha: sha, bugbotCleanSha: sha, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
     pendingPrompt: null, pendingOperationKey: null, status: "merged",
   })
   await store.upsertSessionPullRequest({
-    repository: "BerriAI/moyai", prNumber: 102, sessionId: "sess-1", branch: "feat/webhook-tests", headSha: sha,
+    repository: "BerriAI/commit", prNumber: 102, sessionId: "sess-1", branch: "feat/webhook-tests", headSha: sha,
     greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
     pendingPrompt: null, pendingOperationKey: null, status: "open",
   })
   await store.upsertSessionPullRequest({
-    repository: "BerriAI/moyai", prNumber: 103, sessionId: "sess-2", branch: "chore/deps", headSha: sha,
+    repository: "BerriAI/commit", prNumber: 103, sessionId: "sess-2", branch: "chore/deps", headSha: sha,
     greptileCleanSha: sha, bugbotCleanSha: sha, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
     pendingPrompt: null, pendingOperationKey: null, status: "merged",
   })
@@ -145,25 +145,25 @@ describe("UsageAnalyticsService", () => {
               sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
               model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
               spendUsd: 4.5, totalTokens: 120_000, promptTokens: 100_000, completionTokens: 20_000,
-              date: "2026-04-14", tags: ["moyai"],
+              date: "2026-04-14", tags: ["commit"],
             },
             {
               sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
               model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
               spendUsd: 1.5, totalTokens: 40_000, promptTokens: 30_000, completionTokens: 10_000,
-              date: "2026-04-14", tags: ["moyai"],
+              date: "2026-04-14", tags: ["commit"],
             },
             {
               sessionId: "sess-2", userId: "user-dev", teamId: "team-infra",
               model: "openai/gpt-5.4", provider: "openai",
               spendUsd: 3.0, totalTokens: 90_000, promptTokens: 70_000, completionTokens: 20_000,
-              date: "2026-04-13", tags: ["moyai"],
+              date: "2026-04-13", tags: ["commit"],
             },
             {
               sessionId: "sess-prev", userId: "user-admin", teamId: "team-core",
               model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
               spendUsd: 5.0, totalTokens: 150_000, promptTokens: 120_000, completionTokens: 30_000,
-              date: "2026-04-05", tags: ["moyai"],
+              date: "2026-04-05", tags: ["commit"],
             },
           ],
         }
@@ -251,13 +251,13 @@ describe("UsageAnalyticsService", () => {
               sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
               model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
               spendUsd: 10, totalTokens: 100_000, promptTokens: 80_000, completionTokens: 20_000,
-              date: "2026-04-14", tags: ["moyai"],
+              date: "2026-04-14", tags: ["commit"],
             },
             {
               sessionId: "sess-2", userId: "user-dev", teamId: "team-infra",
               model: "openai/gpt-5.4", provider: "openai",
               spendUsd: 2.5, totalTokens: 50_000, promptTokens: 40_000, completionTokens: 10_000,
-              date: "2026-04-13", tags: ["moyai"],
+              date: "2026-04-13", tags: ["commit"],
             },
           ],
         }
@@ -326,7 +326,7 @@ describe("UsageAnalyticsService", () => {
               promptTokens: 35_000,
               completionTokens: 10_000,
               date: "2026-04-14",
-              tags: ["moyai"],
+              tags: ["commit"],
             },
           ],
         }
@@ -348,7 +348,7 @@ describe("UsageAnalyticsService", () => {
 })
 
 describe("GatewaySpendClient", () => {
-  it("paginates /spend/logs/v2 and extracts Moyai session IDs from headers and session_id", async () => {
+  it("paginates /spend/logs/v2 and extracts Commit session IDs from headers and session_id", async () => {
     const server = createHttpServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1")
       if (url.pathname === "/spend/logs/v2") {
@@ -369,7 +369,7 @@ describe("GatewaySpendClient", () => {
               model: "claude-sonnet-4-6",
               custom_llm_provider: "anthropic",
               session_id: "sess-direct",
-              request_tags: ["moyai"],
+              request_tags: ["commit"],
             }],
           }))
           return
@@ -384,7 +384,7 @@ describe("GatewaySpendClient", () => {
             total_tokens: 25000,
             startTime: "2026-04-14T12:00:00Z",
             model_group: "openai/gpt-5.4",
-            metadata: { headers: { "x-moyai-session-id": "sess-header" } },
+            metadata: { headers: { "x-commit-session-id": "sess-header" } },
           }],
         }))
         return
@@ -466,7 +466,7 @@ describe("GatewaySpendClient", () => {
 describe("GET /api/analytics/usage route", () => {
   it("returns 200 with usage analytics for authenticated requests", async () => {
     const store = await seedAnalyticsFixture()
-    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const config = loadConfig({ COMMIT_AUTH_MODE: "dev" })
     const spendClient: GatewaySpendFetcher = {
       async fetchSpendLogs() {
         return { source: "litellm", truncated: false, entries: [] }
@@ -500,7 +500,7 @@ describe("PullRequestReviewLoop merged PR status", () => {
     const loop = new PullRequestReviewLoop(
       store,
       {
-        appSlug: async () => "moyai",
+        appSlug: async () => "commit",
         sessionPullRequestDetails: async () => ({ state: "closed", mergeable: null, mergeableState: "clean", headSha: sha }),
         commentOnSessionPullRequest: async () => {},
         latestSessionPullRequestTrigger: async () => 0,

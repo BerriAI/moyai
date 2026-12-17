@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Slack, Trash2 } from "lucide-react"
-import type { Session, SessionFolder } from "@moyai/shared"
+import type { Session, SessionFolder } from "@commit/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -67,7 +67,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
       <span className="session-byline">
-        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Moyai"}
+        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Commit"}
         {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
         {quiet ? <span className="sr-only">{status}</span> :
           <span className="session-state" data-status={session.status}>{status}</span>}

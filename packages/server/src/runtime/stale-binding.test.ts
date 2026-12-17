@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -47,8 +47,8 @@ test("connect consults authoritative state and rejects a Failed sandbox despite 
   const provider = new OpenSandboxProvider(loadConfig({
     OPENSANDBOX_DOMAIN: host,
     OPENSANDBOX_PROTOCOL: "http",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "2",
+    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "2",
   }))
   t.after(() => provider.close())
   assert.equal((await provider.connect("sb-live")).endpoint, `http://${host}`)
@@ -64,16 +64,16 @@ interface PodRunner {
   complete: boolean
 }
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 async function incidentFixture(t: TestContext, durable = false) {
   const config = loadConfig({
     OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: String(durable),
+    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: String(durable),
     DATABASE_URL: durable ? databaseUrl : undefined,
-    MOYAI_SESSION_SECRET: randomUUID(),
+    COMMIT_SESSION_SECRET: randomUUID(),
   })
   const store = durable ? new PostgresStore(databaseUrl!) : new MemoryStore()
   await store.init()

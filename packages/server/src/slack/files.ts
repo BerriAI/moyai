@@ -5,7 +5,7 @@ import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDownload, SlackUpload } from "@commit/shared"
 import type { AttachmentStore } from "../db/attachments.js"
 import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
@@ -54,7 +54,7 @@ async function fetchDownload(url: URL, token: string, signal: AbortSignal) {
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
-  if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
+  if (error instanceof SlackUploadError) reply.header("x-commit-slack-upload-error", error.reason)
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
 }
 
@@ -121,7 +121,7 @@ async function serveFile(
     if (current.channel !== channel || current.threadTs !== threadTs) throw denied()
     signal.throwIfAborted()
     const extension = extname(file.name ?? "")
-    if (/^\.[a-z0-9]+$/i.test(extension)) reply.header("x-moyai-extension", extension)
+    if (/^\.[a-z0-9]+$/i.test(extension)) reply.header("x-commit-extension", extension)
     const image = saved && imageType(saved.head)
     return reply.type(image ?? "application/octet-stream")
       .header("content-disposition", image ? "inline" : "attachment")
@@ -191,7 +191,7 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   await authorize()
   disconnected.throwIfAborted()
   return reply.type(type).header("content-disposition", "inline")
-    .header("x-moyai-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
+    .header("x-commit-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
     .header("content-length", image.length).send(image)
 }
 
@@ -268,9 +268,9 @@ async function upload(
   const { filename, requestId, text, ...target } = input
   const { bot, channel, threadTs } = await access.resolve(target)
   const span = trace.getActiveSpan()
-  span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
+  span?.setAttributes({ "commit.session_id": access.sessionId, "commit.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
-    span?.setAttribute("moyai.slack.upload_stage", "ticket")
+    span?.setAttribute("commit.slack.upload_stage", "ticket")
     const ticket = await bot.files.getUploadURLExternal({ filename, length: size })
     if (!ticket.ok || !ticket.file_id) throw new Error("Slack did not accept the upload.")
     const url = slackUrl(ticket.upload_url, "/upload/")
@@ -281,7 +281,7 @@ async function upload(
       // iterator over the remaining file bytes without buffering the upload.
       body: stream.iterator(),
     } as const
-    span?.setAttribute("moyai.slack.upload_stage", "transfer")
+    span?.setAttribute("commit.slack.upload_stage", "transfer")
     let response: Response
     try {
       response = await fetch(url, init)
@@ -295,7 +295,7 @@ async function upload(
 
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.
-    span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
+    span?.setAttribute("commit.slack.upload_stage", "permission_recheck")
     const current = await access.resolve({ channel, threadTs }).catch(error => {
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
@@ -304,7 +304,7 @@ async function upload(
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
-    span?.setAttribute("moyai.slack.upload_stage", "complete")
+    span?.setAttribute("commit.slack.upload_stage", "complete")
     const publisher = filePublisher(current.bot, signal)
     try {
       await publisher.files.completeUploadExternal({
@@ -316,23 +316,23 @@ async function upload(
       if (definitelyRejected(error)) throw error
       // A lost response can still mean Slack posted the file. Keep its ID
       // so recovery can check the share without uploading another copy.
-      span?.setAttribute("moyai.slack.completion_uncertain", true)
+      span?.setAttribute("commit.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
   })
 
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.
-  span?.setAttribute("moyai.slack.upload_stage", "verify")
+  span?.setAttribute("commit.slack.upload_stage", "verify")
   if (!receipt.fileId) throw new WorkspaceError("Slack file share unconfirmed.", 409)
   await confirmFileShare(bot, receipt.fileId, channel, threadTs, signal)
-  span?.setAttribute("moyai.slack.upload_stage", "confirmed")
+  span?.setAttribute("commit.slack.upload_stage", "confirmed")
   return receipt
 }
 
 export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools, "access">) {
   void app.register(async routes => {
-    routes.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
+    routes.addContentTypeParser("application/vnd.commit.slack-file", (_, stream, done) => done(null, stream))
     routes.post("/api/internal/slack/attachments", (request, reply) =>
       serveAttachment(reply, request.body, async () => {
         const access = await tools.access(request.headers.authorization)
@@ -360,7 +360,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     })
     routes.post("/api/internal/slack/upload", async (request, reply) => {
       reply.header("cache-control", "private, no-store")
-      const length = Number(request.headers["x-moyai-upload-length"])
+      const length = Number(request.headers["x-commit-upload-length"])
       const size = Number(request.headers["content-length"]) - length
       if (!(request.body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 ||
           length > request.routeOptions.bodyLimit || !Number.isSafeInteger(size) || size < 0) return reply.code(400).send()

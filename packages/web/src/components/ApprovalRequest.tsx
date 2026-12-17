@@ -1,6 +1,6 @@
 import React from "react"
 import { FileCode, Terminal } from "lucide-react"
-import type { Approval } from "@moyai/shared"
+import type { Approval } from "@commit/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 

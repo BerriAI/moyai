@@ -17,10 +17,10 @@ export interface CheckpointStorage {
 
 export type CheckpointBackend = "s3" | "postgres" | "local"
 
-/** MOYAI_S3_BUCKET keeps direct S3. Otherwise PostgreSQL, unless development opts into local files. */
+/** COMMIT_S3_BUCKET keeps direct S3. Otherwise PostgreSQL, unless development opts into local files. */
 export function checkpointBackend(config: AppConfig): CheckpointBackend {
   if (config.checkpointStorage === "s3" && !config.s3Bucket) {
-    throw new Error("MOYAI_CHECKPOINT_STORAGE=s3 requires MOYAI_S3_BUCKET.")
+    throw new Error("COMMIT_CHECKPOINT_STORAGE=s3 requires COMMIT_S3_BUCKET.")
   }
   return config.checkpointStorage ?? (config.s3Bucket ? "s3" : "postgres")
 }
@@ -30,10 +30,10 @@ export function assertCheckpointStorage(config: AppConfig): CheckpointBackend {
   const backend = checkpointBackend(config)
   if (backend === "postgres") {
     if (!config.databaseUrl) {
-      throw new Error("PostgreSQL checkpoint storage requires DATABASE_URL. Set it, set MOYAI_S3_BUCKET, or set MOYAI_CHECKPOINT_STORAGE=local for single-process development.")
+      throw new Error("PostgreSQL checkpoint storage requires DATABASE_URL. Set it, set COMMIT_S3_BUCKET, or set COMMIT_CHECKPOINT_STORAGE=local for single-process development.")
     }
     if (!checkpointSecret(config) || checkpointSecret(config)!.length < 32) {
-      throw new Error("PostgreSQL checkpoint storage serves signed transfers and needs MOYAI_AUTH_MODE=proxy (MOYAI_AUTH_PROXY_SECRET), litellm or accounts (MOYAI_SESSION_SECRET) with at least 32 characters. Use MOYAI_S3_BUCKET, or MOYAI_CHECKPOINT_STORAGE=local for development.")
+      throw new Error("PostgreSQL checkpoint storage serves signed transfers and needs COMMIT_AUTH_MODE=proxy (COMMIT_AUTH_PROXY_SECRET), litellm or accounts (COMMIT_SESSION_SECRET) with at least 32 characters. Use COMMIT_S3_BUCKET, or COMMIT_CHECKPOINT_STORAGE=local for development.")
     }
   }
   return backend

@@ -37,11 +37,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
     private readonly provider: LoginProvider,
     private readonly gateway?: GatewaySettings,
   ) {
-    this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
-    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
+    this.publicUrl = signInEndpoint(config.publicUrl, "COMMIT_PUBLIC_URL")
+    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-commit_session" : "commit_session"
     this.startPath = provider.startPath
     this.callbackPath = provider.callbackPath
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "run-capability", 32))
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "commit-accounts-v1", "run-capability", 32))
     if (config.litellmApiUrl) {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
@@ -134,7 +134,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
       if (isDirectProvider(connection.url)) {
         const headers = new Headers(init.headers)
         headers.delete("x-litellm-tags")
-        if (headers.get("user-agent") === "Moyai") headers.delete("user-agent")
+        if (headers.get("user-agent") === "Commit") headers.delete("user-agent")
         init = { ...init, headers }
       }
       if (connection.method === "service-account") {
@@ -174,7 +174,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   private async assertActive(identity: AuthUser) {
-    if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
+    if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Commit account is disabled.")
   }
 
   private async passwordAccount(userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request") {
@@ -185,7 +185,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const revision = gatewayRevision ? `${accountRevision}:${gatewayRevision}` : accountRevision
     const legacy = scope !== "request" && expectedRevision?.startsWith(`${accountRevision}:`) && UUID.test(expectedRevision.slice(accountRevision.length + 1))
     if (user.disabled || (expectedRevision && expectedRevision !== revision && !legacy && !(scope === "account" && expectedRevision === accountRevision))) {
-      throw new SignInRequired("Sign in to Moyai again.")
+      throw new SignInRequired("Sign in to Commit again.")
     }
     return { user: { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }, revision }
   }

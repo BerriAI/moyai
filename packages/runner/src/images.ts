@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@commit/shared"
 import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 
@@ -27,7 +27,7 @@ async function readReference(workspace: string, path: string, budget: number) {
 function imageMcp(endpoint: string, credential: string, workspace: string, signal: AbortSignal, emit: Emit) {
   const server = new McpServer({ name: "images", version: "1.0.0" })
   server.registerTool("generate_image", {
-    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Moyai. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
+    description: "Generate one image using LiteLLM. Saves a workspace file and shows a private preview in Commit. Use the path for further work or an explicit attachment. Before retrying, check for an existing result and resolve the cause of the failure.",
     inputSchema: {
       ...ImageRequestSchema.omit({ referenceBase64: true }).shape,
       reference_image: z.string().min(1).optional().describe("Workspace path to a PNG, JPEG or WebP to edit or use as a visual reference."),
@@ -47,10 +47,10 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         method: "POST", body: JSON.stringify(input), redirect: "error", signal: active,
         headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
       })
-      const name = GeneratedImageName.safeParse(response.headers.get("x-moyai-image"))
+      const name = GeneratedImageName.safeParse(response.headers.get("x-commit-image"))
       if (!response.ok || !name.success) {
         await response.body?.cancel()
-        const reason = response.headers.get("x-moyai-image-error")
+        const reason = response.headers.get("x-commit-image-error")
         if (reason && Object.hasOwn(imageFailureReasons, reason)) {
           const detail = imageFailureReasons[reason as keyof typeof imageFailureReasons]
           if (reason === "no_model") return failure(`${detail} Don’t retry without asking.`)
@@ -59,7 +59,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
-        return failure(`Moyai’s image relay returned no image (HTTP ${response.status}). Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.`)
+        return failure(`Commit’s image relay returned no image (HTTP ${response.status}). Check Commit for a result and retry only if you can resolve the failure without creating a duplicate.`)
       }
       active.throwIfAborted()
       emit({ type: "generated_image", name: name.data })
@@ -69,11 +69,11 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         active.throwIfAborted()
         await writeFile(path, image, { flag: "wx", mode: 0o600, signal: active })
       } catch {
-        return failure("The image is in Moyai, but the workspace copy failed. Don’t regenerate it.")
+        return failure("The image is in Commit, but the workspace copy failed. Don’t regenerate it.")
       }
-      return { content: [{ type: "text", text: `Saved ${path}. A private preview and download are already visible in Moyai.` }] }
+      return { content: [{ type: "text", text: `Saved ${path}. A private preview and download are already visible in Commit.` }] }
     } catch {
-      return failure("Image generation was interrupted. Check Moyai before trying again.")
+      return failure("Image generation was interrupted. Check Commit before trying again.")
     }
   })
   return server

@@ -6,11 +6,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { stripVTControlCharacters } from "node:util"
-import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerStreamEvent, RunnerTurnRequest } from "@commit/shared"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { redactRunnerText, withRedactedSecrets } from "./telemetry.js"
 
-export const workspacePreparationState = ".moyai-preparation.json"
+export const workspacePreparationState = ".commit-preparation.json"
 const logLimit = 4096
 const inheritedEnvironment = /^(?:PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_\w+|TZ|TMP|TEMP|TMPDIR|XDG_\w+|(?:HTTP|HTTPS|ALL|NO)_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(?:FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|GIT_SSL_CAINFO|NPM_CONFIG_CAFILE)$/i
 const turnSecretEnvironment = /(?:^|_)(?:API_KEY|PRIVATE_KEY|ACCESS_KEY|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|AUTHORIZATION|COOKIE|DATABASE_URL)(?:_|$)/i
@@ -120,7 +120,7 @@ export async function prepareWorkspace(
     await unlink(path).catch(error => {
       if (error.code !== "ENOENT") throw error
     })
-    const scratch = await mkdtemp(join(tmpdir(), "moyai-prepare-"))
+    const scratch = await mkdtemp(join(tmpdir(), "commit-prepare-"))
     try {
       const script = join(scratch, "prepare.sh")
       await writeFile(script, commands.join("\n") + "\n", { mode: 0o600 })

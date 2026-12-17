@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { FeedbackStatusSchema } from "@moyai/shared"
+import { FeedbackStatusSchema } from "@commit/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
@@ -30,7 +30,7 @@ export function registerFeedbackRoutes(app: FastifyInstance, config: AppConfig, 
     routes.get<{ Params: { id: string } }>("/api/admin/feedback/:id/bundle", async (request, reply) => {
       const feedback = await store.getSessionFeedback(request.params.id)
       if (!feedback) return reply.code(404).send({ error: "Feedback not found" })
-      reply.header("content-disposition", `attachment; filename="moyai-feedback-${feedback.id}.json"`)
+      reply.header("content-disposition", `attachment; filename="commit-feedback-${feedback.id}.json"`)
       return { id: feedback.id, files: harborBundle(feedback) }
     })
   })

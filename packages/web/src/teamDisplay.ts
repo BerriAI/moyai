@@ -1,4 +1,4 @@
-import type { MoyaiUser } from "@moyai/shared"
+import type { CommitUser } from "@commit/shared"
 
 export function teamAliasFor(teamId: string | null, aliases: Record<string, string>): string | undefined {
   return teamId && Object.hasOwn(aliases, teamId) ? aliases[teamId] : undefined
@@ -10,6 +10,6 @@ export function teamLabel(teamId: string | null, aliases: Record<string, string>
 }
 
 /** Admin user search matches names, emails, raw team ids and team aliases. */
-export function userSearchText(user: Pick<MoyaiUser, "name" | "email" | "teamId">, aliases: Record<string, string> = {}): string {
+export function userSearchText(user: Pick<CommitUser, "name" | "email" | "teamId">, aliases: Record<string, string> = {}): string {
   return `${user.name} ${user.email} ${user.teamId ?? ""} ${teamAliasFor(user.teamId, aliases) ?? ""}`.toLowerCase()
 }

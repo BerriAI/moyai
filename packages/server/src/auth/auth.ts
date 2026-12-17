@@ -18,7 +18,7 @@ export interface AuthUser {
 }
 
 const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()
-const COOKIE_NAME = "moyai_session"
+const COOKIE_NAME = "commit_session"
 const ProxyEmailSchema = z.string().trim().max(254).email()
 
 export function applicationOrigin(config: AppConfig): string {
@@ -27,7 +27,7 @@ export function applicationOrigin(config: AppConfig): string {
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Invalid protocol")
     return url.origin
   } catch {
-    throw new Error("MOYAI_PUBLIC_URL must be an absolute HTTP or HTTPS URL.")
+    throw new Error("COMMIT_PUBLIC_URL must be an absolute HTTP or HTTPS URL.")
   }
 }
 
@@ -35,7 +35,7 @@ export function isUserScopedAuth(config: AppConfig): boolean {
   return config.authMode === "litellm" || config.authMode === "accounts"
 }
 
-/** Deployments whose roles and teams come from Moyai's user directory. */
+/** Deployments whose roles and teams come from Commit's user directory. */
 export function usesDirectory(config: AppConfig): boolean {
   return isUserScopedAuth(config) || config.authMode === "proxy"
 }
@@ -80,7 +80,7 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
     const origin = request.headers.origin
     if (request.url.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)
       && origin !== undefined && origin !== allowedOrigin) {
-      return reply.status(403).send({ error: "This request must come from the Moyai application origin." })
+      return reply.status(403).send({ error: "This request must come from the Commit application origin." })
     }
   })
 }
@@ -126,22 +126,22 @@ export function validateDeploymentAuth(config: AppConfig): void {
   const githubConfigured = [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey]
     .every((value) => Boolean(value?.trim()))
   if (githubConfigured && config.authMode !== "proxy") {
-    throw new Error("GitHub organization access requires MOYAI_AUTH_MODE=proxy and an organization-restricted identity proxy.")
+    throw new Error("GitHub organization access requires COMMIT_AUTH_MODE=proxy and an organization-restricted identity proxy.")
   }
   if (config.authMode === "proxy" && (!config.authProxySecret || config.authProxySecret.length < 32)) {
-    throw new Error("Proxy authentication requires MOYAI_AUTH_PROXY_SECRET with at least 32 characters.")
+    throw new Error("Proxy authentication requires COMMIT_AUTH_PROXY_SECRET with at least 32 characters.")
   }
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
 function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
-  const supplied = request.headers["x-moyai-auth-secret"]
+  const supplied = request.headers["x-commit-auth-secret"]
   const expected = config.authProxySecret
   if (!expected || expected.length < 32 || typeof supplied !== "string") return null
   const suppliedBytes = Buffer.from(supplied)
   const expectedBytes = Buffer.from(expected)
   if (suppliedBytes.length !== expectedBytes.length || !timingSafeEqual(suppliedBytes, expectedBytes)) return null
-  const parsedEmail = ProxyEmailSchema.safeParse(request.headers["x-moyai-user-email"])
+  const parsedEmail = ProxyEmailSchema.safeParse(request.headers["x-commit-user-email"])
   if (!parsedEmail.success) return null
   const email = parsedEmail.data.toLowerCase()
   return {
@@ -191,8 +191,8 @@ export function getRequestUser(request: FastifyRequest, config: AppConfig): Auth
   if (config.authMode === "dev") {
     return {
       id: "user-dev",
-      email: "dev@moyai.local",
-      name: "Moyai Developer",
+      email: "dev@commit.local",
+      name: "Commit Developer",
       role: "admin",
       teamId: "team-default",
     }

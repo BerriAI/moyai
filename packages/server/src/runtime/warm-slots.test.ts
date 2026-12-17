@@ -4,7 +4,7 @@ import { it } from "node:test"
 import pg from "pg"
 import { PostgresStore } from "../db/store.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 it("fills the next reserve without blocking or taking the serving generation's slots", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl })

@@ -1,33 +1,33 @@
-# Deploy Moyai
+# Deploy Commit
 
-Moyai runs on Kubernetes next to Temporal and OpenSandbox, and stores its data in PostgreSQL.
+Commit runs on Kubernetes next to Temporal and OpenSandbox, and stores its data in PostgreSQL.
 
 ```mermaid
 flowchart LR
   users([Users]) --> ingress[Ingress]
   subgraph cluster[Kubernetes cluster]
-    ingress --> moyai[Moyai]
-    moyai --> temporal[Temporal]
-    moyai --> opensandbox[OpenSandbox]
+    ingress --> commit[Commit]
+    commit --> temporal[Temporal]
+    commit --> opensandbox[OpenSandbox]
     opensandbox --> sandboxes[Sandbox Pods]
-    moyai <--> sandboxes
+    commit <--> sandboxes
   end
-  moyai --> postgres[(PostgreSQL)]
+  commit --> postgres[(PostgreSQL)]
   temporal --> postgres
-  moyai --> litellm[LiteLLM gateway]
+  commit --> litellm[LiteLLM gateway]
 ```
 
 ## Install with the script
 
-[`scripts/install.sh`](../scripts/install.sh) creates the Secrets, then installs Temporal, OpenSandbox, and Moyai with Helm. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `curl`, and `openssl`.
+[`scripts/install.sh`](../scripts/install.sh) creates the Secrets, then installs Temporal, OpenSandbox, and Commit with Helm. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `curl`, and `openssl`.
 
-To try Moyai with an in-cluster PostgreSQL and no ingress:
+To try Commit with an in-cluster PostgreSQL and no ingress:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
+curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres
 ```
 
-Open Moyai with the port-forward the script prints and create the admin account. The bundled PostgreSQL is one pod with one volume and no backups, so use it for evaluation only.
+Open Commit with the port-forward the script prints and create the admin account. The bundled PostgreSQL is one pod with one volume and no backups, so use it for evaluation only.
 
 Each part can be placed or skipped on its own:
 
@@ -37,9 +37,9 @@ Each part can be placed or skipped on its own:
 | Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
-| Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
+| Install only some parts | `--components temporal,commit` or `--skip opensandbox` |
 | Set replicas | `--replicas 2`, or `--min-replicas` and `--max-replicas` for autoscaling |
-| Add your own chart values | `--values FILE` or `--set KEY=VALUE` for Moyai; `--temporal-values FILE`; `--opensandbox-values FILE` |
+| Add your own chart values | `--values FILE` or `--set KEY=VALUE` for Commit; `--temporal-values FILE`; `--opensandbox-values FILE` |
 | Preview without changing anything | `--dry-run` |
 | Remove the Helm releases | `--uninstall` |
 
@@ -47,7 +47,7 @@ OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the scri
 
 ## Connect your apps
 
-Once Moyai is running, connect each app from **Settings**:
+Once Commit is running, connect each app from **Settings**:
 
 - [Connect Okta](connect-okta.md) for single sign-on
 - [Connect LiteLLM](connect-litellm.md) for models and MCP tools
@@ -55,35 +55,35 @@ Once Moyai is running, connect each app from **Settings**:
 - [Connect Slack](connect-slack.md)
 - [Add users and teams](users-and-teams.md)
 
-GitHub and Slack call Moyai back on its public URL. Before connecting them on a port-forward install, run the script again with `--public-url` and route that hostname to Moyai.
+GitHub and Slack call Commit back on its public URL. Before connecting them on a port-forward install, run the script again with `--public-url` and route that hostname to Commit.
 
 ## Deploy for production
 
 **Before you start:** Have a Kubernetes cluster with Helm, kubectl, and sandbox node capacity; a DNS name and HTTPS ingress; external PostgreSQL; and a LiteLLM gateway. Start with one team, test a real coding session and a backup restore, then add more teams.
 
-Moyai needs its own PostgreSQL database and a user that can create tables. Temporal needs two more databases on the same server, `temporal` and `temporal_visibility`, owned by the Temporal database user.
+Commit needs its own PostgreSQL database and a user that can create tables. Temporal needs two more databases on the same server, `temporal` and `temporal_visibility`, owned by the Temporal database user.
 
 ### With the script
 
 Pass your PostgreSQL details and public URL. Secrets come from the environment, not from flags:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh
-DATABASE_URL='postgres://moyai:<password>@postgres.example.com:5432/moyai' \
+curl -fsSLO https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh
+DATABASE_URL='postgres://commit:<password>@postgres.example.com:5432/commit' \
 TEMPORAL_DB_PASSWORD='<password>' \
 bash install.sh \
-  --public-url https://moyai.example.com \
+  --public-url https://commit.example.com \
   --temporal-db-addr postgres.example.com:5432 --temporal-db-user temporal \
   --gateway-url https://gateway.example.com --default-model my-model
 ```
 
-Then set up HTTPS with your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin. See [Size a production deployment](#size-a-production-deployment) before adding teams.
+Then set up HTTPS with your ingress or load balancer to route your public hostname to the `commit` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin. See [Size a production deployment](#size-a-production-deployment) before adding teams.
 
-The script runs the Helm steps below. Follow them by hand instead if you manage releases yourself: install Temporal and OpenSandbox as separate Helm releases, then Moyai.
+The script runs the Helm steps below. Follow them by hand instead if you manage releases yourself: install Temporal and OpenSandbox as separate Helm releases, then Commit.
 
 ### Install Temporal
 
-On your PostgreSQL server, create two more databases named `temporal` and `temporal_visibility`, both owned by the Temporal database user. Replace the PostgreSQL address and username below. The chart initializes the schemas and registers a Temporal namespace named `moyai`.
+On your PostgreSQL server, create two more databases named `temporal` and `temporal_visibility`, both owned by the Temporal database user. Replace the PostgreSQL address and username below. The chart initializes the schemas and registers a Temporal namespace named `commit`.
 
 ```bash
 TEMPORAL_DB_ADDR=postgres.example.com:5432
@@ -117,12 +117,12 @@ server:
     namespaces:
       create: true
       namespace:
-        - name: moyai
+        - name: commit
           retention: 3d
 EOF
 ```
 
-Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Temporal namespace `moyai`. Keep the frontend on a trusted network; Moyai connects over plain gRPC. If your PostgreSQL requires TLS, configure it in [both Temporal datastores](https://github.com/temporalio/helm-charts/blob/temporal-1.9.0/charts/temporal/values.yaml).
+Commit connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Temporal namespace `commit`. Keep the frontend on a trusted network; Commit connects over plain gRPC. If your PostgreSQL requires TLS, configure it in [both Temporal datastores](https://github.com/temporalio/helm-charts/blob/temporal-1.9.0/charts/temporal/values.yaml).
 
 ### Install OpenSandbox
 
@@ -134,10 +134,10 @@ helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
 kubectl create namespace opensandbox
-kubectl create namespace moyai
+kubectl create namespace commit
 OPENSANDBOX_API_KEY=$(openssl rand -hex 32)
 printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret generic opensandbox-api-key --from-file=OPENSANDBOX_API_KEY=/dev/stdin
-printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
+printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n commit create secret generic commit-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
 unset OPENSANDBOX_API_KEY
 
 helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
@@ -157,80 +157,80 @@ opensandbox-server:
 EOF
 ```
 
-Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. The Moyai and sandbox Pods both need access to `ghcr.io` to pull the published image.
+Commit uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Commit must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Commit's Service. The Commit and sandbox Pods both need access to `ghcr.io` to pull the published image.
 
-If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
+If you restrict sandbox egress, allow DNS, Commit's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
 
-### Install Moyai
+### Install Commit
 
-Install the latest Moyai chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
+Install the latest Commit chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
 
-1. Create these Kubernetes Secrets in the `moyai` namespace:
+1. Create these Kubernetes Secrets in the `commit` namespace:
 
    | Secret | Key | Value |
    | --- | --- | --- |
-   | `moyai-db` | `DATABASE_URL` | PostgreSQL connection URL |
-   | `moyai-session` | `MOYAI_SESSION_SECRET` | Persistent random value of at least 32 characters, for example from `openssl rand -hex 32` |
+   | `commit-db` | `DATABASE_URL` | PostgreSQL connection URL |
+   | `commit-session` | `COMMIT_SESSION_SECRET` | Persistent random value of at least 32 characters, for example from `openssl rand -hex 32` |
 
-2. Save this as `moyai-values.yaml` and replace the example public URL, gateway URL, and model. This example uses shared PostgreSQL checkpoints and starts with two server replicas. Provide at least two eligible server nodes and the Kubernetes resource metrics API (typically Metrics Server) for autoscaling.
+2. Save this as `commit-values.yaml` and replace the example public URL, gateway URL, and model. This example uses shared PostgreSQL checkpoints and starts with two server replicas. Provide at least two eligible server nodes and the Kubernetes resource metrics API (typically Metrics Server) for autoscaling.
 
    ```yaml
-   publicUrl: https://moyai.example.com
+   publicUrl: https://commit.example.com
    autoscaling:
      enabled: true
      minReplicas: 2
      maxReplicas: 5
    database:
-     existingSecret: moyai-db
+     existingSecret: commit-db
      poolMax: 10
    storage:
      backend: postgres
    opensandbox:
      domain: opensandbox-server.opensandbox-system.svc.cluster.local:80
      protocol: http
-     apiKeyExistingSecret: moyai-opensandbox
+     apiKeyExistingSecret: commit-opensandbox
      warmPoolMin: 2
      warmPoolMax: 10
    sandboxImagePrepull:
      enabled: true
    temporal:
      address: temporal-frontend.temporal.svc.cluster.local:7233
-     namespace: moyai
+     namespace: commit
    auth:
      mode: accounts
-     sessionSecretExistingSecret: moyai-session
+     sessionSecretExistingSecret: commit-session
    gateway:
      apiBase: https://gateway.example.com
      defaultModel: my-model
    ```
 
-3. Install the chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin.
+3. Install the chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `commit` Service on port `8787` in the `commit` namespace. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin.
 
    ```bash
-   helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai \
-     -n moyai -f moyai-values.yaml
-   kubectl -n moyai rollout status deployment/moyai
+   helm upgrade --install commit oci://ghcr.io/berriai/charts/commit \
+     -n commit -f commit-values.yaml
+   kubectl -n commit rollout status deployment/commit
    ```
 
-4. Open your Moyai URL. On **Set up Moyai**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
+4. Open your Commit URL. On **Set up Commit**, enter your name, email, and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
 
 ### Size a production deployment
 
 Size for peak concurrent sessions, not account count. If 500 developers need up to 200 sessions at once, plan for at least 200 live sandboxes. Ramp real sessions and viewers through your ingress before expanding. Watch HTTP 429s, turn queue time, sandbox startup, and CPU, memory, and database usage.
 
-**Moyai replicas.** Start with the two to five replicas in the example. The HPA scales on CPU and memory utilization relative to the pod's resource requests. Tune `resources.requests` and `autoscaling.maxReplicas` from your pilot. For a fixed replica count, set `autoscaling.enabled: false` and `replicaCount: 2`. Replicas share the same Temporal task queue and PostgreSQL database. Moyai uses PostgreSQL notifications and shares event reads among viewers of the same session on each replica.
+**Commit replicas.** Start with the two to five replicas in the example. The HPA scales on CPU and memory utilization relative to the pod's resource requests. Tune `resources.requests` and `autoscaling.maxReplicas` from your pilot. For a fixed replica count, set `autoscaling.enabled: false` and `replicaCount: 2`. Replicas share the same Temporal task queue and PostgreSQL database. Commit uses PostgreSQL notifications and shares event reads among viewers of the same session on each replica.
 
-**Checkpoints and upgrades.** Use `storage.backend: postgres` as above, or set `storage.backend: s3`, `storage.s3Bucket`, and `storage.s3Region` with credentials available to the Moyai server. For an S3-compatible service, set `storage.s3Endpoint` and make the endpoint reachable from the runners. Both shared backends support rolling updates. The chart keeps the old pod serving until its replacement is ready. If you tune rollout timing, `rollout.terminationGracePeriodSeconds` must cover `rollout.preStopSeconds`, `rollout.drainSeconds`, and 10 seconds for cleanup. Keep server and runner images on the same release. Do not use `storage.backend: local` with multiple replicas. Before changing backends, copy and verify existing checkpoint archives under the same keys; Moyai does not move them automatically.
+**Checkpoints and upgrades.** Use `storage.backend: postgres` as above, or set `storage.backend: s3`, `storage.s3Bucket`, and `storage.s3Region` with credentials available to the Commit server. For an S3-compatible service, set `storage.s3Endpoint` and make the endpoint reachable from the runners. Both shared backends support rolling updates. The chart keeps the old pod serving until its replacement is ready. If you tune rollout timing, `rollout.terminationGracePeriodSeconds` must cover `rollout.preStopSeconds`, `rollout.drainSeconds`, and 10 seconds for cleanup. Keep server and runner images on the same release. Do not use `storage.backend: local` with multiple replicas. Before changing backends, copy and verify existing checkpoint archives under the same keys; Commit does not move them automatically.
 
-**PostgreSQL and Temporal.** Budget up to `database.poolMax` main connections per Moyai replica (default 10, minimum 2) plus up to five more per replica if you store checkpoints in PostgreSQL. Leave room for Temporal, migrations, and operations. With OpenTelemetry enabled, watch `moyai.postgres.pool.waiting` before raising the pool limit; `moyai.postgres.pool.connections` shows idle and in-use connections per pool. Use PostgreSQL with failover and point-in-time recovery, and test restores of the Moyai and both Temporal databases plus any checkpoint bucket. For Temporal availability, start with `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` set to 2 and spread their pods across nodes.
+**PostgreSQL and Temporal.** Budget up to `database.poolMax` main connections per Commit replica (default 10, minimum 2) plus up to five more per replica if you store checkpoints in PostgreSQL. Leave room for Temporal, migrations, and operations. With OpenTelemetry enabled, watch `commit.postgres.pool.waiting` before raising the pool limit; `commit.postgres.pool.connections` shows idle and in-use connections per pool. Use PostgreSQL with failover and point-in-time recovery, and test restores of the Commit and both Temporal databases plus any checkpoint bucket. For Temporal availability, start with `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` set to 2 and spread their pods across nodes.
 
 **Sandboxes.** Each default portable sandbox requests 500m CPU and 4 GiB of memory. Two hundred need **100 CPU cores and 800 GiB** before warm sandboxes and system overhead. Enable node autoscaling, check cluster and namespace quotas, and tune requests and limits for new sandboxes under `opensandbox.blueprintResources.portable-default.cpu` and `opensandbox.blueprintResources.portable-default.memory`.
 
-By default, the portable blueprint keeps a session's sandbox for 900 idle seconds so the next turn can reuse it. To change this per blueprint, set `opensandbox.blueprintIdleTimeouts` to a map of blueprint IDs to non-negative integer seconds (or set `MOYAI_BLUEPRINT_IDLE_TIMEOUTS` to the same map as JSON outside Helm). For example, set `opensandbox.blueprintIdleTimeouts.portable-default=0` to checkpoint and release the sandbox as soon as the session becomes idle after a turn. The session remains available and its next turn restores the checkpoint in a new sandbox. This setting does not change how long unclaimed warm sandboxes stay in the pool.
+By default, the portable blueprint keeps a session's sandbox for 900 idle seconds so the next turn can reuse it. To change this per blueprint, set `opensandbox.blueprintIdleTimeouts` to a map of blueprint IDs to non-negative integer seconds (or set `COMMIT_BLUEPRINT_IDLE_TIMEOUTS` to the same map as JSON outside Helm). For example, set `opensandbox.blueprintIdleTimeouts.portable-default=0` to checkpoint and release the sandbox as soon as the session becomes idle after a turn. The session remains available and its next turn restores the checkpoint in a new sandbox. This setting does not change how long unclaimed warm sandboxes stay in the pool.
 
 The shared warm pool targets 2–10 idle sandboxes by default. Tune `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` within the supported 0–10 range, or set both to 0 to disable prewarming. The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.
 
-**OpenSandbox runner identity.** Upgraded runners reject a mismatched sandbox ID but accept requests without an ID by default so that older server replicas can finish their work. Enable `opensandbox.requireRunnerSandboxId` (or `MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID=true` outside Helm) only after all server replicas and your rollback target send sandbox IDs and the runner image supports validation. This requires the ID on server requests to newly created runners; existing runners keep their original setting. Before rolling back to a server that does not send IDs, checkpoint and release strict-mode session sandboxes with the upgraded server, and drain strict-mode warm sandboxes. Turning the setting off alone does not change existing runners.
+**OpenSandbox runner identity.** Upgraded runners reject a mismatched sandbox ID but accept requests without an ID by default so that older server replicas can finish their work. Enable `opensandbox.requireRunnerSandboxId` (or `COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID=true` outside Helm) only after all server replicas and your rollback target send sandbox IDs and the runner image supports validation. This requires the ID on server requests to newly created runners; existing runners keep their original setting. Before rolling back to a server that does not send IDs, checkpoint and release strict-mode session sandboxes with the upgraded server, and drain strict-mode warm sandboxes. Turning the setting off alone does not change existing runners.
 
 **Request limits.** Each authenticated user gets 120 turn submissions, 1,200 event-stream requests, and 2,400 other API requests per minute. Unauthenticated requests default to 600 per minute per IP, with lower limits on some sign-in routes.
 

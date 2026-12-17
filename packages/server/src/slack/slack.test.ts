@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
-import { BotSchema, RunSchema } from "@moyai/shared"
+import { BotSchema, RunSchema } from "@commit/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRequestError, WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -18,10 +18,10 @@ import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions }
 import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
-  MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  COMMIT_CHECKPOINT_STORAGE: "local",
+  COMMIT_TEMPORAL_ENABLED: "false",
+  COMMIT_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
+  COMMIT_SESSION_SECRET: "test-only-session-secret-32-characters", COMMIT_PUBLIC_URL: "https://commit.example.test",
 })
 const appCreds = { clientId: "client-id-1", clientSecret: "client-secret-value", signingSecret: "signing-secret-value" }
 const user = { id: "litellm-member", subject: "litellm-person", teamId: "team" }
@@ -146,7 +146,7 @@ async function setup(
     login,
     async botToken => {
       if (botToken === "invalid") throw new WorkspaceError("invalid")
-      return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
+      return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }
     },
     async () => oauthToken,
     async ({ refreshToken }) => {
@@ -366,8 +366,8 @@ test("replay of an interrupted run releases the Slack conversation for the next 
 test("encrypted OAuth settings survive restart, validate state, and reject stale edits", async () => {
   const { store, workspace, makeWorkspace, status } = await setup()
   assert.equal(status.state, "running")
-  assert.equal(status.eventsUrl, "https://moyai.example.test/hooks/slack/events")
-  assert.equal(status.redirectUrl, "https://moyai.example.test/api/admin/integrations/slack/oauth/callback")
+  assert.equal(status.eventsUrl, "https://commit.example.test/hooks/slack/events")
+  assert.equal(status.redirectUrl, "https://commit.example.test/api/admin/integrations/slack/oauth/callback")
   assert.doesNotMatch(JSON.stringify(status), /secret|Token/)
   const saved = await store.getGatewayGrant("slack:workspace")
   assert.ok(saved && !saved.includes(appCreds.clientSecret) && !saved.includes(appCreds.signingSecret) && !saved.includes("bot-oauth-token"))
@@ -395,7 +395,7 @@ test("encrypted OAuth settings survive restart, validate state, and reject stale
 test("Slack discovery reports workspace support unavailable when no Slack workspace is registered", async t => {
   const app = Fastify({ logger: false })
   t.after(() => app.close())
-  registerSlackRoutes(app, loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }))
+  registerSlackRoutes(app, loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }))
   const response = await app.inject({ url: "/api/integrations/slack" })
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.json(), { available: false, bot: null, workspace: null, linked: false })
@@ -403,9 +403,9 @@ test("Slack discovery reports workspace support unavailable when no Slack worksp
 
 test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
   const devConfig = loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_PUBLIC_URL: config.publicUrl, MOYAI_SESSION_SECRET: config.sessionSecret,
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_PUBLIC_URL: config.publicUrl, COMMIT_SESSION_SECRET: config.sessionSecret,
     SLACK_CLIENT_ID: appCreds.clientId, SLACK_CLIENT_SECRET: appCreds.clientSecret, SLACK_SIGNING_SECRET: appCreds.signingSecret,
   })
   const store = new MemoryStore()
@@ -414,7 +414,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
   )
   const workspace = new SlackWorkspace(
     store, devConfig, sessions, undefined,
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
     async ({ clientId, clientSecret, code, redirectUri }) => {
       assert.equal(clientId, appCreds.clientId)
       assert.equal(clientSecret, appCreds.clientSecret)
@@ -457,7 +457,7 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
     const installed = await app.inject({ url: `${callback}?code=install-code&state=${state}`, headers: { cookie } })
     assert.equal(installed.statusCode, 302)
     assert.equal(installed.headers.location, `${config.publicUrl}/?slack=connected`)
-    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: "Moyai", workspace: "Workspace", linked: false })
+    assert.deepEqual((await app.inject({ url: "/api/integrations/slack" })).json(), { available: true, bot: "Commit", workspace: "Workspace", linked: false })
     assert.equal((await workspace.current())?.workspaceId, "T1")
     assert.ok(!(await store.getGatewayGrant("slack:workspace"))!.includes("bot-token-from-oauth"))
     const connected = (await app.inject({ url: "/api/admin/integrations/slack" })).json()
@@ -524,11 +524,11 @@ test("automatically rotates expiring OAuth bot tokens using refresh_token", asyn
 
 test("signed HTTP Events API verifies signatures, answers url_verification, and deduplicates dual DM events", async () => {
   const devConfig = loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_AUTH_MODE: "dev",
-    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
-    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_AUTH_MODE: "dev",
+    COMMIT_SESSION_SECRET: "test-only-session-secret-32-characters",
+    COMMIT_PUBLIC_URL: "https://commit.example.test",
   })
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(
@@ -554,7 +554,7 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     devConfig,
     turns,
     undefined,
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, target, text) => { delivered.push({ channel: target.channel, text }) },
@@ -585,7 +585,7 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     // A signed menu request can arrive before OAuth supplies a bot token.
     const menu = await postInteraction(app, {
       type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
-      block_id: "moyai_pick:1700.100", action_id: "pick_agent", value: "",
+      block_id: "commit_pick:1700.100", action_id: "pick_agent", value: "",
     })
     assert.deepEqual(menu.json(), { options: [] })
     assert.deepEqual((await postInteraction(app, { type: "block_actions" })).json(), { ok: true })
@@ -657,7 +657,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       account: async userId => ({ user: { id: userId, email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default" }, revision }),
       hasActiveGrant: async (_userId, expected) => expected === revision,
     },
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined, undefined, undefined, undefined,
     async () => active,
@@ -708,7 +708,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     }
     const text = String(body?.text)
     assert.match(text, /I’ll pick up your latest request/)
-    assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
+    assert.match(text, /^<[^|<>]+\|Link your Slack profile to Commit>\./)
     const url = new URL(text.match(/^<([^|]+)\|/)![1])
     assert.equal(url.origin, devConfig.publicUrl)
     assert.equal(url.search, "")
@@ -718,7 +718,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await workspace.saveApp(null, appCreds)
     await installOAuth(workspace)
     const token = await offer("U2", "1700.100")
-    const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
+    const invalidLink = { error: "This Slack link is invalid or expired. Mention Commit again for a new one." }
     assert.equal(calls.mock.calls.filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
     assert.equal((await post(unauthenticated, redeem, token)).statusCode, 401)
@@ -1192,7 +1192,7 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
   rejected = true
   now += 86400 * 1000
   await mention("provider rejected renewal")
-  assert.match(delivered.at(-1)!.text, /still linked.*sign in to Moyai/i)
+  assert.match(delivered.at(-1)!.text, /still linked.*sign in to Commit/i)
   assert.equal(await replica.messages.isLinked(installation, account.id), true)
   assert.equal(await replica.messages.profile(installation, "U2"), undefined)
   assert.equal(await replica.messages.issueProfileLink(installation, "U2", now + 60_000), undefined)
@@ -1317,14 +1317,14 @@ test("a completed assistant response stays private when LiteLLM renewal becomes 
   }
 })
 
-test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the public default", async () => {
+test("refuses to save Slack credentials when COMMIT_SESSION_SECRET uses the public default", async () => {
   const store = new MemoryStore()
   const weakConfig = loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_AUTH_MODE: "proxy",
-    MOYAI_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
-    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_AUTH_MODE: "proxy",
+    COMMIT_AUTH_PROXY_SECRET: "proxy-secret-that-is-at-least-32-characters",
+    COMMIT_PUBLIC_URL: "https://commit.example.test",
   })
   const sessions = new SessionOrchestrator(
     weakConfig, store, createSandboxProvider(weakConfig), createCheckpointStorage(weakConfig), new LiteLLMGateway(weakConfig),
@@ -1332,7 +1332,7 @@ test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the publi
   const workspace = new SlackWorkspace(store, weakConfig, sessions)
   await assert.rejects(
     workspace.saveApp(null, appCreds),
-    err => err instanceof WorkspaceError && err.statusCode === 503 && /MOYAI_SESSION_SECRET/.test(err.message),
+    err => err instanceof WorkspaceError && err.statusCode === 503 && /COMMIT_SESSION_SECRET/.test(err.message),
   )
   assert.equal(await workspace.current(), null)
 })
@@ -1340,11 +1340,11 @@ test("refuses to save Slack credentials when MOYAI_SESSION_SECRET uses the publi
 test("a restart never publishes a private result or repeats the same Slack turn", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_AUTH_MODE: "dev",
-    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
-    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_AUTH_MODE: "dev",
+    COMMIT_SESSION_SECRET: "test-only-session-secret-32-characters",
+    COMMIT_PUBLIC_URL: "https://commit.example.test",
   })
   const sessions = new SessionOrchestrator(
     devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
@@ -1370,7 +1370,7 @@ test("a restart never publishes a private result or repeats the same Slack turn"
     devConfig,
     turns,
     undefined,
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, target, text) => {
@@ -1441,7 +1441,7 @@ test("a bare Slack mention opens a session and another tag resumes it", async ()
     assert.equal(await send(ping), undefined)
     await send(ping)
     await send(slackEvent("", "channel", "U2", { threadTs: root, ts: "1700.101" }))
-    assert.deepEqual(starts.map(turn => turn.prompt), ["@Moyai", "@Moyai"])
+    assert.deepEqual(starts.map(turn => turn.prompt), ["@Commit", "@Commit"])
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.equal((await store.listSessions()).length, 1)
   } finally {
@@ -1791,7 +1791,7 @@ test("Slack updates thread status from run events and a duplicate does not clear
     receive(await store.appendEvent(sessionId, runId, "status", { code: "auth_required", message: "Private sign-in details" }))
     t.mock.timers.tick(1500)
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(statuses.at(-1), "is waiting for you to open Moyai…")
+    assert.equal(statuses.at(-1), "is waiting for you to open Commit…")
     receive(await store.appendEvent(sessionId, runId, "status", { code: "internal_error", message: "Private diagnostic" }))
     receive(await store.appendEvent(sessionId, runId, "assistant_delta", { text: "private draft" }))
     t.mock.timers.tick(1500)
@@ -1802,7 +1802,7 @@ test("Slack updates thread status from run events and a duplicate does not clear
     assert.equal(await handling, undefined)
     assert.equal(statuses.at(-1), "")
     t.mock.timers.tick(1500)
-    assert.deepEqual(statuses, ["is opening the workspace…", "Reading files…", "is waiting for you to open Moyai…", "Writing response…", ""])
+    assert.deepEqual(statuses, ["is opening the workspace…", "Reading files…", "is waiting for you to open Commit…", "Writing response…", ""])
   } finally {
     await Promise.all([workspace.close(), replica.close()])
   }
@@ -2342,11 +2342,11 @@ test("a Slack follow-up keeps waiting through approval and checkpointing after a
 test("rotating Slack app credentials during an in-flight turn keeps its result private", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_AUTH_MODE: "dev",
-    MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters",
-    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    COMMIT_CHECKPOINT_STORAGE: "local",
+    COMMIT_TEMPORAL_ENABLED: "false",
+    COMMIT_AUTH_MODE: "dev",
+    COMMIT_SESSION_SECRET: "test-only-session-secret-32-characters",
+    COMMIT_PUBLIC_URL: "https://commit.example.test",
   })
   const sessions = new SessionOrchestrator(
     devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
@@ -2387,7 +2387,7 @@ test("rotating Slack app credentials during an in-flight turn keeps its result p
     devConfig,
     turns,
     undefined,
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined,
     async (_botToken, _target, text) => { delivered.push(text) },
@@ -2418,7 +2418,7 @@ test("rotating Slack app credentials during an in-flight turn keeps its result p
 test("switching teams creates a fresh session for an existing Slack conversation", async () => {
   const store = new MemoryStore()
   await store.init()
-  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "a".repeat(32) })
+  const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SESSION_SECRET: "a".repeat(32) })
   const orchestrator = new SessionOrchestrator(
     config, store, {} as never, {} as never, { login: undefined } as never, {} as never,
   )
@@ -2629,13 +2629,13 @@ test("an interruption privately notifies the requester without mirroring assista
   assert.deepEqual(notices, [{ channel: "C1", threadTs: "1700.100", senderId: "U2" }])
 })
 
-test("a turn without a reply tool sends one private notice and keeps its final text in Moyai", async t => {
+test("a turn without a reply tool sends one private notice and keeps its final text in Commit", async t => {
   const { send, signIn, link, workspace, store, turns, login } = await setup()
   const notices: SlackTarget[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
     async () => { assert.fail("Unexpected public delivery") },
     async (_token, target, text) => {
-      assert.match(text, /Open the session in Moyai/)
+      assert.match(text, /Open the session in Commit/)
       assert.doesNotMatch(text, /answer|Local diagnostic/)
       notices.push(target)
     }, async () => {})
@@ -2647,7 +2647,7 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   await replica.handleEvent(request)
   await replica.handleEvent(slackEvent("normal", "channel", "U2", { ts: "1700.101", threadTs: "1700.100" }))
   assert.deepEqual(notices, [{ channel: "C1", threadTs: "1700.100", senderId: "U2" }])
-  assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
+  assert.match((await send(slackEvent("fallback")))!, /Open the session in Commit/)
 })
 
 async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog) {
@@ -2960,14 +2960,14 @@ test("a teammate losing steering during membership lookup cannot change sleep", 
   assert.equal(starts.length, 3)
 })
 
-test("a bare Moyai tag resumes replies without a separate command", async t => {
+test("a bare Commit tag resumes replies without a separate command", async t => {
   const { starts, send, reply } = await sharedThread(t)
   await send(reply("1700.101", "sleep", "U2"))
   await send(reply("1700.102", "sleep", "U2"))
   await send(reply("1700.103", "chatter", "U2", "message"))
   await send(reply("1700.104", "", "U2"))
   await send(reply("1700.105", "continue", "U2", "message"))
-  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["@Moyai", "continue"])
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["@Commit", "continue"])
 })
 
 test("only authorized mentions change sleep state and older deliveries cannot override them", async t => {
@@ -3127,7 +3127,7 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
     /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex agent is disabled by an administrator/)
   assert.match((await send(reply("1700.103", "/agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
-  const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
+  const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `commit_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     block_id: picker.block_id, action_id: "pick_agent", value: "",
@@ -3148,7 +3148,7 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running Claude Code/)
   const picker = delivered.at(-1)!
   const actions = (picker.blocks as Array<Record<string, unknown>>).find(block => block.type === "actions")!
-  assert.equal(actions.block_id, `moyai_profile:${root}`)
+  assert.equal(actions.block_id, `commit_profile:${root}`)
   const [select, save] = actions.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_profile")
   assert.equal(select.type, "external_select")
@@ -3176,14 +3176,14 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
   assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
-  const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
+  const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `commit_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
   assert.equal(agentSelect.type, "external_select")
   assert.equal(agentSelect.initial_option.value, "claude-code")
   assert.equal(agentSave.action_id, "save")
   // A bare slash reply works without tagging the bot.
   assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
-  const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
+  const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `commit_pick_model:${root}`)!
   const [select] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
   assert.equal(select.type, "external_select")
@@ -3198,19 +3198,19 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
     ...(value !== undefined ? { state: { values: { [blockId]: { [selectId]: { selected_option: { value } } } } } } : {}),
   })
   // Saving before picking explains instead of applying anything.
-  await workspace.handleInteraction(save("1701.000", `moyai_pick_model:${root}`, "pick_model"))
+  await workspace.handleInteraction(save("1701.000", `commit_pick_model:${root}`, "pick_model"))
   assert.match(responses.at(-1)!.text, /Pick a model from the dropdown first/)
-  await workspace.handleInteraction(save("1701.001", `moyai_pick_model:${root}`, "pick_model", "openai/gpt-5"))
+  await workspace.handleInteraction(save("1701.001", `commit_pick_model:${root}`, "pick_model", "openai/gpt-5"))
   assert.match(responses.at(-1)!.text, /Switching to `openai\/gpt-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "openai/gpt-5")
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? "openai/gpt-5", linkedFromSessionId: source.id,
   })
-  await workspace.handleInteraction(save("1701.002", `moyai_pick:${root}`, "pick_agent", "codex"))
+  await workspace.handleInteraction(save("1701.002", `commit_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Switched to Codex with model `openai\/gpt-5`.*continues there/)
   // The thread now follows the linked session, so the same Save reports no change.
-  await workspace.handleInteraction(save("1701.003", `moyai_pick:${root}`, "pick_agent", "codex"))
+  await workspace.handleInteraction(save("1701.003", `commit_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
   assert.equal(starts.length, 1)
 })
@@ -3218,7 +3218,7 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
 test("a mentioned /model opens the thread's session and shows the picker", async t => {
   const { send, store, starts, delivered } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
-  // A bare slash reply in a thread Moyai doesn't know still explains how to start.
+  // A bare slash reply in a thread Commit doesn't know still explains how to start.
   assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.099", threadTs: "1799.100", type: "message" })))!,
     /Start a session in this thread first, or mention me/)
   assert.equal((await store.listSessions()).length, 1)
@@ -3227,7 +3227,7 @@ test("a mentioned /model opens the thread's session and shows the picker", async
   const created = (await store.listSessions()).find(session => session.id !== starts[0].sessionId)!
   assert.equal(created.harnessId, "claude-code")
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>)
-    .find(block => block.block_id === "moyai_pick_model:1800.100")
+    .find(block => block.block_id === "commit_pick_model:1800.100")
   assert.ok(picker, "the opener reply carries the model picker")
   assert.equal(starts.length, 1)
   // Simulate inbox recovery after binding but before admission.
@@ -3308,10 +3308,10 @@ test("a model Save waits for an in-flight agent Save and updates the linked sess
     actions: [{ action_ts: actionTs, block_id: blockId, action_id: "save" }],
     state: { values: { [blockId]: { [selectId]: { selected_option: { value } } } } },
   })
-  const agent = workspace.handleInteraction(click("1701.001", `moyai_pick:${root}`, "pick_agent", "codex"))
+  const agent = workspace.handleInteraction(click("1701.001", `commit_pick:${root}`, "pick_agent", "codex"))
   await switching
   const model = workspace.handleInteraction(
-    click("1701.002", `moyai_pick_model:${root}`, "pick_model", "test/new-model"))
+    click("1701.002", `commit_pick_model:${root}`, "pick_model", "test/new-model"))
   try {
     await Promise.race([model, new Promise(resolve => setImmediate(resolve))])
   } finally {
@@ -3337,8 +3337,8 @@ test("a failed signed Save remains pending and is recovered without Slack redeli
   })
   const click = {
     type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
-    actions: [{ action_ts: "1701.001", block_id: `moyai_pick_model:${root}`, action_id: "save" }],
-    state: { values: { [`moyai_pick_model:${root}`]: { pick_model: { selected_option: { value: "test/recovered-model" } } } } },
+    actions: [{ action_ts: "1701.001", block_id: `commit_pick_model:${root}`, action_id: "save" }],
+    state: { values: { [`commit_pick_model:${root}`]: { pick_model: { selected_option: { value: "test/recovered-model" } } } } },
   }
   await assert.rejects(workspace.handleInteraction(click), /temporary storage failure/)
   assert.equal((await store.getSession(source.id))?.modelId, source.modelId)
@@ -3357,10 +3357,10 @@ test("a picker cannot change an old thread after the owner relinks on another te
   const code = (await send(slackEvent("link", "im", "U2")))!.split("`")[1]
   await workspace.messages.link(installation, code, moved, false)
   assert.equal((await workspace.messages.profile(installation, "U2"))?.account.teamId, moved.teamId)
-  const block = `moyai_pick_model:${root}`
+  const block = `commit_pick_model:${root}`
   assert.deepEqual(await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
-    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+    block_id: `commit_pick:${root}`, action_id: "pick_agent", value: "",
   }, (await workspace.current())!), { options: [] })
   await workspace.handleInteraction({
     type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
@@ -3399,13 +3399,13 @@ test("signed suggestions search all three menus for the linked thread owner with
   t.after(() => app.close())
   const search = {
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
-    block_id: `moyai_pick_model:${root}`, action_id: "pick_model", value: "GPT",
+    block_id: `commit_pick_model:${root}`, action_id: "pick_model", value: "GPT",
   }
   const suggest = async (changes: object) => (await postInteraction(app, { ...search, ...changes })).json()
   assert.equal((await postInteraction(app, search, false)).statusCode, 401)
   for (const invalid of [
     { user: { id: "U3" } }, { team: { id: "T2" } }, { channel: { id: "C2" } },
-    { action_id: "pick_agent" }, { block_id: "moyai_pick_model:1.2" }, { value: null },
+    { action_id: "pick_agent" }, { block_id: "commit_pick_model:1.2" }, { value: null },
   ]) assert.deepEqual(await suggest(invalid), { options: [] })
   assert.equal(loads, 0)
   await send(reply("1700.101", "/model", "U2"))
@@ -3418,15 +3418,15 @@ test("signed suggestions search all three menus for the linked thread owner with
     ["openai/gpt-5", "unprefixed-model"])
   assert.deepEqual(await suggest({ value: "unknown" }), { options: [] })
   assert.equal(loads, 1)
-  const agents = await suggest({ block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "CODEX" })
+  const agents = await suggest({ block_id: `commit_pick:${root}`, action_id: "pick_agent", value: "CODEX" })
   assert.equal(agents.options[0].value, "codex")
   const browse = await suggest({
-    block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
+    block_id: `commit_pick:${root}`, action_id: "pick_agent", value: "",
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
   assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "custom"])
   await send(reply("1700.102", "/profile save fast", "U2"))
-  const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
+  const profiles = { block_id: `commit_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")
   assert.equal((await suggest({ ...profiles, value: "FAST" })).options[0].value, "fast")
   assert.deepEqual(await suggest({ ...profiles, user: { id: "U3" } }), { options: [] })
@@ -3447,8 +3447,8 @@ test("a profile Save tap applies the saved agent and model for the owner only", 
     user: { id: user },
     channel: { id: "C1" },
     response_url: "https://hooks.slack.com/actions/T1/123/abc",
-    actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "save", action_ts: actionTs }],
-    state: { values: { [`moyai_profile:${root}`]: { pick_profile: { selected_option: { value: name } } } } },
+    actions: [{ type: "button", block_id: `commit_profile:${root}`, action_id: "save", action_ts: actionTs }],
+    state: { values: { [`commit_profile:${root}`]: { pick_profile: { selected_option: { value: name } } } } },
   })
   const post = (payload: object, signed = true) => postInteraction(app, payload, signed)
   const settle = async (count: number) => {

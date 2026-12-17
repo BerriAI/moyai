@@ -1,6 +1,6 @@
 import { createPrivateKey, randomBytes, sign } from "node:crypto"
 import { z } from "zod"
-import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@moyai/shared"
+import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@commit/shared"
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
@@ -63,8 +63,8 @@ function lastRepositoryPage(link: string | null, path: string): number | undefin
     } catch { return undefined }
   }
 }
-const scopedCredentialsKey = "MOYAI_GITHUB_REPO_TOKENS"
-const gitIdentityKey = "MOYAI_GIT_COMMITTER"
+const scopedCredentialsKey = "COMMIT_GITHUB_REPO_TOKENS"
+const gitIdentityKey = "COMMIT_GIT_COMMITTER"
 
 type GitIdentity = { name: string; email: string }
 const GitHubAccountSchema = z.object({ id: z.number().int().positive(), login: z.string().min(1) })
@@ -132,19 +132,19 @@ export interface RepositoryWorkspaceContext {
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
-export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+export const COMMIT_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github.com/BerriAI/commit)"
 
 /**
- * Published pull requests credit Moyai, whichever coding harness wrote the
- * description: harness attribution footers are replaced and the Moyai footer
+ * Published pull requests credit Commit, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Commit footer
  * is appended when missing. Harness footers are matched only as standalone
  * lines, so prose mentioning a harness is left alone.
  */
-export function withMoyaiPrAttribution(body: string): string {
+export function withCommitPrAttribution(body: string): string {
   const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
-  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
-  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
-  return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /commit/i.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => harnessFooter.test(line) && /commit/i.test(line))) return kept
+  return (kept ? kept + "\n\n" : "") + COMMIT_PR_ATTRIBUTION
 }
 
 export class GitHubAccess {
@@ -162,7 +162,7 @@ export class GitHubAccess {
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
     const secret = githubDeploymentSecret(config, store)
-    if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
+    if (secret) this.turnCredentials = new SecretBox(secret, "commit-github-turn-v1")
   }
 
   get appConfigured(): boolean {
@@ -266,10 +266,10 @@ export class GitHubAccess {
   }
 
   private async userInstallations(token: string): Promise<Install[]> {
-    return withSpan("moyai.github.user_installations", {}, async () => {
+    return withSpan("commit.github.user_installations", {}, async () => {
       const installs: Install[] = []
       for (let page = 1; ; page++) {
-        const response = await withSpan("moyai.github.user_installations.page", { "moyai.github.page": page }, () =>
+        const response = await withSpan("commit.github.user_installations.page", { "commit.github.page": page }, () =>
           this.request(`/user/installations?per_page=100&page=${page}`, token))
         const parsed = response.ok ? UserInstallationsSchema.safeParse(await this.readJson(response)) : null
         if (!parsed?.success) throw new GitHubAccessError("GitHub App installations could not be loaded. Try again shortly.")
@@ -440,7 +440,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
     }
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
-    const body = withMoyaiPrAttribution(input.body)
+    const body = withCommitPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
       const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
       if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
@@ -692,25 +692,25 @@ export class GitHubAccess {
       : app && token && identity ? await this.botGitIdentity(app, token) : undefined
     return {
       promptPrefix: repositories.length ? [
-        "[Moyai organization repositories]",
-        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "[Commit organization repositories]",
+        "Use .commit/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
-        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
-        "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the commit MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
+        "Keep any configured Git author identity. If none is configured, use Commit <commit@users.noreply.github.com> for the commit without changing global Git settings.",
+        `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
-        } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
+        } End pull request descriptions with "${COMMIT_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
+        "To open a pull request, use only the open_pull_request tool on the commit MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "When the session owner explicitly asks you to update an existing PR's title and body, call open_pull_request with updateDescription: true, preserving any PR template sections. Omit updateDescription when only pushing follow-up commits.",
-        "[/Moyai organization repositories]",
+        "[/Commit organization repositories]",
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
         : line).join("\n") : "",
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
-      workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
+      workspaceFiles: { ".commit/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
         credentialsForRunner: async () => {
@@ -859,7 +859,7 @@ export class GitHubAccess {
           accept: "application/vnd.github+json",
           ...(token !== undefined ? { authorization: `${authScheme} ${token}` } : {}),
           "x-github-api-version": "2026-03-10",
-          "user-agent": "Moyai",
+          "user-agent": "Commit",
           ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
         },
         ...(method === "POST" || method === "PATCH" ? { body } : {}),
@@ -875,7 +875,7 @@ export class GitHubAccess {
   }
 
   private async findInstallation(): Promise<Installation | null> {
-    return withSpan("moyai.github.find_installation", { "moyai.github.organization": this.organization ?? "" }, async () => {
+    return withSpan("commit.github.find_installation", { "commit.github.organization": this.organization ?? "" }, async () => {
       const response = await this.request(`/orgs/${encodeURIComponent(this.organization!)}/installation`, this.appJwt(this.connections.legacyApp!))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError(`GitHub repository access could not be checked (${response.status}). Ask your organization administrator to check the app installation.`)
@@ -916,7 +916,7 @@ export class GitHubAccess {
   }
 
   private async findInstallationById(app: AppKey, id: number): Promise<Installation | null> {
-    return withSpan("moyai.github.installation_check", { "moyai.github.installation_id": id }, async () => {
+    return withSpan("commit.github.installation_check", { "commit.github.installation_id": id }, async () => {
       const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
@@ -994,7 +994,7 @@ export class GitHubAccess {
   private async mintInstallationToken(app: AppKey, installationId: number, scope?: {
     repository_ids?: number[]; repositories?: string[]; permissions: Record<string, string>
   }): Promise<{ token: string; expires: number }> {
-    return withSpan("moyai.github.create_installation_token", { "moyai.github.installation_id": installationId }, async () => {
+    return withSpan("commit.github.create_installation_token", { "commit.github.installation_id": installationId }, async () => {
       const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
       if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
       const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
@@ -1015,12 +1015,12 @@ export class GitHubAccess {
   }
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
-    return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
+    return withSpan("commit.github.repositories.page", { "commit.github.page": page }, async span => {
       const response = await this.request(`${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict)
       if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
       const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
       if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
+      span.setAttribute("commit.github.repository_count", parsed.data.repositories.length)
       return { repositories: parsed.data.repositories, link: response.headers.get("link") }
     })
   }
@@ -1029,7 +1029,7 @@ export class GitHubAccess {
     token: string, path: string, organization: string, firstPage?: ReturnType<GitHubAccess["repositoryPage"]>,
     secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string, deferSecondPageEviction = false,
   ): Promise<GitHubRepository[]> {
-    return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
+    return withSpan("commit.github.repositories", { "commit.github.organization": organization }, async (span) => {
       const repositories = new Map<string, GitHubRepository>()
       const pending = new Map<number, ReturnType<GitHubAccess["repositoryPage"]>>()
       if (secondPage) pending.set(2, secondPage)
@@ -1045,7 +1045,7 @@ export class GitHubAccess {
         }
         pending.delete(page)
         pages = page
-        span.setAttribute("moyai.github.page_count", page)
+        span.setAttribute("commit.github.page_count", page)
         if (page === 1 && firstPage) lastPage = lastRepositoryPage(result.link, path)
         for (const repository of result.repositories) {
           if (repository.owner.login.toLowerCase() !== organization.toLowerCase()) {
@@ -1074,7 +1074,7 @@ export class GitHubAccess {
         if (this.multiPageCatalogs.size >= 1024) this.multiPageCatalogs.delete(this.multiPageCatalogs.values().next().value!)
         this.multiPageCatalogs.add(hint)
       }
-      span.setAttribute("moyai.github.repository_count", repositories.size)
+      span.setAttribute("commit.github.repository_count", repositories.size)
       return [...repositories.values()].sort((a, b) => a.fullName.localeCompare(b.fullName))
     })
   }

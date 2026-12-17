@@ -35,13 +35,13 @@ import {
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
   type Mention,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, commitMetrics, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
@@ -130,7 +130,7 @@ interface Recovery {
 class LostOwnership extends Error {}
 class RunnerBusy extends Error {}
 function withPreSubmitSpan<T>(stage: string, run: () => Promise<T>): Promise<T> {
-  return getTracer().startActiveSpan(`moyai.session.${stage}`, async span => {
+  return getTracer().startActiveSpan(`commit.session.${stage}`, async span => {
     try {
       const result = await run()
       span.setStatus({ code: SpanStatusCode.OK })
@@ -276,7 +276,7 @@ export function formatInlineHandoffTranscript(
 
 export class SessionBusy extends Error {
   readonly statusCode = 409
-  constructor() { super("This session is busy. Check its progress or pending approvals in Moyai.") }
+  constructor() { super("This session is busy. Check its progress or pending approvals in Commit.") }
 }
 
 class SessionCheckpointing extends SessionBusy {}
@@ -361,7 +361,7 @@ export class SessionOrchestrator {
   ) {
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
-      if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+      if (!this.preparationKey) throw new Error("Workspace preparation requires COMMIT_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
@@ -370,7 +370,7 @@ export class SessionOrchestrator {
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
-        throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set MOYAI_TEMPORAL_ENABLED=false.")
+        throw new Error("Temporal session execution requires DATABASE_URL. For single-process development, set COMMIT_TEMPORAL_ENABLED=false.")
       }
       this.durable = store
     }
@@ -788,19 +788,19 @@ export class SessionOrchestrator {
     const harness = this.getHarness(resolved.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId)
     return withSpan(
-      "moyai.session.create",
+      "commit.session.create",
       {
-        "moyai.user_id": params.userId,
-        "moyai.harness_id": harness.id,
-        "moyai.blueprint_id": blueprint.id,
-        "moyai.model_id": resolved.modelId,
-        ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
+        "commit.user_id": params.userId,
+        "commit.harness_id": harness.id,
+        "commit.blueprint_id": blueprint.id,
+        "commit.model_id": resolved.modelId,
+        ...(params.botId ? { "commit.bot_id": params.botId } : {}),
       },
       async (span) => {
         const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
         let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
         if (!conversation) {
-          span.setAttribute("moyai.session_id", session.id)
+          span.setAttribute("commit.session_id", session.id)
           if (session.isBotChat && session.botId) {
             const botId = session.botId
             return this.store.withTaskLock(botId, null, async tx => {
@@ -823,7 +823,7 @@ export class SessionOrchestrator {
           await tx.createSession(session)
           return reference
         })
-        span.setAttribute("moyai.session_id", session.id)
+        span.setAttribute("commit.session_id", session.id)
         return session
       },
     )
@@ -935,14 +935,14 @@ export class SessionOrchestrator {
         taskKey: key, automationId: automation?.id ?? null,
       }
       const session = previous ?? await withSpan(
-        "moyai.session.create",
+        "commit.session.create",
         {
-          "moyai.session_id": sessionDraft.id,
-          "moyai.user_id": userId,
-          "moyai.harness_id": sessionDraft.harnessId,
-          "moyai.blueprint_id": sessionDraft.blueprintId,
-          "moyai.model_id": sessionDraft.modelId,
-          ...(bot?.id ? { "moyai.bot_id": bot.id } : {}),
+          "commit.session_id": sessionDraft.id,
+          "commit.user_id": userId,
+          "commit.harness_id": sessionDraft.harnessId,
+          "commit.blueprint_id": sessionDraft.blueprintId,
+          "commit.model_id": sessionDraft.modelId,
+          ...(bot?.id ? { "commit.bot_id": bot.id } : {}),
         },
         () => store.createSession(sessionDraft),
       )
@@ -1273,7 +1273,7 @@ export class SessionOrchestrator {
     const key = this.computerKey(session)
     if (!key || !session.sandboxId || !session.sandboxEndpoint || session.status === "checkpointing") return
     const { endpoint, headers } = await this.runner(session)
-    return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
+    return { endpoint, headers: { ...headers, "x-commit-computer": key } }
   }
 
   private steeringKey(session: Session, runId: string) {
@@ -1289,7 +1289,7 @@ export class SessionOrchestrator {
       const key = this.steeringKey(session, runId)
       if (!key) return
       const { endpoint, headers } = await this.runner(session)
-      return { endpoint, headers: { ...headers, "x-moyai-steering": key } }
+      return { endpoint, headers: { ...headers, "x-commit-steering": key } }
     }, () => this.bus.emit(`session:${input.sessionId}`))
   }
 
@@ -1309,7 +1309,7 @@ export class SessionOrchestrator {
         const key = this.steeringKey(session, runId)
         if (!key) return
         const { endpoint, headers } = await this.runner(session)
-        return { endpoint, headers: { ...headers, "x-moyai-steering": key } }
+        return { endpoint, headers: { ...headers, "x-commit-steering": key } }
       },
       () => this.bus.emit(`session:${params.sessionId}`),
     )
@@ -1581,8 +1581,8 @@ export class SessionOrchestrator {
   }
 
   private prepareGitHubContext(session: Session, actor: TurnActor) {
-    const context = withSpan("moyai.github.workspace_context",
-      { "moyai.session_id": session.id, "moyai.user_id": actor.userId },
+    const context = withSpan("commit.github.workspace_context",
+      { "commit.session_id": session.id, "commit.user_id": actor.userId },
       () => this.github.workspaceContext(session.userId))
     void context.catch(() => {})
     return context
@@ -1606,8 +1606,8 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
-      { "moyai.session_id": sessionId, "moyai.run_id": run.id },
+    const { history, mentions, before, source } = await withSpan("commit.sandbox.turn_context",
+      { "commit.session_id": sessionId, "commit.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
@@ -1621,16 +1621,16 @@ export class SessionOrchestrator {
     // authenticated actor and can always continue without an optional connector.
     const [workspace, access, handoff] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
-        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
+        withSpan("commit.sandbox.workspace_tools", { "commit.session_id": sessionId }, async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
           if (error instanceof WorkspaceAccessRevoked || (source && run.operationKey.startsWith(wakePrefix))) throw error
           return undefined
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
-        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
+        withSpan("commit.gateway.runner_access", { "commit.session_id": sessionId, "commit.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
         ))),
-      withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
+      withSpan("commit.sandbox.handoff", { "commit.session_id": sessionId, "commit.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
     if (workspace?.slackToken && !history.length && !restoreUrl && !session.nativeSessionId && !session.botId &&
@@ -1695,7 +1695,7 @@ export class SessionOrchestrator {
     const hindsight = context?.memory ? this.config.hindsightMcp?.[session.userId]?.[context.bot.id] : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, session.userId)
-    if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
+    if (testServices?.COMMIT_TEST_DATABASE_URL) secrets.push(testServices.COMMIT_TEST_DATABASE_URL)
     const credentials = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
     const { env: githubEnv, scopedSecrets } = credentials
     const gitHubRefresh = "refreshGrant" in credentials && credentials.refreshGrant && session.sandboxId
@@ -1757,8 +1757,8 @@ export class SessionOrchestrator {
     if (!services || !bot?.enabled || bot.ownerId !== sessionUserId
       || !services.bots.includes(bot.id) || !services.blueprints.includes(blueprintId)) return undefined
     return {
-      ...(services.databaseUrl ? { MOYAI_TEST_DATABASE_URL: services.databaseUrl } : {}),
-      ...(services.temporalAddress ? { MOYAI_TEST_TEMPORAL_ADDRESS: services.temporalAddress } : {}),
+      ...(services.databaseUrl ? { COMMIT_TEST_DATABASE_URL: services.databaseUrl } : {}),
+      ...(services.temporalAddress ? { COMMIT_TEST_TEMPORAL_ADDRESS: services.temporalAddress } : {}),
     }
   }
 
@@ -1782,7 +1782,7 @@ export class SessionOrchestrator {
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
-    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
+    if (failed) commitMetrics.runFailures.add(1, { harness: run.harnessId })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -1829,11 +1829,11 @@ export class SessionOrchestrator {
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
-    await withSpan("moyai.session.run", {
-      "moyai.session_id": sessionId, "moyai.run_id": run.id,
-      "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
-      "moyai.user_id": actor.userId,
-      ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
+    await withSpan("commit.session.run", {
+      "commit.session_id": sessionId, "commit.run_id": run.id,
+      "commit.harness_id": run.harnessId, "commit.model_id": run.modelId,
+      "commit.user_id": actor.userId,
+      ...(actor.teamId ? { "commit.team_id": actor.teamId } : {}),
     }, async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
@@ -1952,15 +1952,15 @@ export class SessionOrchestrator {
         }
         const { session, target, leaseRenewed } = workspace
         const sandboxId = session.sandboxId!
-        span.setAttribute("moyai.sandbox.id", sandboxId)
+        span.setAttribute("commit.sandbox.id", sandboxId)
         if (this.sandboxes.renew) {
           const renew = async () => {
             if (recovery && !await this.durable!.ownsTurn(run.id, recovery.workerId)) {
               clearInterval(renewal)
               return
             }
-            await withSpan("moyai.sandbox.lease_renew",
-              { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
+            await withSpan("commit.sandbox.lease_renew",
+              { "commit.session_id": sessionId, "commit.sandbox.id": sandboxId },
               () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.config)))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
@@ -2031,11 +2031,11 @@ export class SessionOrchestrator {
           submitted = true
         }
         await withSpan(
-          "moyai.sandbox.turn",
+          "commit.sandbox.turn",
           {
-            "moyai.session_id": sessionId,
-            "moyai.run_id": run.id,
-            "moyai.sandbox.id": sandboxId,
+            "commit.session_id": sessionId,
+            "commit.run_id": run.id,
+            "commit.sandbox.id": sandboxId,
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
           async (turnSpan) => {
@@ -2171,7 +2171,7 @@ export class SessionOrchestrator {
                   firstTokenRecorded = true
                   span.addEvent("first_token")
                   turnSpan.addEvent("first_token")
-                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
+                  commitMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile,
                   })
                 }
@@ -2278,7 +2278,7 @@ export class SessionOrchestrator {
         if (submitted && error instanceof Error) {
           const { cause } = error
           if (cause instanceof Error && "code" in cause && typeof cause.code === "string") {
-            span.setAttribute("moyai.runner.disconnect.cause_code", cause.code)
+            span.setAttribute("commit.runner.disconnect.cause_code", cause.code)
           }
         }
         if (submitted) {
@@ -2396,13 +2396,13 @@ export class SessionOrchestrator {
 
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
     return withSpan(
-      "moyai.approval.decide",
-      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
+      "commit.approval.decide",
+      { "commit.approval_id": approvalId, "commit.approval.approved": approved, "commit.user_id": userId },
       async (span) => {
         const approval = await this.store.getApproval(approvalId)
         if (!approval) throw Object.assign(new Error(`Approval ${approvalId} not found`), { statusCode: 404 })
-        span.setAttribute("moyai.session_id", approval.sessionId)
-        span.setAttribute("moyai.run_id", approval.runId)
+        span.setAttribute("commit.session_id", approval.sessionId)
+        span.setAttribute("commit.run_id", approval.runId)
         if (approval.status !== "pending") throw Object.assign(new Error("Approval already decided"), { statusCode: 409 })
         const run = await this.store.getRun(approval.runId)
         if (run?.finishedAt) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
@@ -2478,11 +2478,11 @@ export class SessionOrchestrator {
       ? extractTraceContext(undefined, cmdTrace.traceparent, cmdTrace.tracestate ?? undefined)
       : undefined
     return withSpan(
-      `moyai.sandbox.${command.kind}`,
+      `commit.sandbox.${command.kind}`,
       {
-        "moyai.session_id": session.id,
-        "moyai.run_id": run.id,
-        "moyai.sandbox.id": run.sandboxId,
+        "commit.session_id": session.id,
+        "commit.run_id": run.id,
+        "commit.sandbox.id": run.sandboxId,
       },
       async () => {
         const { endpoint, headers } = await this.runner(session)
@@ -2540,7 +2540,7 @@ export class SessionOrchestrator {
     source: Session
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
   }, idleReap = false): Promise<{ checkpointKey: string }> {
-    return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
+    return withSpan("commit.sandbox.checkpoint", { "commit.session_id": sessionId }, async () => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
       if (!session || !session.sandboxId || !session.sandboxEndpoint) {
         throw new Error(`Session ${sessionId} has no active sandbox to checkpoint`)
@@ -2634,7 +2634,7 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        commitMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
           profile: session.runtimeProfile,
         })
@@ -2830,7 +2830,7 @@ export class SessionOrchestrator {
 
   /**
    * Until the first successful turn of a session forked via switchHarness, writes the prior session's
-   * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
+   * transcript into `.commit/handoff-context.md` in the workspace (alongside the
    * prior harness's native state directory already restored from the checkpoint)
    * and wraps the prompt so the new harness reads that context before answering.
    */
@@ -2938,7 +2938,7 @@ export class SessionOrchestrator {
     const tail = handoffTail(entries, contextCharLimit - overhead)
     const omission = truncated || tail.truncated ? handoffTruncation + "\n\n" : ""
 
-    const handoffPath = ".moyai/handoff-context.md"
+    const handoffPath = ".commit/handoff-context.md"
     const stateNote =
       statePaths.length > 0
         ? ` and the previous harness's state directory (${statePaths.map((p) => `\`${p}\``).join(", ")}) is preserved in the workspace`
@@ -2947,7 +2947,7 @@ export class SessionOrchestrator {
     const inlineTranscript = formatInlineHandoffTranscript(entries, handoffPath, inlineHandoffCharLimit, truncated)
 
     const injectedPrompt = [
-      `[Moyai Harness Handoff]`,
+      `[Commit Harness Handoff]`,
       `This session was switched from a previous ${sourceHarnessName} session (id: ${source.id}).`,
       `The full prior conversation transcript is saved at \`${handoffPath}\` at the workspace root${stateNote}.`,
       ``,

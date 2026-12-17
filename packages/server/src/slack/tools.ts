@@ -1,7 +1,7 @@
 import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import type { FastifyInstance } from "fastify"
-import { SlackDestination as target, slackVisibleText } from "@moyai/shared"
+import { SlackDestination as target, slackVisibleText } from "@commit/shared"
 import { z } from "zod"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
@@ -83,7 +83,7 @@ function slackServer(access: SlackToolAccess) {
       inputSchema: z.object({ channel, text, requestTs }).strict(),
     }, send)
   } else {
-    server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
+    server.registerTool("send_message", { description: "Send a Slack message as Commit to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
   registerSearch(server, access)
   return server

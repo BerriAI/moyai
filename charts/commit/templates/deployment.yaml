@@ -34,15 +34,15 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "moyai.fullname" . }}
+  name: {{ include "commit.fullname" . }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
+    {{- include "commit.labels" . | nindent 4 }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- else }}
   {{- $replicas := int .Values.replicaCount }}
-  {{- with lookup "apps/v1" "Deployment" .Release.Namespace (include "moyai.fullname" .) }}
+  {{- with lookup "apps/v1" "Deployment" .Release.Namespace (include "commit.fullname" .) }}
     {{- $replicas = int .spec.replicas }}
   {{- end }}
   replicas: {{ min (int .Values.autoscaling.maxReplicas) (max (int .Values.autoscaling.minReplicas) $replicas) }}
@@ -59,12 +59,12 @@ spec:
     {{- end }}
   selector:
     matchLabels:
-      {{- include "moyai.selectorLabels" . | nindent 6 }}
+      {{- include "commit.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: server
   template:
     metadata:
       labels:
-        {{- $labels := include "moyai.labels" . | fromYaml }}
+        {{- $labels := include "commit.labels" . | fromYaml }}
         {{- $_ := set $labels "app.kubernetes.io/component" "server" }}
         {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
@@ -73,7 +73,7 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if gt (int (include "moyai.minReplicas" .)) 1 }}
+      {{- if gt (int (include "commit.minReplicas" .)) 1 }}
       topologySpreadConstraints:
         - maxSkew: 1
           minDomains: 2
@@ -82,17 +82,17 @@ spec:
           nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
-              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              {{- include "commit.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: server
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              {{- include "commit.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: server
       {{- end }}
-      serviceAccountName: {{ default (include "moyai.fullname" .) .Values.serviceAccount.name }}
+      serviceAccountName: {{ default (include "commit.fullname" .) .Values.serviceAccount.name }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -109,8 +109,8 @@ spec:
                 path: ca.pem
       {{- end }}
       containers:
-        - name: moyai
-          image: {{ include "moyai.image" . | quote }}
+        - name: commit
+          image: {{ include "commit.image" . | quote }}
           command: ["node", "/app/packages/server/dist/index.js"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
@@ -120,7 +120,7 @@ spec:
           {{- if .Values.database.caSecretName }}
           volumeMounts:
             - name: database-tls
-              mountPath: /etc/moyai/database-tls
+              mountPath: /etc/commit/database-tls
               readOnly: true
           {{- end }}
           ports:
@@ -131,24 +131,24 @@ spec:
               value: "production"
             - name: PORT
               value: "8787"
-            - name: MOYAI_PUBLIC_URL
+            - name: COMMIT_PUBLIC_URL
               {{- if .Values.publicUrl }}
               value: {{ .Values.publicUrl | quote }}
               {{- else }}
-              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+              value: "http://{{ include "commit.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
               {{- end }}
-            - name: MOYAI_INTERNAL_URL
-              value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            - name: COMMIT_INTERNAL_URL
+              value: "http://{{ include "commit.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             {{- if .Values.runnerBind.existingSecret }}
-            - name: MOYAI_RUNNER_BIND_PRIVATE_KEY
+            - name: COMMIT_RUNNER_BIND_PRIVATE_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.runnerBind.existingSecret | quote }}
                   key: {{ required "runnerBind.secretKey is required with runnerBind.existingSecret" .Values.runnerBind.secretKey | quote }}
             {{- end }}
-            - name: MOYAI_RUNTIME_PROFILE
+            - name: COMMIT_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
-            - name: MOYAI_HTTP_DRAIN_SECONDS
+            - name: COMMIT_HTTP_DRAIN_SECONDS
               value: {{ $drain | quote }}
             {{- if eq .Values.auth.mode "litellm" }}
             - name: LITELLM_API_URL
@@ -161,25 +161,25 @@ spec:
               value: {{ .Values.gateway.apiBase | quote }}
             {{- end }}
             {{- if $address }}
-            - name: MOYAI_TEMPORAL_ENABLED
+            - name: COMMIT_TEMPORAL_ENABLED
               value: "true"
-            - name: MOYAI_TEMPORAL_ADDRESS
+            - name: COMMIT_TEMPORAL_ADDRESS
               value: {{ $address | quote }}
-            - name: MOYAI_TEMPORAL_NAMESPACE
+            - name: COMMIT_TEMPORAL_NAMESPACE
               value: {{ $namespace | quote }}
-            - name: MOYAI_TEMPORAL_TASK_QUEUE
-              value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "moyai.fullname" .)) | quote }}
-            - name: MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED
+            - name: COMMIT_TEMPORAL_TASK_QUEUE
+              value: {{ $temporal.taskQueue | default (printf "%s-%s-sessions" .Release.Namespace (include "commit.fullname" .)) | quote }}
+            - name: COMMIT_TEMPORAL_COMMAND_SEQUENCE_ENABLED
               value: {{ $temporal.commandSequenceEnabled | default false | quote }}
             {{- else }}
-            - name: MOYAI_TEMPORAL_ENABLED
+            - name: COMMIT_TEMPORAL_ENABLED
               value: "false"
             {{- end }}
-            - name: MOYAI_DEFAULT_MODEL
+            - name: COMMIT_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
-            - name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED
+            - name: COMMIT_GATEWAY_REQUEST_TAGS_ENABLED
               value: {{ dig "requestTagsEnabled" true .Values.gateway | quote }}
-            - name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS
+            - name: COMMIT_GATEWAY_EXTRA_REQUEST_TAGS
               value: {{ join "," .Values.gateway.extraRequestTags | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}
@@ -190,47 +190,47 @@ spec:
               value: {{ .Values.opensandbox.domain | quote }}
             - name: OPENSANDBOX_PROTOCOL
               value: {{ .Values.opensandbox.protocol | quote }}
-            - name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID
+            - name: COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID
               value: {{ .Values.opensandbox.requireRunnerSandboxId | quote }}
             {{- end }}
-            - name: MOYAI_SANDBOX_IMAGE
-              value: {{ include "moyai.sandboxImage" . | quote }}
+            - name: COMMIT_SANDBOX_IMAGE
+              value: {{ include "commit.sandboxImage" . | quote }}
             {{- if .Values.opensandbox.readyTimeoutSeconds }}
-            - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
+            - name: COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
             {{- end }}
             {{- if ne .Values.opensandbox.warmPoolSize nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_SIZE
+            - name: COMMIT_OPENSANDBOX_WARM_POOL_SIZE
               value: {{ .Values.opensandbox.warmPoolSize | quote }}
             {{- end }}
             {{- if ne .Values.opensandbox.warmPoolMin nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MIN
+            - name: COMMIT_OPENSANDBOX_WARM_POOL_MIN
               value: {{ .Values.opensandbox.warmPoolMin | quote }}
             {{- end }}
             {{- if ne .Values.opensandbox.warmPoolMax nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX
+            - name: COMMIT_OPENSANDBOX_WARM_POOL_MAX
               value: {{ .Values.opensandbox.warmPoolMax | quote }}
             {{- end }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
+            - name: COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
               value: {{ .Values.opensandbox.warmPoolMaxConcurrentCreates | quote }}
             {{- if ne .Values.opensandbox.readyReserve nil }}
-            - name: MOYAI_OPENSANDBOX_READY_RESERVE
+            - name: COMMIT_OPENSANDBOX_READY_RESERVE
               value: {{ .Values.opensandbox.readyReserve | quote }}
             {{- end }}
             {{- with .Values.opensandbox.blueprintResources }}
-            - name: MOYAI_BLUEPRINT_RESOURCES
+            - name: COMMIT_BLUEPRINT_RESOURCES
               value: {{ . | mustToJson | quote }}
             {{- end }}
             {{- with .Values.opensandbox.blueprintPrepareCommands }}
-            - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
+            - name: COMMIT_BLUEPRINT_PREPARE_COMMANDS
               value: {{ . | mustToJson | quote }}
             {{- end }}
             {{- with .Values.opensandbox.blueprintIdleTimeouts }}
-            - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
+            - name: COMMIT_BLUEPRINT_IDLE_TIMEOUTS
               value: {{ . | mustToJson | quote }}
             {{- end }}
             {{- if .Values.opensandbox.staticEndpoints }}
-            - name: MOYAI_SANDBOX_ENDPOINTS
+            - name: COMMIT_SANDBOX_ENDPOINTS
               value: {{ .Values.opensandbox.staticEndpoints | quote }}
             {{- end }}
             {{- if .Values.opensandbox.apiKeyExistingSecret }}
@@ -241,7 +241,7 @@ spec:
                   key: OPENSANDBOX_API_KEY
             {{- end }}
             {{- with .Values.database.poolMax }}
-            - name: MOYAI_DATABASE_POOL_MAX
+            - name: COMMIT_DATABASE_POOL_MAX
               value: {{ . | quote }}
             {{- end }}
             {{- if .Values.database.existingSecret }}
@@ -262,27 +262,27 @@ spec:
                   key: LITELLM_API_KEY
             {{- end }}
             {{- if .Values.hindsight.existingSecret }}
-            - name: MOYAI_HINDSIGHT_MCP
+            - name: COMMIT_HINDSIGHT_MCP
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.hindsight.existingSecret | quote }}
-                  key: MOYAI_HINDSIGHT_MCP
+                  key: COMMIT_HINDSIGHT_MCP
             {{- end }}
             {{- if .Values.testServices.existingSecret }}
             {{- if or (not .Values.testServices.blueprints) (not .Values.testServices.bots) }}
             {{- fail "testServices.existingSecret requires testServices.blueprints and testServices.bots to opt in sandbox blueprint and QA bot IDs" }}
             {{- end }}
-            - name: MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS
+            - name: COMMIT_SANDBOX_TEST_SERVICES_BLUEPRINTS
               value: {{ join "," .Values.testServices.blueprints | quote }}
-            - name: MOYAI_SANDBOX_TEST_SERVICES_BOTS
+            - name: COMMIT_SANDBOX_TEST_SERVICES_BOTS
               value: {{ join "," .Values.testServices.bots | quote }}
-            - name: MOYAI_SANDBOX_TEST_DATABASE_URL
+            - name: COMMIT_SANDBOX_TEST_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.testServices.existingSecret | quote }}
                   key: {{ .Values.testServices.databaseUrlSecretKey | quote }}
                   optional: true
-            - name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS
+            - name: COMMIT_SANDBOX_TEST_TEMPORAL_ADDRESS
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.testServices.existingSecret | quote }}
@@ -328,11 +328,11 @@ spec:
                   key: SLACK_SIGNING_SECRET
             {{- end }}
             {{- if .Values.hooks.webhookSecretExistingSecret }}
-            - name: MOYAI_WEBHOOK_SECRET
+            - name: COMMIT_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
-                  key: MOYAI_WEBHOOK_SECRET
+                  key: COMMIT_WEBHOOK_SECRET
             {{- end }}
             {{- if .Values.hooks.githubWebhookSecretExistingSecret }}
             - name: GITHUB_WEBHOOK_SECRET
@@ -341,58 +341,58 @@ spec:
                   name: {{ .Values.hooks.githubWebhookSecretExistingSecret | quote }}
                   key: GITHUB_WEBHOOK_SECRET
             {{- end }}
-            - name: MOYAI_CHECKPOINT_STORAGE
+            - name: COMMIT_CHECKPOINT_STORAGE
               value: {{ $backend | quote }}
             {{- if .Values.storage.s3Bucket }}
-            - name: MOYAI_S3_BUCKET
+            - name: COMMIT_S3_BUCKET
               value: {{ .Values.storage.s3Bucket | quote }}
-            - name: MOYAI_S3_REGION
+            - name: COMMIT_S3_REGION
               value: {{ .Values.storage.s3Region | quote }}
             {{- end }}
             {{- if .Values.storage.s3Endpoint }}
-            - name: MOYAI_S3_ENDPOINT
+            - name: COMMIT_S3_ENDPOINT
               value: {{ .Values.storage.s3Endpoint | quote }}
             {{- end }}
-            - name: MOYAI_AUTH_MODE
+            - name: COMMIT_AUTH_MODE
               value: {{ .Values.auth.mode | quote }}
             {{- if .Values.auth.proxy.existingSecret }}
-            - name: MOYAI_AUTH_PROXY_SECRET
+            - name: COMMIT_AUTH_PROXY_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.proxy.existingSecret | quote }}
                   key: {{ .Values.auth.proxy.secretKey | quote }}
             {{- end }}
             {{- if and (eq .Values.auth.mode "accounts") .Values.auth.sso.issuer }}
-            - name: MOYAI_SSO_ISSUER
+            - name: COMMIT_SSO_ISSUER
               value: {{ .Values.auth.sso.issuer | quote }}
-            - name: MOYAI_SSO_CLIENT_ID
+            - name: COMMIT_SSO_CLIENT_ID
               value: {{ required "auth.sso.issuer requires auth.sso.clientId" .Values.auth.sso.clientId | quote }}
             {{- if .Values.auth.sso.clientSecretExistingSecret }}
-            - name: MOYAI_SSO_CLIENT_SECRET
+            - name: COMMIT_SSO_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.sso.clientSecretExistingSecret | quote }}
                   key: {{ .Values.auth.sso.clientSecretKey | quote }}
             {{- end }}
             {{- with .Values.auth.sso.scopes }}
-            - name: MOYAI_SSO_SCOPES
+            - name: COMMIT_SSO_SCOPES
               value: {{ . | quote }}
             {{- end }}
             {{- with .Values.auth.sso.teamClaim }}
-            - name: MOYAI_SSO_TEAM_CLAIM
+            - name: COMMIT_SSO_TEAM_CLAIM
               value: {{ . | quote }}
             {{- end }}
             {{- with .Values.auth.sso.audience }}
-            - name: MOYAI_SSO_AUDIENCE
+            - name: COMMIT_SSO_AUDIENCE
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.auth.sessionSecretExistingSecret }}
-            - name: MOYAI_SESSION_SECRET
+            - name: COMMIT_SESSION_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.sessionSecretExistingSecret }}
-                  key: MOYAI_SESSION_SECRET
+                  key: COMMIT_SESSION_SECRET
             {{- end }}
           {{- if gt (int .Values.rollout.preStopSeconds) 0 }}
           lifecycle:

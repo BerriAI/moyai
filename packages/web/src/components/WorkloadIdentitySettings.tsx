@@ -4,7 +4,7 @@ import {
   AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
   type WorkloadIdentitySettingsInput, type WorkloadIdentitySettingsView, type WorkloadIdentityTarget,
   type WorkloadSubjectKey, type WorkloadTargetProvider,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -80,7 +80,7 @@ export function WorkloadIdentitySettings() {
             Enable workload identity
           </label>
           <p className="management-muted">
-            Moyai acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
+            Commit acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
             Vault, or your own APIs verify against this deployment’s public JWKS and exchange for temporary credentials.
           </p>
           {settings.requirement && <ErrorNotice>{settings.requirement}</ErrorNotice>}
@@ -91,7 +91,7 @@ export function WorkloadIdentitySettings() {
         </div>
       </div>
       <PanelHeader title="Targets"
-        description="The roles and audiences sessions may assume. Every session is told its targets at the start of each turn and uses the moyai-oidc CLI to mint credentials.">
+        description="The roles and audiences sessions may assume. Every session is told its targets at the start of each turn and uses the commit-oidc CLI to mint credentials.">
         <Button disabled={busy || Boolean(settings.requirement)} onClick={() => { setActionError(""); setDialog({}) }}>
           <Plus size={14} /> Add target
         </Button>
@@ -188,7 +188,7 @@ function TargetDialog({ settings, target, busy, error, onClose, onSave, onRemove
 
   return <ManagementDialog wide open onOpenChange={open => { if (!open && !busy) onClose() }}
     title={target ? `Edit ${target.name}` : "Add cloud target"}
-    description="Sessions are told about this target automatically and mint credentials with the moyai-oidc CLI."
+    description="Sessions are told about this target automatically and mint credentials with the commit-oidc CLI."
     footer={<>
       {onRemove && <Button variant="destructive" disabled={busy} onClick={onRemove}>Remove target</Button>}
       <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
@@ -207,7 +207,7 @@ function TargetDialog({ settings, target, busy, error, onClose, onSave, onRemove
         {aws && <Field label="IAM role ARN">
           <input name="roleArn" value={roleArn} onChange={event => setRoleArn(event.target.value)} required
             maxLength={2048} pattern={AWS_ROLE_ARN_PATTERN.source} spellCheck={false}
-            placeholder="arn:aws:iam::123456789012:role/moyai-sessions" />
+            placeholder="arn:aws:iam::123456789012:role/commit-sessions" />
         </Field>}
         {aws && <Field label="Region" hint="Optional; sets the STS endpoint, e.g. eu-central-1.">
           <input name="region" defaultValue={target?.region} maxLength={64} pattern="[a-z0-9-]*" placeholder="us-east-1" />

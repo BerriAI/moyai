@@ -57,7 +57,7 @@ export async function startSessionWorker(
         try {
           await sessions.recoverTurn(command, context.cancellationSignal)
         } catch (error) {
-          // Activity failures become workflow history. Keep provider errors in Moyai.
+          // Activity failures become workflow history. Keep provider errors in Commit.
           if (error instanceof RunnerDisconnected) {
             throw ApplicationFailure.retryable(error.message, "RunnerDisconnected", error.workerId)
           }

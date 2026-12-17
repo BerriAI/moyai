@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Moyai on Kubernetes with Helm: Temporal, OpenSandbox, and Moyai itself.
+# Install Commit on Kubernetes with Helm: Temporal, OpenSandbox, and Commit itself.
 # See docs/deploy.md for what each piece does and how to size it.
 set -euo pipefail
 
@@ -10,33 +10,33 @@ case "$SCRIPT_NAME" in bash | sh | -bash | "") SCRIPT_NAME="install.sh" ;; esac
 # Settings. Every value can come from the environment or from a flag.
 # ---------------------------------------------------------------------------
 KUBE_CONTEXT="${KUBE_CONTEXT:-}"
-COMPONENTS="${MOYAI_COMPONENTS:-temporal,opensandbox,moyai}"
+COMPONENTS="${COMMIT_COMPONENTS:-temporal,opensandbox,commit}"
 ACTION="install"
-ASSUME_YES="${MOYAI_ASSUME_YES:-false}"
+ASSUME_YES="${COMMIT_ASSUME_YES:-false}"
 DRY_RUN="false"
-TIMEOUT="${MOYAI_TIMEOUT:-15m}"
+TIMEOUT="${COMMIT_TIMEOUT:-15m}"
 
-# Moyai
-MOYAI_NAMESPACE="${MOYAI_NAMESPACE:-moyai}"
-MOYAI_RELEASE="${MOYAI_RELEASE:-moyai}"
-MOYAI_CHART="${MOYAI_CHART:-oci://ghcr.io/berriai/charts/moyai}"
-MOYAI_VERSION="${MOYAI_VERSION:-}"
-MOYAI_PUBLIC_URL="${MOYAI_PUBLIC_URL:-}"
-MOYAI_REPLICAS="${MOYAI_REPLICAS:-}"
-MOYAI_MIN_REPLICAS="${MOYAI_MIN_REPLICAS:-2}"
-MOYAI_MAX_REPLICAS="${MOYAI_MAX_REPLICAS:-5}"
-MOYAI_STORAGE_BACKEND="${MOYAI_STORAGE_BACKEND:-postgres}"
-MOYAI_S3_BUCKET="${MOYAI_S3_BUCKET:-}"
-MOYAI_S3_REGION="${MOYAI_S3_REGION:-}"
-MOYAI_S3_ENDPOINT="${MOYAI_S3_ENDPOINT:-}"
-MOYAI_INGRESS_HOST="${MOYAI_INGRESS_HOST:-}"
-MOYAI_INGRESS_CLASS="${MOYAI_INGRESS_CLASS:-}"
-MOYAI_OTEL_ENDPOINT="${MOYAI_OTEL_ENDPOINT:-}"
-MOYAI_WARM_POOL_MIN="${MOYAI_WARM_POOL_MIN:-}"
-MOYAI_WARM_POOL_MAX="${MOYAI_WARM_POOL_MAX:-}"
-MOYAI_PREPULL="${MOYAI_PREPULL:-false}"
-MOYAI_VALUES_FILES=()
-MOYAI_SETS=()
+# Commit
+COMMIT_NAMESPACE="${COMMIT_NAMESPACE:-commit}"
+COMMIT_RELEASE="${COMMIT_RELEASE:-commit}"
+COMMIT_CHART="${COMMIT_CHART:-oci://ghcr.io/berriai/charts/commit}"
+COMMIT_VERSION="${COMMIT_VERSION:-}"
+COMMIT_PUBLIC_URL="${COMMIT_PUBLIC_URL:-}"
+COMMIT_REPLICAS="${COMMIT_REPLICAS:-}"
+COMMIT_MIN_REPLICAS="${COMMIT_MIN_REPLICAS:-2}"
+COMMIT_MAX_REPLICAS="${COMMIT_MAX_REPLICAS:-5}"
+COMMIT_STORAGE_BACKEND="${COMMIT_STORAGE_BACKEND:-postgres}"
+COMMIT_S3_BUCKET="${COMMIT_S3_BUCKET:-}"
+COMMIT_S3_REGION="${COMMIT_S3_REGION:-}"
+COMMIT_S3_ENDPOINT="${COMMIT_S3_ENDPOINT:-}"
+COMMIT_INGRESS_HOST="${COMMIT_INGRESS_HOST:-}"
+COMMIT_INGRESS_CLASS="${COMMIT_INGRESS_CLASS:-}"
+COMMIT_OTEL_ENDPOINT="${COMMIT_OTEL_ENDPOINT:-}"
+COMMIT_WARM_POOL_MIN="${COMMIT_WARM_POOL_MIN:-}"
+COMMIT_WARM_POOL_MAX="${COMMIT_WARM_POOL_MAX:-}"
+COMMIT_PREPULL="${COMMIT_PREPULL:-false}"
+COMMIT_VALUES_FILES=()
+COMMIT_SETS=()
 
 # Gateway and single sign-on
 GATEWAY_URL="${GATEWAY_URL:-}"
@@ -54,7 +54,7 @@ POSTGRES_STORAGE_CLASS="${POSTGRES_STORAGE_CLASS:-}"
 TEMPORAL_NAMESPACE="${TEMPORAL_NAMESPACE:-temporal}"
 TEMPORAL_CHART_VERSION="${TEMPORAL_CHART_VERSION:-1.9.0}"
 TEMPORAL_ADDRESS="${TEMPORAL_ADDRESS:-}"
-TEMPORAL_WORKFLOW_NAMESPACE="${TEMPORAL_WORKFLOW_NAMESPACE:-moyai}"
+TEMPORAL_WORKFLOW_NAMESPACE="${TEMPORAL_WORKFLOW_NAMESPACE:-commit}"
 TEMPORAL_DB_ADDR="${TEMPORAL_DB_ADDR:-}"
 TEMPORAL_DB_USER="${TEMPORAL_DB_USER:-}"
 TEMPORAL_DB_NAME="${TEMPORAL_DB_NAME:-temporal}"
@@ -70,19 +70,19 @@ OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
 
 # Fixed Secret names, matching docs/deploy.md.
-DB_SECRET="moyai-db"
-SESSION_SECRET="moyai-session"
-MOYAI_OSB_SECRET="moyai-opensandbox"
-GATEWAY_SECRET="moyai-gateway"
-SSO_SECRET="moyai-okta"
+DB_SECRET="commit-db"
+SESSION_SECRET="commit-session"
+COMMIT_OSB_SECRET="commit-opensandbox"
+GATEWAY_SECRET="commit-gateway"
+SSO_SECRET="commit-okta"
 TEMPORAL_DB_SECRET="temporal-db"
 OSB_KEY_SECRET="opensandbox-api-key"
-POSTGRES_NAME="moyai-postgres"
-POSTGRES_USER="moyai"
+POSTGRES_NAME="commit-postgres"
+POSTGRES_USER="commit"
 
 usage() {
   cat <<EOF
-Install Moyai on Kubernetes: Temporal, OpenSandbox, and the Moyai Helm chart.
+Install Commit on Kubernetes: Temporal, OpenSandbox, and the Commit Helm chart.
 
 Usage:
   $SCRIPT_NAME [options]
@@ -91,16 +91,16 @@ Quick start (evaluation, in-cluster PostgreSQL, reached with a port-forward):
   $SCRIPT_NAME --with-postgres
 
 Production (your own PostgreSQL, see "Secrets" below):
-  DATABASE_URL=postgres://moyai:...@db.example.com:5432/moyai \\
+  DATABASE_URL=postgres://commit:...@db.example.com:5432/commit \\
   TEMPORAL_DB_PASSWORD=... \\
-  $SCRIPT_NAME --public-url https://moyai.example.com \\
+  $SCRIPT_NAME --public-url https://commit.example.com \\
     --temporal-db-addr db.example.com:5432 --temporal-db-user temporal \\
     --gateway-url https://gateway.example.com --default-model my-model
 
 What to install:
-  --components LIST          Comma-separated: postgres, temporal, opensandbox, moyai.
-                             Default: temporal,opensandbox,moyai
-  --with-postgres            Add an in-cluster PostgreSQL for Moyai and Temporal.
+  --components LIST          Comma-separated: postgres, temporal, opensandbox, commit.
+                             Default: temporal,opensandbox,commit
+  --with-postgres            Add an in-cluster PostgreSQL for Commit and Temporal.
                              One pod, one volume, no backups: for evaluation only.
   --skip LIST                Remove components from the list, e.g. --skip opensandbox
   --uninstall                Remove the Helm releases of the selected components.
@@ -112,12 +112,12 @@ Cluster:
   -y, --yes                  Do not ask for confirmation.
   --dry-run                  Print the plan and the Helm values, change nothing.
 
-Moyai:
-  -n, --namespace NS         Default: moyai
-  --release NAME             Helm release name. Default: moyai
+Commit:
+  -n, --namespace NS         Default: commit
+  --release NAME             Helm release name. Default: commit
   --version VERSION          Chart version. Default: the latest release.
   --chart REF                Chart reference or local path.
-                             Default: oci://ghcr.io/berriai/charts/moyai
+                             Default: oci://ghcr.io/berriai/charts/commit
   --public-url URL           URL users open in the browser. Default:
                              http://localhost:8787, for use with a port-forward.
   --replicas N               Fixed replica count, without autoscaling.
@@ -136,17 +136,17 @@ Moyai:
                              sandboxImagePrepull.nodeSelector in a values file to
                              match your sandbox nodes.
   --otel-endpoint URL        OTLP endpoint for telemetry. Default: none.
-  -f, --values FILE          Extra Moyai values file. Repeatable; applied last.
-  --set KEY=VALUE            Extra Moyai chart value. Repeatable; applied last.
+  -f, --values FILE          Extra Commit values file. Repeatable; applied last.
+  --set KEY=VALUE            Extra Commit chart value. Repeatable; applied last.
 
-Gateway and single sign-on (both can also be set later in Moyai's settings):
+Gateway and single sign-on (both can also be set later in Commit's settings):
   --gateway-url URL          LiteLLM gateway URL.
   --default-model NAME       Model used when the user has not chosen one.
   --sso-issuer URL           OIDC issuer, e.g. https://example.okta.com/oauth2/default
-  --sso-client-id ID         OIDC client ID. Needs MOYAI_SSO_CLIENT_SECRET.
+  --sso-client-id ID         OIDC client ID. Needs COMMIT_SSO_CLIENT_SECRET.
 
 PostgreSQL (--with-postgres):
-  --postgres-namespace NS    Default: the Moyai namespace.
+  --postgres-namespace NS    Default: the Commit namespace.
   --postgres-storage SIZE    Volume size. Default: 20Gi
   --postgres-storage-class C Default: the cluster's default StorageClass.
   --postgres-image IMAGE     Default: postgres:17
@@ -160,7 +160,7 @@ Temporal:
   --temporal-visibility-db-name NAME
                              Default: temporal_visibility
   --temporal-workflow-namespace NAME
-                             Temporal namespace Moyai runs in. Default: moyai
+                             Temporal namespace Commit runs in. Default: commit
   --temporal-values FILE     Extra Temporal values file. Repeatable.
   --temporal-address H:PORT  Use a Temporal you already run. Implies --skip temporal.
 
@@ -177,14 +177,14 @@ OpenSandbox:
 
 Secrets are read from the environment, never from flags. Each one is stored in a
 Kubernetes Secret; leave a variable unset to keep a Secret that already exists.
-  DATABASE_URL               Moyai PostgreSQL URL            -> $DB_SECRET
+  DATABASE_URL               Commit PostgreSQL URL            -> $DB_SECRET
   TEMPORAL_DB_PASSWORD       Temporal database password      -> $TEMPORAL_DB_SECRET
-  OPENSANDBOX_API_KEY        Generated when not set          -> $OSB_KEY_SECRET, $MOYAI_OSB_SECRET
+  OPENSANDBOX_API_KEY        Generated when not set          -> $OSB_KEY_SECRET, $COMMIT_OSB_SECRET
   LITELLM_API_KEY            Optional shared gateway key     -> $GATEWAY_SECRET
-  MOYAI_SSO_CLIENT_SECRET    OIDC client secret              -> $SSO_SECRET
-  MOYAI_SESSION_SECRET       Generated when not set          -> $SESSION_SECRET
+  COMMIT_SSO_CLIENT_SECRET    OIDC client secret              -> $SSO_SECRET
+  COMMIT_SESSION_SECRET       Generated when not set          -> $SESSION_SECRET
 
-Every flag also has an environment variable, e.g. MOYAI_NAMESPACE, MOYAI_VERSION,
+Every flag also has an environment variable, e.g. COMMIT_NAMESPACE, COMMIT_VERSION,
 TEMPORAL_NAMESPACE, OPENSANDBOX_NAMESPACE, SANDBOX_NAMESPACE, KUBE_CONTEXT.
 EOF
 }
@@ -269,30 +269,30 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN="true"; takes_value="false" ;;
     --uninstall) ACTION="uninstall"; takes_value="false" ;;
     --with-postgres) has postgres || COMPONENTS="postgres,$COMPONENTS"; takes_value="false" ;;
-    --prepull) MOYAI_PREPULL="true"; takes_value="false" ;;
+    --prepull) COMMIT_PREPULL="true"; takes_value="false" ;;
     --components) COMPONENTS="$val" ;;
     --skip) SKIP="${SKIP:+$SKIP,}$val" ;;
     --context) KUBE_CONTEXT="$val" ;;
     --timeout) TIMEOUT="$val" ;;
-    -n | --namespace) MOYAI_NAMESPACE="$val" ;;
-    --release) MOYAI_RELEASE="$val" ;;
-    --version) MOYAI_VERSION="$val" ;;
-    --chart) MOYAI_CHART="$val" ;;
-    --public-url) MOYAI_PUBLIC_URL="$val" ;;
-    --replicas) MOYAI_REPLICAS="$val" ;;
-    --min-replicas) MOYAI_MIN_REPLICAS="$val" ;;
-    --max-replicas) MOYAI_MAX_REPLICAS="$val" ;;
-    --storage-backend) MOYAI_STORAGE_BACKEND="$val" ;;
-    --s3-bucket) MOYAI_S3_BUCKET="$val" ;;
-    --s3-region) MOYAI_S3_REGION="$val" ;;
-    --s3-endpoint) MOYAI_S3_ENDPOINT="$val" ;;
-    --ingress-host) MOYAI_INGRESS_HOST="$val" ;;
-    --ingress-class) MOYAI_INGRESS_CLASS="$val" ;;
-    --warm-pool-min) MOYAI_WARM_POOL_MIN="$val" ;;
-    --warm-pool-max) MOYAI_WARM_POOL_MAX="$val" ;;
-    --otel-endpoint) MOYAI_OTEL_ENDPOINT="$val" ;;
-    -f | --values) MOYAI_VALUES_FILES+=("$val") ;;
-    --set) MOYAI_SETS+=("$val") ;;
+    -n | --namespace) COMMIT_NAMESPACE="$val" ;;
+    --release) COMMIT_RELEASE="$val" ;;
+    --version) COMMIT_VERSION="$val" ;;
+    --chart) COMMIT_CHART="$val" ;;
+    --public-url) COMMIT_PUBLIC_URL="$val" ;;
+    --replicas) COMMIT_REPLICAS="$val" ;;
+    --min-replicas) COMMIT_MIN_REPLICAS="$val" ;;
+    --max-replicas) COMMIT_MAX_REPLICAS="$val" ;;
+    --storage-backend) COMMIT_STORAGE_BACKEND="$val" ;;
+    --s3-bucket) COMMIT_S3_BUCKET="$val" ;;
+    --s3-region) COMMIT_S3_REGION="$val" ;;
+    --s3-endpoint) COMMIT_S3_ENDPOINT="$val" ;;
+    --ingress-host) COMMIT_INGRESS_HOST="$val" ;;
+    --ingress-class) COMMIT_INGRESS_CLASS="$val" ;;
+    --warm-pool-min) COMMIT_WARM_POOL_MIN="$val" ;;
+    --warm-pool-max) COMMIT_WARM_POOL_MAX="$val" ;;
+    --otel-endpoint) COMMIT_OTEL_ENDPOINT="$val" ;;
+    -f | --values) COMMIT_VALUES_FILES+=("$val") ;;
+    --set) COMMIT_SETS+=("$val") ;;
     --gateway-url) GATEWAY_URL="$val" ;;
     --default-model) GATEWAY_DEFAULT_MODEL="$val" ;;
     --sso-issuer) SSO_ISSUER="$val" ;;
@@ -333,14 +333,14 @@ COMPONENTS="$(printf '%s' "$COMPONENTS" | tr -d ' ')"
 for c in $(printf '%s' "$SKIP" | tr ',' ' '); do drop_component "$c"; done
 for c in $(printf '%s' "$COMPONENTS" | tr ',' ' '); do
   case "$c" in
-    postgres | temporal | opensandbox | moyai) ;;
-    *) die "unknown component: $c (expected postgres, temporal, opensandbox, moyai)" ;;
+    postgres | temporal | opensandbox | commit) ;;
+    *) die "unknown component: $c (expected postgres, temporal, opensandbox, commit)" ;;
   esac
 done
 [ -n "$COMPONENTS" ] || die "nothing to do: every component was skipped"
-POSTGRES_NAMESPACE="${POSTGRES_NAMESPACE:-$MOYAI_NAMESPACE}"
+POSTGRES_NAMESPACE="${POSTGRES_NAMESPACE:-$COMMIT_NAMESPACE}"
 
-for file in ${MOYAI_VALUES_FILES[@]+"${MOYAI_VALUES_FILES[@]}"} \
+for file in ${COMMIT_VALUES_FILES[@]+"${COMMIT_VALUES_FILES[@]}"} \
   ${TEMPORAL_VALUES_FILES[@]+"${TEMPORAL_VALUES_FILES[@]}"} \
   ${OPENSANDBOX_VALUES_FILES[@]+"${OPENSANDBOX_VALUES_FILES[@]}"}; do
   [ -f "$file" ] || die "values file not found: $file"
@@ -382,7 +382,7 @@ if [ "$ACTION" = "uninstall" ]; then
   step "Uninstall from $KUBE_CONTEXT"
   info "components: $COMPONENTS"
   confirm "Remove these Helm releases?"
-  if has moyai; then uninstall_release "$MOYAI_NAMESPACE" "$MOYAI_RELEASE"; fi
+  if has commit; then uninstall_release "$COMMIT_NAMESPACE" "$COMMIT_RELEASE"; fi
   if has opensandbox; then uninstall_release "$OPENSANDBOX_NAMESPACE" opensandbox; fi
   if has temporal; then uninstall_release "$TEMPORAL_NAMESPACE" temporal; fi
   if has postgres; then
@@ -420,18 +420,18 @@ if has opensandbox; then
   fi
 fi
 
-if has moyai; then
-  [ -n "$TEMPORAL_ADDRESS" ] || die "Moyai needs Temporal: keep the temporal component or pass --temporal-address"
-  [ -n "$OPENSANDBOX_DOMAIN" ] || die "Moyai needs OpenSandbox: keep the opensandbox component or pass --opensandbox-domain"
-  case "$MOYAI_STORAGE_BACKEND" in
+if has commit; then
+  [ -n "$TEMPORAL_ADDRESS" ] || die "Commit needs Temporal: keep the temporal component or pass --temporal-address"
+  [ -n "$OPENSANDBOX_DOMAIN" ] || die "Commit needs OpenSandbox: keep the opensandbox component or pass --opensandbox-domain"
+  case "$COMMIT_STORAGE_BACKEND" in
     postgres) ;;
-    s3) [ -n "$MOYAI_S3_BUCKET" ] || die "--storage-backend s3 needs --s3-bucket" ;;
+    s3) [ -n "$COMMIT_S3_BUCKET" ] || die "--storage-backend s3 needs --s3-bucket" ;;
     *) die "--storage-backend must be postgres or s3" ;;
   esac
   if [ -n "$SSO_ISSUER" ] && [ -z "$SSO_CLIENT_ID" ]; then die "--sso-issuer needs --sso-client-id"; fi
   if has postgres && [ -n "${DATABASE_URL:-}" ]; then die "DATABASE_URL cannot be combined with --with-postgres"; fi
-  if [ -z "$MOYAI_PUBLIC_URL" ]; then
-    if [ -n "$MOYAI_INGRESS_HOST" ]; then MOYAI_PUBLIC_URL="https://$MOYAI_INGRESS_HOST"; else MOYAI_PUBLIC_URL="http://localhost:8787"; fi
+  if [ -z "$COMMIT_PUBLIC_URL" ]; then
+    if [ -n "$COMMIT_INGRESS_HOST" ]; then COMMIT_PUBLIC_URL="https://$COMMIT_INGRESS_HOST"; else COMMIT_PUBLIC_URL="http://localhost:8787"; fi
   fi
 fi
 
@@ -444,17 +444,17 @@ info "components:   $COMPONENTS"
 if has postgres; then info "postgres:     namespace $POSTGRES_NAMESPACE, $POSTGRES_IMAGE, $POSTGRES_STORAGE volume (evaluation only)"; fi
 if has temporal; then
   info "temporal:     namespace $TEMPORAL_NAMESPACE, chart $TEMPORAL_CHART_VERSION, database $TEMPORAL_DB_USER@$TEMPORAL_DB_ADDR"
-elif has moyai; then
+elif has commit; then
   info "temporal:     existing, $TEMPORAL_ADDRESS"
 fi
 if has opensandbox; then
   info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, version $OPENSANDBOX_VERSION"
-elif has moyai; then
+elif has commit; then
   info "opensandbox:  existing, $OPENSANDBOX_PROTOCOL://$OPENSANDBOX_DOMAIN"
 fi
-if has moyai; then
-  info "moyai:        namespace $MOYAI_NAMESPACE, release $MOYAI_RELEASE, chart $MOYAI_CHART ${MOYAI_VERSION:-latest}"
-  info "public URL:   $MOYAI_PUBLIC_URL"
+if has commit; then
+  info "commit:        namespace $COMMIT_NAMESPACE, release $COMMIT_RELEASE, chart $COMMIT_CHART ${COMMIT_VERSION:-latest}"
+  info "public URL:   $COMMIT_PUBLIC_URL"
 fi
 confirm "Install into this cluster?"
 
@@ -512,13 +512,13 @@ spec:
             - {name: postgres, containerPort: 5432}
           env:
             - {name: POSTGRES_USER, value: $POSTGRES_USER}
-            - {name: POSTGRES_DB, value: moyai}
+            - {name: POSTGRES_DB, value: commit}
             - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef: {name: $POSTGRES_NAME, key: password}
           readinessProbe:
-            exec: {command: [pg_isready, -U, $POSTGRES_USER, -d, moyai]}
+            exec: {command: [pg_isready, -U, $POSTGRES_USER, -d, commit]}
             periodSeconds: 5
           resources:
             requests: {cpu: 250m, memory: 512Mi}
@@ -539,7 +539,7 @@ EOF
   [ "$DRY_RUN" = "true" ] && return 0
   local db
   for db in "$TEMPORAL_DB_NAME" "$TEMPORAL_VISIBILITY_DB_NAME"; do
-    if [ "$(k -n "$POSTGRES_NAMESPACE" exec "$POSTGRES_NAME-0" -- psql -U "$POSTGRES_USER" -d moyai -tAc "SELECT 1 FROM pg_database WHERE datname = '$db'")" != "1" ]; then
+    if [ "$(k -n "$POSTGRES_NAMESPACE" exec "$POSTGRES_NAME-0" -- psql -U "$POSTGRES_USER" -d commit -tAc "SELECT 1 FROM pg_database WHERE datname = '$db'")" != "1" ]; then
       k -n "$POSTGRES_NAMESPACE" exec "$POSTGRES_NAME-0" -- createdb -U "$POSTGRES_USER" "$db"
       info "created database $db"
     fi
@@ -672,68 +672,68 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Moyai
+# Commit
 # ---------------------------------------------------------------------------
-install_moyai() {
-  step "Moyai"
-  ensure_namespace "$MOYAI_NAMESPACE"
+install_commit() {
+  step "Commit"
+  ensure_namespace "$COMMIT_NAMESPACE"
 
   local database_url="${DATABASE_URL:-}"
   if has postgres; then
-    database_url="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$POSTGRES_HOST:5432/moyai"
+    database_url="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$POSTGRES_HOST:5432/commit"
   fi
   if [ "$DRY_RUN" != "true" ] || [ -n "$database_url" ]; then
-    keep_or_put_secret "$MOYAI_NAMESPACE" "$DB_SECRET" DATABASE_URL "$database_url" DATABASE_URL
+    keep_or_put_secret "$COMMIT_NAMESPACE" "$DB_SECRET" DATABASE_URL "$database_url" DATABASE_URL
   fi
 
   # The session secret signs sign-in cookies: keep the one already in the cluster.
-  if [ -n "${MOYAI_SESSION_SECRET:-}" ]; then
-    put_secret "$MOYAI_NAMESPACE" "$SESSION_SECRET" MOYAI_SESSION_SECRET "$MOYAI_SESSION_SECRET"
-  elif ! secret_exists "$MOYAI_NAMESPACE" "$SESSION_SECRET"; then
-    put_secret "$MOYAI_NAMESPACE" "$SESSION_SECRET" MOYAI_SESSION_SECRET "$(random_hex)"
+  if [ -n "${COMMIT_SESSION_SECRET:-}" ]; then
+    put_secret "$COMMIT_NAMESPACE" "$SESSION_SECRET" COMMIT_SESSION_SECRET "$COMMIT_SESSION_SECRET"
+  elif ! secret_exists "$COMMIT_NAMESPACE" "$SESSION_SECRET"; then
+    put_secret "$COMMIT_NAMESPACE" "$SESSION_SECRET" COMMIT_SESSION_SECRET "$(random_hex)"
   fi
 
   if [ "$DRY_RUN" != "true" ] || [ -n "$OSB_API_KEY" ]; then
-    keep_or_put_secret "$MOYAI_NAMESPACE" "$MOYAI_OSB_SECRET" OPENSANDBOX_API_KEY "$OSB_API_KEY" OPENSANDBOX_API_KEY
+    keep_or_put_secret "$COMMIT_NAMESPACE" "$COMMIT_OSB_SECRET" OPENSANDBOX_API_KEY "$OSB_API_KEY" OPENSANDBOX_API_KEY
   fi
 
   local gateway_secret=""
   if [ -n "${LITELLM_API_KEY:-}" ]; then
-    put_secret "$MOYAI_NAMESPACE" "$GATEWAY_SECRET" LITELLM_API_KEY "$LITELLM_API_KEY"
+    put_secret "$COMMIT_NAMESPACE" "$GATEWAY_SECRET" LITELLM_API_KEY "$LITELLM_API_KEY"
     gateway_secret="$GATEWAY_SECRET"
-  elif secret_exists "$MOYAI_NAMESPACE" "$GATEWAY_SECRET"; then
+  elif secret_exists "$COMMIT_NAMESPACE" "$GATEWAY_SECRET"; then
     gateway_secret="$GATEWAY_SECRET"
   fi
 
-  if [ -n "$SSO_ISSUER" ] && { [ "$DRY_RUN" != "true" ] || [ -n "${MOYAI_SSO_CLIENT_SECRET:-}" ]; }; then
-    keep_or_put_secret "$MOYAI_NAMESPACE" "$SSO_SECRET" MOYAI_SSO_CLIENT_SECRET "${MOYAI_SSO_CLIENT_SECRET:-}" MOYAI_SSO_CLIENT_SECRET
+  if [ -n "$SSO_ISSUER" ] && { [ "$DRY_RUN" != "true" ] || [ -n "${COMMIT_SSO_CLIENT_SECRET:-}" ]; }; then
+    keep_or_put_secret "$COMMIT_NAMESPACE" "$SSO_SECRET" COMMIT_SSO_CLIENT_SECRET "${COMMIT_SSO_CLIENT_SECRET:-}" COMMIT_SSO_CLIENT_SECRET
   fi
 
-  local values="$TMP_DIR/moyai-values.yaml"
+  local values="$TMP_DIR/commit-values.yaml"
   {
     cat <<EOF
-publicUrl: "$MOYAI_PUBLIC_URL"
+publicUrl: "$COMMIT_PUBLIC_URL"
 database:
   existingSecret: $DB_SECRET
 storage:
-  backend: $MOYAI_STORAGE_BACKEND
+  backend: $COMMIT_STORAGE_BACKEND
 EOF
-    if [ -n "$MOYAI_S3_BUCKET" ]; then printf '  s3Bucket: "%s"\n' "$MOYAI_S3_BUCKET"; fi
-    if [ -n "$MOYAI_S3_REGION" ]; then printf '  s3Region: "%s"\n' "$MOYAI_S3_REGION"; fi
-    if [ -n "$MOYAI_S3_ENDPOINT" ]; then printf '  s3Endpoint: "%s"\n' "$MOYAI_S3_ENDPOINT"; fi
-    if [ -n "$MOYAI_REPLICAS" ]; then
-      printf 'replicaCount: %s\nautoscaling:\n  enabled: false\n' "$MOYAI_REPLICAS"
+    if [ -n "$COMMIT_S3_BUCKET" ]; then printf '  s3Bucket: "%s"\n' "$COMMIT_S3_BUCKET"; fi
+    if [ -n "$COMMIT_S3_REGION" ]; then printf '  s3Region: "%s"\n' "$COMMIT_S3_REGION"; fi
+    if [ -n "$COMMIT_S3_ENDPOINT" ]; then printf '  s3Endpoint: "%s"\n' "$COMMIT_S3_ENDPOINT"; fi
+    if [ -n "$COMMIT_REPLICAS" ]; then
+      printf 'replicaCount: %s\nautoscaling:\n  enabled: false\n' "$COMMIT_REPLICAS"
     else
-      printf 'autoscaling:\n  enabled: true\n  minReplicas: %s\n  maxReplicas: %s\n' "$MOYAI_MIN_REPLICAS" "$MOYAI_MAX_REPLICAS"
+      printf 'autoscaling:\n  enabled: true\n  minReplicas: %s\n  maxReplicas: %s\n' "$COMMIT_MIN_REPLICAS" "$COMMIT_MAX_REPLICAS"
     fi
     cat <<EOF
 opensandbox:
   domain: "$OPENSANDBOX_DOMAIN"
   protocol: $OPENSANDBOX_PROTOCOL
-  apiKeyExistingSecret: $MOYAI_OSB_SECRET
+  apiKeyExistingSecret: $COMMIT_OSB_SECRET
 EOF
-    if [ -n "$MOYAI_WARM_POOL_MIN" ]; then printf '  warmPoolMin: %s\n' "$MOYAI_WARM_POOL_MIN"; fi
-    if [ -n "$MOYAI_WARM_POOL_MAX" ]; then printf '  warmPoolMax: %s\n' "$MOYAI_WARM_POOL_MAX"; fi
+    if [ -n "$COMMIT_WARM_POOL_MIN" ]; then printf '  warmPoolMin: %s\n' "$COMMIT_WARM_POOL_MIN"; fi
+    if [ -n "$COMMIT_WARM_POOL_MAX" ]; then printf '  warmPoolMax: %s\n' "$COMMIT_WARM_POOL_MAX"; fi
     cat <<EOF
 temporal:
   address: "$TEMPORAL_ADDRESS"
@@ -751,20 +751,20 @@ EOF
       if [ -n "$GATEWAY_DEFAULT_MODEL" ]; then printf '  defaultModel: "%s"\n' "$GATEWAY_DEFAULT_MODEL"; fi
       if [ -n "$gateway_secret" ]; then printf '  existingSecret: %s\n' "$gateway_secret"; fi
     fi
-    printf 'otel:\n  endpoint: "%s"\n' "$MOYAI_OTEL_ENDPOINT"
-    if [ "$MOYAI_PREPULL" = "true" ]; then printf 'sandboxImagePrepull:\n  enabled: true\n'; fi
-    if [ -n "$MOYAI_INGRESS_HOST" ]; then
-      printf 'ingress:\n  enabled: true\n  host: "%s"\n' "$MOYAI_INGRESS_HOST"
-      if [ -n "$MOYAI_INGRESS_CLASS" ]; then printf '  className: "%s"\n' "$MOYAI_INGRESS_CLASS"; fi
+    printf 'otel:\n  endpoint: "%s"\n' "$COMMIT_OTEL_ENDPOINT"
+    if [ "$COMMIT_PREPULL" = "true" ]; then printf 'sandboxImagePrepull:\n  enabled: true\n'; fi
+    if [ -n "$COMMIT_INGRESS_HOST" ]; then
+      printf 'ingress:\n  enabled: true\n  host: "%s"\n' "$COMMIT_INGRESS_HOST"
+      if [ -n "$COMMIT_INGRESS_CLASS" ]; then printf '  className: "%s"\n' "$COMMIT_INGRESS_CLASS"; fi
     fi
   } >"$values"
 
-  local args=(-n "$MOYAI_NAMESPACE" upgrade --install "$MOYAI_RELEASE" "$MOYAI_CHART"
+  local args=(-n "$COMMIT_NAMESPACE" upgrade --install "$COMMIT_RELEASE" "$COMMIT_CHART"
     --wait --timeout "$TIMEOUT" -f "$values")
-  if [ -n "$MOYAI_VERSION" ]; then args+=(--version "$MOYAI_VERSION"); fi
+  if [ -n "$COMMIT_VERSION" ]; then args+=(--version "$COMMIT_VERSION"); fi
   local item
-  for item in ${MOYAI_VALUES_FILES[@]+"${MOYAI_VALUES_FILES[@]}"}; do args+=(-f "$item"); done
-  for item in ${MOYAI_SETS[@]+"${MOYAI_SETS[@]}"}; do args+=(--set "$item"); done
+  for item in ${COMMIT_VALUES_FILES[@]+"${COMMIT_VALUES_FILES[@]}"}; do args+=(-f "$item"); done
+  for item in ${COMMIT_SETS[@]+"${COMMIT_SETS[@]}"}; do args+=(--set "$item"); done
   if [ "$DRY_RUN" = "true" ]; then sed 's/^/    /' "$values"; fi
   run h "${args[@]}"
 }
@@ -772,25 +772,25 @@ EOF
 if has postgres; then install_postgres; fi
 if has temporal; then install_temporal; fi
 if has opensandbox; then install_opensandbox; fi
-if has moyai; then install_moyai; fi
+if has commit; then install_commit; fi
 
 # ---------------------------------------------------------------------------
 # Next steps
 # ---------------------------------------------------------------------------
 step "Done"
 [ "$DRY_RUN" = "true" ] && { info "Dry run: nothing was changed."; exit 0; }
-if has moyai; then
-  service="$(k -n "$MOYAI_NAMESPACE" get service -l "app.kubernetes.io/instance=$MOYAI_RELEASE,app.kubernetes.io/name=moyai" -o name 2>/dev/null | head -n 1)"
-  case "$MOYAI_PUBLIC_URL" in
+if has commit; then
+  service="$(k -n "$COMMIT_NAMESPACE" get service -l "app.kubernetes.io/instance=$COMMIT_RELEASE,app.kubernetes.io/name=commit" -o name 2>/dev/null | head -n 1)"
+  case "$COMMIT_PUBLIC_URL" in
     http://localhost:*)
-      info "Reach Moyai with a port-forward, then open $MOYAI_PUBLIC_URL"
-      info "  kubectl --context $KUBE_CONTEXT -n $MOYAI_NAMESPACE port-forward ${service:-service/$MOYAI_RELEASE} ${MOYAI_PUBLIC_URL##*:}:8787"
+      info "Reach Commit with a port-forward, then open $COMMIT_PUBLIC_URL"
+      info "  kubectl --context $KUBE_CONTEXT -n $COMMIT_NAMESPACE port-forward ${service:-service/$COMMIT_RELEASE} ${COMMIT_PUBLIC_URL##*:}:8787"
       ;;
     *)
-      if [ -z "$MOYAI_INGRESS_HOST" ]; then
-        info "Route $MOYAI_PUBLIC_URL to ${service:-the Moyai Service} port 8787 in namespace $MOYAI_NAMESPACE."
+      if [ -z "$COMMIT_INGRESS_HOST" ]; then
+        info "Route $COMMIT_PUBLIC_URL to ${service:-the Commit Service} port 8787 in namespace $COMMIT_NAMESPACE."
       fi
-      info "Open $MOYAI_PUBLIC_URL"
+      info "Open $COMMIT_PUBLIC_URL"
       ;;
   esac
   info "The first visitor creates the admin account. Restrict access until you have."

@@ -77,10 +77,10 @@ with TemporaryDirectory() as root:
         with patch.dict(os.environ), patch.dict(sys.modules, {
             "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home)
         }), patch.object(sys, "argv", [launcher, command]), patch.object(os, "execv") as execv:
-            os.environ.pop("MOYAI_HERMES_ACP", None)
+            os.environ.pop("COMMIT_HERMES_ACP", None)
             run_path(launcher, run_name="__main__")
             execv.assert_called_once_with("/opt/hermes/bin/hermes-cli", ["hermes", command])
-            assert os.environ.get("MOYAI_HERMES_ACP") == expected
+            assert os.environ.get("COMMIT_HERMES_ACP") == expected
 `, launcher], { encoding: "utf8" })
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return t.skip("python3 not installed")
   assert.ifError(result.error)

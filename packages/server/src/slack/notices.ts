@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import type { Run } from "@moyai/shared"
+import type { Run } from "@commit/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
@@ -16,9 +16,9 @@ interface Watch extends Destination {
 const leaseMs = 60_000
 
 const messages = {
-  failed: "The task failed. Open the session in Moyai for details.",
-  interrupted: "The task was interrupted in Moyai.",
-  reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
+  failed: "The task failed. Open the session in Commit for details.",
+  interrupted: "The task was interrupted in Commit.",
+  reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Commit for the full reply.",
 }
 
 export class SlackNotices {
@@ -106,14 +106,14 @@ export class SlackNotices {
       // Report delivery problems once, privately, when the turn ends.
       if (notice !== "completed") return
       if (watch.issue === "missing_scope") {
-        return notify("Open the answer in Moyai. Ask an admin to reinstall the Slack app with channel access.")
+        return notify("Open the answer in Commit. Ask an admin to reinstall the Slack app with channel access.")
       } else if (watch.issue === "unavailable") {
         return notify(messages.reply_unavailable)
       }
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
-      return notify("Review the pending approval in Moyai.")
+      return notify("Review the pending approval in Commit.")
     } else {
       return notify(messages[notice])
     }

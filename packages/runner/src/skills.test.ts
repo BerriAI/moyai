@@ -6,7 +6,7 @@ import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
+import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@commit/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { registerSkills } from "./skills.js"
 
@@ -29,30 +29,30 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const root = await app.listen({ port: 0, host: "localhost" })
   t.after(() => app.close())
   const runner = Fastify()
-  const previous = process.env.MOYAI_INTERNAL_URL
-  process.env.MOYAI_INTERNAL_URL = root + "/"
+  const previous = process.env.COMMIT_INTERNAL_URL
+  process.env.COMMIT_INTERNAL_URL = root + "/"
   const skills = registerSkills(runner)
-  if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
-  else process.env.MOYAI_INTERNAL_URL = previous
+  if (previous === undefined) delete process.env.COMMIT_INTERNAL_URL
+  else process.env.COMMIT_INTERNAL_URL = previous
   t.after(async () => { await skills.end(); await runner.close() })
   await runner.listen({ port: 0, host: "localhost" })
   const request = RunnerTurnRequestSchema.parse({
     sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare a handoff",
     harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
     gatewayBaseUrl: root + "/api/internal/gateway/v1",
-    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+    attribution: { "x-commit-user-id": "sample", "x-commit-session-id": "example", "x-commit-run-id": "first", "x-commit-harness-id": "claude-code" },
   })
   const controller = new AbortController()
   assert.equal(await skills.begin(request, controller.signal), undefined)
   const authorized = { ...request, skills: { token: "example-skills", selected: [] } }
-  const equivalent = registerSkills(Fastify(), "https://moyai.example")
+  const equivalent = registerSkills(Fastify(), "https://commit.example")
   assert.ok(await equivalent.begin({
-    ...authorized, gatewayBaseUrl: "https://MOYAI.example:443/api/internal/gateway/v1",
+    ...authorized, gatewayBaseUrl: "https://COMMIT.example:443/api/internal/gateway/v1",
   }, controller.signal))
   await equivalent.end()
   const wrongServer = { ...authorized, gatewayBaseUrl: "https://other.example/api/internal/gateway/v1" }
   assert.equal(await skills.begin(wrongServer, controller.signal), undefined)
-  await assert.rejects(skills.begin({ ...wrongServer, skills: { ...authorized.skills, selected: [ref] } }, controller.signal), /MOYAI_PUBLIC_URL/)
+  await assert.rejects(skills.begin({ ...wrongServer, skills: { ...authorized.skills, selected: [ref] } }, controller.signal), /COMMIT_PUBLIC_URL/)
   const first = await skills.begin(authorized, controller.signal)
   const local = first!.skillServer!
   assert.equal(first?.prompt, request.prompt)

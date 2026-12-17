@@ -1,7 +1,7 @@
 import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { createWebSocketStream, WebSocket } from "ws"
-import { ComputerActionSchema, ComputerStreamSchema } from "@moyai/shared"
+import { ComputerActionSchema, ComputerStreamSchema } from "@commit/shared"
 import { applicationOrigin, getRequestUser, type Authenticator } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"

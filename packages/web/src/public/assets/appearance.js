@@ -2,7 +2,7 @@
 (() => {
   let appearance = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   try {
-    const saved = localStorage.getItem("moyai-appearance");
+    const saved = localStorage.getItem("commit-appearance");
     if (saved === "light" || saved === "dark") appearance = saved;
   } catch {}
   const root = document.documentElement;

@@ -1,6 +1,6 @@
 import { createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
 import { promisify } from "node:util"
-import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
+import type { CommitUser, TeamView, UserRole } from "@commit/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
@@ -40,7 +40,7 @@ export async function verifyPassword(password: string, encoded: string): Promise
   return timingSafeEqual(actual, expected)
 }
 
-export function publicUser(user: DirectoryUser): MoyaiUser {
+export function publicUser(user: DirectoryUser): CommitUser {
   return {
     id: user.id,
     email: user.email,
@@ -83,11 +83,11 @@ export class Accounts {
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly sso?: SsoAvailability) {
     const secret = config.sessionSecret.trim()
     if (isUserScopedAuth(config) && (secret === DEFAULT_SESSION_SECRET || secret.length < 32)) {
-      throw new Error("Moyai sign-in requires a random MOYAI_SESSION_SECRET with at least 32 characters.")
+      throw new Error("Commit sign-in requires a random COMMIT_SESSION_SECRET with at least 32 characters.")
     }
     this.secure = config.publicUrl.startsWith("https:")
-    this.cookie = this.secure ? "__Host-moyai_account" : "moyai_account"
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "account-session", 32))
+    this.cookie = this.secure ? "__Host-commit_account" : "commit_account"
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "commit-accounts-v1", "account-session", 32))
     this.decoy = hashPassword(randomUUID())
   }
 
@@ -102,15 +102,15 @@ export class Accounts {
   }
 
   async setup(input: { name: string; email: string; password: string }): Promise<DirectoryUser> {
-    if (!(await this.setupRequired())) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
+    if (!(await this.setupRequired())) throw new AccountError("Commit is already set up. Sign in instead.", 409)
     const admin = await this.store.createFirstAdmin(await this.newUser({ ...input, role: "admin", teamId: null }))
-    if (!admin) throw new AccountError("Moyai is already set up. Sign in instead.", 409)
+    if (!admin) throw new AccountError("Commit is already set up. Sign in instead.", 409)
     return admin
   }
 
   async claimAdmin(identity: AuthUser): Promise<DirectoryUser> {
     const admin = await this.store.createFirstAdmin({ ...this.member(identity), role: "admin" })
-    if (!admin) throw new AccountError("Moyai is already set up.", 409)
+    if (!admin) throw new AccountError("Commit is already set up.", 409)
     return admin
   }
 
@@ -118,7 +118,7 @@ export class Accounts {
     const user = await this.store.findSignInAccount(email.trim())
     const valid = await verifyPassword(password, user?.passwordHash ?? await this.decoy)
     if (!user || !valid) throw new AccountError("Incorrect email or password.", 401)
-    if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    if (user.disabled) throw new AccountError("Your Commit account is disabled. Ask an admin to restore access.", 403)
     return (await this.store.updateUser(user.id, { lastSignInAt: new Date().toISOString() })) ?? user
   }
 
@@ -139,7 +139,7 @@ export class Accounts {
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
     const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
-    if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+    if (user.disabled) throw new AccountError("Your Commit account is disabled. Ask an admin to restore access.", 403)
     return { ...identity, role: user.role }
   }
 
@@ -148,7 +148,7 @@ export class Accounts {
     const user = await this.reconcileDuplicate(found, identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
-      throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
+      throw new AccountError("Your Commit account is disabled. Ask an admin to restore access.", 403)
     }
     const subject = directoryId(identity)
     if (subject !== user.id && subject !== identity.id) {
@@ -184,7 +184,7 @@ export class Accounts {
   }
 
   /**
-   * Merges an SSO-only duplicate row that an earlier Moyai created for a password account's email into that
+   * Merges an SSO-only duplicate row that an earlier Commit created for a password account's email into that
    * account, so deployments that hit the duplicate-user bug heal on the person's next SSO sign-in. Only a
    * row that already carried the account's email is that bug: an email changed at the identity provider
    * must not absorb another person's account. A disabled password account still absorbs its duplicate so no
@@ -222,7 +222,7 @@ export class Accounts {
     return result.user
   }
 
-  async listUsers(): Promise<MoyaiUser[]> {
+  async listUsers(): Promise<CommitUser[]> {
     return (await this.store.listUsers()).map(publicUser)
   }
 
@@ -236,11 +236,11 @@ export class Accounts {
     }
   }
 
-  async createUser(input: NewUser): Promise<MoyaiUser> {
+  async createUser(input: NewUser): Promise<CommitUser> {
     return publicUser(await this.store.createUser(await this.newUser(input)))
   }
 
-  async updateUser(id: string, change: UserChange): Promise<MoyaiUser> {
+  async updateUser(id: string, change: UserChange): Promise<CommitUser> {
     const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change))
     if (change.disabled) await this.revokeGrants(updated)
     return publicUser(updated)
@@ -277,7 +277,7 @@ export class Accounts {
     await this.revokeGrants(removed)
   }
 
-  /** Whether a directory person may still use Moyai, for work that arrives without a browser session. Accepts a directory ID or a team-scoped sign-in ID. */
+  /** Whether a directory person may still use Commit, for work that arrives without a browser session. Accepts a directory ID or a team-scoped sign-in ID. */
   async isActive(id: string): Promise<boolean> {
     return isActiveDirectoryUser(this.store, id)
   }
@@ -288,7 +288,7 @@ export class Accounts {
     const ssoOn = Boolean(await this.sso?.signInAvailable(store))
     const users = await store.listUsers()
     if (!users.some(user => user.id !== leaving && isActiveAdmin(user) && (user.passwordHash || ssoOn))) {
-      throw new AccountError("Keep at least one admin who can sign in to Moyai.", 409)
+      throw new AccountError("Keep at least one admin who can sign in to Commit.", 409)
     }
   }
 
@@ -298,7 +298,7 @@ export class Accounts {
     }
   }
 
-  async updateProfile(id: string, name: string): Promise<MoyaiUser> {
+  async updateProfile(id: string, name: string): Promise<CommitUser> {
     const current = await this.store.getUser(id)
     if (!current?.passwordHash) throw new AccountError("Your identity provider manages your profile.", 400)
     const updated = await this.store.updateUser(id, { name })
@@ -318,7 +318,7 @@ export class Accounts {
     return this.issue(updated.id, updated.sessionEpoch)
   }
 
-  async me(identity: AuthUser): Promise<MoyaiUser | null> {
+  async me(identity: AuthUser): Promise<CommitUser | null> {
     const user = await findDirectoryUser(this.store, directoryId(identity))
     return user ? publicUser(user) : null
   }

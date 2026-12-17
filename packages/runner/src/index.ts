@@ -22,7 +22,7 @@ import {
   SessionGitBinding,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
-} from "@moyai/shared"
+} from "@commit/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -130,7 +130,7 @@ function collectTurnSecrets(req: {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
   }
   if (req.env) {
-    secrets.push(...scopedGitHubTokens(req.env.MOYAI_GITHUB_REPO_TOKENS))
+    secrets.push(...scopedGitHubTokens(req.env.COMMIT_GITHUB_REPO_TOKENS))
     for (const [key, value] of Object.entries(req.env)) {
       if (isEnvironmentSecret(key, value)) {
         secrets.push(value)
@@ -143,12 +143,12 @@ function collectTurnSecrets(req: {
 const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
-  const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
-  const publicPem = options.bindPublicKey ?? process.env.MOYAI_RUNNER_BIND_PUBLIC_KEY
+  const workspaceDir = options.workspaceDir ?? process.env.COMMIT_WORKSPACE_DIR ?? "/workspace"
+  const publicPem = options.bindPublicKey ?? process.env.COMMIT_RUNNER_BIND_PUBLIC_KEY
   const publicKey = publicPem ? createPublicKey(publicPem) : undefined
   if (publicKey && publicKey.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
   const configuredOrigins = checkpointOrigins(options.allowedCheckpointOrigins ??
-    (process.env.MOYAI_ALLOWED_CHECKPOINT_ORIGINS?.split(",") ?? []))
+    (process.env.COMMIT_ALLOWED_CHECKPOINT_ORIGINS?.split(",") ?? []))
   let allowedOrigins = configuredOrigins
   const resetChallenge = randomUUID()
   const usedResetNonces = new Map<string, number>()
@@ -165,7 +165,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const sandboxId = process.env.OPENSANDBOX_ID
-  const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
+  const requireSandboxId = process.env.COMMIT_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
   app.addHook("onRequest", async request => {
     const route = request.routeOptions.url
@@ -178,7 +178,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   const bridge = new AcpBridge()
   // Harness processes inherit the runner environment, so installing here puts
-  // the moyai-oidc CLI on PATH for every shell in the sandbox.
+  // the commit-oidc CLI on PATH for every shell in the sandbox.
   const workloadIdentity = new WorkloadIdentityLease()
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
@@ -186,7 +186,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
-    : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
+    : (options.computer ?? process.env.COMMIT_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
@@ -234,7 +234,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   const restoreMarker = join(
     tmpdir(),
-    `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
+    `commit-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
   )
   const isRestorePending = () => restorePending || existsSync(restoreMarker)
 
@@ -246,7 +246,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
-      ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
+      ...(process.env.COMMIT_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
     }
@@ -254,7 +254,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.get("/health", async () => ({
     status: "ok",
-    role: "moyai-runner",
+    role: "commit-runner",
     workspaceDir,
     activity: activityState(),
   }))
@@ -263,7 +263,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   let resetting = false
   app.post("/acp/prewarm", async (_request, reply) => {
-    if (process.env.MOYAI_ACP_PREWARM !== "true") return reply.code(404).send()
+    if (process.env.COMMIT_ACP_PREWARM !== "true") return reply.code(404).send()
     const state = activity.getActivity()
     if (resetting || state.sessionId || !state.canRelease || isRestorePending()) {
       throw new StaleWriterError("Workspace already reserved or busy")
@@ -569,14 +569,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await bridge.clear()
       await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
-        "moyai.runner.restore",
-        { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+        "commit.runner.restore",
+        { "commit.session_id": parsed.sessionId, "commit.writer_epoch": parsed.writerEpoch },
         async (span) => {
           return downloadBundle(parsed.downloadUrl, allowedOrigins, async bundle => {
-            span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+            span.setAttribute("commit.checkpoint.bytes", bundle.bytes)
             await withRunnerSpan(
-              "moyai.runner.bundle_extract",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+              "commit.runner.bundle_extract",
+              { "commit.session_id": parsed.sessionId, "commit.checkpoint.bytes": bundle.bytes },
               () => extractWorkspaceBundle(workspaceDir, bundle),
             )
             return bundle.bytes
@@ -605,14 +605,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await bridge.clear()
       const bytes = await withRunnerSpan(
-        "moyai.runner.checkpoint",
-        { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
+        "commit.runner.checkpoint",
+        { "commit.session_id": parsed.sessionId, "commit.writer_epoch": parsed.writerEpoch },
         async (span) => {
           return createWorkspaceBundle(workspaceDir, parsed.nativeStatePaths, async bundle => {
-            span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+            span.setAttribute("commit.checkpoint.bytes", bundle.bytes)
             await withRunnerSpan(
-              "moyai.runner.bundle_upload",
-              { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
+              "commit.runner.bundle_upload",
+              { "commit.session_id": parsed.sessionId, "commit.checkpoint.bytes": bundle.bytes },
               () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
             )
             return bundle.bytes
@@ -718,7 +718,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
-    const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
+    const resumePreparation = parsed.restoreUrl && process.env.COMMIT_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
     const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
@@ -758,13 +758,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     await withRedactedSecrets(secrets, () =>
       withRunnerSpan(
-        "moyai.runner.turn",
+        "commit.runner.turn",
         {
-          "moyai.session_id": parsed.sessionId,
-          "moyai.run_id": parsed.runId,
-          "moyai.harness_id": parsed.harness.id,
-          "moyai.model_id": parsed.modelId,
-          "moyai.writer_epoch": parsed.writerEpoch,
+          "commit.session_id": parsed.sessionId,
+          "commit.run_id": parsed.runId,
+          "commit.harness_id": parsed.harness.id,
+          "commit.model_id": parsed.modelId,
+          "commit.writer_epoch": parsed.writerEpoch,
         },
         async () => {
           let workspaceLost = false
@@ -772,8 +772,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (parsed.restoreUrl) {
             await bridge.clear()
             await withRunnerSpan(
-              "moyai.runner.restore",
-              { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
+              "commit.runner.restore",
+              { "commit.session_id": parsed.sessionId, "commit.run_id": parsed.runId },
               async (span) => {
                 await mkdir(workspaceDir, { recursive: true })
                 const existing = await readdir(workspaceDir)
@@ -795,7 +795,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
                 try {
                   await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
-                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                    span.setAttribute("commit.checkpoint.bytes", bundle.bytes)
                     await restore(() => extractWorkspaceBundle(workspaceDir, bundle))
                   }, controller.signal)
                 } catch (error) {
@@ -814,8 +814,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           if (files.length > 0) {
             await withRunnerSpan(
-              "moyai.runner.workspace_files",
-              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              "commit.runner.workspace_files",
+              { "commit.session_id": parsed.sessionId, "commit.workspace.file_count": files.length },
               async () => {
                 for (const [relPath, content] of files) {
                   const fullPath = resolve(wsRoot, relPath)
@@ -920,6 +920,6 @@ if (isMain) {
     })
   }
   app.listen({ port, host }).then(() => {
-    console.log(`[moyai-runner] listening on http://${host}:${port}`)
+    console.log(`[commit-runner] listening on http://${host}:${port}`)
   })
 }

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { SkillName } from "@moyai/shared"
+import { SkillName } from "@commit/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"

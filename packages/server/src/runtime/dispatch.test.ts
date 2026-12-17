@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import type { Blueprint } from "@moyai/shared"
+import type { Blueprint } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -35,7 +35,7 @@ function blockedSandboxProvider() {
 // without waiting for sandbox allocation. A regression where `void executeRun()`
 // is accidentally changed to `await executeRun()` will cause this test to time out.
 it("startTurn returns queued run and committed user_message event immediately — blocked dispatch does not gate the response", async t => {
-  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+  const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
   const store = new MemoryStore()
   const { provider: sandboxes, unblock } = blockedSandboxProvider()
   const orchestrator = new SessionOrchestrator(
@@ -77,7 +77,7 @@ it("POST /api/sessions with prompt returns 201 immediately — allocation does n
   const { provider: sandboxes, unblock } = blockedSandboxProvider()
   const server = await createServer({
     config: loadConfig({
-      MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
+      COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_CHECKPOINT_STORAGE: "local",
     }),
     sandboxes,
   })
@@ -116,7 +116,7 @@ it("POST /api/sessions/:id/messages returns 202 immediately — user_message com
   const { provider: sandboxes, unblock } = blockedSandboxProvider()
   const server = await createServer({
     config: loadConfig({
-      MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
+      COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_CHECKPOINT_STORAGE: "local",
     }),
     sandboxes,
   })

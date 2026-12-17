@@ -14,7 +14,7 @@ autoscaling:
   targetMemoryUtilizationPercentage: 80
   scaleDownStabilizationSeconds: 300
 
-# Moyai server pod placement and extra labels.
+# Commit server pod placement and extra labels.
 nodeSelector: {}
 podLabels: {}
 
@@ -22,7 +22,7 @@ podLabels: {}
 publicUrl: ""
 
 image:
-  repository: ghcr.io/berriai/moyai
+  repository: ghcr.io/berriai/commit
   tag: "2.0.0"
   pullPolicy: IfNotPresent
 
@@ -95,7 +95,7 @@ sandboxImagePrepull:
   enabled: false
   # Existing registry Secrets in the release namespace, as a list of name mappings.
   imagePullSecrets: []
-  # Set placement to match sandbox Pods, not the Moyai server. When enabled with no
+  # Set placement to match sandbox Pods, not the Commit server. When enabled with no
   # nodeSelector, affinity, or tolerations, the DaemonSet defaults to the reference
   # sandbox NodePool: nodeSelector karpenter.sh/nodepool=opensandbox-sandboxes with a
   # toleration for workload.litellm.ai/opensandbox. Setting any of the three replaces
@@ -129,7 +129,7 @@ database:
   existingSecret: ""
   secretKey: "DATABASE_URL"
   # Optional CA bundle in an existing Secret in the release namespace.
-  # Use sslmode=verify-full&sslrootcert=/etc/moyai/database-tls/ca.pem in DATABASE_URL.
+  # Use sslmode=verify-full&sslrootcert=/etc/commit/database-tls/ca.pem in DATABASE_URL.
   caSecretName: ""
   caSecretKey: "ca.pem"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
@@ -142,7 +142,7 @@ temporal:
   address: ""
   # Existing Temporal namespace to use when temporal.address is set.
   namespace: "default"
-  # Defaults to <release namespace>-<moyai fullname>-sessions. Replicas share this queue.
+  # Defaults to <release namespace>-<commit fullname>-sessions. Replicas share this queue.
   taskQueue: ""
   commandSequenceEnabled: false
 
@@ -157,19 +157,19 @@ gateway:
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
-# Existing Kubernetes Secret with MOYAI_HINDSIGHT_MCP, keyed by user and bot ID.
+# Existing Kubernetes Secret with COMMIT_HINDSIGHT_MCP, keyed by user and bot ID.
 hindsight:
   existingSecret: ""
 
 # Opt-in QA test services forwarded to sandbox turns on the listed blueprint IDs.
 # Both values always come from an existing Secret (never plaintext values) and stay
-# out of the blueprint catalog. Point MOYAI_TEST_DATABASE_URL at a dedicated test
+# out of the blueprint catalog. Point COMMIT_TEST_DATABASE_URL at a dedicated test
 # database; the control-plane DATABASE_URL is rejected and is never forwarded.
 testServices:
-  # Existing Kubernetes Secret with keys MOYAI_TEST_DATABASE_URL and/or MOYAI_TEST_TEMPORAL_ADDRESS.
+  # Existing Kubernetes Secret with keys COMMIT_TEST_DATABASE_URL and/or COMMIT_TEST_TEMPORAL_ADDRESS.
   existingSecret: ""
-  databaseUrlSecretKey: "MOYAI_TEST_DATABASE_URL"
-  temporalAddressSecretKey: "MOYAI_TEST_TEMPORAL_ADDRESS"
+  databaseUrlSecretKey: "COMMIT_TEST_DATABASE_URL"
+  temporalAddressSecretKey: "COMMIT_TEST_TEMPORAL_ADDRESS"
   # Blueprint IDs whose turns may receive the test services, e.g. [fast-sandbox-kvm].
   # Required with existingSecret; other blueprints never see the values.
   blueprints: []
@@ -177,7 +177,7 @@ testServices:
   # Required with existingSecret; ordinary chat sessions and other bots never see the values.
   bots: []
 
-# Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
+# Optional legacy GitHub overrides. Leave blank to connect GitHub in Commit.
 github:
   organization: ""
   appId: ""
@@ -191,7 +191,7 @@ github:
 hooks:
   # Existing Secret with key SLACK_SIGNING_SECRET
   slackSigningSecretExistingSecret: ""
-  # Existing Secret with key MOYAI_WEBHOOK_SECRET
+  # Existing Secret with key COMMIT_WEBHOOK_SECRET
   webhookSecretExistingSecret: ""
   # Existing Secret with key GITHUB_WEBHOOK_SECRET, for GitHub App webhooks on /hooks/github
   githubWebhookSecretExistingSecret: ""
@@ -219,8 +219,8 @@ auth:
   mode: dev
   proxy:
     existingSecret: ""
-    secretKey: "MOYAI_AUTH_PROXY_SECRET"
-  # Existing Kubernetes Secret with key MOYAI_SESSION_SECRET
+    secretKey: "COMMIT_AUTH_PROXY_SECRET"
+  # Existing Kubernetes Secret with key COMMIT_SESSION_SECRET
   sessionSecretExistingSecret: ""
   # Accounts mode: single sign-on applied on startup whenever these values change. With no admin yet,
   # the first person to sign in becomes admin.
@@ -228,7 +228,7 @@ auth:
     issuer: ""
     clientId: ""
     clientSecretExistingSecret: ""
-    clientSecretKey: "MOYAI_SSO_CLIENT_SECRET"
+    clientSecretKey: "COMMIT_SSO_CLIENT_SECRET"
     scopes: ""
     teamClaim: ""
     audience: ""
@@ -236,7 +236,7 @@ auth:
 # OpenTelemetry OTLP export
 otel:
   endpoint: "http://grafana-alloy.grafana-alloy.svc.cluster.local:4318"
-  serviceName: "moyai-server"
+  serviceName: "commit-server"
 
 resources:
   requests:

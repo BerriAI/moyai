@@ -10,14 +10,14 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator, WarmCapacityWait } from "./lifecycle.js"
 import { OpenSandboxProvider, StaleSandboxError, WarmPoolExhausted, type SandboxProvider } from "./opensandbox.js"
 
-const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
 
 for (const staleBinding of [false, true]) {
   it(staleBinding ? "releases allocation state after stopping a parked replacement" :
     "stops the parked workflow head rather than the newer queued prompt", { skip: !databaseUrl }, async t => {
     const store = new PostgresStore(databaseUrl!)
     const config = loadConfig({
-      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true", MOYAI_CHECKPOINT_STORAGE: "local",
+      DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "true", COMMIT_CHECKPOINT_STORAGE: "local",
     })
     const provider: SandboxProvider = {
       allocate: async () => { throw new WarmPoolExhausted("no capacity") },
@@ -59,10 +59,10 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
   const warmPool = `overflow-${randomUUID()}`
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
+    COMMIT_TEMPORAL_ENABLED: "true",
     OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
-    MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+    COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
+    COMMIT_OPENSANDBOX_WARM_POOL_MAX: "1",
   })
   const provider = new OpenSandboxProvider(config, undefined, store.warmSlots(warmPool))
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))

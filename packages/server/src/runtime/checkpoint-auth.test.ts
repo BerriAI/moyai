@@ -9,7 +9,7 @@ import { createCheckpointStorage } from "./storage.js"
 import { signCheckpointUrl, verifyCheckpointSignature } from "./checkpoint-auth.js"
 
 const secret = "checkpoint-test-secret-at-least-32-characters"
-const baseUrl = "https://moyai.example.test"
+const baseUrl = "https://commit.example.test"
 const key = "checkpoints/session-123/epoch-2.tar.gz"
 const requestUrl = (url: string) => { const parsed = new URL(url); return parsed.pathname + parsed.search }
 const query = (url: string) => Object.fromEntries(new URL(url).searchParams)
@@ -32,13 +32,13 @@ describe("checkpoint transfer signatures", () => {
   })
 
   it("accepts signed uploads and downloads while rejecting unsigned, expired, and altered relay requests", async t => {
-    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-auth-"))
+    const directory = await mkdtemp(join(tmpdir(), "commit-checkpoint-auth-"))
     const config = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: baseUrl,
-      MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", MOYAI_LOCAL_CHECKPOINT_DIR: directory,
-      MOYAI_STATIC_DIR: join(directory, "no-static-files"),
+      COMMIT_CHECKPOINT_STORAGE: "local",
+      COMMIT_TEMPORAL_ENABLED: "false",
+      COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: baseUrl,
+      COMMIT_SANDBOX_ENDPOINTS: "http://unused-runner.invalid", COMMIT_LOCAL_CHECKPOINT_DIR: directory,
+      COMMIT_STATIC_DIR: join(directory, "no-static-files"),
     })
     const server = await createServer({ config })
     t.after(async () => { await server.close(); await rm(directory, { recursive: true, force: true }) })
@@ -62,19 +62,19 @@ describe("checkpoint transfer signatures", () => {
     assert.equal((await server.app.inject({ method: "GET", url: expired })).statusCode, 401)
     const traversal = requestUrl(signCheckpointUrl(baseUrl, "../outside.tar.gz", "GET", secret))
     assert.equal((await server.app.inject({ method: "GET", url: traversal })).statusCode, 400)
-    const authorizedHeaders = { "x-moyai-auth-secret": secret, "x-moyai-user-email": "member@example.test" }
+    const authorizedHeaders = { "x-commit-auth-secret": secret, "x-commit-user-email": "member@example.test" }
     assert.equal((await server.app.inject({ method: "GET", url: unsignedUrl, headers: authorizedHeaders })).statusCode, 401)
     assert.equal((await server.app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await server.app.inject({ method: "GET", url: "/api/sessions", headers: authorizedHeaders })).statusCode, 200)
   })
 
   it("keeps local development relay transfers compatible and decodes checkpoint keys only once", async t => {
-    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-dev-"))
+    const directory = await mkdtemp(join(tmpdir(), "commit-checkpoint-dev-"))
     const config = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
-      MOYAI_LOCAL_CHECKPOINT_DIR: directory, MOYAI_STATIC_DIR: join(directory, "no-static-files"),
+      COMMIT_CHECKPOINT_STORAGE: "local",
+      COMMIT_TEMPORAL_ENABLED: "false",
+      COMMIT_AUTH_MODE: "dev", COMMIT_PUBLIC_URL: baseUrl, COMMIT_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
+      COMMIT_LOCAL_CHECKPOINT_DIR: directory, COMMIT_STATIC_DIR: join(directory, "no-static-files"),
     })
     const server = await createServer({ config })
     t.after(async () => { await server.close(); await rm(directory, { recursive: true, force: true }) })
@@ -91,12 +91,12 @@ describe("checkpoint transfer signatures", () => {
   })
 
   it("returns not found only when the local checkpoint path is missing", async t => {
-    const directory = await mkdtemp(join(tmpdir(), "moyai-checkpoint-read-"))
+    const directory = await mkdtemp(join(tmpdir(), "commit-checkpoint-read-"))
     t.after(() => rm(directory, { recursive: true, force: true }))
     const config = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: baseUrl, MOYAI_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
-      MOYAI_LOCAL_CHECKPOINT_DIR: directory, MOYAI_STATIC_DIR: join(directory, "no-static-files"),
+      COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false",
+      COMMIT_AUTH_MODE: "dev", COMMIT_PUBLIC_URL: baseUrl, COMMIT_SANDBOX_ENDPOINTS: "http://unused-runner.invalid",
+      COMMIT_LOCAL_CHECKPOINT_DIR: directory, COMMIT_STATIC_DIR: join(directory, "no-static-files"),
     })
     const server = await createServer({ config })
     t.after(() => server.close())

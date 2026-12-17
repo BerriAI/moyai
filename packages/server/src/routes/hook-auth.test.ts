@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { AutomationSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, type Automation } from "@commit/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -14,7 +14,7 @@ const webhookSecret = "webhook-test-shared-secret"
 const timestamp = "2026-01-01T00:00:00.000Z"
 
 async function fixture(env: NodeJS.ProcessEnv = {}) {
-  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", ...env })
+  const config = loadConfig({ COMMIT_AUTH_MODE: "dev", ...env })
   const store = new MemoryStore()
   const triggered: string[] = []
   for (const provider of ["slack", "webhook"] as const) {
@@ -43,7 +43,7 @@ const mention = '{ "type": "event_callback", "event_id": "Ev-mention", "event": 
 
 describe("inbound trigger verification", () => {
   it("fails closed without secrets outside dev or with GitHub configuration", async () => {
-    for (const env of [{ MOYAI_AUTH_MODE: "local" }, { GITHUB_ORGANIZATION: "example-org" }]) {
+    for (const env of [{ COMMIT_AUTH_MODE: "local" }, { GITHUB_ORGANIZATION: "example-org" }]) {
       const { app, triggered } = await fixture(env)
       try {
         for (const provider of ["slack", "webhook"]) {
@@ -56,7 +56,7 @@ describe("inbound trigger verification", () => {
   })
 
   it("enforces configured webhook bearer credentials, then deduplicates accepted deliveries", async () => {
-    const { app, triggered } = await fixture({ MOYAI_WEBHOOK_SECRET: webhookSecret })
+    const { app, triggered } = await fixture({ COMMIT_WEBHOOK_SECRET: webhookSecret })
     try {
       for (const authorization of [undefined, "Bearer wrong", `Basic ${webhookSecret}`, `Bearer ${webhookSecret}extra`]) {
         const response = await app.inject({ method: "POST", url: "/hooks/webhook", headers: { ...(authorization ? { authorization } : {}), "x-webhook-id": "delivery-1" }, payload: { event: "deploy" } })
@@ -139,20 +139,20 @@ describe("inbound trigger verification", () => {
   })
 
   it("reports nonsecret trigger configuration and public endpoints only to authenticated users", async () => {
-    const { app } = await fixture({ SLACK_SIGNING_SECRET: slackSecret, MOYAI_PUBLIC_URL: "https://moyai.example.com/app/", GITHUB_ORGANIZATION: "example-org" })
+    const { app } = await fixture({ SLACK_SIGNING_SECRET: slackSecret, COMMIT_PUBLIC_URL: "https://commit.example.com/app/", GITHUB_ORGANIZATION: "example-org" })
     try {
       const response = await app.inject("/api/integrations/triggers/status")
       assert.equal(response.statusCode, 200)
       assert.deepEqual(response.json(), {
         verificationRequired: true,
         triggers: [
-          { provider: "slack", configured: true, verification: "slack-signature", endpoint: "https://moyai.example.com/app/hooks/slack", accepting: true },
-          { provider: "webhook", configured: false, verification: "bearer-token", endpoint: "https://moyai.example.com/app/hooks/webhook", accepting: false },
+          { provider: "slack", configured: true, verification: "slack-signature", endpoint: "https://commit.example.com/app/hooks/slack", accepting: true },
+          { provider: "webhook", configured: false, verification: "bearer-token", endpoint: "https://commit.example.com/app/hooks/webhook", accepting: false },
         ],
       })
       assert.doesNotMatch(response.body, /slack-test-signing-secret/)
     } finally { await app.close() }
-    const unauthorized = await fixture({ MOYAI_AUTH_MODE: "local" })
+    const unauthorized = await fixture({ COMMIT_AUTH_MODE: "local" })
     try { assert.equal((await unauthorized.app.inject("/api/integrations/triggers/status")).statusCode, 401) }
     finally { await unauthorized.app.close() }
   })

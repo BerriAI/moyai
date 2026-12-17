@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import pg from "pg"
 import type { FastifyInstance } from "fastify"
-import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "@moyai/shared"
+import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "@commit/shared"
 import { verifyCheckpointSignature } from "./checkpoint-auth.js"
 
 const DEFAULT_CHECKPOINT_MAX_BYTES = 1024 ** 3
@@ -314,7 +314,7 @@ export function registerPostgresCheckpointRelay(app: FastifyInstance, checkpoint
       const body = req.body instanceof Readable ? req.body : Readable.from([])
       const started = performance.now()
       const bytes = await checkpoints.put(req.params.key, body, header === undefined ? undefined : Number(header))
-      console.info("[moyai-checkpoint] stored", { key: req.params.key, bytes, durationMs: performance.now() - started })
+      console.info("[commit-checkpoint] stored", { key: req.params.key, bytes, durationMs: performance.now() - started })
       reply.removeHeader("connection")
       return reply.status(200).send({ ok: true, bytes })
     })
@@ -325,7 +325,7 @@ export function registerPostgresCheckpointRelay(app: FastifyInstance, checkpoint
       const found = await checkpoints.open(req.params.key)
       if (!found) return reply.status(404).send({ error: "Checkpoint not found" })
       reply.raw.once("close", () => found.stream.destroy())
-      reply.raw.once("finish", () => console.info("[moyai-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started }))
+      reply.raw.once("finish", () => console.info("[commit-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started }))
       return reply.type("application/gzip").header("content-length", found.bytes).send(found.stream)
     })
   })

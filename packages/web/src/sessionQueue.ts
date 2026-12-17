@@ -1,4 +1,4 @@
-import type { Run } from "@moyai/shared"
+import type { Run } from "@commit/shared"
 import type { SessionTimeline } from "./components/sessionTimeline"
 
 /** Returns runs queued behind the active turn for a session, in FIFO order. */

@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowLeft, BookOpen, ExternalLink, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
-import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@commit/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"

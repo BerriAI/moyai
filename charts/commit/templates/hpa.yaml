@@ -10,14 +10,14 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ include "moyai.fullname" . }}
+  name: {{ include "commit.fullname" . }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
+    {{- include "commit.labels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ include "moyai.fullname" . }}
+    name: {{ include "commit.fullname" . }}
   minReplicas: {{ $scaling.minReplicas }}
   maxReplicas: {{ $scaling.maxReplicas }}
   metrics:

@@ -90,7 +90,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   const server = new McpServer({ name: "computer", version: "1.0.0" }, {
     instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
-      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
+      "in Commit’s Computer panel. Recordings made with shell commands stay in the workspace.",
   })
   server.registerTool("browser", {
     description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user.",
@@ -134,7 +134,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       return text("The user cancelled. Do not assume success or repeat the action.")
     }
     const button = signIn ? "I’m signed in" : "Done, continue"
-    return text(`The user explicitly confirmed this handoff by clicking “${button}” in Moyai. ` +
+    return text(`The user explicitly confirmed this handoff by clicking “${button}” in Commit. ` +
       "No further chat confirmation is needed. Inspect the current screen now to verify the outcome before acting.")
   })
   return server

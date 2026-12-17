@@ -3,14 +3,14 @@ import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import { buffer } from "node:stream/consumers"
 import { test } from "node:test"
-import { SessionSchema } from "@moyai/shared"
+import { SessionSchema } from "@commit/shared"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "./store.js"
 
 for (const backend of ["memory", "postgres"] as const) {
   test(`${backend} publishes complete attachments once per session, even with concurrent readers`, async t => {
-    const database = process.env.MOYAI_TEST_DATABASE_URL
-    if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const database = process.env.COMMIT_TEST_DATABASE_URL
+    if (backend === "postgres" && !database) return t.skip("COMMIT_TEST_DATABASE_URL not set")
     const pool = backend === "postgres" && database ? new pg.Pool({ connectionString: database, max: 1 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
     const sessionId = randomUUID()

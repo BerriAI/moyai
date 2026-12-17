@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
-import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
+import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@commit/shared"
+import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@commit/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -109,8 +109,8 @@ export class LiteLLMGateway {
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
-    const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
-      { "moyai.user_id": userId },
+    const { revision, user, runRevision } = await withSpan("commit.gateway.login_account",
+      { "commit.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
@@ -191,11 +191,11 @@ export class LiteLLMGateway {
     tracestate?: string
   }): AttributionHeaders {
     return {
-      "x-moyai-user-id": params.userId,
-      ...(params.teamId ? { "x-moyai-team-id": params.teamId } : {}),
-      "x-moyai-session-id": params.sessionId,
-      "x-moyai-run-id": params.runId,
-      "x-moyai-harness-id": params.harnessId,
+      "x-commit-user-id": params.userId,
+      ...(params.teamId ? { "x-commit-team-id": params.teamId } : {}),
+      "x-commit-session-id": params.sessionId,
+      "x-commit-run-id": params.runId,
+      "x-commit-harness-id": params.harnessId,
       "x-litellm-session-id": params.sessionId,
       ...this.identityHeaders(params.harnessId),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
@@ -206,8 +206,8 @@ export class LiteLLMGateway {
   async listModels(userId?: string, revision?: string, scope?: "sender"): Promise<ModelEntry[]> {
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
-      "moyai.gateway.list_models",
-      { ...(userId ? { "moyai.user_id": userId } : {}) },
+      "commit.gateway.list_models",
+      { ...(userId ? { "commit.user_id": userId } : {}) },
       async (span) => {
         let upstream = false
         let responseStatus: number | undefined
@@ -268,8 +268,8 @@ export class LiteLLMGateway {
               ? candidate : undefined
             span.setAttributes({
               "error.type": type,
-              "moyai.gateway.error_source": source,
-              ...(status === undefined ? {} : { "moyai.gateway.error_status": status }),
+              "commit.gateway.error_source": source,
+              ...(status === undefined ? {} : { "commit.gateway.error_status": status }),
             })
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
@@ -311,8 +311,8 @@ export class LiteLLMGateway {
   async listMcpServers(userId?: string): Promise<GatewayMcpServer[]> {
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
-      "moyai.gateway.list_mcp_servers",
-      { ...(userId ? { "moyai.user_id": userId } : {}) },
+      "commit.gateway.list_mcp_servers",
+      { ...(userId ? { "commit.user_id": userId } : {}) },
       async () => {
         for (const path of ["/v1/mcp/server", "/mcp/server"]) {
           try {

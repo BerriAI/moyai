@@ -1,4 +1,4 @@
-import type { ComputerMedia } from "@moyai/shared"
+import type { ComputerMedia } from "@commit/shared"
 import { defaultUrlTransform, type UrlTransform } from "react-markdown"
 
 export function mediaUrl(sessionId: string, item: ComputerMedia) {
@@ -17,7 +17,7 @@ export function captureLinks(sessionId: string, media: ComputerMedia[] = []): Ur
     const name = url.slice(url.lastIndexOf("/") + 1)
     const file = media.find(item => mediaName(item) === name)
     if (!file) return undefined
-    node.properties.download = "moyai-" + name
+    node.properties.download = "commit-" + name
     return mediaUrl(sessionId, file)
   }
 }

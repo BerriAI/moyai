@@ -11,7 +11,7 @@ export const CHECKPOINT_URL_TTL_MS = CHECKPOINT_URL_TTL_SECONDS * 1000
 
 function checkpointSignature(key: string, method: string, expires: string, secret: string): string {
   return createHmac("sha256", secret)
-    .update(JSON.stringify(["moyai-checkpoint-v1", method, key, expires]))
+    .update(JSON.stringify(["commit-checkpoint-v1", method, key, expires]))
     .digest("hex")
 }
 

@@ -46,7 +46,7 @@ test("the profile list renders profile lines plus a dropdown and Save, active pr
     "codex · `m1` (`fast`)",
   ])
   const actions = blocks.find(block => block.type === "actions")!
-  assert.equal(actions.block_id, "moyai_profile:1700.100")
+  assert.equal(actions.block_id, "commit_profile:1700.100")
   const [select, save] = actions.elements
   assert.equal(select.action_id, "pick_profile")
   assert.equal(select.type, "external_select")
@@ -62,7 +62,7 @@ test("the agent picker renders a dropdown plus Save with the active agent presel
   assert.equal(reply.text, "fallback")
   const blocks = reply.blocks as Array<Record<string, any>>
   assert.equal(JSON.stringify(blocks).includes('"image"'), false)
-  const agents = blocks.find(block => block.block_id === "moyai_pick:1700.100")!
+  const agents = blocks.find(block => block.block_id === "commit_pick:1700.100")!
   const [select, save] = agents.elements
   assert.equal(select.action_id, "pick_agent")
   assert.equal(select.type, "external_select")
@@ -83,7 +83,7 @@ test("the model picker groups the catalog by provider within Slack's option limi
   assert.equal(reply.text, "fallback")
   const blocks = reply.blocks as Array<Record<string, any>>
   assert.equal(JSON.stringify(blocks).includes('"image"'), false)
-  const models = blocks.find(block => block.block_id === "moyai_pick_model:1700.100")!
+  const models = blocks.find(block => block.block_id === "commit_pick_model:1700.100")!
   const [select, save] = models.elements
   assert.equal(select.action_id, "pick_model")
   assert.equal(select.type, "external_select")
@@ -98,7 +98,7 @@ test("the model picker groups the catalog by provider within Slack's option limi
   assert.equal(save.action_id, "save")
   // Oversized ids cannot exceed Slack's option-value limit; an empty catalog falls back to text.
   const long = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151), "m1"], id => id)
-  const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
+  const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "commit_pick_model:1700.100")!
   assert.equal(longSelect.elements[0].initial_option.value, "m1")
   assert.deepEqual(modelOptions(catalog(["x".repeat(151)]), ""), { options: [] })
   assert.deepEqual(modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151)], id => id),
@@ -130,8 +130,8 @@ test("only a well-formed Save tap on this server's pickers is accepted", () => {
     user: { id: "U2" },
     channel: { id: "C1" },
     response_url: "https://hooks.slack.com/actions/T1/1/x",
-    actions: [{ block_id: "moyai_profile:1700.100", action_id: "save", action_ts: "1701.001" }],
-    state: stagedState("moyai_profile:1700.100", "pick_profile", "Fast"),
+    actions: [{ block_id: "commit_profile:1700.100", action_id: "save", action_ts: "1701.001" }],
+    state: stagedState("commit_profile:1700.100", "pick_profile", "Fast"),
   }
   assert.deepEqual(parseSlackClick(payload), {
     kind: "profile", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", name: "fast",
@@ -140,8 +140,8 @@ test("only a well-formed Save tap on this server's pickers is accepted", () => {
   })
   const agent = {
     ...payload,
-    actions: [{ block_id: "moyai_pick:1700.100", action_id: "save", action_ts: "1701.002" }],
-    state: stagedState("moyai_pick:1700.100", "pick_agent", "codex"),
+    actions: [{ block_id: "commit_pick:1700.100", action_id: "save", action_ts: "1701.002" }],
+    state: stagedState("commit_pick:1700.100", "pick_agent", "codex"),
   }
   assert.deepEqual(parseSlackClick(agent), {
     kind: "agent", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", harnessId: "codex",
@@ -150,8 +150,8 @@ test("only a well-formed Save tap on this server's pickers is accepted", () => {
   })
   const model = {
     ...payload,
-    actions: [{ block_id: "moyai_pick_model:1700.100", action_id: "save", action_ts: "1701.003" }],
-    state: stagedState("moyai_pick_model:1700.100", "pick_model", "openai/gpt-5"),
+    actions: [{ block_id: "commit_pick_model:1700.100", action_id: "save", action_ts: "1701.003" }],
+    state: stagedState("commit_pick_model:1700.100", "pick_model", "openai/gpt-5"),
   }
   assert.deepEqual(parseSlackClick(model), {
     kind: "model", teamId: "T1", userId: "U2", channel: "C1", threadTs: "1700.100", modelId: "openai/gpt-5",
@@ -170,16 +170,16 @@ test("only a well-formed Save tap on this server's pickers is accepted", () => {
   assert.equal(parseSlackClick({ ...payload, type: "view_submission" }), undefined)
   assert.equal(parseSlackClick({ ...payload, actions: [...payload.actions, ...payload.actions] }), undefined)
   assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "other:1700.100" }] }), undefined)
-  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:evil" }] }), undefined)
-  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "moyai_profile:1.1:2" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "commit_profile:evil" }] }), undefined)
+  assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], block_id: "commit_profile:1.1:2" }] }), undefined)
   assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], action_id: "apply_profile_0" }] }), undefined)
-  assert.equal(parseSlackClick({ ...payload, state: stagedState("moyai_profile:1700.100", "pick_profile", "not a name!") }), undefined)
+  assert.equal(parseSlackClick({ ...payload, state: stagedState("commit_profile:1700.100", "pick_profile", "not a name!") }), undefined)
   assert.equal(parseSlackClick({ ...payload, actions: [{ ...payload.actions[0], action_ts: "now" }] }), undefined)
   assert.equal(parseSlackClick({ ...payload, channel: { id: "evil" } }), undefined)
   assert.equal(parseSlackClick({ ...payload, user: { id: "<script>" } }), undefined)
-  assert.equal(parseSlackClick({ ...agent, state: stagedState("moyai_pick:1700.100", "pick_agent", "-bad id") }), undefined)
-  assert.equal(parseSlackClick({ ...model, state: stagedState("moyai_pick_model:1700.100", "pick_model", "has <angle>") }), undefined)
-  assert.equal(parseSlackClick({ ...model, state: stagedState("moyai_pick_model:1700.100", "pick_model", "x".repeat(513)) }), undefined)
+  assert.equal(parseSlackClick({ ...agent, state: stagedState("commit_pick:1700.100", "pick_agent", "-bad id") }), undefined)
+  assert.equal(parseSlackClick({ ...model, state: stagedState("commit_pick_model:1700.100", "pick_model", "has <angle>") }), undefined)
+  assert.equal(parseSlackClick({ ...model, state: stagedState("commit_pick_model:1700.100", "pick_model", "x".repeat(513)) }), undefined)
   // A non-Slack response URL is dropped while the click still applies.
   assert.equal(parseSlackClick({ ...payload, response_url: "https://evil.example/x" })?.responseUrl, undefined)
   assert.equal(parseSlackClick({ ...payload, response_url: "http://hooks.slack.com/x" })?.responseUrl, undefined)
@@ -195,16 +195,16 @@ test("messages posted before Save still apply their one-tap controls", () => {
     })
   }
 
-  const profile = click("moyai_profile", { action_id: "apply_profile_0", value: "fast" })
+  const profile = click("commit_profile", { action_id: "apply_profile_0", value: "fast" })
   assert.ok(profile?.kind === "profile" && profile.name === "fast")
-  const agent = click("moyai_pick", { action_id: "pick_agent_2", value: "codex" })
+  const agent = click("commit_pick", { action_id: "pick_agent_2", value: "codex" })
   assert.ok(agent?.kind === "agent" && agent.harnessId === "codex")
   const select = { type: "static_select", action_id: "pick_model" }
   const pick = { ...select, selected_option: { value: "test/model" } }
-  const model = click("moyai_pick_model", pick, [select])
+  const model = click("commit_pick_model", pick, [select])
   assert.ok(model?.kind === "model" && model.modelId === "test/model")
-  assert.equal(click("moyai_pick_model", pick, [select, { type: "button", action_id: "save" }]), undefined)
-  assert.equal(click("moyai_pick_model", pick), undefined)
-  assert.equal(click("moyai_pick", { action_id: "pick_agent_2", value: "bad id" }), undefined)
-  assert.equal(click("moyai_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
+  assert.equal(click("commit_pick_model", pick, [select, { type: "button", action_id: "save" }]), undefined)
+  assert.equal(click("commit_pick_model", pick), undefined)
+  assert.equal(click("commit_pick", { action_id: "pick_agent_2", value: "bad id" }), undefined)
+  assert.equal(click("commit_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
 })

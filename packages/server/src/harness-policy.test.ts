@@ -1,13 +1,13 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import type { HarnessEntry } from "@moyai/shared"
+import type { HarnessEntry } from "@commit/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { createServer } from "./index.js"
 import { DISABLED_HARNESSES_KEY, readDisabledHarnesses } from "./harness-policy.js"
 import { resolveSessionDefaults } from "./session-defaults.js"
 
-const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" })
 
 describe("disabled harness policy", () => {
   it("drops unknown ids and ignores a stored value that would disable every harness", async () => {

@@ -1,4 +1,4 @@
-import type { AuthOptions } from "@moyai/shared"
+import type { AuthOptions } from "@commit/shared"
 
 /**
  * With single sign-on ready, visitors go straight to the identity provider. `?local` keeps the password form

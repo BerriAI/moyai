@@ -1,5 +1,5 @@
 import React from "react"
-import type { Automation, Bot } from "@moyai/shared"
+import type { Automation, Bot } from "@commit/shared"
 import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"

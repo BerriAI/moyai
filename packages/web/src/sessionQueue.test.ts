@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { Run } from "@moyai/shared"
+import type { Run } from "@commit/shared"
 import { computeFollowUpRuns } from "./sessionQueue.js"
 import { interruptibleRunId } from "./sessionTranscript.js"
 import { api } from "./v2-api.js"

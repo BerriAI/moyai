@@ -4,7 +4,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown } from "../src/components/Markdown"
 import { slackMarkdown } from "../src/components/slackTimeline"
-import { slackVisibleText } from "@moyai/shared"
+import { slackVisibleText } from "@commit/shared"
 
 const render = (text: string, breaks = false) =>
   renderToStaticMarkup(createElement(Markdown, { text, breaks }))

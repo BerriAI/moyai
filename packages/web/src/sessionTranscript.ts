@@ -1,4 +1,4 @@
-import type { Approval, Run, Session, SessionEvent } from "@moyai/shared"
+import type { Approval, Run, Session, SessionEvent } from "@commit/shared"
 import { createSessionTimeline, type SessionTimeline } from "./components/sessionTimeline"
 import type { StreamState } from "./v2-api"
 
