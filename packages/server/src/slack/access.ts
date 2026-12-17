@@ -121,6 +121,7 @@ export class SlackTools {
       grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
+      "When you have a screenshot, recording, or artifact that proves a UI change or PR, upload it with send_file instead of only describing it.",
     ].filter(Boolean).join(" ")
     return { slackToken: this.box.seal(purpose, grant), instructions }
   }

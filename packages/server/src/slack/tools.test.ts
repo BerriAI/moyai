@@ -811,6 +811,7 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /Skip progress updates/)
     assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
     assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.prompt, /attach the screenshot or recording directly with send_file/)
     assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
