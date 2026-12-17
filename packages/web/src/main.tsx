@@ -6,7 +6,7 @@ import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
-import { readSlackReturn, SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
+import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
@@ -27,7 +27,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { buildSessionUrl, parseSessionId, parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -739,12 +739,16 @@ installChunkReloadHandlers(window, chunkReloadDeps)
 // Opening a Slack link over an existing home tab changes only the fragment.
 // Run the same session check as a new tab, including SSO for expired grants.
 window.addEventListener("hashchange", () => {
-  const hash = new URLSearchParams(location.hash.slice(1))
-  if (hash.has("slack_sign_in") || hash.has("slack_profile_link")) location.reload()
+  if (parseSlackReturn(location.hash.slice(1))) location.reload()
 })
+
+const slackFragment = location.hash.slice(1)
+const slackReturn = readSlackReturn(slackFragment)
+// The private token must not stay in the address bar.
+if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
-    <Root initialSlack={readSlackReturn()} />
+    <Root initialSlack={slackReturn} />
   </ErrorBoundary>,
 )

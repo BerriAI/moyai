@@ -2619,6 +2619,26 @@ test("a teammate’s failed sign-in renewal does not prompt the owner to link", 
   assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /teammate is linked.*sign in/i)
 })
 
+test("an expired sign-in sends its link only to the person who has to sign in", async t => {
+  const { send, reply, turns, login, teammate } = await sharedThread(t)
+  let teammateExpired = false
+  const account = login.account.bind(login)
+  t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
+    if (teammateExpired && args[0] === teammate.id) throw new SignInRequired()
+    return account(...args)
+  })
+  t.mock.method(turns, "startTurn", async () => { throw new SignInRequired() })
+  assert.equal(await send(reply("1701.101", "continue", "U3")), "The session owner needs to sign in to Moyai again.")
+  assert.equal(await send(reply("1701.102", "more detail", "U3", "message")), undefined)
+  assert.match((await send(reply("1701.103", "continue", "U2")))!, /still linked.*#slack_sign_in=/)
+  // The teammate's own sign-in ends while their message waits on the owner's session.
+  t.mock.method(turns, "startTurn", async () => {
+    teammateExpired = true
+    throw new SignInRequired()
+  })
+  assert.match((await send(reply("1701.104", "continue", "U3")))!, /still linked.*#slack_sign_in=/)
+})
+
 test("legacy threads skip archived sessions and stale timeline entries when choosing an owner", async t => {
   const { store, root, installation, starts, send, reply } = await sharedThread(t)
   const original = (await store.getSession(starts[0].sessionId))!

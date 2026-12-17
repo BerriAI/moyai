@@ -20,6 +20,8 @@ export class WorkspaceAccessRevoked extends Error {
   constructor() { super("Workspace access is no longer available.") }
 }
 
+export const ownerSignIn = "The session owner needs to sign in to Moyai again."
+
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
 }
@@ -688,6 +690,7 @@ export class WorkspaceMessages {
       waiter = randomUUID()
       await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
     }
+    let ownerId = sender.id
     try {
       if (context.followUpOnly) {
         const timestamp = message.metadata.ts
@@ -726,6 +729,7 @@ export class WorkspaceMessages {
       const route = context.route ? await context.route(author) : { owner: author }
       if (!route || typeof route === "string") return route
       const { owner } = route
+      ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
@@ -892,6 +896,8 @@ export class WorkspaceMessages {
       if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
         if (context.followUpOnly) return
+        // A different person's expired sign-in must never hand the requester a sign-in link.
+        if (ownerId !== sender.id && await this.profile(installation, sender.id).catch(() => undefined)) return ownerSignIn
         return await this.signInPrompt(installation, sender.id, context.linkId) ?? instruction
       }
       if (error instanceof SessionBusy) return error.message
