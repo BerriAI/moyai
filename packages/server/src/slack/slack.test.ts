@@ -532,6 +532,30 @@ test("Slack OAuth rotates a legacy bot token once across replicas and persists t
   }
 })
 
+test("overlapping in-process Slack refreshes share one grant transaction", async t => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const refresh = t.mock.method(WebClient.prototype, "apiCall", async () => {
+    await gate
+    return { ok: true, token_type: "bot", access_token: "rotated-shared", refresh_token: "refresh-next", expires_in: 43_200 }
+  })
+  const { store, workspace } = await setup({ botToken: "old", refreshToken: "single-use", expiresIn: 10 })
+  t.after(() => workspace.close())
+  const { installation } = (await workspace.current())!
+  const updates = t.mock.method(store, "updateGatewayGrant")
+  const pending = Promise.all([
+    workspace.botClient(installation),
+    workspace.botClient(installation),
+    workspace.botClient(installation),
+  ])
+  await new Promise(resolve => setImmediate(resolve))
+  release()
+  const clients = await pending
+  assert.deepEqual(clients.map(c => c.token), ["rotated-shared", "rotated-shared", "rotated-shared"])
+  assert.equal(updates.mock.callCount(), 1)
+  assert.equal(refresh.mock.callCount(), 1)
+})
+
 test("a failed Slack SDK refresh cannot return a stale token or overwrite the installation", async t => {
   t.mock.method(WebClient.prototype, "apiCall", async () => { throw new Error("refresh failed") })
   const { workspace } = await setup({ botToken: "old", refreshToken: "single-use", expiresIn: 10 })

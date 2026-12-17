@@ -316,6 +316,7 @@ export class SlackWorkspace {
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
+  private refreshing?: { installation: string; promise: Promise<string> }
 
   constructor(
     private readonly store: Store,
@@ -630,6 +631,18 @@ export class SlackWorkspace {
     if (!settings.refreshToken || !settings.tokenExpiresAt || Date.now() < settings.tokenExpiresAt - refreshBufferMs) {
       return settings.botToken
     }
+    // Share one in-process transaction so overlapping callers do not hold extra
+    // pool connections while waiting on the cross-replica grant lock.
+    if (this.refreshing?.installation !== expectedInstallation) {
+      const promise = this.rotateBotToken(expectedInstallation).finally(() => {
+        if (this.refreshing?.promise === promise) this.refreshing = undefined
+      })
+      this.refreshing = { installation: expectedInstallation, promise }
+    }
+    return this.refreshing.promise
+  }
+
+  private async rotateBotToken(expectedInstallation: string): Promise<string> {
     // The grant lock serializes rotations even across replicas. Re-read the
     // installation under that lock before consuming a single-use refresh token.
     let resolved: string | undefined
