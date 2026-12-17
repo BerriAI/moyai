@@ -66,31 +66,31 @@ function DraftFile({ draft, update, remove, disabled }: {
 }
 
 export function useComposerUploads(submitting: boolean) {
-  const [drafts, setDrafts] = React.useState<Draft[]>([])
-  const [error, setError] = React.useState("")
+  // One state, so a refused file and its reason are decided against the files held at that moment.
+  const [{ drafts, error }, set] = React.useState<{ drafts: Draft[]; error: string }>({ drafts: [], error: "" })
+  const setError = (error: string) => set(held => ({ ...held, error }))
   const pending = drafts.some(draft => !draft.upload)
   const batch = React.useMemo(() => drafts.length && !pending
     ? { uploadIds: drafts.map(draft => draft.upload!.id), operationKey: `op-${crypto.randomUUID()}` } : undefined, [drafts, pending])
   const update = React.useCallback((key: string, patch: Partial<Draft>) => {
-    setDrafts(current => current.map(draft => draft.key === key ? { ...draft, ...patch } : draft))
+    set(held => ({ ...held, drafts: held.drafts.map(draft => draft.key === key ? { ...draft, ...patch } : draft) }))
   }, [])
 
   function add(files: File[]) {
     zone.clearFiles()
     if (!files.length) return
-    if (drafts.length + files.length > MAX_UPLOADS) return setError(`Attach up to ${MAX_UPLOADS} files per message.`)
     for (const file of files) {
       const issue = uploadError(file)
       if (issue) return setError(`${file.name} — ${issue}`)
     }
-    setError("")
-    setDrafts(current => [...current, ...files.map(file => ({ key: crypto.randomUUID(), file }))])
+    const added = files.map(file => ({ key: crypto.randomUUID(), file }))
+    set(held => held.drafts.length + added.length > MAX_UPLOADS
+      ? { ...held, error: `Attach up to ${MAX_UPLOADS} files per message.` } : { drafts: [...held.drafts, ...added], error: "" })
   }
 
   function remove(draft: Draft) {
     if (draft.upload) void api.discardUpload(draft.upload.id).catch(() => {}) // An unsent file also expires on the server.
-    setDrafts(current => current.filter(item => item.key !== draft.key))
-    setError("")
+    set(held => ({ drafts: held.drafts.filter(item => item.key !== draft.key), error: "" }))
   }
 
   const zone = useDropzone({
@@ -118,7 +118,7 @@ export function useComposerUploads(submitting: boolean) {
 
   return {
     paste: onPaste, dropZone, error, pending: zone.isProcessing || pending, batch,
-    clear() { setDrafts([]); setError("") },
+    clear() { set({ drafts: [], error: "" }) },
     button: <>
       <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
         <Plus size={19} />

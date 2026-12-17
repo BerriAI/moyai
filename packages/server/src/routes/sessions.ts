@@ -198,7 +198,8 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
     const uploads = input.uploadIds
-    if (uploads && !input.prompt?.trim()) return reply.code(400).send({ error: "Expected a message." })
+    // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
+    if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
 
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })

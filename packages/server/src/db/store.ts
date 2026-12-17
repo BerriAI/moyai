@@ -1294,13 +1294,12 @@ export class PostgresStore implements Store {
     `)
     if (copied.rowCount && kinds.includes("user_message")) {
       await this.db.execute(sql`WITH copies AS (
-        INSERT INTO session_attachments (session_id, reference, id, size, chunks)
-        SELECT ${targetId}, reference, gen_random_uuid(), size, chunks FROM session_attachments
-        WHERE session_id = ${source.id} AND reference LIKE 'web:%' AND chunks IS NOT NULL
-        RETURNING id, reference
-      ) INSERT INTO session_attachment_chunks (attachment_id, seq, data)
-        SELECT copies.id, c.seq, c.data FROM copies JOIN session_attachments a USING (reference)
-        JOIN session_attachment_chunks c ON c.attachment_id = a.id WHERE a.session_id = ${source.id}`)
+        INSERT INTO web_uploads (id, session_id, owner_id, team_id, name, size, chunks)
+        SELECT id, ${targetId}, owner_id, team_id, name, size, chunks FROM web_uploads WHERE session_id = ${source.id}
+        RETURNING id, storage_id
+      ) INSERT INTO web_upload_chunks (storage_id, seq, data)
+        SELECT copies.storage_id, c.seq, c.data FROM copies JOIN web_uploads u USING (id)
+        JOIN web_upload_chunks c ON c.storage_id = u.storage_id WHERE u.session_id = ${source.id}`)
     }
     // Images are deleted with their session. Keep the new transcript self-contained.
     if (copied.rowCount && kinds.includes("generated_image")) {

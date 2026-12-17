@@ -37,20 +37,27 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.equal((await upload("large.md", bytes, { ...owner, "content-length": String(MAX_UPLOAD_BYTES + 1) })).statusCode, 400)
   const removed = (await upload("notes.md", bytes)).json().id
   assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })).statusCode, 200)
-  assert.equal((await send([removed])).statusCode, 409)
   const saved = await upload("notes.md", bytes)
   assert.equal(saved.statusCode, 201, saved.body)
   const { id } = saved.json()
+  // A send that fails on one file keeps the others for its retry.
+  assert.equal((await send([id, removed])).statusCode, 409)
   assert.equal((await send([id], "read", auth("other"))).statusCode, 409)
+  await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
+  assert.equal((await send([id, id])).statusCode, 400)
+  assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
   const first = await send([id])
   assert.equal(first.statusCode, 201, first.body)
   const { session, event, run } = first.json()
   assert.deepEqual(event.payload.uploads, [{ id, name: "notes.md", size: bytes.length }])
   assert.equal((await send([id])).json().session.id, session.id)
   assert.equal((await send([id], "changed")).statusCode, 409)
+  // Files left unsent never block a new one: the 25th replaces the oldest.
   const crowd = auth(randomUUID())
-  for (let i = 0; i < 24; i++) assert.equal((await upload("a.md", Buffer.from("a"), crowd)).statusCode, 201)
-  assert.equal((await upload("a.md", Buffer.from("a"), crowd)).statusCode, 429)
+  const left: string[] = []
+  for (let i = 0; i < 25; i++) left.push((await upload("a.md", Buffer.from("a"), crowd)).json().id)
+  assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
+  assert.equal((await send([left[1], left[24]], "read", crowd)).statusCode, 201)
   const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`
   assert.equal((await app.inject({ url, headers: auth("other") })).statusCode, 404)
   assert.equal((await app.inject({ url })).statusCode, 401)

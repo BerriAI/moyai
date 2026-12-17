@@ -306,7 +306,9 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   PRIMARY KEY (attachment_id, seq)
 )`,
 `CREATE TABLE IF NOT EXISTS web_uploads (
-  id UUID PRIMARY KEY,
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id UUID NOT NULL,
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
   owner_id TEXT NOT NULL,
   team_id TEXT,
   name TEXT NOT NULL,
@@ -315,11 +317,12 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE TABLE IF NOT EXISTS web_upload_chunks (
-  upload_id UUID NOT NULL REFERENCES web_uploads(id) ON DELETE CASCADE,
+  storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
   data BYTEA NOT NULL,
-  PRIMARY KEY (upload_id, seq)
+  PRIMARY KEY (storage_id, seq)
 )`,
+`CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

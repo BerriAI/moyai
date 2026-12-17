@@ -47,7 +47,7 @@ async function* checked(name: string, body: Readable) {
 
 async function serve(reply: FastifyReply, store: Store, sessionId: string, id: string, uploads: unknown) {
   const file = Upload.array().parse(uploads ?? []).find(file => file.id === id)
-  const stream = file && await store.attachments.read(sessionId, `web:${file.id}`)
+  const stream = file && await store.attachments.read(sessionId, file.id)
   if (!file || !stream) return reply.code(404).send({ error: "Attachment not found." })
   const image = imageType(stream.head)
   return reply.type(image ?? "application/octet-stream")
