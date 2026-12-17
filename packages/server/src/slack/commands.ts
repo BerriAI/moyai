@@ -66,7 +66,13 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
   }
   if (!slash) return
   // Slack may wrap a pasted identifier in code formatting.
-  const args = rest.map(arg => arg.replace(/^`+|`+$/g, ""))
+  const args = rest.map(arg => {
+    let start = 0
+    let end = arg.length
+    while (arg[start] === "`") start++
+    while (end > start && arg[end - 1] === "`") end--
+    return arg.slice(start, end)
+  })
   if (args.every(arg => arg && !/[<>]/.test(arg))) {
     if (action === "model" && args.length <= 1) return { action: "model", modelId: args[0] }
     if ((action === "agent" || action === "harness") && args.length <= 2) {
