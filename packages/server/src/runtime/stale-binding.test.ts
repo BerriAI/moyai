@@ -374,6 +374,7 @@ test("replaces a sandbox when its endpoint rejects the addressed sandbox ID", as
   assert.equal(turn.status, "completed", turn.error ?? undefined)
   assert.deepEqual(wrong.turns, [])
   assert.deepEqual(replacement.turns, ["Use the replacement"])
+  assert.equal(f.kill.mock.callCount(), 0)
 })
 
 test("fails without submitting if the replacement runner is also invalid", async t => {

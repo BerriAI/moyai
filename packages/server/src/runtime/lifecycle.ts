@@ -39,7 +39,7 @@ import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } fr
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
-import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -171,8 +171,6 @@ function isDeletedSandbox(error: unknown): boolean {
 function isUnusableSandbox(error: unknown): boolean {
   return error instanceof StaleSandboxError || isDeletedSandbox(error)
 }
-
-class StaleRunnerIdentity extends StaleSandboxError {}
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image",

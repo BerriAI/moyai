@@ -29,6 +29,8 @@ export class StaleSandboxError extends Error {
   }
 }
 
+export class StaleRunnerIdentity extends StaleSandboxError {}
+
 export class SandboxNotReady extends Error {}
 
 export function bindSigningKey(pem?: string) {
@@ -647,9 +649,11 @@ export class OpenSandboxProvider implements SandboxProvider {
                 return {
                   ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile, leaseRenewed: true,
                 }
-              } catch {
+              } catch (error) {
                 reason = "unhealthy_idle"
-                void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
+                if (!(error instanceof StaleRunnerIdentity)) {
+                  void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
+                }
               }
             }
             if (waitForWarm) {
@@ -767,7 +771,7 @@ export class OpenSandboxProvider implements SandboxProvider {
     const sandboxId = headers?.[RUNNER_SANDBOX_ID_HEADER]
     if (res.status === 409 && sandboxId) {
       await res.body?.cancel()
-      throw new StaleSandboxError(sandboxId, "its endpoint refused the sandbox identity")
+      throw new StaleRunnerIdentity(sandboxId, "its endpoint refused the sandbox identity")
     }
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
