@@ -154,12 +154,13 @@ export interface WorkspaceContext {
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
-    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked" | "shutdown",
-    outcome: "ignored" | "deduped" | "notice_pending" | "notice_sent" | "admitted",
+    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked" | "shutdown" | "profile_refreshed",
+    outcome: "ignored" | "deduped" | "notice_pending" | "notice_sent" | "admitted" | "handled",
     turn?: { runId?: string; sessionId: string }): undefined
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
-  offerProfileLink?(): Promise<boolean | void>
+  offerProfileLink?(): Promise<"linked" | boolean>
+  profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
   notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
@@ -436,6 +437,7 @@ export class WorkspaceMessages {
     offer?: {
       ts: string
       messageId?: string
+      onLinked(): void
       reserve(tx: Store, link: ProfileLink, afterCommit: (() => void)[]): Promise<boolean>
     },
   ) {
@@ -445,7 +447,10 @@ export class WorkspaceMessages {
     const afterCommit: (() => void)[] = []
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
-      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) {
+        offer?.onLinked()
+        return raw
+      }
       const link = current?.profileLink && current.profileLink.expiresAt > Date.now()
         ? current.profileLink : { nonce: randomBytes(24).toString("base64url"), expiresAt }
       // Commands also advance the timestamp so a slower, older task can't replace them.
@@ -690,23 +695,38 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      // A replaced link must never inherit queued input.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return context.onDecision?.("link_changed", "ignored")
-      const author = await this.activeProfile(sender.id, link)
+      if (!context.profileLinkRefresh && context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) {
+        return context.onDecision?.("link_changed", "ignored")
+      }
+      let author = await this.activeProfile(sender.id, link)
+      if (author && context.profileLinkRefresh && context.linkId !== (link?.linkId ?? null)) {
+        context.onDecision?.("profile_refreshed", "handled")
+      }
       if (!author) {
-        if (context.followUpOnly) return context.onDecision?.("sender_unlinked", "ignored")
+        if (context.followUpOnly || context.profileLinkRefresh === "resumed") return context.onDecision?.("sender_unlinked", "ignored")
         if (!await dedupe()) return context.onDecision?.("duplicate_message", "deduped")
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) {
           context.onDecision?.("needs_sign_in", "notice_pending")
           return signIn
         }
         if (context.offerProfileLink) {
-          const offered = await context.offerProfileLink().then(sent => ({ sent }), () => null)
-          if (offered) return context.onDecision?.("sender_unlinked", offered.sent === false ? "ignored" : "notice_sent")
+          const offer = await context.offerProfileLink().catch(() => "failed" as const)
+          if (offer === "linked") {
+            author = await this.profile(installation, sender.id)
+            if (!author) {
+              context.onDecision?.("needs_sign_in", "notice_pending")
+              return signIn
+            }
+            context.onDecision?.("profile_refreshed", "handled")
+          } else if (offer !== "failed") {
+            return context.onDecision?.("sender_unlinked", offer ? "notice_sent" : "ignored")
+          }
         }
-        context.onDecision?.("sender_unlinked", "notice_pending")
-        return instruction
+        if (!author) {
+          context.onDecision?.("sender_unlinked", "notice_pending")
+          return instruction
+        }
       }
       const route = context.route ? await context.route(author) : { owner: author }
       if (!route || typeof route === "string") return route
@@ -885,7 +905,7 @@ export class WorkspaceMessages {
       if (error instanceof WatchError) return
       if (error instanceof WorkspaceAccessRevoked) return context.onDecision?.("access_revoked", "ignored")
       if (error instanceof SignInRequired) {
-        if (context.followUpOnly) return context.onDecision?.("needs_sign_in", "ignored")
+        if (context.followUpOnly || context.profileLinkRefresh === "resumed") return context.onDecision?.("needs_sign_in", "ignored")
         const linked = await this.hasProfileBinding(installation, sender.id)
         context.onDecision?.(linked ? "needs_sign_in" : "sender_unlinked", "notice_pending")
         return linked ? signIn : instruction

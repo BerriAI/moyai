@@ -33,6 +33,7 @@ interface Ticket {
   linkId: string | null
   owner: string
   until: number
+  expiresAt?: number
   waitingForLink?: boolean
   resumed?: boolean
   waitingForMention?: boolean
@@ -41,8 +42,9 @@ export interface Admission {
   linkId: string | null
   resumed?: boolean
   current(tx?: Store): Promise<boolean>
-  invalidReason(): "withdrawn" | "lease_lost" | "shutdown" | undefined
+  invalidReason(): "withdrawn" | "lease_lost" | "shutdown" | "link_wait_expired" | undefined
   reserve(tx: Store, link: ProfileLink, resume: boolean, afterCommit: (() => void)[]): Promise<boolean>
+  withdrawOffer(nonce: string): Promise<void>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -121,7 +123,10 @@ export class SlackInbox {
         afterCommit.push(() => slackDecision(slackRequestEvent(held.request), "cancelled", "withdrawn"))
         return null
       }
-      const ticket: Ticket = { request: held.request, linkId, resumed: true, owner: randomUUID(), until: Date.now() + leaseMs }
+      const ticket: Ticket = {
+        request: held.request, linkId, resumed: true, owner: randomUUID(),
+        until: Math.min(Date.now() + leaseMs, held.until), expiresAt: held.until,
+      }
       dispatch = () => this.process(key, ticket, "link_confirmed")
       return this.box.seal(key, ticket)
     })
@@ -152,20 +157,26 @@ export class SlackInbox {
       // Release only replies whose own timestamp is past the resume cutoff.
       const muted = ticket.waitingForMention && await ignoresReply(ticket.request)
       if (ticket.until > Date.now() && (!ticket.waitingForMention || muted)) continue
-      let matched = false
+      let outcome: "link_wait_expired" | "thread_muted" | "claimed" | undefined
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
-        matched = true
-        if (ticket.waitingForLink || muted) return null
+        if (ticket.waitingForLink || (ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now())) {
+          outcome = "link_wait_expired"
+          return null
+        }
+        if (muted) {
+          outcome = "thread_muted"
+          return null
+        }
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
-        ticket.until = Date.now() + leaseMs
+        ticket.until = Math.min(Date.now() + leaseMs, ticket.expiresAt ?? Infinity)
+        outcome = "claimed"
         return this.box.seal(key, ticket)
       })
-      if (!matched) slackDecision(slackRequestEvent(ticket.request), "lease_contended", "lease_lost")
-      else if (ticket.waitingForLink) slackDecision(slackRequestEvent(ticket.request), "cancelled", "link_wait_expired")
-      else if (muted) slackDecision(slackRequestEvent(ticket.request), "cancelled", "thread_muted")
-      else this.process(key, ticket, "recovered")
+      if (!outcome) slackDecision(slackRequestEvent(ticket.request), "lease_contended", "lease_lost")
+      else if (outcome === "claimed") this.process(key, ticket, "recovered")
+      else slackDecision(slackRequestEvent(ticket.request), "cancelled", outcome)
     }
   }
 
@@ -187,6 +198,7 @@ export class SlackInbox {
     let done = false
     let reason: ReturnType<Admission["invalidReason"]>
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
+    const expired = () => ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now()
     const { installation, managedBotId } = ticket.request
     const reserve: Admission["reserve"] = async (tx, link, resume, afterCommit) => {
       if (this.signal.aborted || done) return false
@@ -221,6 +233,10 @@ export class SlackInbox {
         reason ??= this.signal.aborted ? "shutdown" : "lease_lost"
         return false
       }
+      if (expired()) {
+        reason ??= "link_wait_expired"
+        return false
+      }
       if (await managedWithdrawal(tx ?? this.store, ticket.request)) {
         reason ??= "withdrawn"
         return false
@@ -236,13 +252,13 @@ export class SlackInbox {
       // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
       await (tx ?? this.store).updateGatewayGrant(key, async raw => {
-        if (!owns(raw)) return raw
-        ticket.until = Date.now() + leaseMs
+        if (!owns(raw) || expired()) return raw
+        ticket.until = Math.min(Date.now() + leaseMs, ticket.expiresAt ?? Infinity)
         renewed = true
         return this.box.seal(key, ticket)
       })
       if (!renewed) {
-        const failure = await lostReason(tx ?? this.store)
+        const failure = expired() ? "link_wait_expired" : await lostReason(tx ?? this.store)
         reason ??= failure
       }
       return renewed
@@ -254,9 +270,21 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
-    if (!managedBotId || await current()) {
+    const withdrawOffer: Admission["withdrawOffer"] = async nonce => {
+      let withdrawn = false
+      await this.store.updateGatewayGrant(key, async raw => {
+        const held = this.box.open<Ticket>(key, raw)
+        if (!held?.waitingForLink || held.owner !== nonce) return raw
+        withdrawn = true
+        return null
+      })
+      if (withdrawn) slackDecision(event, "cancelled", "link_offer_withdrawn")
+    }
+    if (expired()) {
+      slackDecision(event, "cancelled", "link_wait_expired")
+    } else if (!managedBotId || await current()) {
       await this.dispatch(ticket.request, {
-        linkId: ticket.linkId, resumed: ticket.resumed, current, invalidReason: () => reason, reserve, admitted,
+        linkId: ticket.linkId, resumed: ticket.resumed, current, invalidReason: () => reason, reserve, withdrawOffer, admitted,
       })
     } else if (reason) {
       slackDecision(event, invalidAdmissionDisposition(reason), reason)
@@ -266,5 +294,5 @@ export class SlackInbox {
 }
 
 export function invalidAdmissionDisposition(reason: NonNullable<ReturnType<Admission["invalidReason"]>>) {
-  return reason === "withdrawn" ? "cancelled" : reason === "lease_lost" ? "lease_contended" : "ignored"
+  return reason === "withdrawn" || reason === "link_wait_expired" ? "cancelled" : reason === "lease_lost" ? "lease_contended" : "ignored"
 }
