@@ -42,6 +42,10 @@ const BlueprintPrepareCommandsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   PrepareCommands,
 )
+const BlueprintIdleTimeoutsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  z.number().int().nonnegative(),
+)
 
 // QA test services forwarded to sandbox turns of explicitly configured QA bots
 // on explicitly opted-in blueprints. They are kept out of the blueprint catalog
@@ -135,6 +139,7 @@ const ConfigSchema = z.object({
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
@@ -279,6 +284,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
     sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),

@@ -35,6 +35,14 @@ it("renders the database pool environment value only when configured", () => {
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
 })
 
+it("renders blueprint idle timeouts including zero", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
+  assert.match(
+    renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
+    /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
+  )
+})
+
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
   assert.doesNotMatch(renderDeployment([]), /database-tls/)
   const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]

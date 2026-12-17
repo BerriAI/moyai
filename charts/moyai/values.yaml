@@ -78,6 +78,8 @@ opensandbox:
   #     memory: 32Gi
   #   fast-sandbox-kvm:
   #     memory: 16Gi
+  # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
+  blueprintIdleTimeouts: {}
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 

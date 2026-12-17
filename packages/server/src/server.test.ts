@@ -13,11 +13,11 @@ import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "
 import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
-import { MemoryStore, PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -476,7 +476,7 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
   assert.equal(invalid.statusCode, 400, invalid.body)
 })
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
@@ -535,6 +535,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     LITELLM_API_KEY: gatewayApiKey,
     DATABASE_URL: databaseUrl,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
   }) })
   t.after(() => server.close())
 
@@ -729,6 +730,175 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await createSource("Use the fake gateway")
     assert.deepEqual(prompts, ["Use the fake gateway"])
   })
+
+  it("checkpoints and releases a zero-idle-timeout sandbox when its turn finishes", async t => {
+    const { server, checkpointDir } = await harnessSwitchFixture(
+      t, undefined, undefined, undefined, JSON.stringify({ "portable-default": 0 }),
+    )
+    const response = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt: "Do work" } })
+    assert.equal(response.statusCode, 201, response.body)
+    const { session, run } = response.json()
+    let released = false
+    for (let attempt = 0; attempt < 150; attempt++) {
+      released = (await server.store.listEvents(session.id)).some(event => event.kind === "sandbox_released")
+      if (released) break
+      await delay(20)
+    }
+    assert.ok(released, "the turn should release the sandbox without waiting for the periodic reaper")
+    assert.equal((await server.store.getRun(run.id))?.status, "completed")
+    const paused = await server.store.getSession(session.id)
+    assert.equal(paused?.status, "paused")
+    assert.equal(paused.sandboxId, null)
+    assert.ok(paused.latestCheckpointKey)
+    await access(join(checkpointDir, paused.latestCheckpointKey))
+  })
+
+  it("accepts a next prompt during an idle checkpoint and restores the workspace", { timeout: 5000 }, async t => {
+    let checkpointStarted!: () => void
+    const started = new Promise<void>(resolve => { checkpointStarted = resolve })
+    let resumeCheckpoint!: () => void
+    const resume = new Promise<void>(resolve => { resumeCheckpoint = resolve })
+    t.after(resumeCheckpoint)
+    const { server, send, workspaceFor } = await harnessSwitchFixture(
+      t, async () => { checkpointStarted(); await resume }, undefined, undefined, JSON.stringify({ "portable-default": 0 }),
+    )
+    const response = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt: "Start work" },
+    })
+    assert.equal(response.statusCode, 201, response.body)
+    const sessionId: string = response.json().session.id
+    await started
+    await writeFile(join(await workspaceFor(sessionId), "work.txt"), "Previous work")
+    const store = server.store
+    const getSession = store.getSession.bind(store)
+    let observedCheckpoint!: () => void
+    const observed = new Promise<void>(resolve => { observedCheckpoint = resolve })
+    t.mock.method(store, "getSession", async (id: string) => {
+      const session = await getSession(id)
+      if (session?.id === sessionId && session.status === "checkpointing") observedCheckpoint()
+      return session
+    })
+    const next = server.app.inject({
+      method: "POST", url: `/api/sessions/${sessionId}/messages`, payload: { content: "Continue work" },
+    })
+    // Do not let the upload finish until admission has seen the checkpoint in progress.
+    try {
+      await Promise.race([observed, next])
+    } finally {
+      resumeCheckpoint()
+    }
+    const accepted = await next
+    assert.equal(accepted.statusCode, 202, accepted.body)
+    const { run } = accepted.json()
+    for (let attempt = 0; attempt < 150 && !(await store.getRun(run.id))?.finishedAt; attempt++) await delay(20)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    const events = await store.listEvents(sessionId)
+    assert.ok(events.some(event => event.runId === run.id && event.kind === "sandbox_resumed"))
+  })
+
+  it("renews without reaping a zero-idle-timeout sandbox while a durable turn is queued", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { checkpoints++ })
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const [previous] = await server.store.listRuns(sessionId)
+    await server.store.createRun({ ...previous!, id: "queued-run", operationKey: "queued-operation", status: "queued", finishedAt: null })
+    const orchestrator = server.orchestrator as unknown as {
+      durable: Store; config: ReturnType<typeof loadConfig>; sandboxes: SandboxProvider
+    }
+    orchestrator.durable = server.store
+    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const renewals: [string, number][] = []
+    orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(checkpoints, 0)
+    assert.deepEqual(renewals, [[session.sandboxId, 180], [session.sandboxId, 180]])
+    assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
+  })
+
+  it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
+    let started!: () => void
+    let resume!: () => void
+    const checkpointStarted = new Promise<void>(resolve => { started = resolve })
+    const checkpointGate = new Promise<void>(resolve => { resume = resolve })
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      started()
+      await checkpointGate
+    })
+    const sessionId = await createSource("Start work")
+    const [run] = await server.store.listRuns(sessionId)
+    await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
+    await server.store.updateSession(sessionId, { status: "running" })
+    const fetchImpl = globalThis.fetch
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (String(args[0]).endsWith(`/turns/${run!.id}/interrupt`)) return Response.json({ ok: false })
+      return fetchImpl(...args)
+    })
+    const orchestrator = server.orchestrator as unknown as { durable: object; config: ReturnType<typeof loadConfig> }
+    orchestrator.durable = {
+      getCommandTrace: async () => ({}),
+      withSession: server.store.withSession.bind(server.store),
+    }
+    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+
+    const delivery = server.orchestrator.deliverControl({
+      id: `interrupt-${run!.id}`, kind: "interrupt", runId: run!.id, sessionId,
+    })
+    try {
+      assert.equal(await Promise.race([
+        Promise.all([delivery, checkpointStarted]).then(([delivered]) => delivered),
+        delay(2000, false, { ref: false }),
+      ]), true)
+    } finally {
+      resume()
+    }
+    assert.equal((await server.store.getRun(run!.id))?.status, "interrupted")
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+      await delay(20)
+    }
+    assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+    assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+  })
+
+  for (const path of ["interruptSession", "recoverTurn"] as const) {
+    it(`reaps a zero-idle-timeout sandbox when ${path} finishes a queued turn`, async t => {
+      const { server, createSource } = await harnessSwitchFixture(t)
+      const sessionId = await createSource("Start work")
+      const [previous] = await server.store.listRuns(sessionId)
+      const run = await server.store.createRun({
+        ...previous!, id: "queued-stop", operationKey: "queued-stop", status: "queued", finishedAt: null,
+      })
+      await server.store.appendEvent(sessionId, run.id, "user_message", { text: "Queued work" })
+      const orchestrator = server.orchestrator as unknown as { durable: object; config: ReturnType<typeof loadConfig> }
+      orchestrator.durable = {
+        hasCommand: async () => true,
+        withSession: (id: string, fn: (tx: Store, session: Session) => Promise<unknown>) =>
+          server.store.withSession(id, (tx, session) => fn(Object.assign(tx, {
+            claimTurn: async () => ({ submitted: false }),
+            hasDeliveredInterrupt: async () => true,
+          }), session)),
+      }
+      orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+
+      if (path === "interruptSession") {
+        assert.equal(await server.orchestrator.interruptSession(sessionId), true)
+      } else {
+        await server.orchestrator.recoverTurn(
+          { kind: "turn", id: run.id, runId: run.id, sessionId }, new AbortController().signal,
+        )
+      }
+      assert.equal((await server.store.getRun(run.id))?.status, "interrupted")
+      for (let attempt = 0; attempt < 150; attempt++) {
+        if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+        await delay(20)
+      }
+      assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+      assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+    })
+  }
 
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
     const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
@@ -975,6 +1145,19 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(portable.cpuLimit, "1")
     assert.equal(portable.cpuRequest, "250m")
     assert.equal(portable.memoryLimit, "4Gi")
+  })
+
+  it("parses non-negative integer idle timeouts by blueprint ID", () => {
+    const parse = (timeouts?: Record<string, unknown>) => loadConfig({
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+    })
+    assert.equal(parse().blueprintIdleTimeouts, undefined)
+    assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
+      "portable-default": 0, "fast-sandbox-kvm": 42,
+    })
+    for (const invalid of [{ unknown: 0 }, { "portable-default": -1 }, { "portable-default": 1.5 }, { "portable-default": "0" }]) {
+      assert.throws(() => parse(invalid), /blueprintIdleTimeouts/)
+    }
   })
 
   it("rejects CPU requests above the blueprint's effective limit", () => {
