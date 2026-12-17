@@ -30,7 +30,7 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
     status: "running" as const, lastUserMessage: { at: later, text: "Write the API layer" } }
   const orphan = { ...first, id: "orphan", title: "Stray child", parentSessionId: "missing" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {},
+    rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   // The child renders inside the parent's group, under the parent's day, labelled as a child.
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
@@ -43,7 +43,7 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   assert.match(markup, /Stray child/)
   // Search results stay flat so the first visible row is the one Enter opens (results[0]).
   const flatMarkup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, child, orphan], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {},
+    rows: historyRows([parent, child, orphan], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.doesNotMatch(flatMarkup, /class="session-children"/)
   assert.ok(flatMarkup.indexOf("Write the API layer") < flatMarkup.indexOf("Build the dashboard"))
@@ -53,7 +53,7 @@ test("groups pinned sessions first; search results stay flat", () => {
   const pinned = { ...first, id: "pinned", title: "Keep this handy", pinned: true }
   const recent = { ...first, id: "recent", title: "Publish notes", lastUserMessage: { at: later, text: "Share the draft" } }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([pinned, recent], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {},
+    rows: historyRows([pinned, recent], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   // The pinned session leads in its own group even though the other session is newer.
   assert.match(markup, /<summary>Pinned/)
@@ -61,7 +61,7 @@ test("groups pinned sessions first; search results stay flat", () => {
   assert.match(markup, /aria-label="Unpin session: Keep this handy"[^>]*aria-pressed="true"/)
   assert.match(markup, /aria-label="Pin session: Publish notes"/)
   const flatMarkup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([pinned, recent], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {},
+    rows: historyRows([pinned, recent], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.doesNotMatch(flatMarkup, /<summary>Pinned/)
   assert.ok(flatMarkup.indexOf("Publish notes") < flatMarkup.indexOf("Keep this handy"))
@@ -76,10 +76,35 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
   assert.deepEqual(filterHistoryRows(rows, "mobile"), rows)
   assert.deepEqual(filterHistoryRows(rows, "missing"), [])
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {},
+    rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-current="page"/)
   assert.match(markup, /data-status="waiting_approval">Needs approval/)
   assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)
+})
+
+test("manual titles take precedence over Slack cleanup and greetings", () => {
+  for (const title of ["Hello", "Slack · release"]) {
+    const [row] = historyRows([{ ...first, title, titleEdited: true }], new Set([first.id]))
+    assert.equal(row.title, title)
+    assert.equal(row.preview, first.lastUserMessage?.text)
+  }
+})
+
+test("folders reveal the active session, keep unrecognized IDs visible and do not hide search matches", () => {
+  const props = {
+    rows: historyRows([{ ...first, folderId: "work", title: "Release" },
+      { ...first, id: "other", folderId: "legacy", title: "Unfiled" }], new Set()),
+    folders: [{ id: "work", name: "Work" }, { id: "empty", name: "Personal" }],
+    selected: first.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, props))
+  assert.match(markup, /aria-expanded="true"/)
+  assert.match(markup, /folder-history.*Actions for Release/s)
+  assert.match(markup, /Actions for Personal/)
+  assert.match(markup, /Actions for Unfiled/)
+  const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: null, flat: true }))
+  assert.doesNotMatch(search, /folder-link/)
+  assert.match(search, /Actions for Release/)
 })

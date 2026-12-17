@@ -1,3 +1,4 @@
+import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
@@ -179,6 +180,10 @@ export interface Store {
   // Sessions
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
+  listFolders(userId: string): Promise<SessionFolder[]>
+  saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
+  deleteFolder(userId: string, id: string): Promise<boolean>
+  moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
@@ -1005,6 +1010,16 @@ export class PostgresStore implements Store {
   }
 
   async createSession(s: Session): Promise<Session> {
+    if (!s.folderId) return this.insertSession(s)
+    return this.db.transaction(async tx => {
+      // A harness switch can inherit a folder that has just been deleted.
+      const folder = await tx.execute(sql`SELECT id FROM session_folders
+        WHERE id = ${s.folderId} AND user_id = ${s.userId} FOR KEY SHARE`)
+      return new PostgresStore(this.pool, tx).insertSession(folder.rowCount ? s : { ...s, folderId: null })
+    })
+  }
+
+  private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
       lastActiveAt: new Date(s.lastActiveAt),
@@ -1015,7 +1030,7 @@ export class PostgresStore implements Store {
       const [chat] = await insert.onConflictDoUpdate({
         target: [sessionsTable.userId, sessionsTable.botId],
         targetWhere: sql`is_bot_chat`,
-        set: { title: s.title },
+        set: { title: sql`CASE WHEN sessions.title_edited THEN sessions.title ELSE excluded.title END` },
       }).returning()
       await this.notifyUserSessions(this.db, chat.userId)
       return mapSession(chat)
@@ -1029,6 +1044,44 @@ export class PostgresStore implements Store {
     const query = this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
     const [row] = await (lock ? query.for(lock) : query)
     return row ? mapSession(row) : null
+  }
+
+  async listFolders(userId: string) {
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+  }
+
+  async saveFolder(userId: string, name: string, id?: string) {
+    try {
+      const { rows } = await this.db.execute<SessionFolder>(id
+        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name`
+        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name`)
+      if (rows.length) await this.notifyUserSessions(this.db, userId)
+      return rows[0] ?? null
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") return null
+      throw error
+    }
+  }
+
+  async deleteFolder(userId: string, id: string) {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute(sql`DELETE FROM session_folders WHERE id = ${id} AND user_id = ${userId}`)
+      if (!result.rowCount) return false
+      await tx.execute(sql`UPDATE sessions SET folder_id = NULL WHERE user_id = ${userId} AND folder_id = ${id}`)
+      await this.notifyUserSessions(tx, userId)
+      return true
+    })
+  }
+
+  async moveSession(userId: string, id: string, folderId: string | null) {
+    return this.db.transaction(async tx => {
+      // Serialize moves with deletion so a concurrent move cannot strand a session.
+      if (folderId !== null && !(await tx.execute(sql`SELECT id FROM session_folders
+        WHERE id = ${folderId} AND user_id = ${userId} FOR KEY SHARE`)).rowCount) return false
+      const result = await tx.execute(sql`UPDATE sessions SET folder_id = ${folderId} WHERE id = ${id} AND user_id = ${userId}`)
+      if (result.rowCount) await this.notifyUserSessions(tx, userId)
+      return !!result.rowCount
+    })
   }
 
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
@@ -1893,6 +1946,42 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  private folders = new Map<string, SessionFolder & { userId: string }>()
+
+  async listFolders(userId: string) {
+    return [...this.folders.values()].filter(folder => folder.userId === userId)
+      .map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async saveFolder(userId: string, name: string, id?: string) {
+    if (id && this.folders.get(id)?.userId !== userId) return null
+    for (const folder of this.folders.values()) {
+      if (folder.userId === userId && folder.name === name && folder.id !== id) return null
+    }
+    const folder = { id: id ?? randomUUID(), name }
+    this.folders.set(folder.id, { ...folder, userId })
+    this.notifyUserSessions(userId)
+    return folder
+  }
+
+  async deleteFolder(userId: string, id: string) {
+    if (this.folders.get(id)?.userId !== userId) return false
+    this.folders.delete(id)
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && session.folderId === id) session.folderId = null
+    }
+    this.notifyUserSessions(userId)
+    return true
+  }
+
+  async moveSession(userId: string, id: string, folderId: string | null) {
+    const session = this.sessions.get(id)
+    if (session?.userId !== userId || (folderId !== null && this.folders.get(folderId)?.userId !== userId)) return false
+    session.folderId = folderId
+    this.notifyUserSessions(userId)
+    return true
+  }
+
   readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
@@ -2016,10 +2105,11 @@ export class MemoryStore implements Store {
   }
 
   async createSession(s: Session): Promise<Session> {
+    if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
       if (chat) {
-        chat.title = s.title
+        if (!chat.titleEdited) chat.title = s.title
         this.notifyUserSessions(chat.userId)
         return { ...chat }
       }
