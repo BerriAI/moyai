@@ -301,7 +301,7 @@ export class GitHubAccess {
     }
     const installationToken = async () => {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
-      if (!installed.ok) throw pullRequestError(installed.status)
+      if (!installed.ok) throw pullRequestLookupError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
       if (!installation.success || installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
@@ -374,7 +374,7 @@ export class GitHubAccess {
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
     const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
     const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
-    if (!response.ok) throw pullRequestError(response.status)
+    if (!response.ok) throw pullRequestLookupError(response)
     const parsed = z.object({
       number: z.number().int().positive(),
       state: z.enum(["open", "closed"]),
@@ -1085,6 +1085,14 @@ export class GitHubAccess {
       throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.")
     }
   }
+}
+
+function pullRequestLookupError(response: Response) {
+  // GitHub also uses 403 for temporary rate limits. Preserve the watch in this case.
+  if (response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after"))) {
+    return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429)
+  }
+  return pullRequestError(response.status)
 }
 
 function pullRequestError(status: number, validation = "") {

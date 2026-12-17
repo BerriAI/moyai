@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
 import type { Run, Session } from "@moyai/shared"
+import { GitHubAccessError } from "../github.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 
@@ -23,7 +24,7 @@ export type SessionWake = {
   userId: string
   teamId: string | null
   originRunId: string
-  slack: boolean
+  slack: false | { linkId: string; senderId: string }
   prompt: string
   dueAt: string | null
   cron?: string
@@ -88,7 +89,7 @@ export class SessionWakes {
     await this.checks
   }
 
-  private async edit<T>(caller: Session, run: Run, fn: (tx: Store, rows: SessionWake[], slack: boolean) => Promise<T>) {
+  private async edit<T>(caller: Session, run: Run, fn: (tx: Store, rows: SessionWake[], slack: SessionWake["slack"]) => Promise<T>) {
     return this.store.withSession(caller.id, async (tx, current) => {
       const live = await tx.getRun(run.id)
       if (!live || live.sessionId !== current.id || live.finishedAt || current.status === "archived" ||
@@ -96,15 +97,21 @@ export class SessionWakes {
         !["running", "waiting_approval"].includes(live.status)) throw new Error("This turn has ended.")
       const turn = await tx.turnStart(current.id, run.id)
       const source = turn?.source as Record<string, string> | undefined
-      if (source && (source.kind !== "slack" || source.ownerId || !source.linkId)) {
+      if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
         throw new Error("Only the originating account can manage scheduled tasks.")
       }
       const rows = await tx.sessionWakes({ sessionId: current.id })
       // An owner in the web chat can also stop their Slack timers. Neither
       // a Slack turn nor an unattended turn may reach across destinations.
       const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
-      return fn(tx, rows.filter(w => (ownerChat || w.slack === !!source) &&
-        w.userId === current.userId && w.teamId === current.teamId), !!source)
+      const slack = source ? { linkId: source.linkId, senderId: source.senderId } : false
+      const visible = rows.filter(w => {
+        if (w.userId !== current.userId || w.teamId !== current.teamId) return false
+        if (ownerChat) return true
+        if (!slack || !w.slack) return !slack && !w.slack
+        return w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
+      })
+      return fn(tx, visible, slack)
     })
   }
 
@@ -142,7 +149,7 @@ export class SessionWakes {
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack) => {
-      const existing = rows.find(w => w.slack === slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
+      const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
           !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
@@ -227,8 +234,11 @@ export class SessionWakes {
     try {
       const session = await this.store.getSession(row.sessionId)
       if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
-      // Never hold a database lock during a GitHub request.
+      // Never hold a database lock during a GitHub request. Recheck local
+      // eligibility under the lock even if GitHub is unreachable.
       const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
+        .catch(error => error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)
+          ? { state: "closed" as const, headSha: "" } : null)
       if (this.stopping) return
       const dispatch = await this.store.withSession(session.id, async (tx, current) => {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
@@ -238,6 +248,10 @@ export class SessionWakes {
           return tx.removeWake(current.id, wake.id)
         }
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
+        if (pr === null) {
+          await tx.saveWake({ ...wake, dueAt: new Date(now.getTime() + 60_000).toISOString() })
+          return
+        }
         if (pr) {
           const match = wake.pending?.find(signal => !signal.head || signal.head === pr.headSha)
           if (!match) return tx.saveWake({ ...wake, dueAt: null, pending: undefined })

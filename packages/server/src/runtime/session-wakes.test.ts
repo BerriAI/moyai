@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
+import { GitHubAccessError } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
@@ -86,14 +87,23 @@ it("lets the owner manage Slack tasks on web without exposing private tasks to S
   const { sessions, session, run } = await setup(store)
   const web = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
   await store.appendEvent(session.id, web.id, "user_message", { userId: session.userId, text: "My timers" })
-  await store.appendEvent(session.id, run.id, "user_message", {
-    text: "Check today", source: { kind: "slack", linkId: randomUUID(), delivery: "thread", threadTs: "1.1" },
-  })
+  const source = { kind: "slack", senderId: "U1", linkId: randomUUID(), delivery: "thread", threadTs: "1.1" }
+  await store.appendEvent(session.id, run.id, "user_message", { text: "Check today", source })
   const { wakes } = sessions
   const repeat = { cron: "0 9 * * *" }
   const shared = await wakes.schedule(session, run, "Check today", repeat)
   const personal = await wakes.schedule(session, web, "Check today", repeat)
   assert.notEqual(personal.id, shared.id)
+  for (const identity of [{ senderId: "U2" }, { linkId: randomUUID() }]) {
+    const other = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+    await store.appendEvent(session.id, other.id, "user_message", { text: "Check today", source: { ...source, ...identity } })
+    assert.deepEqual((await wakes.list(session, other)).tasks, [])
+    await assert.rejects(wakes.cancel(session, other, shared.id), /No such scheduled task/)
+    const separate = await wakes.schedule(session, other, "Check today", repeat)
+    assert.notEqual(separate.id, shared.id)
+    await wakes.cancel(session, other, separate.id)
+  }
+  assert.equal((await wakes.schedule(session, run, "Check today", repeat)).id, shared.id)
   assert.deepEqual((await wakes.list(session, run)).tasks.map(t => t.id), [shared.id])
   assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.destination), ["slack", "session"])
   await assert.rejects(wakes.cancel(session, run, personal.id), /No such scheduled task/)
@@ -104,6 +114,32 @@ it("lets the owner manage Slack tasks on web without exposing private tasks to S
   await wakes.cancel(session, web, shared.id)
   assert.deepEqual((await wakes.list(session, run)).tasks, [])
   assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.id), [personal.id])
+})
+
+it("retires inaccessible PRs and backs off on transient failures without blocking local cleanup", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let fail = false
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails(_userId, _repository, prNumber) {
+      if (fail) throw new GitHubAccessError("Lookup failed", prNumber)
+      return { state: "open", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+    },
+  }, async () => () => assert.fail("Unexpected wake"))
+  for (const prNumber of [403, 404, 429, 502]) {
+    const watch = { repository: "example/project", prNumber, event: "pr_comment" as const }
+    await wakes.watch(session, run, "Check the PR", watch)
+    await wakes.notify({ ...watch, detail: "Comment", deliveryId: randomUUID() })
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const now = new Date()
+  fail = true
+  await wakes.tick(now)
+  assert.deepEqual((await store.sessionWakes({ sessionId: session.id })).map(w => w.watch?.prNumber), [429, 502])
+  assert.equal((await store.sessionWakes({ due: now.toISOString() })).length, 0)
+  await store.updateSession(session.id, { status: "archived" })
+  await wakes.tick(new Date(now.getTime() + 60_000))
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
 
 it("a slow batch of PR checks leaves timers free and stops claiming work on shutdown", async () => {
