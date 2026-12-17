@@ -26,7 +26,7 @@ const manifest = z.object({
       request_url: z.string().optional(), bot_events: strings,
     }).passthrough().default({}),
     interactivity: z.object({
-      is_enabled: z.boolean().optional(), request_url: z.string().optional(),
+      is_enabled: z.boolean().optional(), request_url: z.string().optional(), message_menu_options_url: z.string().optional(),
     }).passthrough().default({}),
   }).passthrough().default({}),
 }).passthrough()
@@ -55,6 +55,9 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     { label: "Interactivity URL", ok: urls.interactiveUrl
       ? settings.interactivity.is_enabled === true && settings.interactivity.request_url === urls.interactiveUrl
       : settings.interactivity.is_enabled === true },
+    { label: "Options Load URL", ok: urls.interactiveUrl
+      ? settings.interactivity.message_menu_options_url === urls.interactiveUrl
+      : Boolean(settings.interactivity.message_menu_options_url) },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
@@ -67,6 +70,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   if (urls.interactiveUrl) {
     settings.interactivity.is_enabled = true
     settings.interactivity.request_url = urls.interactiveUrl
+    settings.interactivity.message_menu_options_url = urls.interactiveUrl
   }
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
   scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
@@ -155,7 +159,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "feedback"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
@@ -166,7 +170,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`/profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `/profiles`), " +
   "`/profile save <name>`, `/profile <name>`, and `/profile delete <name>` (save, apply, or delete a profile), " +
   "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
-  "`/feedback <what you expected>` (flag this session for admin review), and " +
+  "`/flag <what you expected>` (flag this session for admin review; alias `/feedback`, though Slack's own /feedback command shadows the bare form), and " +
   "`/help` (list commands; alias `/commands`). " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
