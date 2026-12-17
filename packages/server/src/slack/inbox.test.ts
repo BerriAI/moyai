@@ -1,0 +1,39 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import { MemoryStore } from "../db/store.js"
+import { SecretBox } from "../workspace/messages.js"
+import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
+
+it("withdraws all pending mentions of a message and rejects late mentions across replicas", async () => {
+  const store = new MemoryStore()
+  const box = new SecretBox(randomUUID())
+  const admissions: Admission[] = []
+  let start!: () => void
+  let finish!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const release = new Promise<void>(resolve => { finish = resolve })
+  const replica = () => new SlackInbox(store, box, new AbortController().signal, async (_, admission) => {
+    admissions.push(admission)
+    if (admissions.length === 3) start()
+    await release
+  })
+  const inbox = replica()
+  const request = (managedBotId: string, ts = "100.1"): SlackRequest => ({
+    managedBotId, installation: "example", channel: "C1", ts, threadTs: ts, userId: "U1",
+    direct: false, isMention: true, isChannelReply: false,
+    message: { id: managedBotId + ":C1:" + ts, text: "check", metadata: {} },
+  })
+  try {
+    await inbox.receive(request("bot-1"), "link")
+    await inbox.receive(request("bot-2"), "link")
+    await inbox.receive(request("bot-3", "100.2"), "link")
+    await started
+    await replica().cancel("example", "C1", "100.1")
+    assert.deepEqual(await Promise.all(admissions.map(a => a.current())), [false, false, true])
+    await replica().receive(request("bot-4"), "link")
+    await replica().receive(request("bot-1"), "link")
+    assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
+    assert.equal(admissions.length, 3)
+  } finally { finish() }
+})

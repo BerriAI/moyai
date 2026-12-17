@@ -23,7 +23,7 @@ export function workspaceReply(source: unknown) {
       ...(kind === "slack" ? [
         ...(delivery === "thread" ? [
           `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,
-          "A bare @Moyai is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
+          "A bare @Moyai or a lone mention of your Slack ID is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
         ] : []),
         "Write like an engineer replying in Slack. Use 1 or 2 short, plain sentences for the answer, result, or blocker, even for how or why questions.",
         "Give the most useful link and any requested @mention or action right there.",

@@ -11,6 +11,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { ManagementDialog } from "./ManagementUI"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
+import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
 
@@ -122,6 +123,8 @@ export function Sidebar({
     finally { setBusy(false); setDeleting(undefined) }
   }
 
+  const selected = sessions.find(item => item.id === activeSessionId)
+  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
   const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
@@ -132,8 +135,16 @@ export function Sidebar({
         </div>
         <nav aria-label="Main navigation">
           {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
-            <RailButton key={id} label={label} active={activeTab === id}
-              onClick={() => id === "sessions" ? open(null) : onSelectTab(id)}>
+            <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
+              onClick={() => {
+                if (id === "sessions") return open(null)
+                const recent = id === "bots" && sessions.find(session => session.isBotChat)
+                if (recent) {
+                  if (collapsed) onToggle()
+                  return open(recent.id)
+                }
+                onSelectTab(id)
+              }}>
               <Icon size={18} />
             </RailButton>)}
           {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
@@ -147,7 +158,11 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar">
+      <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
+        collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
+    </SidebarPane>}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={16} />New session

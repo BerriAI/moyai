@@ -2,6 +2,7 @@ import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
+import { botContext } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
 import { steeringPending } from "../runtime/steering.js"
@@ -52,7 +53,8 @@ function localRoom(room: Room, workspace: string) {
     && !room.shared_team_ids?.some(team => team !== workspace) && !room.connected_team_ids?.length
 }
 
-function personalChat(session: Session) {
+async function personalChat(store: Store, session: Session) {
+  if (session.botId) return (await botContext(store, session))?.personal === true
   return !session.botId && !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
 }
 
@@ -66,7 +68,7 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!personalChat(session) || !session.sandboxId
+    if (!await personalChat(this.store, session) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
     if (source !== undefined ? !sender.success : !actor.interactive) return
@@ -92,6 +94,14 @@ export class SlackTools {
   }
 
   readonly forTurn: WorkspaceTools = async (session, run, actor, source) => {
+    if (session.botId && source !== undefined) {
+      const parsed = sourceSchema.safeParse(source)
+      const managed = parsed.success && await this.workspace.managed.authorize(session, parsed.data).catch(() => undefined)
+      if (!managed || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id
+        || (actor.loginRevision && managed.sender.loginRevision !== actor.loginRevision)) throw new WorkspaceAccessRevoked()
+      // The app owns delivery only. Do not give the runner workspace read tools or private bot memory.
+      return { instructions: managed.bot.systemPrompt }
+    }
     const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
     if (!grant) {
       if (source !== undefined) throw new WorkspaceAccessRevoked()
@@ -148,7 +158,7 @@ export class SlackToolAccess {
     ])
     if (!run || !["running", "waiting_approval"].includes(run.status) || run.finishedAt || run.sessionId !== sessionId
       || run.writerEpoch !== writerEpoch || run.sandboxId !== sandboxId
-      || !session || !personalChat(session) || session.userId !== userId || session.teamId !== teamId || session.status === "archived"
+      || !session || !await personalChat(this.store, session) || session.userId !== userId || session.teamId !== teamId || session.status === "archived"
       || session.writerEpoch !== writerEpoch || session.sandboxId !== sandboxId
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
