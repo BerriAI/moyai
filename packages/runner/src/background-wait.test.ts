@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
-import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -46,8 +47,8 @@ it("returns a resumable result before a relayed wait hits the client's HTTP dead
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), {
     fetch: (input, init) => fetch(input, { ...init, dispatcher } as RequestInit),
   }))
-  const call = async (timeout_seconds: number) => {
-    const result = await client.callTool({ name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds } })
+  const call = async (timeout_seconds: number, watch_id?: string) => {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds, watch_id } })
     assert.notEqual(result.isError, true)
     const content = result.content as Array<{ text: string }>
     return JSON.parse(content[0].text)
@@ -57,12 +58,13 @@ it("returns a resumable result before a relayed wait hits the client's HTTP dead
   assert.equal(pending.outcome, "pending")
   assert.equal(pending.remainingSeconds, 5)
   await writeFile(join(workspace, "task.status"), "0")
-  const resumed = await call(pending.remainingSeconds)
+  assert.equal(typeof pending.watch_id, "string")
+  const resumed = await call(pending.remainingSeconds, pending.watch_id)
   assert.equal(resumed.outcome, "exited")
   assert.equal(resumed.exitCode, 0)
 })
 
-it("resumes pattern scans across a noisy gap, log truncation, and rotation", { timeout: 12_000 }, async t => {
+it("observes a pattern between wait calls even after it leaves the log tail", { timeout: 12_000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-resume-"))
   const runner = Fastify()
   const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 500 })
@@ -80,37 +82,106 @@ it("resumes pattern scans across a noisy gap, log truncation, and rotation", { t
   }))
   const logPath = join(workspace, "task.log")
   const pattern = "ready 🚀"
-  const call = async (pending?: { remainingSeconds: number; logCursor?: unknown }) => {
+  const call = async (pending?: { remainingSeconds: number; watch_id?: string }) => {
     const result = await client.callTool({
       name: "wait_for_task",
       arguments: {
         log_file: "task.log", pattern, timeout_seconds: pending?.remainingSeconds ?? 5,
-        log_cursor: pending?.logCursor,
+        watch_id: pending?.watch_id,
       },
     })
     assert.notEqual(result.isError, true)
     return JSON.parse((result.content as Array<{ text: string }>)[0].text)
   }
-  const noise = "x".repeat(256 * 1024)
-  const marker = Buffer.from(pattern)
-  await writeFile(logPath, marker.subarray(0, marker.length - 2))
+  await writeFile(logPath, "starting\n")
   const pending = await call()
   assert.equal(pending.outcome, "pending")
-  await appendFile(logPath, Buffer.concat([marker.subarray(marker.length - 2), Buffer.from(noise)]))
+  await appendFile(logPath, pattern)
+  await delay(600)
+  await appendFile(logPath, "x".repeat(256 * 1024 + 1))
   assert.equal((await call(pending)).outcome, "pattern_found")
+  assert.equal(typeof pending.watch_id, "string")
+})
 
-  await writeFile(logPath, noise)
-  const beforeTruncation = await call()
-  assert.equal(beforeTruncation.outcome, "pending")
-  await writeFile(logPath, pattern + "y".repeat(noise.length * 2))
-  assert.equal((await call(beforeTruncation)).outcome, "pattern_found")
+it("retains the original deadline and restarts expired or unknown watches", { timeout: 12_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-expiry-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 200, watchGraceMs: 700 })
+  const client = new Client({ name: "wait-expiry-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const server = wait.begin(new AbortController().signal)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const call = async (watch_id?: string, timeout_seconds = 1) => {
+    const result = await client.callTool({
+      name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds, watch_id },
+    })
+    assert.notEqual(result.isError, true)
+    return JSON.parse((result.content as Array<{ text: string }>)[0].text)
+  }
+  const pending = await call()
+  assert.equal(pending.outcome, "pending")
+  const resumed = await call(pending.watch_id, 600)
+  assert.equal(resumed.watch_id, pending.watch_id)
+  await delay(750)
+  const timedOut = await call(pending.watch_id, 600)
+  assert.equal(timedOut.outcome, "timeout")
+  assert.equal(timedOut.watchRestarted, undefined)
 
-  await writeFile(logPath, noise)
-  const beforeRotation = await call()
-  assert.equal(beforeRotation.outcome, "pending")
-  await rename(logPath, join(workspace, "task.log.old"))
-  await writeFile(logPath, pattern + noise + noise)
-  assert.equal((await call(beforeRotation)).outcome, "pattern_found")
+  await delay(700)
+  await writeFile(join(workspace, "task.status"), "0")
+  for (const id of [pending.watch_id, "unknown-watch"]) {
+    const restarted = await call(id)
+    assert.equal(restarted.outcome, "exited")
+    assert.equal(restarted.exitCode, 0)
+    assert.equal(restarted.watchRestarted, true)
+  }
+})
+
+it("aborts active and detached watches when the wait session ends", { timeout: 12_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-end-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 500 })
+  const clients: Client[] = []
+  t.after(async () => {
+    wait.end()
+    for (const client of clients) await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const connect = async () => {
+    const server = wait.begin(new AbortController().signal)!
+    const client = new Client({ name: "wait-end-test", version: "1" })
+    clients.push(client)
+    await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: { authorization: "Bearer " + server.token } },
+    }))
+    return (watch_id?: string) => client.callTool({
+      name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds: 600, watch_id },
+    })
+  }
+  const payload = (result: unknown) =>
+    JSON.parse((result as { content: Array<{ text: string }> }).content[0].text)
+  const call = await connect()
+  const detached = payload(await call())
+  assert.equal(detached.outcome, "pending")
+  const active = call(detached.watch_id)
+  await delay(100)
+  wait.end()
+  assert.equal((await active).isError, true)
+  await writeFile(join(workspace, "task.status"), "0")
+  const next = await connect()
+  const restarted = payload(await next(detached.watch_id))
+  assert.equal(restarted.watchRestarted, true)
+  assert.equal(restarted.outcome, "exited")
 })
 
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
