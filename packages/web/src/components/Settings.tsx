@@ -8,6 +8,7 @@ import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
+import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
@@ -419,7 +420,8 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
-            <td><div className="settings-person"><span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
+            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
+              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
             <td>
               <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
                 <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
@@ -531,7 +533,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
               disabled={busy} onChange={harnessId => edit({ harnessId })}
               options={[{ value: "", label: "Automatic (based on model)" },
-                ...harnesses.map(harness => ({ value: harness.id, label: harness.name }))]} />
+                ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}

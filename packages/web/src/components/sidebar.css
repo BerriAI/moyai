@@ -58,6 +58,9 @@
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
 .session-day summary:hover { color: var(--ui-foreground); }
 .sidebar-session + .sidebar-session { margin-top: 2px; }
+.session-children { position: relative; display: grid; gap: 2px; margin: 2px 0 4px 15px; padding-left: 7px; }
+.session-children::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; border-left: 1.5px solid var(--ui-border); border-radius: 1px; }
+.session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
 .sidebar-session-link {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
   font-size: 14px; line-height: 20px; font-weight: 525; letter-spacing: -.017em;

@@ -15,7 +15,10 @@ import type {
   Run,
   Session,
   OpenSessionPullRequest,
+  SessionGitChanges,
   SessionGitStatus,
+  SessionWorkspaceFile,
+  SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
   SlackThreadPage,
@@ -193,6 +196,20 @@ export const api = {
       return load()
     }
   },
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
+    const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
+    }
+    return res.text()
+  },
+  workspaceFiles: (id: string, dir: string, signal?: AbortSignal) =>
+    req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
+  workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
+    req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   createSession: (body: {
@@ -298,7 +315,9 @@ export const api = {
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>
-    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token, allowTools }) }).then(slackChanged),
+    req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
+      method: "POST", body: JSON.stringify({ token, allowTools }),
+    }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
