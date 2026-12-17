@@ -60,13 +60,6 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   return undefined
 }
 
-export function resolveDraftChoice(
-  models: readonly { id: string }[], preferredModelId?: string, override?: Partial<SessionDefaults>,
-): Partial<SessionDefaults> | undefined {
-  if (override) return override
-  if (preferredModelId && models.some(model => model.id === preferredModelId)) return { modelId: preferredModelId }
-}
-
 export function selectDraftDefaults(
   models: readonly { id: string }[], defaults: SessionDefaults, choice?: Partial<SessionDefaults>,
 ): SessionDefaults {

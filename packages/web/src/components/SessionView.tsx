@@ -240,7 +240,7 @@ export function SessionView({
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
-          <SearchSelect compact allowReselect label="Model" value={selectedModel} disabled={blocked}
+          <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
         </div>}
         {controls.stop.visible &&

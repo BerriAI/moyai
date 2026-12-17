@@ -1,6 +1,7 @@
 import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { rememberModel } from "../session-defaults.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -529,13 +530,13 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
-  /** A model the owner picks by name is also their default for new sessions. */
+  /** A model the owner picks by name is also their default for new sessions, like the web picker. */
   private async setModel(sessionId: string, currentModelId: string, modelId: string, picker?: SenderProfile) {
     if (modelId.length > modelIdMax) return "That model id is too long."
-    if (picker) await this.messages.rememberPick(picker.account, modelId)
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."
+    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`/model\` to check.`
   }
 }

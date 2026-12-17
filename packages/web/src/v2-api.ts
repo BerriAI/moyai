@@ -50,11 +50,6 @@ export interface SessionDefaults {
   modelId: string
 }
 
-export interface ModelPreference {
-  modelId: string
-  version: number
-}
-
 export interface SessionDefaultsView {
   harnessId: string | null
   modelId: string | null
@@ -124,10 +119,8 @@ export const api = {
   passwordSignIn: (email: string, password: string) =>
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   team: () => req<TeamView>("/api/settings/team"),
-  saveModelPreference: (accountId: string, preference: ModelPreference) =>
-    req<{ version: number }>("/api/me/model-preference", {
-      method: "PUT", body: JSON.stringify({ accountId, ...preference }), keepalive: true,
-    }),
+  saveModelPreference: (modelId: string) =>
+    req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ modelId }), keepalive: true }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),

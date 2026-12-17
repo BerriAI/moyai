@@ -296,8 +296,6 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
-  /** Atomically ignore duplicate or older writes, including retries from another replica. */
-  putSettingIfNewer(key: string, value: Record<string, unknown> & { version: number }): Promise<void>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
@@ -1892,14 +1890,6 @@ export class PostgresStore implements Store {
     await this.db.insert(appSettingsTable).values({ key, value })
       .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
   }
-
-  async putSettingIfNewer(key: string, value: Record<string, unknown> & { version: number }): Promise<void> {
-    await this.db.insert(appSettingsTable).values({ key, value }).onConflictDoUpdate({
-      target: appSettingsTable.key,
-      set: { value, updatedAt: new Date() },
-      setWhere: sql`coalesce((${appSettingsTable.value}->>'version')::bigint, 0) < ${value.version}`,
-    })
-  }
 }
 
 export class MemoryStore implements Store {
@@ -2617,11 +2607,6 @@ export class MemoryStore implements Store {
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
     if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     else this.settings.delete(key)
-  }
-
-  async putSettingIfNewer(key: string, value: Record<string, unknown> & { version: number }): Promise<void> {
-    const previous = this.settings.get(key)?.value.version ?? 0
-    if (value.version > Number(previous)) await this.putSetting(key, value)
   }
 }
 

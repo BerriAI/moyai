@@ -110,7 +110,6 @@ export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
-  /** Settings for the session this message opens. Naming only a model is the person's own pick and becomes their default. */
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
   /** Replies for a command that opens the conversation's session itself; no turn is started. */
   openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
@@ -412,16 +411,6 @@ export class WorkspaceMessages {
     return { userId: user.id, teamId: user.teamId, revision: account?.senderRevision ?? account?.revision, directoryId: user.subject ?? user.id }
   }
 
-  /** Whether this person's gateway offers the model. Only such a model is used or saved as their default. */
-  private async offers({ userId, revision }: LinkedAccount, modelId: string) {
-    return !this.listModels || (await this.listModels(userId, revision).catch(() => [])).some(model => model.id === modelId)
-  }
-
-  /** Makes a model the person picked by name their default for new sessions, like the web picker. */
-  async rememberPick(account: LinkedAccount, modelId: string) {
-    if (await this.offers(account, modelId)) await rememberModel(this.store, account.directoryId ?? account.userId, modelId)
-  }
-
   private async accountActive(account: LinkedAccount, scope: "sender" | "binding" = "sender") {
     if (this.isActive && !(await this.isActive(account.directoryId ?? account.userId))) return false
     return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
@@ -719,13 +708,15 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
-        const picked = await preferredModel(this.store, owner.account.directoryId ?? userId)
-        if (picked && await this.offers(owner.account, picked)) defaults.modelId = picked
+        // The model this person last picked on the web or in Slack, while their gateway still offers it.
+        const person = owner.account.directoryId ?? userId
+        const picked = await preferredModel(this.store, person)
+        const offered = picked && await this.listModels?.(userId, revision).catch(() => [])
+        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
-        // The catalog and the opening command are slow; the link may have changed meanwhile.
-        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
+        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
-          || await context.isCurrentInstallation?.() === false) return
+          || await context.isCurrentInstallation?.() === false)) return
         if (typeof selection === "string") return selection
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
@@ -737,7 +728,8 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
-        if (selection?.modelId && !selection.harnessId) await this.rememberPick(owner.account, selection.modelId)
+        // Opening with only a model named is the person's own pick, so it becomes their default.
+        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         if (route.configure) {
           const saved = await readBinding()
           if (saved && saved.openingMessageId !== message.id) {
