@@ -789,9 +789,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const server = await createServer({
         config: loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
       })
-      t.after(() => server.close())
+      let sessionId: string | undefined
+      t.after(async () => {
+        if (sessionId) await server.store.deleteSession(sessionId)
+        await server.close()
+      })
       const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
-      t.after(() => server.store.deleteSession(session.id))
+      sessionId = session.id
 
       const pin = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { pinned: true } })
       assert.equal(pin.statusCode, 200, pin.body)
