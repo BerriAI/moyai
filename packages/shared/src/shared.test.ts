@@ -18,9 +18,9 @@ it("joins text phases with one paragraph break without altering the outer format
 })
 
 describe("@moyai/shared schemas", () => {
-  it("provides certified default harnesses for Claude Code, Codex, Hermes, and Custom", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
-    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "custom"])
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "custom"])
     for (const h of DEFAULT_HARNESSES) {
       assert.equal(h.capabilities.acpVersion, "1")
     }
@@ -82,5 +82,9 @@ describe("@moyai/shared schemas", () => {
     }
     assert.equal(preferredHarness("gpt-6.2-sol"), "codex")
     assert.equal(preferredHarness("claude-opus-4-6"), "claude-code")
+    assert.equal(preferredHarness("gemini-3-pro"), "antigravity")
+    assert.equal(preferredHarness("google/gemini-2.5-flash"), "antigravity")
+    assert.equal(preferredHarness("antigravity-default"), "antigravity")
+    assert.equal(preferredHarness("auto_router/gemini"), "claude-code")
   })
 })

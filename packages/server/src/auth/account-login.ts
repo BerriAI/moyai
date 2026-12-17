@@ -5,7 +5,7 @@ import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from ".
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
-import { AccountError, directoryId } from "./accounts.js"
+import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -166,7 +166,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   private async assertActive(identity: AuthUser) {
-    if ((await this.store.getUser(directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
+    if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
 
   private async passwordAccount(userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request") {

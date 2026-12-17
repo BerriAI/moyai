@@ -7,7 +7,7 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { harnessLogoUrl, parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -223,7 +223,7 @@ async function respondToInteraction(responseUrl: string, text: string) {
 }
 
 function stripBotMention(text: string, botUserId: string): string {
-  return text.replaceAll(`<@${botUserId}>`, "").trim()
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
 }
 
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
@@ -311,6 +311,7 @@ export class SlackWorkspace {
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
+  private refreshing?: { installation: string; promise: Promise<string> }
 
   constructor(
     private readonly store: Store,
@@ -341,7 +342,7 @@ export class SlackWorkspace {
     this.profiles = new SlackProfiles(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      id => harnessLogoUrl(this.publicUrl, id), listModels, this.profiles)
+      listModels, this.profiles)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -625,6 +626,18 @@ export class SlackWorkspace {
     if (!settings.refreshToken || !settings.tokenExpiresAt || Date.now() < settings.tokenExpiresAt - refreshBufferMs) {
       return settings.botToken
     }
+    // Share one in-process transaction so overlapping callers do not hold extra
+    // pool connections while waiting on the cross-replica grant lock.
+    if (this.refreshing?.installation !== expectedInstallation) {
+      const promise = this.rotateBotToken(expectedInstallation).finally(() => {
+        if (this.refreshing?.promise === promise) this.refreshing = undefined
+      })
+      this.refreshing = { installation: expectedInstallation, promise }
+    }
+    return this.refreshing.promise
+  }
+
+  private async rotateBotToken(expectedInstallation: string): Promise<string> {
     // The grant lock serializes rotations even across replicas. Re-read the
     // installation under that lock before consuming a single-use refresh token.
     let resolved: string | undefined
@@ -738,6 +751,7 @@ export class SlackWorkspace {
 
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
+    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)
@@ -848,12 +862,15 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === botUserId || !channel || !ts) return
-    if (isChannelReply && rawText.includes(`<@${botUserId}>`)) return
+    if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
-    const text = stripBotMention(rawText, botUserId) || (files.length ? "Shared a file" : "")
+    // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
+    const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
+    const text = stripBotMention(rawText, botUserId)
+      || (files.length ? "Shared a file" : isMention && rawText.trim() ? greeting : "")
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
@@ -884,7 +901,8 @@ export class SlackWorkspace {
       if (!await this.inbox.starting(settings.installation, channel, threadTs)
         && !await this.threads.owner(settings.installation, channel, threadTs)) return
     }
-    await this.inbox.receive(request, linkId)
+    const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
+    await this.inbox.receive(request, linkId, waitingForMention)
   }
 
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
@@ -928,6 +946,7 @@ export class SlackWorkspace {
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
+        ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,
@@ -959,7 +978,8 @@ export class SlackWorkspace {
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation
-          && (!admission || await admission.current()))
+          && (!admission || await admission.current())
+          && (!isChannelReply || !await this.steering.ignoresReply(request)))
       },
       loadThreadContext: !direct && threadTs && threadTs !== ts
         ? async () => {
@@ -987,7 +1007,7 @@ export class SlackWorkspace {
   }
 
   async recover() {
-    await this.inbox.recover()
+    await this.inbox.recover(request => this.steering.ignoresReply(request))
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }
