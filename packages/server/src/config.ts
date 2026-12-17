@@ -203,6 +203,9 @@ const ConfigSchema = z.object({
     audience: z.string().optional(),
   }).optional(),
 
+  // Workload identity: per-session OIDC tokens for cloud federation (AWS STS, GCP WIF, Vault).
+  workloadIdentity: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
   otelServiceName: z.string().default("moyai-server"),
@@ -326,6 +329,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
+    workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,
