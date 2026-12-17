@@ -14,6 +14,7 @@ export interface TaskRequest {
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
+  modelId?: string
   background?: boolean
   mentions?: Mention[]
   loginRevision?: string

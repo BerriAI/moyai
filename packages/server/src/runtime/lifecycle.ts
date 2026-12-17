@@ -943,6 +943,7 @@ export class SessionOrchestrator {
       const interactive = !background && (await botContext(store, session))?.personal === true
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
+        modelId: input.prepared ? input.modelId : undefined,
         interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(input.prepared && { firstMessageKey: input.operationKey }),

@@ -45,13 +45,16 @@ it("queues distinct messages that both observed an unstarted child", { skip: !da
   const child = await sessions.prepareBotChild(parent, bot, { harnessId, blueprintId, modelId, title: "Review" })
   ids.push(child.id)
   const send = (operationKey: string) => sessions.startWebTurn({
-    sessionId: child.id, userId, operationKey, prompt: "Check again",
+    sessionId: child.id, userId, operationKey, prompt: "Check again", modelId: "selected-model",
   })
   // Both optimistic reads see an idle child. The transaction still reads the real committed state.
   t.mock.method(store, "findRunByOperationKey", async () => null, { times: 2 })
   const [a, b] = await Promise.all([send("first"), send("second")])
   assert.ok(a && b)
   assert.notEqual(a.run.id, b.run.id)
+  assert.equal(a.run.modelId, "selected-model")
+  assert.equal(b.run.modelId, "selected-model")
+  assert.equal((await store.getSession(child.id))?.modelId, "selected-model")
   assert.equal((await send("first"))?.run.id, a.run.id)
   assert.equal((await send("second"))?.run.id, b.run.id)
   assert.equal((await store.listRuns(child.id)).length, 2)
