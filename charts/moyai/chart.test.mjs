@@ -24,6 +24,13 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("renders default and operator-configured gateway attribution", () => {
+  assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
+  const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
+  assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
+  assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)
+})
+
 it("references an existing runner bind signing Secret only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
   assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),
@@ -33,6 +40,30 @@ it("references an existing runner bind signing Secret only when configured", () 
 it("renders the database pool environment value only when configured", () => {
   assert.match(renderDeployment(["database.poolMax=24"]), /name: MOYAI_DATABASE_POOL_MAX\n\s+value: "24"/)
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
+})
+
+it("makes strict OpenSandbox runner identity opt-in", () => {
+  const domain = "opensandbox.domain=opensandbox.example.test"
+  assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
+  assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
+    /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
+})
+
+it("renders blueprint idle timeouts including zero", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
+  assert.match(
+    renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
+    /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
+  )
+})
+
+it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
+  assert.doesNotMatch(renderDeployment([]), /database-tls/)
+  const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
+  assert.match(renderDeployment(sets), /items:\n\s+- key: "ca\.pem"\n\s+path: ca\.pem/)
+  const deployment = renderDeployment([...sets, "database.caSecretKey=global-bundle.pem"])
+  assert.match(deployment, /volumes:\n\s+- name: database-tls\n\s+secret:\n\s+secretName: "moyai-db"\n\s+items:\n\s+- key: "global-bundle\.pem"\n\s+path: ca\.pem/)
+  assert.match(deployment, /volumeMounts:\n\s+- name: database-tls\n\s+mountPath: \/etc\/moyai\/database-tls\n\s+readOnly: true/)
 })
 
 describe("Moyai Helm chart node drain protection", () => {

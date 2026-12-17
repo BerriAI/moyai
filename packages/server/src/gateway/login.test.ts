@@ -533,6 +533,8 @@ describe("delegated LiteLLM sign-in", () => {
     let missingInfo = false
     let noImage = false
     let listOnly = false
+    const gptImage = "openai/gpt-image-2.6-flare"
+    let listGptImage = false
     let editKey = "example/legacy"
     let refused = false
     let invalid = false
@@ -555,6 +557,7 @@ describe("delegated LiteLLM sign-in", () => {
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
+        { model_name: gptImage, model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
       ] })
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
@@ -563,6 +566,14 @@ describe("delegated LiteLLM sign-in", () => {
           { id: "chat" }, { id: "blocked" },
           { id: "high/1024-x-1536/art", mode: "image_generation" },
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+          ...(listGptImage ? [
+            { id: "other/gpt-image-2", mode: "image_generation" },
+            { id: "openai/gpt-image-2-preview", mode: "image_generation" },
+            { id: "gpt-image-2", mode: "chat" },
+            { id: "gpt-image-1-mini", mode: "image_generation", blocked: true },
+            { id: "gpt-image-2.5-flare", mode: "image_generation", supported_endpoints: ["/images/generations"] },
+            { id: gptImage, mode: "image_generation" },
+          ] : []),
         ] })
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
@@ -733,9 +744,35 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
     assert.doesNotMatch(malformed.body, /private details/)
     assert.equal(calls.length, 12, "catalog failures never start generation")
+    catalogFailure = undefined
+    hosted = false
+    noImage = false
+    listGptImage = true
+    assert.equal((await relay(reference)).statusCode, 403, "an explicit generation-only deployment cannot edit")
+    listOnly = true
+    assert.equal((await relay({ ...reference, image_model: "art" })).statusCode, 403)
+    assert.equal((await relay({ ...reference, image_model: "gpt-image-1" })).statusCode, 403)
+    assert.equal(calls.length, 12)
+    const listEdit = await relay(reference)
+    assert.equal(listEdit.statusCode, 200)
+    assert.equal(calls.length, 13)
+    assert.equal(calls.at(-1)?.path, "/v1/images/edits")
+    const listForm = calls.at(-1)!.body
+    assert.ok(listForm instanceof FormData)
+    assert.equal(listForm.get("model"), gptImage)
+    assert.equal(listForm.has("response_format"), false)
+    assert.equal(listForm.has("drop_params"), false)
+    const original = listForm.get("image")
+    assert.ok(original instanceof File)
+    assert.equal(Buffer.from(await original.arrayBuffer()).toString("base64"), png)
+    refused = true
+    const refusedEdit = await relay({ ...reference, image_model: gptImage })
+    assert.equal(refusedEdit.statusCode, 403)
+    assert.equal(refusedEdit.headers["x-moyai-image-error"], "denied")
+    assert.equal(calls.length, 14, "no retry after an upstream refusal")
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 12)
+    assert.equal(calls.length, 14)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })

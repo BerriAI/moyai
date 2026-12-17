@@ -14,6 +14,7 @@ import {
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
+  RUNNER_SANDBOX_ID_HEADER,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
@@ -35,6 +36,7 @@ import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import {
@@ -100,7 +102,9 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   sessionLookup?: { token?: string }
+  orchestration?: { token?: string }
   hindsight?: { token?: string }
+  acpPeerToken?: string
   env?: Record<string, string>
   gitHubRefresh?: { capability: string }
 }): string[] {
@@ -115,7 +119,9 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
+  if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
   }
@@ -129,6 +135,8 @@ function collectTurnSecrets(req: {
   }
   return secrets
 }
+
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -153,6 +161,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const sandboxId = process.env.OPENSANDBOX_ID
+  const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
+  if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  app.addHook("onRequest", async request => {
+    const route = request.routeOptions.url
+    const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
+    if (!sandboxId || route === "/health" || target === sandboxId) return
+    if (target === undefined && !requireSandboxId) return
+    const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
+    if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
+    throw new StaleWriterError("Request is addressed to another sandbox")
+  })
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
@@ -164,6 +183,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
+  const acpPeer = registerAcpServer(app, {
+    activity,
+    currentTurn: () => turn,
+    currentSteering: () => steering,
+  })
   let turnAdmissionScope = randomUUID()
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
@@ -238,6 +262,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       // An idle sandbox has no turn grants yet. Keep the default spawn environment.
+      // Prefer reusable harnesses so prewarm() returns as soon as one is ready while
+      // Hermes continues preparing in the background (matches #1152 early-return path).
       const prewarmed = await bridge.prewarm(workspaceDir, false, AbortSignal.timeout(18_000), ["claude-code", "codex"])
       return { prewarmed }
     } finally {
@@ -438,6 +464,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await computer?.reset()
       turn = undefined
       steering = undefined
+      acpPeer.clear()
       restorePending = false
       await rm(restoreMarker, { force: true })
       admissions.clear()
@@ -616,6 +643,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
     const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
@@ -634,6 +662,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }, prepare)
     steering = input
     turn = stream
+    if (parsed.acpPeerToken) {
+      acpPeer.bind({
+        sessionId: parsed.sessionId,
+        writerEpoch: parsed.writerEpoch,
+        token: parsed.acpPeerToken,
+        harnessId: parsed.harness.id,
+        nativeSessionId: parsed.nativeSessionId ?? null,
+        activeRunId: parsed.runId,
+      })
+    }
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
@@ -716,6 +754,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
           controller.signal.throwIfAborted()
+          const preparingResume = resumePreparation && !workspaceLost
+            ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
+              AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
+            : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
@@ -742,6 +784,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
+          if (preparingResume) await preparingResume
           await withRedactedSecrets(tokens, () =>
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
@@ -758,6 +801,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => images.end())
       .finally(() => waits.end())
       .finally(async () => {
+        if (resumePreparation) {
+          resumePreparation.abort()
+          await bridge.discardRestoredResume(parsed.runId)
+        }
         await input.disconnect()
         await skills.end().catch(() => {
           stream.emit({ type: "status", message: "Could not remove temporary skill files." }, secrets)
@@ -774,6 +821,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
           stream.finish()
         } finally {
+          acpPeer.finishRun(parsed.runId)
           activity.finishRun(parsed.runId)
         }
       })

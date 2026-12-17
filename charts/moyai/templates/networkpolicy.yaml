@@ -19,4 +19,65 @@ spec:
           port: 8787
   egress:
     - {}
+{{- if .Values.networkPolicy.sandbox.enabled }}
+{{- if not .Values.networkPolicy.sandbox.podSelector }}
+{{- fail "networkPolicy.sandbox.podSelector must be non-empty when networkPolicy.sandbox.enabled is true" }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "moyai.fullname" . }}-sandbox-acp
+  namespace: {{ .Values.networkPolicy.sandbox.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml .Values.networkPolicy.sandbox.podSelector | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Peer sandbox-to-sandbox ACP traffic
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.sandbox.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+    # Moyai control plane to sandbox runner traffic
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.sandbox.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: 8787
+    - {}
+{{- end }}
 {{- end }}

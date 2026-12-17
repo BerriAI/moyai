@@ -48,6 +48,7 @@ async function fixture(
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
     body: undefined as ReadableStream<Uint8Array> | undefined,
     teammate: false, lookup: async () => {}, missingMembershipScope: false,
+    profile: undefined as Record<string, unknown> | undefined,
     beforeMembers: async (_channel: string) => {},
   }
   const notices: string[] = []
@@ -119,7 +120,7 @@ async function fixture(
       ] }
       case "users.info":
         await controls.lookup()
-        return { ok: true, user: { id: args.user, team_id: "T1" } }
+        return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile } }
       case "conversations.info": return { ok: true, channel: {
         id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
@@ -872,6 +873,168 @@ test("Slack downloads verify every redirect and never send credentials to delive
   assert.deepEqual(calls.at(-1), ["files.slack.com", false])
 })
 
+test("Slack avatar downloads require a run grant in every authenticated deployment", async t => {
+  const { start, controls, tools } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const png = Buffer.from("89504e470d0a1a0a", "hex")
+  t.mock.method(globalThis, "fetch", async () => new Response(png))
+  for (const authMode of ["accounts", "litellm", "proxy"] as const) {
+    const server = Fastify()
+    t.after(() => server.close())
+    registerProxyApiAuthentication(server, { ...config, authMode }, async () => null)
+    registerSlackFiles(server, tools)
+    const avatar = (token?: string) => server.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: token ? { authorization: "Bearer " + token } : {},
+      payload: { user: "U2" },
+    })
+    assert.equal((await avatar(turn.slackToken)).statusCode, 200, authMode)
+    assert.equal((await avatar()).statusCode, 403, authMode)
+  }
+})
+
+for (const fromSlack of [false, true]) {
+  test(`Slack avatar downloads recheck ${fromSlack ? "channel membership" : "web grants"} after transfer`, async t => {
+    const { start, app, controls, store } = await fixture(t)
+    const turn = await start(fromSlack)
+    controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+    const png = Buffer.from("89504e470d0a1a0a", "hex")
+    const avatar = () => app.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+    })
+    let revoke = false
+    t.mock.method(globalThis, "fetch", async () => {
+      if (revoke) {
+        if (fromSlack) controls.member = false
+        else await store.incrementWriterEpoch(turn.sessionId)
+      }
+      return new Response(png)
+    })
+    assert.deepEqual((await avatar()).rawPayload, png)
+    revoke = true
+    assert.equal((await avatar()).statusCode, 403)
+  })
+}
+
+test("Slack avatar downloads can finish authorization after the transfer deadline", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  const png = Buffer.from("89504e470d0a1a0a", "hex")
+  t.mock.method(globalThis, "fetch", async () => {
+    controls.beforeMembers = async () => { deadline.abort() }
+    return new Response(png)
+  })
+  const result = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+  })
+  assert.equal(deadline.signal.aborted, true)
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.rawPayload, png)
+})
+
+test("Slack avatar downloads cancel a stalled image stream at the deadline", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let cancelled = false
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from("89504e470d0a1a0a", "hex"))
+      setImmediate(() => deadline.abort())
+    },
+    cancel() { cancelled = true },
+  })))
+  const result = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+  })
+  assert.equal(result.statusCode, 502)
+  assert.equal(cancelled, true)
+})
+
+test("Slack avatar downloads verify every host and raster content and never send credentials", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  const avatar = (user = "U2") => app.inject({
+    method: "POST", url: "/api/internal/slack/avatar",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { user },
+  })
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("avatar")])
+  const hops: string[] = []
+  const calls: [string, boolean][] = []
+  let body: Buffer | string | ReadableStream<Uint8Array> = png
+  let oversize = false
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(init.redirect, "manual")
+    calls.push([url.href, new Headers(init.headers).has("authorization")])
+    const location = hops.shift()
+    if (location) return new Response(null, { status: 302, headers: { location } })
+    return new Response(body, oversize ? { headers: { "content-length": String(17 * 1024 * 1024) } } : undefined)
+  })
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example-512.png" }
+  hops.push("https://secure.gravatar.com/avatar/example", "https://a.slack-edge.com/default.png")
+  const image = await avatar()
+  assert.equal(image.statusCode, 200)
+  assert.deepEqual(image.rawPayload, png)
+  assert.equal(image.headers["x-moyai-extension"], ".png")
+  assert.equal(image.headers["cache-control"], "private, no-store")
+  assert.deepEqual(calls, [
+    ["https://avatars.slack-edge.com/example-512.png", false],
+    ["https://secure.gravatar.com/avatar/example", false],
+    ["https://a.slack-edge.com/default.png", false],
+  ])
+
+  calls.length = 0
+  controls.profile = {
+    image_512: "https://avatars.slack-edge.com/example-512.png",
+    image_original: "https://avatars.slack-edge.com/original.jpg",
+  }
+  assert.equal((await avatar()).statusCode, 200)
+  assert.deepEqual(calls, [["https://avatars.slack-edge.com/original.jpg", false]])
+
+  calls.length = 0
+  controls.profile = { image_512: "https://files.slack.com/files-pri/example/plot.png" }
+  assert.equal((await avatar()).statusCode, 403)
+  assert.equal(calls.length, 0, "disallowed hosts are never contacted")
+
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  hops.push("https://example.org/avatar.png")
+  assert.equal((await avatar()).statusCode, 403)
+
+  body = "<html>sign in</html>"
+  assert.equal((await avatar()).statusCode, 403, "non-raster content is rejected")
+  body = png
+  oversize = true
+  assert.equal((await avatar()).statusCode, 403)
+  oversize = false
+
+  let cancelled = false
+  body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(png)
+      controller.enqueue(new Uint8Array(16 * 1024 * 1024))
+    },
+    cancel() { cancelled = true },
+  })
+  assert.equal((await avatar()).statusCode, 403, "enforce the limit without content-length")
+  assert.equal(cancelled, true)
+
+  controls.profile = {}
+  assert.equal((await avatar()).statusCode, 403)
+  assert.equal((await avatar("plain-text")).statusCode, 400)
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  controls.lookup = async () => { throw new WebAPIPlatformError({ ok: false, error: "user_not_found" }) }
+  assert.equal((await avatar()).statusCode, 404)
+})
+
 test("Slack upload failures before publication are reported and safe to retry", async t => {
   const { app, start, files, controls } = await fixture(t)
   const turn = await start()
@@ -1151,6 +1314,20 @@ for (const change of ["owner correction", "teammate steering"] as const) {
     assert.equal(sends.length, 1)
   })
 }
+
+test("a Slack correction with tool admission enabled still steers its workspace turn", async t => {
+  const { start, sessions, store } = await fixture(t)
+  const { sessionId, runId } = await start()
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  const admission = { ...actor, sessionId, interactive: true }
+  const text = "Use the original branch."
+
+  assert.equal(await sessions.steerTurn({
+    ...admission, operationKey: "correction", prompt: text, message: { source, text },
+  }), "injected")
+  assert.equal(posts.mock.callCount(), 1)
+})
 
 for (const outcome of ["injected", "uncertain", "pending"] as const) {
   test(`a live correction blocks new posts until the runner settles it (${outcome})`, async t => {

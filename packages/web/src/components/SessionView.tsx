@@ -38,6 +38,9 @@ interface SessionViewProps {
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
   queuesFollowUps?: boolean
+  followUpRuns?: Array<{ id: string }>
+  runningRunId?: string
+  compactionStartedAt?: string
   streamState?: StreamState
   onReconnectStream?: () => void
   onSelectSession: (id: string) => void
@@ -55,6 +58,7 @@ interface SessionViewProps {
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
 export function SessionView({
@@ -70,6 +74,9 @@ export function SessionView({
   queued = false,
   activeRunId = null,
   queuesFollowUps,
+  followUpRuns,
+  runningRunId,
+  compactionStartedAt,
   streamState = "open",
   onReconnectStream,
   onSelectSession,
@@ -85,6 +92,7 @@ export function SessionView({
   onCheckpoint,
   onSwitchHarness,
   onDecideApproval,
+  onSendNow,
 }: SessionViewProps) {
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && !session?.botId ? session : null)
@@ -294,7 +302,9 @@ export function SessionView({
         <div className="chat">
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
-            onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} />
+            followUpRuns={followUpRuns} activeRunId={runningRunId}
+            compactionStartedAt={compactionStartedAt}
+            onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />
           <div className="composer-wrap">{composer}</div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}

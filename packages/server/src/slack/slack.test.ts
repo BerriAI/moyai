@@ -2363,7 +2363,7 @@ test("only the owner can grant steering, and a grant never transfers the session
   turns.steerTurn = async input => { directions.push(input); return "injected" }
   await send(reply("1700.106", "include the date", "U3", "message"))
   await send(reply("1700.107", "also the time", "U2", "message"))
-  assert.deepEqual(directions.map(d => [d.sessionId, d.message.source.senderId]), [[initial.sessionId, "U3"], [initial.sessionId, "U2"]])
+  assert.deepEqual(directions.map(d => [d.sessionId, d.message.source?.senderId]), [[initial.sessionId, "U3"], [initial.sessionId, "U2"]])
   assert.match(directions[1].prompt, /U2 \(session owner\)/)
   assert.match((await send(reply("1700.108", "revoke <@U3>", "U2")))!, /can no longer/)
   await send(reply("1700.109", "ignored", "U3", "message"))
