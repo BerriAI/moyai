@@ -375,14 +375,19 @@ describe("session scheduling tools", () => {
       await activeRun(store, other.id, "other")
       const invoke = (name: string, args: Record<string, unknown>) => call("owner", undefined, name, args)
       const turns: RunnerTurnRequest[] = []
+      let release!: () => void
+      const hold = new Promise<void>(resolve => { release = resolve })
+      t.after(() => release())
       t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
         if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
         turns.push(JSON.parse(String(init.body)))
+        await hold
         return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
       })
       const prompt = "Check CI again"
       const timer = parseJson((await invoke("schedule_task", { prompt, delaySeconds: 60 })).result)
       assert.ok(timer.id && Date.parse(timer.dueAt) > Date.now())
+      assert.equal(parseJson((await invoke("schedule_task", { prompt, delaySeconds: 60 })).result).id, timer.id)
       assert.equal((await call("other", undefined, "cancel_scheduled_task", { id: timer.id })).result?.isError, true)
       assert.deepEqual(parseJson((await call("other", undefined, "list_scheduled_tasks", {})).result).tasks, [])
       const recurring = { prompt, cron: "0 9 * * 1-5", timezone: "America/Los_Angeles" }
@@ -401,13 +406,33 @@ describe("session scheduling tools", () => {
       await orchestrator.wakes.tick(new Date(due.getTime() - 1))
       assert.equal(turns.length, 0)
       await Promise.all([orchestrator.wakes.tick(due), orchestrator.wakes.tick(due)])
-      for (let i = 0; i < 200 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
-      assert.equal(turns.length, 1)
+      const waitFor = async (count: number) => {
+        for (let i = 0; i < 200 && turns.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
+        assert.equal(turns.length, count)
+      }
+      await waitFor(1)
       assert.equal(turns[0].sessionId, session.id)
       assert.ok(turns[0].prompt.includes(prompt))
       if (kind === "bot") assert.ok(turns[0].prompt.includes("Look for regressions."))
       assert.equal(turns[0].sessionLookup, undefined)
       assert.equal(turns[0].computerKey, undefined)
+      const wakeRun = turns[0].runId
+      assert.equal((await call(wakeRun, undefined, "get_session", { sessionId: other.id })).result?.isError, true)
+      const child = parseJson((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).result)
+      await waitFor(2)
+      assert.equal(turns[1].sessionId, child.session.id)
+      assert.equal(parseJson((await call(wakeRun, undefined, "get_session", { sessionId: child.session.id })).result).acp, null)
+      await call(turns[1].runId, undefined, "create_session", { prompt: "Inspect tests" })
+      await waitFor(3)
+      for (const turn of turns.slice(1)) {
+        assert.equal(turn.sessionLookup, undefined)
+        assert.equal(turn.computerKey, undefined)
+        assert.equal(turn.steeringKey, undefined)
+      }
+      release()
+      for (let i = 0; i < 200 && (await store.listSessions()).some(s => s.status === "running"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
       assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
     })
   }
@@ -449,6 +474,7 @@ describe("session scheduling tools", () => {
     assert.equal((await send("issue_comment", comment("MEMBER"), "delivery")).json().handled, true)
     assert.equal((await send("issue_comment", comment("MEMBER"), "delivery")).json().deduplicated, true)
     await send("check_suite", { action: "completed", check_suite: completed })
+    await send("check_suite", { action: "completed", check_suite: { ...completed, head_sha: "b".repeat(40) } })
     await send("check_run", { action: "completed", check_run: { ...completed, name: "lint", head_sha: "b".repeat(40) } })
     assert.equal((await rows()).filter(r => r.dueAt).length, 3)
     await call("watching", undefined, "cancel_scheduled_task", { id: comments.id })

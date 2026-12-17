@@ -26,9 +26,10 @@ export type SessionWake = {
   prompt: string
   dueAt: string | null
   cron?: string
+  delaySeconds?: number
   timezone?: string
   watch?: Watch
-  pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">
+  pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
 }
 export type WakeQuery = { sessionId: string } | { pullRequest: string } | { due: string }
 
@@ -55,7 +56,9 @@ type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() =
 // Timers need no live sandbox. A missed interval becomes one catch-up turn.
 export class SessionWakes {
   private timer?: NodeJS.Timeout
-  private ticking?: Promise<void>
+  private polling?: Promise<void>
+  private stopping = false
+  private checks?: Promise<void>
 
   constructor(
     private store: Store,
@@ -65,10 +68,11 @@ export class SessionWakes {
 
   start() {
     if (this.timer) return
+    this.stopping = false
     const poll = () => {
-      if (!this.ticking) this.ticking = this.tick().catch(() => {
+      if (!this.polling) this.polling = this.poll(new Date()).catch(() => {
         console.warn("Could not check scheduled sessions.")
-      }).finally(() => { this.ticking = undefined })
+      }).finally(() => { this.polling = undefined })
     }
     this.timer = setInterval(poll, 5000)
     this.timer.unref()
@@ -78,7 +82,9 @@ export class SessionWakes {
   async stop() {
     clearInterval(this.timer)
     this.timer = undefined
-    await this.ticking
+    this.stopping = true
+    await this.polling
+    await this.checks
   }
 
   private async edit<T>(caller: Session, run: Run, fn: (tx: Store, rows: SessionWake[], slack: boolean) => Promise<T>) {
@@ -116,7 +122,7 @@ export class SessionWakes {
     if (cron) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
     const when = at ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
     if (!Number.isFinite(new Date(when).getTime()) || when <= now.getTime()) throw new Error("Choose a future time.")
-    return this.save(session, run, prompt, { dueAt: new Date(when).toISOString() })
+    return this.save(session, run, prompt, { dueAt: new Date(when).toISOString(), delaySeconds })
   }
 
   async watch(session: Session, run: Run, prompt: string, watch: Watch) {
@@ -128,12 +134,13 @@ export class SessionWakes {
     return this.save(session, run, prompt, { dueAt: null, watch: { ...watch, repository } })
   }
 
-  private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt">) {
+  private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack) => {
       const existing = rows.find(w => w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
-          !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt)))
+          !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
+            (trigger.delaySeconds && trigger.delaySeconds === w.delaySeconds && w.originRunId === run.id))))
       if (existing) return summary(existing)
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
@@ -145,7 +152,8 @@ export class SessionWakes {
   }
 
   // The existing GitHub handler filters signatures, contributors and stale reviews.
-  // Keep only the latest matching signal until the session can inspect the PR.
+  // Coalesce per head. A late event from a superseded commit must never
+  // erase a current event while the session is busy.
   async notify(event: WatchEvent) {
     const pullRequest = event.repository.toLowerCase() + "#" + event.prNumber
     const matched = new Set<string>()
@@ -157,7 +165,8 @@ export class SessionWakes {
         if (!wake) return
         if (event.event === "closed" || current.status === "archived") return tx.removeWake(current.id, row.id)
         const { head, detail, deliveryId } = event
-        await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending: { head, detail, deliveryId } })
+        const pending = [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
+        await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending })
         matched.add(current.id)
       })
     }
@@ -165,35 +174,62 @@ export class SessionWakes {
   }
 
   async tick(now = new Date()) {
-    const due = now.toISOString()
-    for (const row of await this.store.sessionWakes({ due })) {
-      try {
-        const session = await this.store.getSession(row.sessionId)
-        if (!session || await this.store.hasUnfinishedRun(session.id)) continue
-        // Never hold a database lock during a GitHub request.
-        const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
-        const dispatch = await this.store.withSession(session.id, async (tx, current) => {
-          const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
-          if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.deliveryId !== row.pending?.deliveryId) return
-          if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-            pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
-            return tx.removeWake(current.id, wake.id)
-          }
-          if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
-          if (pr && wake.pending?.head && pr.headSha !== wake.pending.head) {
-            return tx.saveWake({ ...wake, dueAt: null, pending: undefined })
-          }
-          const next = wake.cron ? nextTime(wake.cron, wake.timezone!, now) : null
-          const start = await this.enqueue(tx, current, wake)
-          if (!start || (!next && (!wake.watch || wake.watch.once))) await tx.removeWake(current.id, wake.id)
-          else await tx.saveWake({ ...wake, dueAt: next, pending: undefined })
-          return start
-        })
-        dispatch?.()
-      } catch {
-        // Retry transient failures independently, without logging private instructions.
-        console.warn("Could not deliver a scheduled session wake.")
+    await this.poll(now)
+    await this.checks
+  }
+
+  private async poll(now: Date) {
+    const rows = await this.store.sessionWakes({ due: now.toISOString() })
+    // Don't stall the timer poller on external requests. Only active GitHub
+    // calls are drained at shutdown, never the rest of the backlog.
+    if (!this.checks && !this.stopping) {
+      const queue = rows.filter(row => row.watch).values()
+      const worker = async () => {
+        for (const row of queue) {
+          if (this.stopping) return
+          await this.deliver(row, now)
+        }
       }
+      this.checks = Promise.all(Array.from({ length: 4 }, worker)).then(() => { this.checks = undefined })
+    }
+    for (const row of rows) {
+      if (this.stopping) return
+      if (!row.watch) await this.deliver(row, now)
+    }
+  }
+
+  private async deliver(row: SessionWake, now: Date) {
+    try {
+      const session = await this.store.getSession(row.sessionId)
+      if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
+      // Never hold a database lock during a GitHub request.
+      const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
+      if (this.stopping) return
+      const dispatch = await this.store.withSession(session.id, async (tx, current) => {
+        const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
+        if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
+        if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
+          pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          return tx.removeWake(current.id, wake.id)
+        }
+        if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
+        if (pr) {
+          const match = wake.pending?.find(signal => !signal.head || signal.head === pr.headSha)
+          if (!match) return tx.saveWake({ ...wake, dueAt: null, pending: undefined })
+          wake.pending = [match]
+        }
+        const next = wake.cron ? nextTime(wake.cron, wake.timezone!, now) : null
+        const start = await this.enqueue(tx, current, wake)
+        // A temporarily unavailable Slack destination is not a delivery.
+        if (!start) return
+        if (!next && (!wake.watch || wake.watch.once)) await tx.removeWake(current.id, wake.id)
+        else await tx.saveWake({ ...wake, dueAt: next, pending: undefined })
+        return start
+      })
+      dispatch?.()
+    } catch {
+      // Retry transient failures independently, without logging private instructions.
+      console.warn("Could not deliver a scheduled session wake.")
     }
   }
 }

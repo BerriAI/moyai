@@ -1653,6 +1653,28 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+test("a Slack timer waits for its destination and sends no personal Slack tools", async t => {
+  const { store, sessions, turns, complete, start, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Checked." }]
+  const first = await start()
+  const session = (await store.getSession(first.sessionId))!
+  await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Check CI", { delaySeconds: 30 })
+  await complete()
+  const settings = await store.getGatewayGrant("slack:workspace")
+  await store.updateGatewayGrant("slack:workspace", async () => null)
+  const due = new Date(Date.now() + 60_000)
+  await sessions.wakes.tick(due)
+  assert.equal((await store.sessionWakes({ sessionId: first.sessionId })).length, 1)
+  assert.equal(turns.length, 1)
+  await store.updateGatewayGrant("slack:workspace", async () => settings)
+  await sessions.wakes.tick(due)
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  assert.equal(turns[1].sessionId, session.id)
+  assert.equal(turns[1].slackToken, undefined)
+  assert.ok(turns[1].prompt.includes("shared thread"))
+  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+})
+
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {
   const { app, store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }

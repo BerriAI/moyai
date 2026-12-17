@@ -69,9 +69,9 @@ function collectDescendantIds(rootId: string, sessions: Session[]): Set<string> 
   return descendants
 }
 
-function canAccessTarget(caller: Session, target: Session, allOwned: Session[]): boolean {
+function canAccessTarget(caller: Session, target: Session, allOwned: Session[], restricted: boolean): boolean {
   if (target.userId !== caller.userId) return false
-  if (caller.botId) {
+  if (restricted) {
     return target.id === caller.id || collectDescendantIds(caller.id, allOwned).has(target.id)
   }
   return true
@@ -100,6 +100,10 @@ export function registerOrchestration(
     const caller = await store.getSession(run.sessionId)
     if (!caller) return reply.code(403).send()
 
+    // A background turn can delegate, but cannot borrow another session's
+    // interactive permissions through steering, peer ACP or a nested child.
+    const background = (await store.turnStart(caller.id, run.id))?.background === true
+    const restricted = background || !!caller.botId
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: ORCHESTRATION_INSTRUCTIONS },
@@ -201,7 +205,7 @@ export function registerOrchestration(
             operationKey: `orch-create-${randomUUID()}`,
             userId: caller.userId,
             teamId: caller.teamId,
-            interactive: !caller.botId,
+            interactive: !restricted, background,
           })
           if (started) initialRun = { id: started.run.id, status: started.run.status }
         }
@@ -226,7 +230,7 @@ export function registerOrchestration(
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
       const owned = await store.listSessions(caller.userId)
       const descendants = collectDescendantIds(caller.id, owned)
-      const effectiveScope = caller.botId && scope === "all" ? "descendants" : scope
+      const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
       const filtered = owned
         .filter((s) => {
@@ -252,13 +256,13 @@ export function registerOrchestration(
     }, async ({ sessionId }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
-      const acp = endpoint && target.writerEpoch > 0
+      const acp = !background && endpoint && target.writerEpoch > 0
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
@@ -288,12 +292,12 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true)
+        const interactive = !background && (!target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true))
         if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
@@ -319,7 +323,7 @@ export function registerOrchestration(
           operationKey: key,
           userId: caller.userId,
           teamId: caller.teamId,
-          interactive,
+          interactive, background,
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)
@@ -345,7 +349,7 @@ export function registerOrchestration(
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const events = (await store.listEvents(target.id)).filter(
@@ -389,7 +393,7 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const interrupted = await orchestrator.interruptSession(target.id)
@@ -408,7 +412,7 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       try {

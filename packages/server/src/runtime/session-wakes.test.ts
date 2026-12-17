@@ -80,3 +80,38 @@ it("persists timers across restart and atomically queues one durable command acr
   await first.deleteSession(session.id)
   assert.deepEqual(await second.sessionWakes({ sessionId: session.id }), [])
 })
+
+it("a slow batch of PR checks leaves timers free and stops claiming work on shutdown", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let calls = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const initial = new Date()
+  let timerFired = false
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() {
+      if (++calls > 8) await gate
+      return { state: "open", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+    },
+  }, async (_, __, wake) => () => { if (!wake.watch) timerFired = true })
+  for (let prNumber = 1; prNumber <= 8; prNumber++) {
+    const watch = { repository: "example/project", prNumber, event: "pr_comment" as const }
+    await wakes.watch(session, run, "Check the PR", watch)
+    await wakes.notify({ ...watch, detail: "Comment", deliveryId: randomUUID() })
+  }
+  await wakes.schedule(session, run, "Check again", { delaySeconds: 60 }, initial)
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const tick = wakes.tick(new Date(initial.getTime() + 90_000))
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls, 12)
+    assert.ok(timerFired)
+  } finally {
+    const stopped = wakes.stop()
+    release()
+    await Promise.all([tick, stopped])
+  }
+  assert.equal(calls, 12)
+  assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 8)
+})
