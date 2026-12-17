@@ -694,6 +694,9 @@ function App({ account, onAccountChange }: {
             harnesses={harnesses}
             models={models}
             defaults={defaults}
+            modelsLoading={modelsLoading}
+            modelError={modelError}
+            signedIn={Boolean(account)}
             scope={boardScope}
             sidebarCollapsed={boardCollapsed}
             onSelectScope={setBoardScope}

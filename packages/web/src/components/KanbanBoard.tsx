@@ -26,7 +26,7 @@ import {
 import type { HarnessEntry, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
-import { modelForHarness } from "../modelSelection"
+import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import type { OrganizationAction } from "./SessionHistory"
@@ -186,25 +186,23 @@ export function BoardSidebarContent({
               </div>
             )
           })}
-          {summary.counts.unassigned > 0 && (
-            <div
-              className="board-nav-item"
-              data-drop-target={dropTarget === "__unassigned__" || undefined}
-              onDragOver={event => handleDragOver("__unassigned__", event)}
-              onDragLeave={() => setDropTarget(current => current === "__unassigned__" ? null : current)}
-              onDrop={event => handleDrop(null, event)}
+          <div
+            className="board-nav-item"
+            data-drop-target={dropTarget === "__unassigned__" || undefined}
+            onDragOver={event => handleDragOver("__unassigned__", event)}
+            onDragLeave={() => setDropTarget(current => current === "__unassigned__" ? null : current)}
+            onDrop={event => handleDrop(null, event)}
+          >
+            <button
+              className="sidebar-link"
+              aria-current={scope.kind === "unassigned" ? "page" : undefined}
+              onClick={() => onSelectScope({ kind: "unassigned" })}
             >
-              <button
-                className="sidebar-link"
-                aria-current={scope.kind === "unassigned" ? "page" : undefined}
-                onClick={() => onSelectScope({ kind: "unassigned" })}
-              >
-                <Inbox size={15} aria-hidden />
-                <span>No project</span>
-                <small>{summary.counts.unassigned}</small>
-              </button>
-            </div>
-          )}
+              <Inbox size={15} aria-hidden />
+              <span>No project</span>
+              <small>{summary.counts.unassigned}</small>
+            </button>
+          </div>
         </>
       )}
     </div>
@@ -335,6 +333,10 @@ function NewTaskDialog({
   harnesses,
   models,
   defaults,
+  modelsLoading,
+  modelError,
+  signedIn,
+  onFolderCreated,
   onCreated,
 }: {
   open: boolean
@@ -344,37 +346,58 @@ function NewTaskDialog({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  modelsLoading: boolean
+  modelError: string
+  signedIn: boolean
+  onFolderCreated: () => Promise<void>
   onCreated: (session: Session, folderCreated: boolean) => Promise<void>
 }) {
-  const initialHarness = defaults?.harnessId || harnesses[0]?.id || "claude-code"
   const [prompt, setPrompt] = React.useState("")
   const [folderChoice, setFolderChoice] = React.useState<string>(defaultFolderId ?? "")
   const [newFolderName, setNewFolderName] = React.useState("")
-  const [harnessId, setHarnessId] = React.useState(initialHarness)
-  const [modelId, setModelId] = React.useState(() => defaults?.modelId || modelForHarness(models, initialHarness) || "")
+  const [pendingFolder, setPendingFolder] = React.useState<SessionFolder | null>(null)
+  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  const wasOpenRef = React.useRef(false)
+  const createdFolderIdRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
-    if (!open) return
-    const nextHarness = defaults?.harnessId || harnesses[0]?.id || "claude-code"
+    const justOpened = open && !wasOpenRef.current
+    wasOpenRef.current = open
+    if (!justOpened) return
     setPrompt("")
     setFolderChoice(defaultFolderId ?? "")
     setNewFolderName("")
-    setHarnessId(nextHarness)
-    setModelId(defaults?.modelId || modelForHarness(models, nextHarness) || "")
+    setPendingFolder(null)
+    setDraftChoice(undefined)
     setError("")
     setBusy(false)
-  }, [open, defaultFolderId, defaults, harnesses, models])
+    createdFolderIdRef.current = null
+  }, [open, defaultFolderId])
+
+  const effectiveDefaults: SessionDefaults = defaults ?? {
+    harnessId: harnesses[0]?.id ?? "claude-code",
+    modelId: "",
+  }
+  const { harnessId, modelId: selectedModel } = selectDraftDefaults(models, effectiveDefaults, draftChoice)
 
   function selectHarness(next: string) {
-    setHarnessId(next)
-    const recommended = modelForHarness(models, next)
-    if (recommended) setModelId(recommended)
+    setDraftChoice(previous => selectDraftHarness(models, next, previous))
   }
 
+  function selectModel(next: string) {
+    setDraftChoice(current => ({ ...current, modelId: next }))
+  }
+
+  const folderOptions = React.useMemo(() => {
+    if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
+    return [...folders, pendingFolder]
+  }, [folders, pendingFolder])
+
+  const catalogLoading = modelsLoading || (harnesses.length === 0 && !modelError)
   const needsNewFolder = folderChoice === "__new__"
-  const disabled = busy || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
+  const disabled = busy || catalogLoading || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
@@ -382,17 +405,23 @@ function NewTaskDialog({
     setBusy(true)
     setError("")
     try {
+      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError)
       let folderId: string | null = folderChoice && folderChoice !== "__new__" ? folderChoice : null
-      let folderCreated = false
+      let folderCreated = Boolean(createdFolderIdRef.current && folderId === createdFolderIdRef.current)
       if (needsNewFolder) {
         const saved = await api.saveFolder(newFolderName.trim())
         folderId = saved.folder.id
         folderCreated = true
+        createdFolderIdRef.current = saved.folder.id
+        setPendingFolder(saved.folder)
+        setFolderChoice(saved.folder.id)
+        setNewFolderName("")
+        void onFolderCreated().catch(() => {})
       }
       const created = await api.createSession({
         prompt: prompt.trim(),
-        harnessId,
-        modelId: modelId || undefined,
+        harnessId: options.harnessId,
+        modelId: options.modelId,
         folderId,
         operationKey: `op-${crypto.randomUUID()}`,
       })
@@ -406,7 +435,7 @@ function NewTaskDialog({
 
   const harnessChoices = harnesses.length > 0
     ? harnesses
-    : [{ id: initialHarness, name: harnessDisplayName(initialHarness, []), description: "" }]
+    : [{ id: effectiveDefaults.harnessId, name: harnessDisplayName(effectiveDefaults.harnessId, []), description: "" }]
 
   return (
     <ManagementDialog
@@ -447,7 +476,7 @@ function NewTaskDialog({
             onChange={event => setFolderChoice(event.target.value)}
           >
             <option value="">No project</option>
-            {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+            {folderOptions.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
             <option value="__new__">+ New project…</option>
           </select>
         </Field>
@@ -487,10 +516,11 @@ function NewTaskDialog({
           <Field label="Model">
             <select
               className="management-input"
-              value={modelId}
+              value={selectedModel}
               disabled={busy}
-              onChange={event => setModelId(event.target.value)}
+              onChange={event => selectModel(event.target.value)}
             >
+              {!selectedModel && <option value="" disabled>Select a model…</option>}
               {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
             </select>
           </Field>
@@ -508,6 +538,9 @@ export function KanbanBoard({
   harnesses,
   models,
   defaults,
+  modelsLoading,
+  modelError,
+  signedIn,
   scope,
   sidebarCollapsed,
   onSelectScope,
@@ -521,6 +554,9 @@ export function KanbanBoard({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  modelsLoading: boolean
+  modelError: string
+  signedIn: boolean
   scope: BoardScope
   sidebarCollapsed: boolean
   onSelectScope: (scope: BoardScope) => void
@@ -595,9 +631,7 @@ export function KanbanBoard({
                     {folder.name} ({summary.counts.byFolder[folder.id] ?? 0})
                   </option>
                 ))}
-                {summary.counts.unassigned > 0 && (
-                  <option value="unassigned">No project ({summary.counts.unassigned})</option>
-                )}
+                <option value="unassigned">No project ({summary.counts.unassigned})</option>
               </optgroup>
             )}
           </select>
@@ -758,6 +792,10 @@ export function KanbanBoard({
         harnesses={harnesses}
         models={models}
         defaults={defaults}
+        modelsLoading={modelsLoading}
+        modelError={modelError}
+        signedIn={signedIn}
+        onFolderCreated={onOrganized}
         onCreated={async (session, folderCreated) => {
           setStartedTask(session)
           if (folderCreated && session.folderId) {

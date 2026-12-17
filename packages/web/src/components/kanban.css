@@ -650,9 +650,10 @@
 
 @media (max-width: 720px) {
   .kanban-panel {
+    flex: 1;
     height: auto;
-    min-height: calc(100dvh - 52px);
-    overflow: visible;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .kanban-header {
@@ -679,9 +680,11 @@
   }
 
   .kanban-board-scroll {
+    flex: 1;
+    min-height: 0;
     padding: 12px 14px 24px;
-    overflow-x: visible;
-    overflow-y: visible;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .kanban-columns {
