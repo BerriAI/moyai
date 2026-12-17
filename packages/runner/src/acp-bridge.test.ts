@@ -991,8 +991,9 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
+    const slackFiles = "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
-      github ? "download_file,send_file,open_pull_request" : "download_file,send_file")
+      github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
     const attached = active.filter(line => line.method === "_moyai/attach_prepared_mcp")
     assert.equal(attached.length, refuse ? 1 : 2)
