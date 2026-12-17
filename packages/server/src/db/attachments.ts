@@ -92,11 +92,10 @@ export class PostgresAttachments implements AttachmentStore {
       AND owner_id = $2 AND team_id IS NOT DISTINCT FROM $3`, [id, owner.id, owner.teamId])
   }
 
-  // Runs in the transaction that queues the turn, and moves no bytes. A file belongs to the first chat it is sent in.
-  // Claiming it there again changes nothing, so a send that failed can be retried.
+  // Runs in the transaction that queues the turn, and moves no bytes. A send that fails keeps every draft.
   async claim(session: Session, ids: string[]) {
     const { rows } = await this.db.execute<Upload>(sql`UPDATE web_uploads SET session_id = ${session.id}
-      WHERE (session_id IS NULL OR session_id = ${session.id}) AND chunks IS NOT NULL AND id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
+      WHERE session_id IS NULL AND chunks IS NOT NULL AND id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
         AND owner_id = ${session.userId} AND team_id IS NOT DISTINCT FROM ${session.teamId}
       RETURNING id, name, size::float8 AS size`)
     return ids.map(id => rows.find(file => file.id === id) ?? unavailable())
@@ -175,10 +174,10 @@ export class MemoryAttachments implements AttachmentStore {
 
   private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; chats: Set<string> }>()
 
-  // Nothing here can undo a failed send. A file is never deleted with a chat: it goes back to its uploader's unsent files and expires there.
-  delete(sessionId: string) {
+  // Nothing here can undo a failed send. A chat that never got a message gives back the files it took: they are unsent again.
+  delete(sessionId: string, unsent: boolean) {
     this.sessions.delete(sessionId)
-    for (const held of this.uploads.values()) held.chats.delete(sessionId)
+    for (const [id, held] of this.uploads) if (held.chats.delete(sessionId) && !unsent && !held.chats.size) this.uploads.delete(id)
   }
 
   copyUploads(sessionId: string, targetId: string) {
@@ -221,7 +220,7 @@ export class MemoryAttachments implements AttachmentStore {
   async claim(session: Session, ids: string[]) {
     const files = ids.map(id => {
       const held = this.uploads.get(id)
-      if (!held?.parts || (held.chats.size && !held.chats.has(session.id)) || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
+      if (!held?.parts || held.chats.size || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
       return held
     })
     for (const held of files) held.chats.add(session.id)

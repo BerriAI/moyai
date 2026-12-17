@@ -28,8 +28,8 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   const upload = (name: string, contents: Buffer, headers: Record<string, string> = owner) => app.inject({
     method: "POST", url: `/api/uploads?name=${name}`, payload: contents, headers: { ...headers, "content-type": UPLOAD_CONTENT_TYPE },
   })
-  const send = (uploadIds: string[], prompt = "read", headers = owner) => app.inject({
-    method: "POST", url: "/api/sessions", payload: { operationKey, prompt, uploadIds }, headers,
+  const send = (uploadIds: string[], prompt = "read", headers = owner, key = operationKey) => app.inject({
+    method: "POST", url: "/api/sessions", payload: { operationKey: key, prompt, uploadIds }, headers,
   })
   const bytes = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 65), Buffer.from("🗿 notes")])
   assert.equal((await upload("incomplete.md", bytes.subarray(0, 1024 * 1024))).statusCode, 400)
@@ -91,14 +91,16 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.deepEqual((await read(token)).rawPayload, bytes)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await read(token)).statusCode, 403)
-  // A sent file stays with its chat. It can be sent there again, and its uploader can no longer remove it.
+  // A sent file stays with its chat: its uploader can no longer remove it, and no other chat can take it.
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: owner })
-  const again = await app.inject({ method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "again", uploadIds: [id] }, headers: owner })
-  assert.equal(again.statusCode, 202, again.body)
+  assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)
+  assert.equal((await app.inject({ url, headers: owner })).statusCode, 200)
   const fork = await store.createSession({ ...session, id: randomUUID(), latestEventSeq: 0 })
   await store.copyTranscript((await store.getSession(session.id))!, fork.id, ["user_message"], "Codex")
   await store.deleteSession(session.id)
   const copied = await app.inject({ url: `/api/sessions/${fork.id}/uploads/${id}?seq=1`, headers: owner })
   assert.deepEqual(copied.rawPayload, bytes)
   await store.deleteSession(fork.id)
+  // A deleted chat's files are deleted with it.
+  assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)
 })
