@@ -1,0 +1,42 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { SessionSchema } from "@moyai/shared"
+import { filterHistoryRows, historyRows, SessionHistory } from "../src/components/SessionHistory"
+
+const original = "2026-11-22T12:00:00Z"
+const later = "2026-11-24T12:00:00Z"
+const first = SessionSchema.parse({
+  id: "first", title: "Slack · can we fix this", userId: "person", modelId: "test", harnessId: "test", blueprintId: "test",
+  createdAt: original, updatedAt: "2026-11-25T12:00:00Z", lastActiveAt: "2026-11-25T12:00:00Z",
+  lastUserMessage: { at: original, text: "The recording will not open" },
+})
+
+test("background activity cannot reorder history or take the place of a preview", () => {
+  const recent = { ...first, id: "recent", title: "Publish notes", lastUserMessage: { at: later, text: "Share the draft" } }
+  const legacy = { ...first, id: "legacy", createdAt: "2026-11-23T12:00:00Z", lastUserMessage: undefined }
+  const rows = historyRows([first, legacy, recent], new Set(["first"]))
+  assert.deepEqual(rows.map(r => r.session.id), ["recent", "legacy", "first"])
+  assert.equal(rows[0].preview, "Share the draft")
+  assert.equal(rows[1].sent.toISOString(), new Date(legacy.createdAt).toISOString())
+  assert.equal(rows[2].title, first.lastUserMessage?.text)
+  assert.equal(rows[2].preview, "")
+})
+
+test("keeps Slack formatting out of the title and avoids repeating an automatic title", () => {
+  const session = { ...first, title: "Slack · *Example* [5:42 PM] Fix preview", status: "waiting_approval" as const,
+    lastUserMessage: { at: later, text: "Fix preview on mobile" } }
+  const rows = historyRows([session], new Set([session.id]))
+  assert.equal(rows[0].title, "Fix preview")
+  assert.equal(rows[0].preview, "")
+  assert.deepEqual(filterHistoryRows(rows, "mobile"), rows)
+  assert.deepEqual(filterHistoryRows(rows, "missing"), [])
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows, selected: session.id, onOpen() {}, onDelete() {},
+  }))
+  assert.match(markup, /aria-current="page"/)
+  assert.match(markup, /data-status="waiting_approval">Needs approval/)
+  assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
+  assert.doesNotMatch(markup, /class="session-preview"/)
+})

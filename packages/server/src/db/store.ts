@@ -6,7 +6,7 @@ import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sq
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
-import { summarizeFeedback } from "@moyai/shared"
+import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
   Automation,
@@ -124,6 +124,19 @@ export interface SessionTextMatch {
   match: string | null
 }
 
+type PreviewOptions = { userAuthored?: boolean }
+type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
+
+// Project only the authored event text. Run prompts can include private thread context.
+function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
+  if (kind !== "user_message" || !options?.userAuthored || typeof payload.text !== "string") return
+  const source = payload.source as { kind?: string; ts?: string } | undefined
+  const slack = source?.kind === "slack"
+  const text = (slack ? slackVisibleText(payload.text) : payload.text).replace(/\s+/g, " ").trim()
+  // Leave the full message in the transcript. Avoid cutting a surrogate pair.
+  return { text: text.slice(0, 96).replace(/[\uD800-\uDBFF]$/, ""), slackTs: slack ? source.ts : undefined }
+}
+
 const sessionSearchKinds = ["user_message", "assistant_message"] as const satisfies readonly SessionEventKind[]
 
 function likePattern(query: string): string {
@@ -166,7 +179,7 @@ export interface Store {
   // Sessions
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
-  listSessions(userId?: string): Promise<Session[]>
+  listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
   /** Newest first, excluding non-conversation events. */
@@ -194,12 +207,15 @@ export interface Store {
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
+  clearSlackPreview(sessionId: string, ts: string): Promise<void>
+
   // Persisted monotonic session events (for disconnect/reconnect cursors)
   appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   /** Optional cross-process push notification when a session appends an event. */
@@ -1015,7 +1031,17 @@ export class PostgresStore implements Store {
     return row ? mapSession(row) : null
   }
 
-  async listSessions(userId?: string): Promise<Session[]> {
+  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
+    if (userId && options?.sidebar) {
+      const rows = await this.db.select({
+        ...getTableColumns(sessionsTable),
+        lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
+      }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
+        .orderBy(desc(sessionsTable.updatedAt))
+      return rows.map(({ lastUserMessage, ...row }) => ({
+        ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+      }))
+    }
     const rows = userId
       ? await this.db
           .select()
@@ -1186,27 +1212,40 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
+  async clearSlackPreview(sessionId: string, ts: string) {
+    await this.db.execute(sql`
+      UPDATE sessions SET last_user_message = jsonb_build_object('at', last_user_message->'at', 'text', '')
+      WHERE id = ${sessionId} AND last_user_message->>'slackTs' = ${ts}
+      RETURNING pg_notify(${USER_SESSIONS_CHANNEL}, user_id)`)
+  }
+
   async appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent> {
     const id = `evt-${randomUUID()}`
+    const message = sidebarMessage(kind, payload, options)
+    const preview = message
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-          last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
-        RETURNING latest_event_seq
+          last_active_at = now(), updated_at = now() ${preview} WHERE id = ${sessionId}
+        RETURNING latest_event_seq, user_id
       ),
       inserted AS (
         INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
         SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
         RETURNING seq, created_at
       )
-      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}) FROM inserted`)
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId})
+        ${message ? sql`, pg_notify(${USER_SESSIONS_CHANNEL}, (SELECT user_id FROM next))` : sql``}
+      FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
@@ -1910,6 +1949,7 @@ export class MemoryStore implements Store {
   private sessions = new Map<string, Session>()
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
+  private sidebarMessages = new Map<string, SidebarMessage>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
@@ -1993,10 +2033,15 @@ export class MemoryStore implements Store {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
   }
-  async listSessions(userId?: string): Promise<Session[]> {
-    return [...this.sessions.values()]
+  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
+    const sessions = [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    if (!userId || !options?.sidebar) return sessions
+    return sessions.map(session => {
+      const message = this.sidebarMessages.get(session.id)
+      return message ? { ...session, lastUserMessage: { at: message.at, text: message.text } } : session
+    })
   }
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
     const events = this.events.get(sessionId) ?? []
@@ -2034,6 +2079,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
     this.attachments.delete(id)
@@ -2108,11 +2154,20 @@ export class MemoryStore implements Store {
     return { ...next }
   }
 
+  async clearSlackPreview(sessionId: string, ts: string) {
+    const session = this.sessions.get(sessionId)
+    const previous = this.sidebarMessages.get(sessionId)
+    if (!session || previous?.slackTs !== ts) return
+    this.sidebarMessages.set(sessionId, { at: previous.at, text: "" })
+    this.notifyUserSessions(session.userId)
+  }
+
   async appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent> {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error(`Session ${sessionId} not found`)
@@ -2131,6 +2186,11 @@ export class MemoryStore implements Store {
     const list = this.events.get(sessionId) ?? []
     list.push(evt)
     this.events.set(sessionId, list)
+    const message = sidebarMessage(kind, payload, options)
+    if (message) {
+      this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
+      this.notifyUserSessions(session.userId)
+    }
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {

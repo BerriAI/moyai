@@ -80,7 +80,7 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const sessions = await store.listSessions(user.id)
+    const sessions = await store.listSessions(user.id, { sidebar: true })
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
@@ -209,7 +209,7 @@ export function registerSessionRoutes(
       ? await orchestrator.startTurn({
           interactive: true,
           sessionId: session.id,
-          prompt: input.prompt,
+          prompt: input.prompt, userAuthored: true,
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
@@ -300,7 +300,7 @@ export function registerSessionRoutes(
 
     const selection = await skills.select(user.id, input.content, input.mentions)
     const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
-      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
+      sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId,
     })
     if (steered) {
@@ -311,7 +311,7 @@ export function registerSessionRoutes(
     const result = await orchestrator.startWebTurn({
       interactive: true,
       sessionId: id,
-      prompt: input.content,
+      prompt: input.content, userAuthored: true,
       ...selection,
       modelId: input.modelId,
       operationKey,
