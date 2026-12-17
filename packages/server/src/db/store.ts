@@ -1,8 +1,9 @@
+import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -61,9 +62,11 @@ export interface DirectoryUser {
   grantIds: string[]
   createdAt: string
   lastSignInAt: string | null
+  /** The identity provider vouched for `email`, or an admin assigned it. Unverified emails stay out of workload identity tokens. */
+  emailVerified?: boolean
 }
 
-export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
+export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt" | "emailVerified">>
   & { revokeSessions?: boolean; addGrantId?: string }
 
 export interface StoredSetting {
@@ -85,7 +88,7 @@ export interface SessionPullRequest {
   /** A wake the owning session could not take while busy, delivered once its turn finishes. */
   pendingPrompt: string | null
   pendingOperationKey: string | null
-  status: "open" | "clean" | "closed"
+  status: "open" | "clean" | "merged" | "closed"
   updatedAt: string
 }
 
@@ -179,6 +182,10 @@ export interface Store {
   // Sessions
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
+  listFolders(userId: string): Promise<SessionFolder[]>
+  saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
+  deleteFolder(userId: string, id: string): Promise<boolean>
+  moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
@@ -204,6 +211,7 @@ export interface Store {
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
+  countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -274,7 +282,9 @@ export interface Store {
   markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null>
   compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
     expected: string | null, next: string | null): Promise<boolean>
-  /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
+  /** List tracked pull requests, optionally filtered to a set of session IDs. */
+  listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
+  /** Rows with a queued wake still to deliver (any status but closed/merged), e.g. to resume after a restart. */
   listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
   /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
   listPendingPullRequestTriggers(): Promise<SessionPullRequest[]>
@@ -296,6 +306,8 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
+  initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
@@ -1005,6 +1017,16 @@ export class PostgresStore implements Store {
   }
 
   async createSession(s: Session): Promise<Session> {
+    if (!s.folderId) return this.insertSession(s)
+    return this.db.transaction(async tx => {
+      // A harness switch can inherit a folder that has just been deleted.
+      const folder = await tx.execute(sql`SELECT id FROM session_folders
+        WHERE id = ${s.folderId} AND user_id = ${s.userId} FOR KEY SHARE`)
+      return new PostgresStore(this.pool, tx).insertSession(folder.rowCount ? s : { ...s, folderId: null })
+    })
+  }
+
+  private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
       lastActiveAt: new Date(s.lastActiveAt),
@@ -1015,7 +1037,7 @@ export class PostgresStore implements Store {
       const [chat] = await insert.onConflictDoUpdate({
         target: [sessionsTable.userId, sessionsTable.botId],
         targetWhere: sql`is_bot_chat`,
-        set: { title: s.title },
+        set: { title: sql`CASE WHEN sessions.title_edited THEN sessions.title ELSE excluded.title END` },
       }).returning()
       await this.notifyUserSessions(this.db, chat.userId)
       return mapSession(chat)
@@ -1029,6 +1051,44 @@ export class PostgresStore implements Store {
     const query = this.db.select().from(sessionsTable).where(eq(sessionsTable.id, id))
     const [row] = await (lock ? query.for(lock) : query)
     return row ? mapSession(row) : null
+  }
+
+  async listFolders(userId: string) {
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+  }
+
+  async saveFolder(userId: string, name: string, id?: string) {
+    try {
+      const { rows } = await this.db.execute<SessionFolder>(id
+        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name`
+        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name`)
+      if (rows.length) await this.notifyUserSessions(this.db, userId)
+      return rows[0] ?? null
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505") return null
+      throw error
+    }
+  }
+
+  async deleteFolder(userId: string, id: string) {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute(sql`DELETE FROM session_folders WHERE id = ${id} AND user_id = ${userId}`)
+      if (!result.rowCount) return false
+      await tx.execute(sql`UPDATE sessions SET folder_id = NULL WHERE user_id = ${userId} AND folder_id = ${id}`)
+      await this.notifyUserSessions(tx, userId)
+      return true
+    })
+  }
+
+  async moveSession(userId: string, id: string, folderId: string | null) {
+    return this.db.transaction(async tx => {
+      // Serialize moves with deletion so a concurrent move cannot strand a session.
+      if (folderId !== null && !(await tx.execute(sql`SELECT id FROM session_folders
+        WHERE id = ${folderId} AND user_id = ${userId} FOR KEY SHARE`)).rowCount) return false
+      const result = await tx.execute(sql`UPDATE sessions SET folder_id = ${folderId} WHERE id = ${id} AND user_id = ${userId}`)
+      if (result.rowCount) await this.notifyUserSessions(tx, userId)
+      return !!result.rowCount
+    })
   }
 
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
@@ -1191,6 +1251,16 @@ export class PostgresStore implements Store {
       .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
     return rows.map(mapRun)
+  }
+
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const rows = await this.db
+      .select({ sessionId: runsTable.sessionId, count: sql<number>`count(*)::int` })
+      .from(runsTable)
+      .where(inArray(runsTable.sessionId, sessionIds))
+      .groupBy(runsTable.sessionId)
+    return Object.fromEntries(rows.map(row => [row.sessionId, Number(row.count)]))
   }
 
   async hasCompletedRun(sessionId: string) {
@@ -1753,9 +1823,18 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const query = this.db.select().from(sessionPullRequestsTable)
+    const rows = sessionIds
+      ? await query.where(inArray(sessionPullRequestsTable.sessionId, sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
+      : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
+    return rows.map(mapSessionPullRequest)
+  }
+
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     const rows = await this.db.select().from(sessionPullRequestsTable)
-      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), ne(sessionPullRequestsTable.status, "closed")))
+      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), notInArray(sessionPullRequestsTable.status, ["closed", "merged"])))
     return rows.map(mapSessionPullRequest)
   }
 
@@ -1890,9 +1969,52 @@ export class PostgresStore implements Store {
     await this.db.insert(appSettingsTable).values({ key, value })
       .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
   }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    await this.db.insert(appSettingsTable).values({ key, value }).onConflictDoNothing()
+    const stored = await this.getSetting(key)
+    if (!stored) throw new Error(`Setting ${key} could not be initialized.`)
+    return stored
+  }
 }
 
 export class MemoryStore implements Store {
+  private folders = new Map<string, SessionFolder & { userId: string }>()
+
+  async listFolders(userId: string) {
+    return [...this.folders.values()].filter(folder => folder.userId === userId)
+      .map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async saveFolder(userId: string, name: string, id?: string) {
+    if (id && this.folders.get(id)?.userId !== userId) return null
+    for (const folder of this.folders.values()) {
+      if (folder.userId === userId && folder.name === name && folder.id !== id) return null
+    }
+    const folder = { id: id ?? randomUUID(), name }
+    this.folders.set(folder.id, { ...folder, userId })
+    this.notifyUserSessions(userId)
+    return folder
+  }
+
+  async deleteFolder(userId: string, id: string) {
+    if (this.folders.get(id)?.userId !== userId) return false
+    this.folders.delete(id)
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && session.folderId === id) session.folderId = null
+    }
+    this.notifyUserSessions(userId)
+    return true
+  }
+
+  async moveSession(userId: string, id: string, folderId: string | null) {
+    const session = this.sessions.get(id)
+    if (session?.userId !== userId || (folderId !== null && this.folders.get(folderId)?.userId !== userId)) return false
+    session.folderId = folderId
+    this.notifyUserSessions(userId)
+    return true
+  }
+
   readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
@@ -2016,10 +2138,11 @@ export class MemoryStore implements Store {
   }
 
   async createSession(s: Session): Promise<Session> {
+    if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
       if (chat) {
-        chat.title = s.title
+        if (!chat.titleEdited) chat.title = s.title
         this.notifyUserSessions(chat.userId)
         return { ...chat }
       }
@@ -2133,6 +2256,15 @@ export class MemoryStore implements Store {
     const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
       .map(e => [e.runId, String(e.payload.text)]))
     return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
+  }
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const wanted = new Set(sessionIds)
+    const counts: Record<string, number> = {}
+    for (const run of this.runs.values()) {
+      if (wanted.has(run.sessionId)) counts[run.sessionId] = (counts[run.sessionId] ?? 0) + 1
+    }
+    return counts
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -2494,9 +2626,17 @@ export class MemoryStore implements Store {
     this.pullRequests.set(key, { ...existing, [field]: next, updatedAt: new Date().toISOString() })
     return true
   }
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const wanted = sessionIds ? new Set(sessionIds) : null
+    return [...this.pullRequests.values()]
+      .filter(pr => !wanted || wanted.has(pr.sessionId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(pr => ({ ...pr }))
+  }
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     return [...this.pullRequests.values()]
-      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed" && pr.status !== "merged")
       .map(pr => ({ ...pr }))
   }
   async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
@@ -2608,6 +2748,13 @@ export class MemoryStore implements Store {
     if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     else this.settings.delete(key)
   }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    if (!this.settings.has(key)) {
+      this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
+    }
+    return (await this.getSetting(key))!
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
@@ -2675,6 +2822,7 @@ function mapUser(r: typeof usersTable.$inferSelect): DirectoryUser {
     ...r,
     createdAt: toIso(r.createdAt),
     lastSignInAt: r.lastSignInAt ? toIso(r.lastSignInAt) : null,
+    emailVerified: r.emailVerified ?? undefined,
   }
 }
 

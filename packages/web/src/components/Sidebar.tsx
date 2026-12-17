@@ -1,16 +1,16 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
+  Bot, BookOpen, Clock3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
-import type { Session } from "@moyai/shared"
+import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
-import { ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory } from "./SessionHistory"
+import { Field, ManagementDialog } from "./ManagementUI"
+import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
@@ -33,6 +33,8 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  folders: SessionFolder[]
+  onOrganized(): Promise<void>
   sessions: Session[]
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
@@ -87,10 +89,79 @@ function RailButton({ label, active, onClick, children }: {
   </Tooltip.Root>
 }
 
-export function SidebarPane({ title, className, onCollapse, header, children }: {
-  title: string; className: string; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
+const paneWidthKey = "moyai.sidebar-pane-width"
+const paneMinWidth = 200
+const paneMaxWidth = 480
+
+function clampPaneWidth(width: number) {
+  return Math.round(Math.min(Math.max(width, paneMinWidth), paneMaxWidth))
+}
+
+function savedPaneWidth(): number | null {
+  try {
+    const width = Number(localStorage.getItem(paneWidthKey))
+    return width > 0 ? clampPaneWidth(width) : null
+  } catch { return null }
+}
+
+function PaneResizer({ width, onResize }: { width: number | null; onResize: (width: number | null) => void }) {
+  const drag = React.useRef<{ pointerId: number; startX: number; startWidth: number }>(null)
+  const [dragging, setDragging] = React.useState(false)
+
+  React.useEffect(() => {
+    if (!dragging) return
+    const { cursor, userSelect } = document.body.style
+    document.body.style.cursor = "col-resize"
+    document.body.style.userSelect = "none"
+    return () => {
+      document.body.style.cursor = cursor
+      document.body.style.userSelect = userSelect
+    }
+  }, [dragging])
+
+  function currentWidth(handle: HTMLElement) {
+    if (width) return width
+    const pane = handle.previousElementSibling
+    return pane instanceof HTMLElement ? pane.getBoundingClientRect().width : paneMinWidth
+  }
+  function release(event: React.PointerEvent) {
+    if (drag.current?.pointerId !== event.pointerId) return
+    drag.current = null
+    setDragging(false)
+  }
+  return <div className="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"
+    aria-valuemin={paneMinWidth} aria-valuemax={paneMaxWidth} aria-valuenow={width ?? undefined}
+    tabIndex={0} data-dragging={dragging || undefined} title="Drag to resize. Double-click to reset."
+    onPointerDown={event => {
+      if (event.button !== 0) return
+      drag.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: currentWidth(event.currentTarget) }
+      event.currentTarget.setPointerCapture(event.pointerId)
+      setDragging(true)
+    }}
+    onPointerMove={event => {
+      if (drag.current?.pointerId !== event.pointerId) return
+      onResize(clampPaneWidth(drag.current.startWidth + event.clientX - drag.current.startX))
+    }}
+    onPointerUp={release}
+    onPointerCancel={release}
+    onDoubleClick={() => onResize(null)}
+    onKeyDown={event => {
+      switch (event.key) {
+        case "ArrowLeft": onResize(clampPaneWidth(currentWidth(event.currentTarget) - 16)); break
+        case "ArrowRight": onResize(clampPaneWidth(currentWidth(event.currentTarget) + 16)); break
+        case "Home": onResize(paneMinWidth); break
+        case "End": onResize(paneMaxWidth); break
+        case "Enter": onResize(null); break
+        default: return
+      }
+      event.preventDefault()
+    }} />
+}
+
+export function SidebarPane({ title, className, style, onCollapse, header, children }: {
+  title: string; className: string; style?: React.CSSProperties; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
 }) {
-  return <nav aria-label={title} className={`sidebar-pane ${className}`}>
+  return <nav aria-label={title} className={`sidebar-pane ${className}`} style={style}>
     {(header || onCollapse) && <header>
       {header || <h2>{title}</h2>}
       {onCollapse && <SidebarToggle collapsed={false} onToggle={onCollapse} />}
@@ -101,10 +172,12 @@ export function SidebarPane({ title, className, onCollapse, header, children }: 
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  sessions, activeSessionId, onSelectSession, onDeleteSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
+  const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
+  const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
@@ -124,9 +197,19 @@ export function Sidebar({
     finally { setBusy(false); setDeleting(undefined) }
   }
 
+  function resizePane(width: number | null) {
+    setPaneWidth(width)
+    try {
+      if (width === null) localStorage.removeItem(paneWidthKey)
+      else localStorage.setItem(paneWidthKey, String(width))
+    } catch { /* Keep the width for this page when storage is unavailable. */ }
+  }
+
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
   const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
+  // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
+  const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -159,14 +242,17 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar">
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
-    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
+      </button>
+      <button className="new-folder" title="New folder" aria-label="New folder" onClick={() => setAction({ kind: "New folder" })}>
+        <FolderPlus size={16} />
       </button></div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={14} />
@@ -179,10 +265,13 @@ export function Sidebar({
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
       </div>
     </SidebarPane>}
+    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {action && <OrganizeDialog action={action} folders={folders} onClose={() => setAction(undefined)}
+      onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}
       title="Delete session?" footer={<>
         <Button autoFocus variant="ghost" onClick={() => setDeleting(undefined)} disabled={busy}>Cancel</Button>
@@ -205,4 +294,79 @@ export function Sidebar({
   return <aside className="sidebar" aria-label="Sidebar">
     {navigation}
   </aside>
+}
+
+function OrganizeDialog({ action, folders, onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; onClose(): void; onSaved(): Promise<void>
+}) {
+  const [name, setName] = React.useState("folder" in action ? action.folder.name :
+    action.kind === "Rename session" ? action.session.title : "")
+  const current = action.kind === "Move to folder" ? action.session.folderId : null
+  const [destination, setDestination] = React.useState(current ?? (folders.length ? "" : "new"))
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const deleting = action.kind === "Delete folder"
+  const moving = action.kind === "Move to folder"
+  const needsName = !deleting && (!moving || destination === "new")
+  const disabled = busy || (needsName ? !name.trim() : moving && destination === (current ?? ""))
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault()
+    if (disabled) return
+    setBusy(true)
+    setError("")
+    try {
+      switch (action.kind) {
+        case "New folder":
+        case "Rename folder":
+          await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined)
+          break
+        case "Delete folder":
+          await api.deleteFolder(action.folder.id)
+          break
+        case "Rename session":
+          await api.editSession(action.session.id, { title: name.trim() })
+          break
+        case "Move to folder": {
+          let folderId = destination || null
+          if (destination === "new") {
+            folderId = (await api.saveFolder(name.trim())).folder.id
+            setDestination(folderId)
+            await onSaved()
+          }
+          await api.editSession(action.session.id, { folderId })
+          break
+        }
+      }
+      await onSaved()
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn’t save changes. Try again.")
+      setBusy(false)
+    }
+  }
+
+  return <ManagementDialog open title={action.kind} onOpenChange={open => { if (!open && !busy) onClose() }}
+    footer={<>
+      <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
+      <Button form="organize-session" type="submit" variant={deleting ? "destructive" : "default"} disabled={disabled}>
+        {busy ? "Saving…" : deleting ? "Delete folder" : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
+      </Button>
+    </>}>
+    <form id="organize-session" onSubmit={save}>
+      {deleting && <p>Delete “{action.folder.name}”? Its sessions will return to the main list.</p>}
+      {moving && <Field label="Destination">
+        <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
+          <option value="">No folder</option>
+          {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+          <option value="new">New folder…</option>
+        </select>
+      </Field>}
+      {needsName && <Field label={action.kind === "Rename session" ? "Session name" : "Folder name"}>
+        <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
+          maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
+      </Field>}
+      {error && <p role="alert">{error}</p>}
+    </form>
+  </ManagementDialog>
 }

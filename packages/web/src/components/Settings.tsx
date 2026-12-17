@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Blocks, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -8,21 +8,24 @@ import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
+import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
+import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
+const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -30,6 +33,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   models: ModelItem[]
   modelsError: string
   onCatalogChange: () => Promise<void>
+  onOpenSession: (sessionId: string) => void
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -43,6 +47,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
+    ["usage", "Usage", BarChart3],
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
@@ -50,10 +55,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
+    ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github],
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -70,8 +76,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>)}
     </SidebarPane>
     <div className="management-panel" key={active}>
-      <div className="panel-content settings-content">
+      <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "usage" && (
+          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
+            <UsageAnalyticsPanel onOpenSession={onOpenSession} />
+          </React.Suspense>
+        )}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
@@ -93,6 +104,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               <PanelHeader title="Slack" />
               <SlackAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
+        {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
@@ -416,7 +428,8 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
-            <td><div className="settings-person"><span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
+            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
+              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
             <td>
               <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
                 <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
@@ -528,7 +541,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
               disabled={busy} onChange={harnessId => edit({ harnessId })}
               options={[{ value: "", label: "Automatic (based on model)" },
-                ...harnesses.map(harness => ({ value: harness.id, label: harness.name }))]} />
+                ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}

@@ -4,8 +4,10 @@ import { feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
+import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
+import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -15,6 +17,7 @@ import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
+import "./markdown.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
@@ -98,6 +101,8 @@ export function SessionView({
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
+  const [filesOpen, setFilesOpen] = React.useState(false)
+  const [filesExpanded, setFilesExpanded] = React.useState(false)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -133,6 +138,19 @@ export function SessionView({
   React.useEffect(() => {
     document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
   }, [session])
+
+  React.useEffect(() => {
+    setFilesOpen(false)
+    setFilesExpanded(false)
+  }, [session?.id])
+
+  // The desktop and workspace share the side panel; the desktop takes precedence when it opens.
+  React.useEffect(() => {
+    if (computer.open) {
+      setFilesOpen(false)
+      setFilesExpanded(false)
+    }
+  }, [computer.open])
 
   React.useLayoutEffect(() => {
     const input = promptRef.current
@@ -221,7 +239,7 @@ export function SessionView({
         ) : <div className="composer-selects">
           {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
-            options={harnesses.map(h => ({ value: h.id, label: h.name }))}
+            options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
@@ -273,7 +291,7 @@ export function SessionView({
           </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {isSlack ? session.title.replace(/^Slack · /, "") : session.title}
+            {isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title}
           </h1>
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
@@ -317,6 +335,12 @@ export function SessionView({
           {(!session.isBotChat || session.botPersonalTools) && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
             busy={busy || Boolean(desktopBusy)} />}
+          {(!session.isBotChat || session.botPersonalTools) && <WorkspaceButton session={session} open={filesOpen}
+            onToggle={() => {
+              if (!filesOpen && computer.open) computer.show(false)
+              setFilesExpanded(false)
+              setFilesOpen(!filesOpen)
+            }} />}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
@@ -326,7 +350,7 @@ export function SessionView({
             </Button>}
         </div>
       </header>
-      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}`}>
+      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat">
           <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
             harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
@@ -336,6 +360,9 @@ export function SessionView({
           <div className="composer-wrap">{composer}</div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
+        {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+          completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
+          onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
       </div>
     </div>
   )

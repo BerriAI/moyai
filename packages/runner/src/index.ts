@@ -38,7 +38,9 @@ import { prepareWorkspace, workspacePreparationState } from "./workspace-prepara
 import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
-import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { WorkloadIdentityLease } from "./workload-identity.js"
+import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -107,10 +109,12 @@ function collectTurnSecrets(req: {
   acpPeerToken?: string
   env?: Record<string, string>
   gitHubRefresh?: { capability: string }
+  workloadIdentity?: { capability: string }
 }): string[] {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
+  if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
@@ -173,6 +177,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  // Harness processes inherit the runner environment, so installing here puts
+  // the moyai-oidc CLI on PATH for every shell in the sandbox.
+  const workloadIdentity = new WorkloadIdentityLease()
+  workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
@@ -210,6 +218,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
+    workloadIdentity.close()
   })
 
   app.setErrorHandler((err, _req, reply) => {
@@ -376,10 +385,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/git/patch", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown; file?: unknown }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown; file?: unknown; from?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
-    if (typeof query.path !== "string" || typeof query.file !== "string") {
+    if (typeof query.path !== "string" || typeof query.file !== "string" ||
+        (query.from !== undefined && typeof query.from !== "string")) {
       return reply.status(400).send({ error: "Invalid file selection." })
     }
     const { sessionId, writerEpoch } = parsed.data
@@ -392,7 +402,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     assertCurrentWorkspace()
     let patch: Buffer
     try {
-      patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file)
+      patch = await workspaceFilePatch(resolve(workspaceDir), query.path, query.file, query.from)
     } catch (error) {
       assertCurrentWorkspace()
       if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
@@ -400,6 +410,71 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     assertCurrentWorkspace()
     return { patch: patch.toString("base64") }
+  })
+
+  /**
+   * Fences a workspace read like /git/patch: the binding must hold and the workspace
+   * generation must not change (a restore can finish within the same session and epoch).
+   */
+  async function fencedWorkspaceRead<T>(sessionId: string, writerEpoch: number, read: () => Promise<T>): Promise<T> {
+    const generation = workspaceGeneration
+    const assertCurrentWorkspace = () => {
+      if (generation !== workspaceGeneration || !ownsGitWorkspace(sessionId, writerEpoch)) {
+        throw new StaleWriterError("The workspace changed. Try again.")
+      }
+    }
+    assertCurrentWorkspace()
+    let result: T
+    try {
+      result = await read()
+    } catch (error) {
+      assertCurrentWorkspace()
+      throw error
+    }
+    assertCurrentWorkspace()
+    return result
+  }
+
+  app.get("/git/changes", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
+    const path = query.path
+    const { sessionId, writerEpoch } = parsed.data
+    const changes = await fencedWorkspaceRead(sessionId, writerEpoch, () => checkoutChanges(resolve(workspaceDir), path))
+    if (!changes) return reply.status(409).send({ error: "The checkout changed. Refresh the Git status and try again." })
+    return changes
+  })
+
+  app.get("/workspace/list", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; dir?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (query.dir !== undefined && typeof query.dir !== "string") return reply.status(400).send({ error: "Invalid folder path." })
+    const dir = query.dir ?? "."
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => listWorkspaceDirectory(resolve(workspaceDir), dir))
+    } catch (error) {
+      if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.get("/workspace/file", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
+    const file = query.file
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+    } catch (error) {
+      if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
   })
 
   app.post("/git/push", async (request, reply) => {
@@ -778,6 +853,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
+          workloadIdentity.begin(parsed.workloadIdentity)
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
@@ -804,6 +880,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
         if (resumePreparation) {

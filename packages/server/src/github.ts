@@ -719,6 +719,7 @@ export class GitHubAccess {
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
+        "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "When the session owner explicitly asks you to update an existing PR's title and body, call open_pull_request with updateDescription: true, preserving any PR template sections. Omit updateDescription when only pushing follow-up commits.",
         "[/Moyai organization repositories]",

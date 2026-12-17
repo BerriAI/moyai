@@ -5,13 +5,20 @@
 [data-bot-color="rose"] { --tint: #f3a2b9; }
 [data-bot-color="slate"] { --tint: #a5b0c2; }
 .bot-avatar {
-  width: 32px; height: 32px; pointer-events: none;
-  --shade: color-mix(in srgb, var(--tint), #232438 35%);
-  --highlight: color-mix(in srgb, var(--tint), white 50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; border-radius: 9px; box-sizing: border-box;
+  pointer-events: none; user-select: none;
+}
+.bot-avatar img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.bot-avatar[data-bot-color]:not([data-bot-color="original"]) {
+  padding: 3px;
+  background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--tint) 38%, transparent), color-mix(in srgb, var(--tint) 16%, transparent));
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--tint) 58%, transparent);
 }
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bot-identity { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }
-.bot-identity .bot-avatar { width: 64px; height: 64px; }
+.bot-identity .bot-avatar { width: 64px; height: 64px; border-radius: 16px; }
+.bot-identity .bot-avatar[data-bot-color]:not([data-bot-color="original"]) { padding: 5px; }
 .bot-appearance { display: grid; gap: 8px; }
 .bot-portraits { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; }
 .bot-colors {

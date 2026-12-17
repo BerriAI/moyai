@@ -29,6 +29,7 @@ export function workspaceReply(source: unknown) {
         "Give the most useful link and any requested @mention or action right there.",
         "Use the second sentence only for an essential detail, next step, or caveat that changes what the reader should do.",
         "Leave the rest in the PR or session: no report headings, recap of tests or counts, restating the request, or narration after the opening acknowledgement. Give more detail only if explicitly requested.",
+        "When you verified a UI change or generated a visual artifact, attach the screenshot or recording directly with send_file instead of only describing it.",
         SLACK_COMMANDS_SUMMARY,
       ] : []),
     ].join(" "),
