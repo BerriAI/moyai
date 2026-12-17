@@ -30,6 +30,7 @@ interface Ticket {
   linkId: string | null
   owner: string
   until: number
+  expiresAt?: number
   waitingForLink?: boolean
   resumed?: boolean
   waitingForMention?: boolean
@@ -39,6 +40,7 @@ export interface Admission {
   resumed?: boolean
   current(tx?: Store): Promise<boolean>
   reserve(tx: Store, link: ProfileLink, resume: boolean): Promise<boolean>
+  withdrawOffer(nonce: string): Promise<void>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -94,7 +96,10 @@ export class SlackInbox {
       const held = this.box.open<Ticket>(key, raw)
       if (!held?.waitingForLink || held.owner !== nonce) return raw
       if (held.until <= Date.now() || await managedWithdrawal(store, held.request)) return null
-      const ticket: Ticket = { request: held.request, linkId, resumed: true, owner: randomUUID(), until: Date.now() + leaseMs }
+      const ticket: Ticket = {
+        request: held.request, linkId, resumed: true, owner: randomUUID(),
+        until: Math.min(Date.now() + leaseMs, held.until), expiresAt: held.until,
+      }
       dispatch = () => this.process(key, ticket)
       return this.box.seal(key, ticket)
     })
@@ -128,10 +133,10 @@ export class SlackInbox {
       let claimed = false
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
-        if (ticket.waitingForLink || muted) return null
+        if (ticket.waitingForLink || muted || (ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now())) return null
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
-        ticket.until = Date.now() + leaseMs
+        ticket.until = Math.min(Date.now() + leaseMs, ticket.expiresAt ?? Infinity)
         claimed = true
         return this.box.seal(key, ticket)
       })
@@ -142,6 +147,7 @@ export class SlackInbox {
   private process(key: string, ticket: Ticket) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
+    const expired = () => ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now()
     const { installation, managedBotId } = ticket.request
     const reserve: Admission["reserve"] = async (tx, link, resume) => {
       if (this.signal.aborted || done || await managedWithdrawal(tx, ticket.request)) return false
@@ -163,14 +169,14 @@ export class SlackInbox {
       return reserved
     }
     const current: Admission["current"] = async tx => {
-      if (this.signal.aborted || done) return false
+      if (this.signal.aborted || done || expired()) return false
       if (await managedWithdrawal(tx ?? this.store, ticket.request)) return false
       if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
       // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
       await (tx ?? this.store).updateGatewayGrant(key, async raw => {
-        if (!owns(raw)) return raw
-        ticket.until = Date.now() + leaseMs
+        if (!owns(raw) || expired()) return raw
+        ticket.until = Math.min(Date.now() + leaseMs, ticket.expiresAt ?? Infinity)
         renewed = true
         return this.box.seal(key, ticket)
       })
@@ -181,9 +187,13 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
+    const withdrawOffer: Admission["withdrawOffer"] = nonce => this.store.updateGatewayGrant(key, async raw => {
+      const held = this.box.open<Ticket>(key, raw)
+      return held?.waitingForLink && held.owner === nonce ? null : raw
+    })
     const dispatch = async () => {
-      if (managedBotId && !await current()) return
-      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, admitted })
+      if (expired() || (managedBotId && !await current())) return
+      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, withdrawOffer, admitted })
     }
     void dispatch()
       .then(() => this.signal.aborted ? undefined : admitted())

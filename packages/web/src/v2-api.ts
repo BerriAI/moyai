@@ -16,6 +16,7 @@ import type {
   HarnessEntry,
   Run,
   Session,
+  SessionFolder,
   OpenSessionPullRequest,
   SessionGitChanges,
   SessionGitStatus,
@@ -30,6 +31,8 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  WorkloadIdentitySettingsInput,
+  WorkloadIdentitySettingsView,
   TeamSummary,
   TeamView,
   UserRole,
@@ -146,6 +149,9 @@ export const api = {
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
+  workloadIdentity: () => req<WorkloadIdentitySettingsView>("/api/admin/workload-identity"),
+  saveWorkloadIdentity: (body: WorkloadIdentitySettingsInput) =>
+    req<WorkloadIdentitySettingsView>("/api/admin/workload-identity", { method: "PUT", body: JSON.stringify(body) }),
   gatewaySettings: () => req<GatewaySettingsView>("/api/admin/integrations/gateway"),
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
@@ -184,7 +190,13 @@ export const api = {
   skill: (name: string, signal: AbortSignal) =>
     req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
 
-  listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
+  saveFolder: (name: string, id?: string) => req<{ folder: SessionFolder }>(
+    id ? `/api/session-folders/${encodeURIComponent(id)}` : "/api/session-folders",
+    { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
+  deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  editSession: (id: string, change: { title: string } | { folderId: string | null }) =>
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,

@@ -48,6 +48,7 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
+import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -358,6 +359,7 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     private readonly workspaceTools?: WorkspaceTools,
+    private readonly workloadIdentity?: WorkloadIdentity,
   ) {
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -528,7 +530,8 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        const json = JSON.stringify(sessions)
+        // The web client refreshes the sidebar on a frame, including folder-only edits.
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
@@ -1711,19 +1714,35 @@ export class SessionOrchestrator {
       : undefined
     secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
     if (gitHubRefresh) secrets.push(gitHubRefresh.capability)
+    let workloadIdentity
+    let cloudAccessHint
+    if (this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
+      const owner = await this.store.getUser(session.userId).catch(() => null)
+      // Directory deployments resolve the owner's current team so announced
+      // targets match the team claim minted tokens will actually carry.
+      const ownerTeamId = await this.workloadIdentity.ownerTeamId(session.userId, actor.teamId ?? session.teamId ?? undefined)
+      const grant = this.workloadIdentity.turnGrant({
+        sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
+        userEmail: owner ? this.workloadIdentity.emailClaim(owner) : undefined, teamId: ownerTeamId,
+      })
+      workloadIdentity = { ...grant, url: new URL("/api/internal/workload-identity/token", this.config.internalUrl).toString() }
+      secrets.push(grant.capability)
+      cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
+    }
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, credentialAccess: credentialEndpoint, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gitHubRefresh,
+      workloadIdentity,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,

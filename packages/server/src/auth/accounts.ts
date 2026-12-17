@@ -155,9 +155,17 @@ export class Accounts {
       // A linked password account is found by the stable SSO subject, not only by team-scoped sign-ins.
       await this.store.updateUser(user.id, { addGrantId: subject })
     }
+    const email = user.passwordHash ? user.email : await this.adoptableEmail(user, identity)
     await this.store.updateUser(user.id, {
       // A password account keeps its own email and name.
-      ...(user.passwordHash ? {} : { email: await this.adoptableEmail(user, identity), name: identity.name }),
+      ...(user.passwordHash ? {} : {
+        email, name: identity.name,
+        // The provider's email_verified claim describes identity.email; it says
+        // nothing about an email this row kept instead of adopting.
+        emailVerified: email.trim().toLowerCase() === identity.email.trim().toLowerCase()
+          ? identity.emailVerified ?? false
+          : user.emailVerified ?? false,
+      }),
       // The identity provider assigns the team, but a missing team claim must not clear a password account's team.
       ...(!user.passwordHash || identity.teamId !== null ? { teamId: identity.teamId } : {}),
       lastSignInAt: new Date().toISOString(),
@@ -328,6 +336,7 @@ export class Accounts {
       grantIds: [],
       createdAt: new Date().toISOString(),
       lastSignInAt: null,
+      emailVerified: true,
     }
   }
 
@@ -351,6 +360,7 @@ export class Accounts {
       id: directoryId(identity),
       email: identity.email,
       name: identity.name,
+      emailVerified: identity.emailVerified ?? false,
       role: "member",
       teamId: identity.teamId,
       passwordHash: null,

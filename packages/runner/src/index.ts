@@ -39,6 +39,7 @@ import { prepareWorkspace, workspacePreparationState } from "./workspace-prepara
 import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
+import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
@@ -110,10 +111,12 @@ function collectTurnSecrets(req: {
   acpPeerToken?: string
   env?: Record<string, string>
   gitHubRefresh?: { capability: string }
+  workloadIdentity?: { capability: string }
 }): string[] {
   const secrets: string[] = []
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
+  if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
@@ -178,6 +181,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   const bridge = new AcpBridge()
   const credentials = registerCredentials(app)
+  // Harness processes inherit the runner environment, so installing here puts
+  // the moyai-oidc CLI on PATH for every shell in the sandbox.
+  const workloadIdentity = new WorkloadIdentityLease()
+  workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
@@ -215,6 +222,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
+    workloadIdentity.close()
   })
 
   app.setErrorHandler((err, _req, reply) => {
@@ -844,6 +852,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
+          workloadIdentity.begin(parsed.workloadIdentity)
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
@@ -874,6 +883,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(() => images.end())
       .finally(() => credentials.end())
+      .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
         if (resumePreparation) {
