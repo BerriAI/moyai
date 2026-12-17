@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
-import { MemoryUploads, PostgresUploads, type UploadStore } from "./uploads.js"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
@@ -163,7 +162,6 @@ function canChangeApproval(
 }
 
 export interface Store {
-  readonly uploads: UploadStore
   readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
@@ -355,7 +353,6 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
 }
 
 export class PostgresStore implements Store {
-  readonly uploads: PostgresUploads
   readonly attachments: PostgresAttachments
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
@@ -375,8 +372,7 @@ export class PostgresStore implements Store {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
-    this.uploads = new PostgresUploads(this.db)
-    this.attachments = new PostgresAttachments(this.pool)
+    this.attachments = new PostgresAttachments(this.pool, this.db)
   }
 
   warmSlots(pool: string) {
@@ -1296,7 +1292,16 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
-    if (copied.rowCount && kinds.includes("user_message")) await this.uploads.copy(source.id, targetId)
+    if (copied.rowCount && kinds.includes("user_message")) {
+      await this.db.execute(sql`WITH copies AS (
+        INSERT INTO session_attachments (session_id, reference, id, size, chunks)
+        SELECT ${targetId}, reference, gen_random_uuid(), size, chunks FROM session_attachments
+        WHERE session_id = ${source.id} AND reference LIKE 'web:%' AND chunks IS NOT NULL
+        RETURNING id, reference
+      ) INSERT INTO session_attachment_chunks (attachment_id, seq, data)
+        SELECT copies.id, c.seq, c.data FROM copies JOIN session_attachments a USING (reference)
+        JOIN session_attachment_chunks c ON c.attachment_id = a.id WHERE a.session_id = ${source.id}`)
+    }
     // Images are deleted with their session. Keep the new transcript self-contained.
     if (copied.rowCount && kinds.includes("generated_image")) {
       await this.db.execute(sql`
@@ -1898,7 +1903,6 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
-  readonly uploads = new MemoryUploads()
   readonly attachments = new MemoryAttachments()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
@@ -2089,7 +2093,6 @@ export class MemoryStore implements Store {
     this.events.delete(id)
     this.images.delete(id)
     this.attachments.delete(id)
-    this.uploads.delete(id)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
     return deleted
@@ -2209,7 +2212,7 @@ export class MemoryStore implements Store {
     const target = this.sessions.get(targetId)!
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
-    if (visible.has("user_message")) await this.uploads.copy(source.id, targetId)
+    if (visible.has("user_message")) this.attachments.copyUploads(source.id, targetId)
     const events = this.events.get(source.id) ?? []
     const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
     for (const event of events) {

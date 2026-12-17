@@ -90,11 +90,21 @@ export class ApiError extends Error {
   }
 }
 
+export type MessageFiles = { files: File[]; operationKey: string }
+
+function messageBody(message: object, uploads?: MessageFiles) {
+  if (!uploads) return JSON.stringify(message)
+  const form = new FormData()
+  form.append("message", JSON.stringify({ ...message, operationKey: uploads.operationKey }))
+  for (const file of uploads.files) form.append("files", file)
+  return form
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: {
-      ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(typeof init?.body === "string" ? { "content-type": "application/json" } : {}),
       ...(init?.headers ?? {}),
     },
   })
@@ -207,9 +217,7 @@ export const api = {
     req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
-  discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
   createSession: (body: {
-    uploadIds?: string[]
     title?: string
     prompt?: string
     mentions?: Mention[]
@@ -217,14 +225,14 @@ export const api = {
     blueprintId?: string
     modelId?: string
     operationKey?: string
-  }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
+  }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: messageBody(body, uploads) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploadIds?: string[]) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, uploadIds, operationKey: `op-${uploadIds?.[0] ?? crypto.randomUUID()}` }),
+      body: messageBody({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }, uploads),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
@@ -271,10 +279,10 @@ export const api = {
     req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[], uploadIds?: string[]) =>
+  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
     req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
       method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, uploadIds }),
+      body: messageBody({ prompt, operationKey, parentSessionId, mentions }, uploads),
     }),
 
   listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),

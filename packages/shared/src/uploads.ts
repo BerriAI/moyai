@@ -2,9 +2,7 @@ import { z } from "zod"
 
 export const MAX_UPLOADS = 8
 export const ATTACHMENT_PROMPT = "Please inspect the attached files."
-export const UploadIds = z.array(z.string().uuid()).min(1).max(MAX_UPLOADS)
-  .refine(ids => new Set(ids).size === ids.length, "Each attachment must be unique.")
-export const Upload = z.object({ id: z.string().uuid(), name: z.string(), size: z.number().int().positive() })
+export const Upload = z.object({ id: z.string().min(1), name: z.string(), size: z.number().int().positive() })
 export type Upload = z.infer<typeof Upload>
 
 export const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i

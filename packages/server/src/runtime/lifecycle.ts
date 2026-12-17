@@ -39,7 +39,8 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import type { WebUpload } from "../db/attachments.js"
+import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -83,7 +84,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  uploadIds?: string[]
+  uploads?: WebUpload[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
@@ -828,55 +829,11 @@ export class SessionOrchestrator {
     )
   }
 
-  // Bind the drafts and enqueue their first turn atomically. A retry after a lost
-  // response must reopen the session that consumed the files.
-  async openUploadSession(params: NewSession, input: {
-    prompt: string; uploadIds: string[]; mentions?: Mention[]; operationKey?: string; loginRevision?: string
-  }) {
-    const account = await this.gateway.login?.account(params.userId, input.loginRevision)
-    const resolved = await this.resolveNewSession(params)
-    const draft = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
-    const operationKey = input.operationKey ?? `op-${input.uploadIds[0]}`
-    const { session, run, event, actor } = await this.store.withTaskLock(null, null, async tx => {
-      const previous = await tx.uploads.originalSession(draft, input.uploadIds[0])
-      if (previous) {
-        const session = await tx.getSession(previous)
-        const run = session && await tx.findRunByOperationKey(session.id, operationKey)
-        if (!session || !run || session.userId !== draft.userId || session.teamId !== draft.teamId) {
-          throw taskError(409, "Attachment unavailable. Attach the file again.")
-        }
-        await this.checkUploadRetry(tx, run, input)
-        return { session, run, event: undefined, actor: undefined }
-      }
-      const session = await tx.createSession(draft)
-      const turn = await this.enqueueOpeningTurn(tx, session, {
-        ...input, sessionId: session.id, operationKey, userId: session.userId, teamId: session.teamId,
-        interactive: true, userAuthored: true, loginRevision: account?.revision,
-      })
-      return { session, ...turn }
-    })
-    if (event && actor && !this.durable) {
-      this.bus.emit(`session:${session.id}`, event)
-      void this.executeRun(run, actor)
-    }
-    return { session: { ...session, sandboxEndpoint: null }, run, event: event ?? null }
-  }
-
-  private async enqueueOpeningTurn(store: Store, session: Session, input: TurnInput, created = true) {
-    try {
-      return await this.enqueueTurn(store, session, input)
-    } catch (error) {
-      // MemoryStore has no transaction rollback when a draft is stale.
-      if (created && input.uploadIds && store instanceof MemoryStore) await store.deleteSession(session.id)
-      throw error
-    }
-  }
-
-  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploadIds?: string[] }) {
-    if (!input.uploadIds) return
+  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploads?: WebUpload[] }) {
+    if (!input.uploads) return
     const message = await store.turnStart(run.sessionId, run.id)
     const sent = Upload.array().parse(message?.uploads ?? [])
-    if (input.prompt !== run.prompt || sent.length !== input.uploadIds.length || sent.some((file, i) => file.id !== input.uploadIds?.[i])) {
+    if (input.prompt !== run.prompt || sent.length !== input.uploads.length || sent.some((file, i) => file.id !== input.uploads?.[i].file.id)) {
       throw taskError(409, "These files were already sent with a different message.")
     }
   }
@@ -1002,15 +959,15 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const interactive = !background && (await botContext(store, session))?.personal === true
-      const { run, event, actor } = await this.enqueueOpeningTurn(store, session, {
-        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploadIds: input.uploadIds,
+      const { run, event, actor } = await this.enqueueTurn(store, session, {
+        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
         interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }, !previous)
+      })
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
       }
@@ -1055,11 +1012,14 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    const runId = `run-${randomUUID()}`
-    const uploads = params.uploadIds && await store.uploads.claim(session, runId, params.uploadIds)
+    for (const { file, read } of params.uploads ?? []) {
+      await store.attachments.save({
+        sessionId: session.id, reference: `web:${file.id}`, size: file.size, read, signal: new AbortController().signal,
+      })
+    }
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
     const run = await store.createRun({
-      id: runId, sessionId: session.id, operationKey, status: "queued",
+      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -1070,7 +1030,7 @@ export class SessionOrchestrator {
       ...((params.background || params.followup) && { background: true }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
-      ...(uploads && { uploads }),
+      ...(params.uploads && { uploads: params.uploads.map(upload => upload.file) }),
       ...((params.message || params.followup) && { contextRunId: run.id }),
     }, { userAuthored: params.userAuthored })
     await params.onQueued?.(store, run.id, event.seq)

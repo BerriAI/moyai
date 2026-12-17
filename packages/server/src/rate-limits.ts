@@ -4,12 +4,11 @@ import type { AppConfig } from "./config.js"
 import { PostgresStore, type Store } from "./db/store.js"
 
 const minute = 60_000
-const limits = { upload: 60, turn: 120, stream: 1_200, metadata: 2_400 } as const
+const limits = { turn: 120, stream: 1_200, metadata: 2_400 } as const
 type Bucket = keyof typeof limits
 
 function bucketFor(request: FastifyRequest): Bucket {
   const path = request.routeOptions.url
-  if (request.method === "POST" && path === "/api/uploads") return "upload"
   if (request.method === "POST" && path === "/api/sessions/:id/messages") return "turn"
   if ((request.method === "GET" || request.method === "HEAD") && path === "/api/sessions/:id/events") return "stream"
   return "metadata"
@@ -69,8 +68,8 @@ export function registerAuthenticatedRateLimits(
   })
   app.addHook("preValidation", async (request, reply) => {
     if (request.method !== "POST" || request.routeOptions.url !== "/api/sessions") return
-    const body = request.body as { prompt?: unknown; uploadIds?: unknown } | null
-    if (!body?.uploadIds && (typeof body?.prompt !== "string" || !body.prompt.trim())) return
+    const prompt = (request.body as { prompt?: unknown } | null)?.prompt
+    if (!request.isMultipart?.() && (typeof prompt !== "string" || !prompt.trim())) return
     const user = getRequestUser(request, config)
     if (user) return limitUser(user.subject ?? user.id, "turn", reply)
   })

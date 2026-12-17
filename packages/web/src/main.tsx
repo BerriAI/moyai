@@ -21,7 +21,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
@@ -478,12 +478,12 @@ function App({ account, onAccountChange }: {
     transcriptRef.current?.present(project)
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploadIds?: string[]) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
     // /flag files a report about this session instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
-      if (uploadIds) throw new Error("Remove attachments before sending /flag.")
+      if (uploads) throw new Error("Remove attachments before sending /flag.")
       if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")
       if (!expectations) throw new Error("Tell us what you expected after /flag.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
@@ -496,10 +496,10 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
-        prompt, mentions, uploadIds,
+        prompt, mentions,
         ...options,
-        operationKey: `op-${uploadIds?.[0] ?? crypto.randomUUID()}`,
-      }), () => activeSessionIdRef.current, (detail) => {
+        operationKey: `op-${crypto.randomUUID()}`,
+      }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
         if (detail.events.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
@@ -516,7 +516,7 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await applySubmittedRun(
-        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploadIds)).run,
+        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads)).run,
         sessionRefreshRef,
         appliedSessionRevision,
         () => activeSessionIdRef.current === sessionId,

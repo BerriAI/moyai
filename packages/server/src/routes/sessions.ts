@@ -3,7 +3,6 @@ import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
-  ATTACHMENT_PROMPT,
   CreateSessionInputSchema,
   GeneratedImageName,
   OpenSessionPullRequest,
@@ -21,6 +20,7 @@ import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
+import { readMessage } from "./uploads.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -75,7 +75,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
+    if (!session || session.userId !== user.id || ((request.isMultipart?.() || path.endsWith("/uploads/:fileId")) && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
@@ -197,12 +197,16 @@ export function registerSessionRoutes(
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const input = CreateSessionInputSchema.parse(request.body ?? {})
+    const { body, uploads } = await readMessage(request)
+    const input = CreateSessionInputSchema.parse(body ?? {})
+    if (uploads && !input.prompt?.trim()) return reply.code(400).send({ error: "Expected a message." })
 
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
-    const settings = {
+    const session = await orchestrator.createSession({
+      // Reuse the existing conversation binding if a sender retries a lost response.
+      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
@@ -212,18 +216,11 @@ export function registerSessionRoutes(
       folderId: input.folderId,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
-    }
-    if (input.uploadIds) {
-      const opened = await orchestrator.openUploadSession(settings, {
-        ...selection, prompt: input.prompt?.trim() ? input.prompt : ATTACHMENT_PROMPT,
-        uploadIds: input.uploadIds, operationKey: input.operationKey,
-      })
-      return reply.status(201).send(opened)
-    }
-    const session = await orchestrator.createSession(settings)
+    })
+
     const started = input.prompt?.trim()
       ? await orchestrator.startTurn({
-          interactive: true,
+          interactive: true, uploads,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
           ...selection,
@@ -233,7 +230,7 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         })
       : null
-    return reply.status(201).send({ session, run: started?.run ?? null, event: started?.event ?? null })
+    return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 
   app.get("/api/sessions/:id", async (request, reply) => {
@@ -337,13 +334,13 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const input = SendMessageInputSchema.parse(request.body)
+    const { body, uploads } = await readMessage(request)
+    const input = SendMessageInputSchema.parse(body)
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    // Each upload must be delivered with its own run’s access token.
-    const steered = !input.uploadIds && !input.mentions?.length && await orchestrator.steerWebTurn({
+    const steered = !uploads && !input.mentions?.length && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId,
     })
@@ -353,8 +350,7 @@ export function registerSessionRoutes(
     }
 
     const result = await orchestrator.startWebTurn({
-      uploadIds: input.uploadIds,
-      interactive: true,
+      interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
       ...selection,

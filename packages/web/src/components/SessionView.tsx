@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
@@ -57,7 +58,7 @@ interface SessionViewProps {
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploadIds?: string[]) => Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -121,7 +122,7 @@ export function SessionView({
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
-  const message = !prompt.trim() && uploads.ids ? ATTACHMENT_PROMPT : prompt
+  const message = !prompt.trim() && uploads.batch ? ATTACHMENT_PROMPT : prompt
   const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(message, flags)
@@ -181,9 +182,9 @@ export function SessionView({
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
       if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
-        await delegate(session.botId, trimmed, session.id, mentions, uploads.ids)
+        await delegate(session.botId, trimmed, session.id, mentions, uploads.batch)
       } else {
-        await onSubmitPrompt(trimmed, mentions, uploads.ids)
+        await onSubmitPrompt(trimmed, mentions, uploads.batch)
       }
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }

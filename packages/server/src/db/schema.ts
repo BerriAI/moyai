@@ -305,35 +305,6 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
-`CREATE TABLE IF NOT EXISTS web_uploads (
-  id UUID NOT NULL,
-  owner_id TEXT NOT NULL,
-  team_id TEXT,
-  name TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-  run_id TEXT
-)`,
-`ALTER TABLE web_uploads
-  ADD COLUMN IF NOT EXISTS storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  ADD COLUMN IF NOT EXISTS size BIGINT,
-  ADD COLUMN IF NOT EXISTS chunks INTEGER`,
-`CREATE TABLE IF NOT EXISTS web_upload_chunks (
-  storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,
-  seq INTEGER NOT NULL,
-  data BYTEA NOT NULL,
-  PRIMARY KEY (storage_id, seq)
-)`,
-`DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'web_uploads'::regclass AND attname = 'bytes') THEN
-    INSERT INTO web_upload_chunks SELECT storage_id, 0, bytes FROM web_uploads;
-    UPDATE web_uploads SET size = octet_length(bytes), chunks = 1;
-    ALTER TABLE web_uploads DROP COLUMN bytes;
-  END IF;
-END $$`,
-`CREATE UNIQUE INDEX IF NOT EXISTS web_upload_session ON web_uploads(session_id, id)`,
-`CREATE UNIQUE INDEX IF NOT EXISTS web_upload_original ON web_uploads(id) WHERE session_id IS NULL OR run_id IS NOT NULL`,
-`CREATE INDEX IF NOT EXISTS web_upload_expiry ON web_uploads(created_at) WHERE session_id IS NULL`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

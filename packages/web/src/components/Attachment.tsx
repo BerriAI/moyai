@@ -3,10 +3,10 @@ import { Paperclip, RotateCw } from "lucide-react"
 import { IMAGE_EXTENSIONS, type Upload } from "@moyai/shared"
 import "./attachment.css"
 
-export function UploadedFiles({ sessionId, files }: { sessionId: string; files: Upload[] }) {
+export function UploadedFiles({ sessionId, seq, files }: { sessionId: string; seq: number; files: Upload[] }) {
   return <div className="message-attachments">
     {files.map(file => {
-      const src = `/api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(file.id)}`
+      const src = `/api/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(file.id)}?seq=${seq}`
       return <Attachment key={file.id} name={file.name} src={src} fallback={src} />
     })}
   </div>

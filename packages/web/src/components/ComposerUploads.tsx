@@ -1,13 +1,10 @@
 import React from "react"
 import { fromEvent } from "file-selector"
 import { useDropzone } from "react-dropzone"
-import { FileText, Plus, RotateCw, X } from "lucide-react"
-import { IMAGE_EXTENSIONS, MAX_UPLOADS, Upload, uploadError } from "@moyai/shared"
-import { api } from "../v2-api"
+import { FileText, Plus, X } from "lucide-react"
+import { IMAGE_EXTENSIONS, MAX_UPLOADS, uploadError } from "@moyai/shared"
 import { ManagementDialog } from "./ManagementUI"
 import "./attachment.css"
-
-type Draft = { key: string; file: File; upload?: Upload; error?: string }
 
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`
@@ -15,13 +12,9 @@ function formatSize(size: number) {
   return `${(size / 1024 / 1024).toFixed(1)} MiB`
 }
 
-function DraftFile({ draft, update, remove, disabled }: {
-  draft: Draft; update: (key: string, patch: Partial<Draft>) => void; remove: () => void; disabled: boolean
-}) {
-  const { key, file, upload, error } = draft
+function DraftFile({ file, remove, disabled }: { file: File; remove: () => void; disabled: boolean }) {
   const [src, setSrc] = React.useState<string>()
   const [open, setOpen] = React.useState(false)
-  const [progress, setProgress] = React.useState(0)
   React.useEffect(() => {
     if (!IMAGE_EXTENSIONS.test(file.name)) return
     const url = URL.createObjectURL(file)
@@ -29,24 +22,7 @@ function DraftFile({ draft, update, remove, disabled }: {
     return () => URL.revokeObjectURL(url)
   }, [file])
 
-  React.useEffect(() => {
-    if (upload || error) return
-    const request = new XMLHttpRequest()
-    request.open("POST", `/api/uploads?name=${encodeURIComponent(file.name)}`)
-    request.setRequestHeader("Content-Type", "application/vnd.moyai.upload")
-    request.responseType = "json"
-    request.upload.onprogress = event => setProgress(Math.round(100 * event.loaded / file.size))
-    request.onload = () => {
-      const result = Upload.safeParse(request.response)
-      if (request.status === 201 && result.success) update(key, { upload: result.data })
-      else update(key, { error: request.response?.error || `Upload failed (${request.status}).` })
-    }
-    request.onerror = () => update(key, { error: "Upload failed. Check your connection." })
-    request.send(file)
-    return () => request.abort()
-  }, [file, key, update, upload, error])
-
-  return <div className="draft-file" data-failed={!!error}>
+  return <div className="draft-file">
     {src ? <>
       <button type="button" className="draft-thumbnail" aria-label={`Preview ${file.name}`} onClick={() => setOpen(true)}>
         <img src={src} alt="" />
@@ -57,42 +33,27 @@ function DraftFile({ draft, update, remove, disabled }: {
     </> : <FileText aria-hidden size={19} />}
     <div className="draft-info">
       <strong title={file.name}>{file.name}</strong>
-      {error ? <span role="alert">{error}</span> : <span role="status">
-        <span className="sr-only">{file.name} {upload ? "uploaded" : "uploading"}</span>
-        {upload ? formatSize(file.size) : progress < 100 ? `Uploading ${progress}%` : "Saving…"}
-      </span>}
+      <span>{disabled ? "Sending…" : formatSize(file.size)}</span>
     </div>
-    {error && <button type="button" aria-label={`Retry ${file.name}`} onClick={() => update(key, { key: crypto.randomUUID(), error: undefined })}>
-      <RotateCw size={15} />
-    </button>}
     <button type="button" disabled={disabled} aria-label={`Remove ${file.name}`} onClick={remove}><X size={16} /></button>
   </div>
 }
 
 export function useComposerUploads(submitting: boolean) {
-  const [drafts, setDrafts] = React.useState<Draft[]>([])
+  const [files, setFiles] = React.useState<File[]>([])
   const [error, setError] = React.useState("")
-  const update = React.useCallback((key: string, patch: Partial<Draft>) => {
-    setDrafts(current => current.map(draft => draft.key === key ? { ...draft, ...patch } : draft))
-  }, [])
+  const uploads = React.useMemo(() => files.length ? { files, operationKey: `op-${crypto.randomUUID()}` } : undefined, [files])
 
-  function add(files: File[]) {
+  function add(added: File[]) {
     zone.clearFiles()
-    if (!files.length) return
-    if (drafts.length + files.length > MAX_UPLOADS) return setError(`Attach up to ${MAX_UPLOADS} files per message.`)
-    for (const file of files) {
+    if (!added.length) return
+    if (files.length + added.length > MAX_UPLOADS) return setError(`Attach up to ${MAX_UPLOADS} files per message.`)
+    for (const file of added) {
       const issue = uploadError(file)
       if (issue) return setError(`${file.name} — ${issue}`)
     }
     setError("")
-    const added = files.map(file => ({ key: crypto.randomUUID(), file }))
-    setDrafts(current => [...current, ...added])
-  }
-
-  function remove(draft: Draft) {
-    if (draft.upload) void api.discardUpload(draft.upload.id).catch(() => {}) // Abandoned drafts also expire server-side.
-    setDrafts(current => current.filter(item => item.key !== draft.key))
-    setError("")
+    setFiles(current => [...current, ...added])
   }
 
   const zone = useDropzone({
@@ -118,19 +79,20 @@ export function useComposerUploads(submitting: boolean) {
     },
   }
 
-  const ids = drafts.flatMap(draft => draft.upload ? [draft.upload.id] : [])
   return {
-    paste: onPaste, dropZone, error, pending: zone.isProcessing || ids.length !== drafts.length,
-    ids: ids.length ? ids : undefined,
-    clear() { setDrafts([]); setError("") },
+    paste: onPaste, dropZone, error, pending: zone.isProcessing, batch: uploads,
+    clear() { setFiles([]); setError("") },
     button: <>
       <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
         <Plus size={19} />
       </button>
       <input {...zone.getInputProps()} aria-label="Choose files" />
     </>,
-    previews: drafts.length > 0 && <div className="draft-files">
-      {drafts.map(draft => <DraftFile key={draft.key} draft={draft} update={update} disabled={submitting} remove={() => remove(draft)} />)}
+    previews: files.length > 0 && <div className="draft-files">
+      {files.map((file, i) => <DraftFile key={`${file.name}-${i}`} file={file} disabled={submitting} remove={() => {
+        setFiles(current => current.filter((_, index) => index !== i))
+        setError("")
+      }} />)}
     </div>,
   }
 }
