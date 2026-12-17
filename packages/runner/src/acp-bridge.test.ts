@@ -211,6 +211,19 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "max_tokens" })
       return
     }
+    if (text === "expired-edit-approval") {
+      const update = toolCallId => send({ method: "session/update", params: {
+        sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "failed" },
+      } })
+      send({ id: "expired-edit", method: "session/request_permission", params: {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: "edit-approval-1", title: "Approve edit: notes.txt", kind: "edit", status: "pending" },
+        options: [{ optionId: "allow_once", name: "Allow edit", kind: "allow_once" }],
+      } })
+      update("unrelated-tool")
+      update("edit-approval-1")
+      return reply({ stopReason: "end_turn" })
+    }
     if (text.startsWith("approve:")) {
       approval = id
       send({ id: "approve", method: "session/request_permission", params: {
@@ -2439,6 +2452,27 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("expires a pending Hermes approval when its ACP tool update closes it", async t => {
+    const bridge = new AcpBridge()
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), harness: hermes, prompt: "expired-edit-approval" },
+      root, new AbortController().signal, event => events.push(event))
+    const requested = events.find(event => event.type === "approval_request")
+    assert.ok(requested)
+    assert.deepEqual(events.filter(event => event.type !== "approval_request" && "approvalId" in event),
+      [{ type: "approval_expired", approvalId: requested.approvalId }])
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.status.message, "ACP permission request expired")
   })
 
   it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", async t => {

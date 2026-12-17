@@ -1507,6 +1507,7 @@ export class AcpBridge {
           }
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
+          const hermesApprovals = new Map<string, string>()
           const thoughtStream = { output: "", truncated: false }
           let thoughtEmitted = ""
           let thoughtTimer: NodeJS.Timeout | undefined
@@ -1602,6 +1603,16 @@ export class AcpBridge {
               if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
+              if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+                const approvalId = hermesApprovals.get(callId)
+                if (approvalId && this.resolveApproval(approvalId, false)) {
+                  const span = activeApprovalSpans.get(approvalId)
+                  activeApprovalSpans.delete(approvalId)
+                  span?.setStatus({ code: SpanStatusCode.ERROR, message: "ACP permission request expired" })
+                  span?.end()
+                  emit({ type: "approval_expired", approvalId })
+                }
+              }
               const computerName = computerToolName(
                 typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
                 { rawInput: update.rawInput },
@@ -1714,6 +1725,8 @@ export class AcpBridge {
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
               pending.add(approvalId)
+              const callId = params.toolCall.toolCallId
+              if (req.harness.command === "hermes") hermesApprovals.set(callId, approvalId)
               pausePromptTimeout()
               const approvalSpan = getRunnerTracer().startSpan(
                 "moyai.runner.approval",
@@ -1742,6 +1755,7 @@ export class AcpBridge {
                   ? { outcome: "selected", optionId: once.optionId }
                   : { outcome: "cancelled" } }
               } finally {
+                if (hermesApprovals.get(callId) === approvalId) hermesApprovals.delete(callId)
                 pending.delete(approvalId)
                 if (pending.size === 0) resetPromptTimeout()
               }

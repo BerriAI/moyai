@@ -2180,6 +2180,12 @@ export class SessionOrchestrator {
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })
                   }
+                } else if (type === "approval_expired") {
+                  const approval = await store.getApproval(event.approvalId)
+                  if (approval?.runId === run.id && approval.sessionId === sessionId && approval.status === "pending" &&
+                      await store.changeApproval(approval, session, { status: "expired", decidedBy: null, decidedAt: null })) {
+                    await this.record(store, sessionId, run.id, type, payload)
+                  }
                 } else {
                   if (event.type === "approval_request") {
                     await store.createApproval({
