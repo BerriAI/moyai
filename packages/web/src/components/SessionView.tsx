@@ -159,11 +159,12 @@ export function SessionView({
     setSubmissionError("")
     setRefusal(null)
     try {
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed) === undefined) {
+      const leading = prompt.length - prompt.trimStart().length
+      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
         await delegate(session.botId, trimmed, session.id, uploads.ids)
       } else {
-        const leading = prompt.length - prompt.trimStart().length
-        await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })), uploads.ids)
+        await onSubmitPrompt(trimmed, mentions, uploads.ids)
       }
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }

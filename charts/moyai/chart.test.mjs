@@ -26,6 +26,7 @@ function renderDeployment(sets) {
 
 it("renders default and operator-configured gateway attribution", () => {
   assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
+  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
   const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
   assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
   assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)
@@ -40,6 +41,13 @@ it("references an existing runner bind signing Secret only when configured", () 
 it("renders the database pool environment value only when configured", () => {
   assert.match(renderDeployment(["database.poolMax=24"]), /name: MOYAI_DATABASE_POOL_MAX\n\s+value: "24"/)
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
+})
+
+it("makes strict OpenSandbox runner identity opt-in", () => {
+  const domain = "opensandbox.domain=opensandbox.example.test"
+  assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
+  assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
+    /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
 })
 
 it("renders blueprint idle timeouts including zero", () => {

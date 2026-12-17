@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -349,6 +349,33 @@ for (const [description, sandboxId, sessionId] of [
     assert.equal(f.kill.mock.callCount(), 0)
   })
 }
+
+test("replaces a sandbox when its endpoint rejects the addressed sandbox ID", async t => {
+  const f = await incidentFixture(t)
+  const wrong = f.healthy("wrong-sandbox")
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-1.test", wrong)
+  f.pods.set("http://pod-2.test", replacement)
+  const fetch = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+    const [input, init] = args
+    if (String(input).endsWith("/activity")) {
+      const target = new Headers(init?.headers).get(RUNNER_SANDBOX_ID_HEADER)
+      if (String(input).startsWith("http://pod-1.test/")) {
+        assert.equal(target, "sandbox-1")
+        return Response.json({ code: "STALE_WRITER" }, { status: 409 })
+      }
+      assert.equal(target, "sandbox-2")
+    }
+    return fetch(...args)
+  })
+
+  const turn = await f.turn("Use the replacement")
+  assert.equal(turn.status, "completed", turn.error ?? undefined)
+  assert.deepEqual(wrong.turns, [])
+  assert.deepEqual(replacement.turns, ["Use the replacement"])
+  assert.equal(f.kill.mock.callCount(), 0)
+})
 
 test("fails without submitting if the replacement runner is also invalid", async t => {
   const f = await incidentFixture(t)

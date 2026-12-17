@@ -60,6 +60,8 @@ opensandbox:
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
+  # Enable only after all server replicas and the rollback target send sandbox IDs.
+  requireRunnerSandboxId: false
   # Shared idle capacity for the default blueprint (defaults to 2–10).
   # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
   warmPoolMin: null

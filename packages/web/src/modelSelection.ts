@@ -74,6 +74,12 @@ export function selectDraftDefaults(
   }
 }
 
+export function retainEnabledDraftChoice(
+  harnesses: readonly { id: string }[], choice?: Partial<SessionDefaults>,
+): Partial<SessionDefaults> | undefined {
+  return choice?.harnessId && !harnesses.some(harness => harness.id === choice.harnessId) ? undefined : choice
+}
+
 // The draft composer must hold the first prompt while the model catalog is
 // still loading: submitting earlier would make draftSessionOptions reject it.
 export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean): boolean {

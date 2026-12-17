@@ -6,7 +6,9 @@ import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
+import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
 export const Email = z.string().trim().toLowerCase().email().max(254)
@@ -21,9 +23,10 @@ export interface AuthRouteOptions {
   sso?: SsoConfiguration
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
+  store?: Pick<Store, "getSetting">
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -44,6 +47,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const gateway = await gatewaySettings?.current()
     return {
       user,
+      teamAlias: store ? await teamAlias(store, user.teamId) : null,
       signIn: account?.signIn ?? null,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),

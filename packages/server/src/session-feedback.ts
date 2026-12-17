@@ -10,7 +10,7 @@ import {
 import type { Store } from "./db/store.js"
 
 export const FEEDBACK_ACK = "Thanks — this session is flagged for review. Admins can find it under Settings → Feedback."
-export const FEEDBACK_USAGE = "Add what you expected: `/feedback <what should have happened>`."
+export const FEEDBACK_USAGE = "Add what you expected: `/flag <what should have happened>`."
 
 /**
  * Freezes the session up to its current event as an ATIF trajectory and files

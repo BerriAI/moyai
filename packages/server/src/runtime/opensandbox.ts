@@ -10,7 +10,7 @@ import {
   type SandboxInfo,
 } from "@alibaba-group/opensandbox"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
-import { RUNNER_RESET_TTL_MS, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
+import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type RunnerReset } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
@@ -28,6 +28,8 @@ export class StaleSandboxError extends Error {
     this.name = "StaleSandboxError"
   }
 }
+
+export class StaleRunnerIdentity extends StaleSandboxError {}
 
 export class SandboxNotReady extends Error {}
 
@@ -476,6 +478,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
         MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
+        MOYAI_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
         ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
       },
     }
@@ -646,9 +649,11 @@ export class OpenSandboxProvider implements SandboxProvider {
                 return {
                   ...runner, sandboxId: entry.sandboxId, fromWarmPool: true, profile: blueprint.runtimeProfile, leaseRenewed: true,
                 }
-              } catch {
+              } catch (error) {
                 reason = "unhealthy_idle"
-                void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
+                if (!(error instanceof StaleRunnerIdentity)) {
+                  void this.manager.killSandbox(entry.sandboxId, AbortSignal.timeout(5000)).catch(() => {})
+                }
               }
             }
             if (waitForWarm) {
@@ -682,7 +687,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private async resolveRunner(sandbox: Sandbox): Promise<RunnerEndpoint> {
     const ep = await sandbox.getEndpoint(this.config.sandboxRunnerPort)
     const endpoint = ep.endpoint.startsWith("http") ? ep.endpoint : `${this.config.openSandboxProtocol}://${ep.endpoint}`
-    return { endpoint, headers: ep.headers }
+    return { endpoint, headers: { ...ep.headers, [RUNNER_SANDBOX_ID_HEADER]: sandbox.id } }
   }
 
   async connect(sandboxId: string, signal?: AbortSignal): Promise<RunnerEndpoint> {
@@ -763,6 +768,11 @@ export class OpenSandboxProvider implements SandboxProvider {
       redirect: "error",
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     })
+    const sandboxId = headers?.[RUNNER_SANDBOX_ID_HEADER]
+    if (res.status === 409 && sandboxId) {
+      await res.body?.cancel()
+      throw new StaleRunnerIdentity(sandboxId, "its endpoint refused the sandbox identity")
+    }
     if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
     return (await res.json()) as RunnerActivity
   }

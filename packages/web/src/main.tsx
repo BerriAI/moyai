@@ -29,7 +29,8 @@ import {
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -133,6 +134,12 @@ function App({ account, onAccountChange }: {
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
+    setHarnesses(result.harnesses)
+    setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
+    setDefaults(result.defaults)
+    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
+  }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draftChoice)
@@ -244,12 +251,7 @@ function App({ account, onAccountChange }: {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
-      api.harnesses().then(r => {
-        if (cancelled) return
-        setHarnesses(r.harnesses)
-        setQueuesFollowUps(typeof r.queuesFollowUps === "boolean" ? r.queuesFollowUps : undefined)
-        setDefaults(r.defaults)
-      }).catch(failed),
+      refreshHarnessCatalog(() => !cancelled).catch(failed),
       api.models().then((r) => {
         if (cancelled) return
         setModelsLoading(false)
@@ -315,7 +317,7 @@ function App({ account, onAccountChange }: {
       clearRetry()
       unsubscribeSessions?.()
     }
-  }, [refreshSessions, accountId, gatewayRevision])
+  }, [refreshSessions, refreshHarnessCatalog, accountId, gatewayRevision])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -477,13 +479,13 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploadIds?: string[]) => {
-    // /feedback files a report about this session instead of starting a turn.
-    const expectations = feedbackCommand(prompt)
+    // /flag files a report about this session instead of starting a turn.
+    const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
-      if (uploadIds) throw new Error("Remove attachments before sending /feedback.")
-      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /feedback there.")
-      if (!expectations) throw new Error("Tell us what you expected after /feedback.")
+      if (uploadIds) throw new Error("Remove attachments before sending /flag.")
+      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")
+      if (!expectations) throw new Error("Tell us what you expected after /flag.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
@@ -694,7 +696,8 @@ function App({ account, onAccountChange }: {
         {activeTab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
-              harnesses={harnesses} models={models} modelsError={modelError} onSessionDefaultsChange={setDefaults}
+              harnesses={harnesses} models={models} modelsError={modelError}
+              onCatalogChange={refreshHarnessCatalog}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
