@@ -59,7 +59,8 @@ export async function readWorkspaceFile(root: string, file: string): Promise<Ses
   const parent = dirname(file)
   const name = basename(file)
   const content = await withCheckout(root, parent === "." ? "." : parent, async cwd => {
-    const handle = await open(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null)
+    // O_NONBLOCK keeps a reader-less FIFO from blocking the open; regular file reads are unaffected.
+    const handle = await open(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
     if (!handle) return null
     try {
       const stats = await handle.stat()

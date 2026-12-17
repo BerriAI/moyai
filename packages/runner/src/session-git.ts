@@ -272,8 +272,9 @@ export async function checkoutChanges(root: string, path: string): Promise<Sessi
 }
 
 const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--binary"]
+const RENAME_DIFF_FLAGS = [...PATCH_DIFF_FLAGS.filter(flag => flag !== "--no-renames"), "--find-renames"]
 
-async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise<Buffer> {
+async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: string): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
     try {
       const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
@@ -299,7 +300,12 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
   const index = await read(["rev-parse", "--path-format=absolute", "--git-path", "index"])
   return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index.toString().trimEnd() }
-    const tracked = await read(["diff", ...PATCH_DIFF_FLAGS, base, "--", `:(literal)${file}`, `:(exclude,literal)${file}/`], env)
+    // A rename request pairs both paths so the patch shows the actual edits, not a full addition.
+    const flags = from ? RENAME_DIFF_FLAGS : PATCH_DIFF_FLAGS
+    const paths = from
+      ? [`:(literal)${from}`, `:(literal)${file}`, `:(exclude,literal)${from}/`, `:(exclude,literal)${file}/`]
+      : [`:(literal)${file}`, `:(exclude,literal)${file}/`]
+    const tracked = await read(["diff", ...flags, base, "--", ...paths], env)
     if (tracked.length) return tracked
     // Keep the original exclude rules, but do not let core.worktree redirect the lookup.
     const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`], {
@@ -313,13 +319,14 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal): Promise
   }, signal)
 }
 
-export async function workspaceFilePatch(root: string, path: string, file: string): Promise<Buffer> {
+export async function workspaceFilePatch(root: string, path: string, file: string, from?: string): Promise<Buffer> {
   if (file.length > 1024 || invalidRelativePath(file)) throw new GitPatchError("Invalid file path.", 400)
+  if (from !== undefined && (from.length > 1024 || invalidRelativePath(from))) throw new GitPatchError("Invalid file path.", 400)
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   let patch: Buffer | undefined
   try {
     patch = await withCheckout(root, path, async cwd =>
-      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal) : undefined)
+      await repositoryIdentity(cwd, signal) ? fileDiff(cwd, file, signal, from) : undefined)
   } catch (error) {
     if (error instanceof GitPatchError) throw error
     throw new GitPatchError("Couldn't read the file's changes; try again.", 503)

@@ -32,7 +32,12 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
 
 const AUTO_TITLE_MAX_UNITS = 64
 
-const SessionGitPatchQuery = z.object({ path: z.string().min(1).max(512), file: z.string().min(1).max(1024) })
+const SessionGitPatchQuery = z.object({
+  path: z.string().min(1).max(512),
+  file: z.string().min(1).max(1024),
+  // The pre-rename path: pairs both sides so a staged rename diffs as edits, not a full addition.
+  from: z.string().min(1).max(1024).optional(),
+})
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
@@ -275,7 +280,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const query = SessionGitPatchQuery.parse(request.query)
-    const patch = await orchestrator.gitFilePatch(session, query.path, query.file)
+    const patch = await orchestrator.gitFilePatch(session, query.path, query.file, query.from)
     const name = query.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_").slice(0, 64) || "file"
     return reply.type("text/x-patch")
       .header("cache-control", "private, no-store")

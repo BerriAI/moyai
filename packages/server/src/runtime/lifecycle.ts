@@ -1358,12 +1358,12 @@ export class SessionOrchestrator {
     return { ...parsed.data, repositories }
   }
 
-  async gitFilePatch(session: Session, path: string, file: string): Promise<Buffer> {
+  async gitFilePatch(session: Session, path: string, file: string, from?: string): Promise<Buffer> {
     // The Workspace panel reads diffs during a turn too; the runner fences stale reads.
     if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
     }
-    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file })
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), path, file, ...(from === undefined ? {} : { from }) })
     const body = await this.gitRequest(session, `/git/patch?${query}`)
     const parsed = SessionGitFilePatch.safeParse(body)
     const patch = parsed.success ? Buffer.from(parsed.data.patch, "base64") : null

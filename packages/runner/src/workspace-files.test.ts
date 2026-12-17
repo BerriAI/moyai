@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
-import { checkoutChanges, parseChangedFiles } from "./session-git.js"
+import { checkoutChanges, parseChangedFiles, workspaceFilePatch } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 
 async function workspaceFixture(t: { after(fn: () => Promise<unknown>): void }) {
@@ -59,6 +59,41 @@ it("reads a text file, flags binary content and truncates long files", async t =
   assert.equal(long.truncated, true)
   assert.equal(long.size, 300 * 1024)
   assert.equal(Buffer.from(long.content, "base64").byteLength, 256 * 1024)
+})
+
+it("rejects a reader-less named pipe without blocking", async t => {
+  const root = await workspaceFixture(t)
+  execFileSync("mkfifo", [join(root, "pipe")])
+  const read = readWorkspaceFile(root, "pipe")
+  const timeout = new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 2000))
+  const outcome = await Promise.race([read.then(() => "read", () => "rejected"), timeout])
+  assert.equal(outcome, "rejected")
+  await assert.rejects(read, (error: WorkspaceReadError) => error.statusCode === 404)
+})
+
+it("diffs a staged rename against the original path instead of a full addition", async t => {
+  const root = await workspaceFixture(t)
+  const cwd = join(root, "repo")
+  await mkdir(cwd)
+  const git = (...args: string[]) => execFileSync("git", [
+    "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", ...args,
+  ], { cwd, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  const kept = Array.from({ length: 8 }, (_, i) => `const kept${i} = ${i}`).join("\n")
+  await writeFile(join(cwd, "old.ts"), `${kept}\nconst before = 2\n`)
+  git("add", ".")
+  git("commit", "-m", "First commit")
+  git("mv", "old.ts", "new.ts")
+  await writeFile(join(cwd, "new.ts"), `${kept}\nconst after = 2\n`)
+  git("add", "new.ts")
+
+  const patch = (await workspaceFilePatch(root, "repo", "new.ts", "old.ts")).toString()
+  assert.match(patch, /rename from old\.ts/)
+  assert.match(patch, /rename to new\.ts/)
+  assert.match(patch, /^-const before = 2$/m)
+  assert.match(patch, /^\+const after = 2$/m)
+  assert.doesNotMatch(patch, /^\+const kept0 = 0$/m)
 })
 
 it("refuses to follow symlinks or read directories as files", async t => {

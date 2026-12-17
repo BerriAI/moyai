@@ -59,34 +59,37 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
   session: Session; ready: boolean; running: boolean; completedTurn?: string
 }) {
   const { id } = session
-  const [repositories, setRepositories] = React.useState<SessionGitRepository[]>()
+  const [repositories, setRepositories] = React.useState<SessionGitRepository[] | "failed">()
   const [path, setPath] = React.useState("")
-  const [changes, setChanges] = React.useState<SessionGitChange[]>()
-  const [truncated, setTruncated] = React.useState(false)
+  // Results carry the checkout they were read from, so a stale response never renders under another repository.
+  const [loaded, setLoaded] = React.useState<{ path: string; files: SessionGitChange[]; truncated: boolean }>()
   const [error, setError] = React.useState("")
   const [loading, setLoading] = React.useState(false)
   const [refreshedAt, setRefreshedAt] = React.useState(0)
-  const repo = repositories?.find(item => item.path === path) ?? repositories?.[0]
+  const repos = repositories === "failed" ? undefined : repositories
+  const repo = repos?.find(item => item.path === path) ?? repos?.[0]
+  const changes = loaded && loaded.path === repo?.path ? loaded : undefined
 
   React.useEffect(() => {
     if (!ready) return
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal)
       .then(result => { if (!controller.signal.aborted) setRepositories(result.repositories) })
-      .catch(() => { if (!controller.signal.aborted) setRepositories(current => current ?? []) })
+      // A failed refresh keeps the last known checkouts; only the first load reports the failure.
+      .catch(() => { if (!controller.signal.aborted) setRepositories(current => Array.isArray(current) ? current : "failed") })
     return () => controller.abort()
     // The checkout list also resolves pull-request state on GitHub, so the 15s poll leaves it alone.
-  }, [id, ready, completedTurn])
+  }, [id, ready, completedTurn, repositories === "failed" ? refreshedAt : 0])
 
   React.useEffect(() => {
     if (!ready || !repo) return
     const controller = new AbortController()
     setLoading(true)
-    void api.sessionGitChanges(id, repo.path, controller.signal)
+    const target = repo.path
+    void api.sessionGitChanges(id, target, controller.signal)
       .then(result => {
         if (controller.signal.aborted) return
-        setChanges(result.files)
-        setTruncated(result.truncated)
+        setLoaded({ path: target, files: result.files, truncated: result.truncated })
         setError("")
       })
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
@@ -102,7 +105,13 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
   }, [running, ready])
 
   if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
-  if (repositories === undefined || (repo && changes === undefined && !error)) return <WorkspaceLoading />
+  if (repositories === "failed") return (
+    <div className="workspace-body">
+      <p className="workspace-error" role="alert">The workspace checkouts could not be loaded.</p>
+      <Button variant="outline" size="sm" onClick={() => setRefreshedAt(Date.now())}><RefreshCw /> Retry</Button>
+    </div>
+  )
+  if (repositories === undefined || (repo && !changes && !error)) return <WorkspaceLoading />
   if (!repo) return <p className="workspace-note">No Git checkout was found in this workspace yet.</p>
   return (
     <div className="workspace-body">
@@ -119,14 +128,14 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
         </Button>
       </div>
       {error && <p className="workspace-error" role="alert">{error}</p>}
-      {changes && changes.length === 0 && !error && <p className="workspace-note">No uncommitted changes in this checkout.</p>}
-      {changes && changes.length > 0 && (
+      {changes && changes.files.length === 0 && !error && <p className="workspace-note">No uncommitted changes in this checkout.</p>}
+      {changes && changes.files.length > 0 && (
         <ul className="workspace-changes" aria-label="Changed files">
-          {changes.map(change => <ChangedFile key={`${change.status}:${change.file}`} sessionId={id}
+          {changes.files.map(change => <ChangedFile key={`${repo.path}:${change.status}:${change.file}`} sessionId={id}
             path={repo.path} change={change} completedTurn={completedTurn} refreshedAt={refreshedAt} />)}
         </ul>
       )}
-      {truncated && <p className="workspace-note">Additional changed files were omitted.</p>}
+      {changes?.truncated && <p className="workspace-note">Additional changed files were omitted.</p>}
     </div>
   )
 }
@@ -143,11 +152,11 @@ function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
     if (!open) return
     const controller = new AbortController()
     setError("")
-    void api.sessionGitPatch(sessionId, path, change.file, controller.signal)
+    void api.sessionGitPatch(sessionId, path, change.file, change.from, controller.signal)
       .then(patch => { if (!controller.signal.aborted) setDiff(parseUnifiedDiff(patch)) })
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
     return () => controller.abort()
-  }, [open, sessionId, path, change.file, completedTurn, refreshedAt])
+  }, [open, sessionId, path, change.file, change.from, completedTurn, refreshedAt])
 
   return (
     <li className="workspace-change">
@@ -172,7 +181,7 @@ function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
 
 function DiffView({ diff }: { diff: FileDiff }) {
   if (diff.binary) return <p className="workspace-note">This is a binary file.</p>
-  if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only change mode.</p>
+  if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only be renamed or change mode.</p>
   return (
     <div className="workspace-diff">
       {diff.hunks.map((hunk, index) => (
@@ -195,20 +204,22 @@ function DiffView({ diff }: { diff: FileDiff }) {
 function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; ready: boolean; completedTurn?: string }) {
   const { id } = session
   const [dir, setDir] = React.useState(".")
-  const [entries, setEntries] = React.useState<SessionWorkspaceEntry[]>()
-  const [truncated, setTruncated] = React.useState(false)
+  // Results carry the path they were read for, so a stale response never renders under another location.
+  const [listing, setListing] = React.useState<{ dir: string; entries: SessionWorkspaceEntry[]; truncated: boolean }>()
   const [file, setFile] = React.useState<string>()
-  const [content, setContent] = React.useState<SessionWorkspaceFile>()
+  const [loaded, setLoaded] = React.useState<{ file: string; content: SessionWorkspaceFile }>()
   const [error, setError] = React.useState("")
+  const entries = listing && listing.dir === dir ? listing : undefined
+  const content = loaded && loaded.file === file ? loaded.content : undefined
 
   React.useEffect(() => {
     if (!ready || file) return
     const controller = new AbortController()
-    void api.workspaceFiles(id, dir, controller.signal)
+    const target = dir
+    void api.workspaceFiles(id, target, controller.signal)
       .then(result => {
         if (controller.signal.aborted) return
-        setEntries(result.entries)
-        setTruncated(result.truncated)
+        setListing({ dir: target, entries: result.entries, truncated: result.truncated })
         setError("")
       })
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
@@ -218,11 +229,11 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
   React.useEffect(() => {
     if (!ready || !file) return
     const controller = new AbortController()
-    setContent(undefined)
-    void api.workspaceFile(id, file, controller.signal)
+    const target = file
+    void api.workspaceFile(id, target, controller.signal)
       .then(result => {
         if (controller.signal.aborted) return
-        setContent(result)
+        setLoaded({ file: target, content: result })
         setError("")
       })
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
@@ -231,10 +242,15 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
 
   if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
   const segments = dir === "." ? [] : dir.split("/")
+  const navigate = (nextDir: string) => {
+    setFile(undefined)
+    setError("")
+    setDir(nextDir)
+  }
   const crumbs = [
-    <button type="button" key="." onClick={() => { setFile(undefined); setDir(".") }}>workspace</button>,
+    <button type="button" key="." onClick={() => navigate(".")}>workspace</button>,
     ...segments.map((part, index) => (
-      <button type="button" key={index} onClick={() => { setFile(undefined); setDir(segments.slice(0, index + 1).join("/")) }}>{part}</button>
+      <button type="button" key={index} onClick={() => navigate(segments.slice(0, index + 1).join("/"))}>{part}</button>
     )),
     ...(file ? [<span key="file">{file.split("/").at(-1)}</span>] : []),
   ]
@@ -246,16 +262,19 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
       {error && <p className="workspace-error" role="alert">{error}</p>}
       {file ? (
         !content && !error ? <WorkspaceLoading /> : content && <FileView file={file} content={content} />
-      ) : entries === undefined && !error ? <WorkspaceLoading /> : (
+      ) : !entries && !error ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
-            {entries?.map(entry => (
+            {entries?.entries.map(entry => (
               <li key={entry.name}>
                 <button type="button" className="workspace-entry" disabled={entry.kind === "symlink" || entry.kind === "other"}
                   onClick={() => {
                     const target = dir === "." ? entry.name : `${dir}/${entry.name}`
-                    if (entry.kind === "dir") setDir(target)
-                    else setFile(target)
+                    if (entry.kind === "dir") navigate(target)
+                    else {
+                      setError("")
+                      setFile(target)
+                    }
                   }}>
                   {entry.kind === "dir" ? <Folder size={14} aria-label="Folder" />
                     : entry.kind === "symlink" ? <Link2 size={14} aria-label="Symbolic link" />
@@ -266,8 +285,8 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
               </li>
             ))}
           </ul>
-          {entries?.length === 0 && <p className="workspace-note">This folder is empty.</p>}
-          {truncated && <p className="workspace-note">Additional entries were omitted.</p>}
+          {entries?.entries.length === 0 && <p className="workspace-note">This folder is empty.</p>}
+          {entries?.truncated && <p className="workspace-note">Additional entries were omitted.</p>}
         </>
       )}
     </div>

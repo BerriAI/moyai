@@ -193,8 +193,8 @@ export const api = {
   },
   sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
     req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
-  sessionGitPatch: async (id: string, path: string, file: string, signal?: AbortSignal) => {
-    const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file })}`, { signal })
+  sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
+    const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {
       const body = await res.json().catch(() => ({}))
       throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
