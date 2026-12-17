@@ -30,12 +30,45 @@ const Token = z.object({
   user_id: z.string().min(1).max(255), team_id: z.string().min(1).nullish(),
   user_alias: z.string().nullish(), user_email: z.string().nullish(), user_role: z.string().nullish(),
 })
+export interface BrowserRevision {
+  revision: string
+  expires: number
+}
+
 export interface GrantIdentity {
   user: AuthUser
   revision: string
   senderRevision?: string
+  /** Revisions of earlier sign-ins whose browser sessions stay signed in until their own deadline. */
+  browserRevisions?: BrowserRevision[]
   /** Browser session deadline. Zero means the browser signed out. */
   expires: number
+}
+
+/** How many earlier sign-ins keep their browser sessions; explicit logout ends them all. */
+export const MAX_BROWSER_SESSIONS = 10
+
+/** Earlier sign-ins stay signed in only while a browser session is still open, never after logout. */
+export function carryBrowserRevisions(
+  previous: GrantIdentity,
+  excludeRevision?: string,
+  now = Date.now(),
+): BrowserRevision[] | undefined {
+  if (previous.expires <= now) return undefined
+  const entries: BrowserRevision[] = [
+    { revision: previous.revision, expires: previous.expires },
+    ...(previous.browserRevisions ?? []),
+  ]
+  const retained = entries
+    .filter(entry => entry.expires > now && entry.revision !== excludeRevision)
+    .slice(0, MAX_BROWSER_SESSIONS)
+  return retained.length > 0 ? retained : undefined
+}
+
+function matchesBrowserSession(grant: GrantIdentity, revision: string, now = Date.now()): boolean {
+  if (grant.expires <= now) return false
+  if (revision === grant.revision) return true
+  return Boolean(grant.browserRevisions?.some(entry => entry.revision === revision && entry.expires > now))
 }
 
 type SavedGrant = Grant | (GrantIdentity & { awaitingSignIn: true })
@@ -60,22 +93,28 @@ export function matchesGrant(
   grant: GrantIdentity, userId: string, revision?: string, scope?: AccountScope | "browser" | "binding",
 ) {
   if (!grant.user.subject || grant.user.id !== userId) return false
-  if (scope === "browser") return grant.expires > Date.now() && !!revision && revision === grant.revision
+  if (scope === "browser") return !!revision && matchesBrowserSession(grant, revision)
   if (revision === undefined) return scope === "task" || (scope !== "binding" && grant.expires > Date.now())
   const expected = scope === "sender" || scope === "binding" ? grant.senderRevision ?? grant.revision : grant.revision
   return !!revision && revision === expected
 }
 
 export async function endBrowserSession(
-  store: Store, login: Pick<DelegatedGatewayLogin, "open" | "seal">, prefix: "grant" | "oidc-grant", cookie?: string,
+  store: Store,
+  login: Pick<DelegatedGatewayLogin, "open" | "seal">,
+  prefix: "grant" | "oidc-grant",
+  cookie?: string,
+  exceptCookie?: string,
 ) {
   const ref = login.open<LoginRef>("session", cookie)
   if (!ref?.revision) return
+  const except = exceptCookie ? login.open<LoginRef>("session", exceptCookie) : null
+  if (except && except.userId === ref.userId) return
   const purpose = `${prefix}:${ref.userId}`
   await store.updateGatewayGrant(ref.userId, async encrypted => {
     const saved = login.open<GrantIdentity>(purpose, encrypted)
-    if (saved?.revision !== ref.revision || !saved.expires) return encrypted
-    return login.seal(purpose, { ...saved, expires: 0 })
+    if (!saved || !matchesBrowserSession(saved, ref.revision) || !saved.expires) return encrypted
+    return login.seal(purpose, { ...saved, expires: 0, browserRevisions: undefined })
   })
 }
 
@@ -86,9 +125,9 @@ export interface SessionLogin {
   readonly startPath: string
   readonly callbackPath: string
   begin(): Promise<{ url: string; flow: string; maxAge: number }>
-  finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string>
+  finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string>
   identify(cookie?: string): Promise<AuthUser>
-  logout(cookie?: string): Promise<void>
+  logout(cookie?: string, exceptSession?: string): Promise<void>
   revokeGrant(cookie: string): Promise<void>
 }
 
@@ -250,6 +289,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const user: AuthUser = {
       id: `litellm-${digest(JSON.stringify([this.issuer, token.user_id, teamId]))}`,
       email: token.user_email ?? "", name: (token.user_alias?.trim() || token.user_email || token.user_id).slice(0, 160),
+      // The gateway's user records are admin-managed; their emails are assigned, not self-chosen.
+      emailVerified: Boolean(token.user_email),
       teamId, role: token.user_role === "proxy_admin" ? "admin" : "member",
       subject: `litellm-${digest(JSON.stringify([this.issuer, token.user_id]))}`,
     }
@@ -261,7 +302,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
   }
 
-  async finish(cookie: string | undefined, state: unknown, code: unknown): Promise<string> {
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string> {
     const flow = this.open<Flow>("flow", cookie)
     if (!flow || flow.expires <= Date.now() || state !== flow.state || typeof code !== "string" || !code || code.length > 4096) {
       throw new SignInRequired()
@@ -273,6 +314,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     })
     const revision = random()
     const userId = token.user.id
+    const replaced = previousSession ? this.open<LoginRef>("session", previousSession) : null
+    const excludeRevision = replaced?.userId === userId ? replaced.revision : undefined
     const grant: Grant = { ...token, privateKey, clientId, revision, expires: Date.now() + SESSION_SECONDS * 1000 }
     let previous: SavedGrant | null = null
     await this.store.updateGatewayGrant(userId, async (current) => {
@@ -280,6 +323,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       if (previous?.user.subject && previous.user.subject === grant.user.subject
           && previous.user.id === userId && previous.user.teamId === grant.user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
+        grant.browserRevisions = carryBrowserRevisions(previous, excludeRevision)
       }
       return this.seal(`grant:${userId}`, grant)
     })
@@ -356,8 +400,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }).catch(() => {})
   }
 
-  logout(cookie?: string) {
-    return endBrowserSession(this.store, this, "grant", cookie)
+  logout(cookie?: string, exceptSession?: string) {
+    return endBrowserSession(this.store, this, "grant", cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {

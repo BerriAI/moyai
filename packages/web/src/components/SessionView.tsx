@@ -293,7 +293,7 @@ export function SessionView({
           </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {isSlack ? session.title.replace(/^Slack · /, "") : session.title}
+            {isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title}
           </h1>
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}

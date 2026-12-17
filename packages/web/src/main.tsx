@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -66,6 +66,7 @@ function App({ account, onAccountChange }: {
     url.searchParams.delete("github_error")
     window.history.replaceState(window.history.state, "", url)
   }, [])
+  const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -233,7 +234,8 @@ function App({ account, onAccountChange }: {
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
-        (nextSessions) => {
+        (nextSessions, nextFolders) => {
+          setFolders(nextFolders)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(nextSessions)
           onSessionsAppliedRef.current?.()
@@ -538,6 +540,7 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  const listed = sessions.find(item => item.id === activeSession?.id)
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -550,6 +553,8 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        folders={folders}
+        onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
@@ -590,7 +595,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
-            session={activeSession}
+            session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
