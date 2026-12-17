@@ -172,13 +172,12 @@ function modelOption(id: string) {
   return option(id, slash > 0 ? id.slice(slash + 1) || id : id)
 }
 
-function providerOf(id: string) {
-  const slash = id.indexOf("/")
-  return slash > 0 ? id.slice(0, slash) : "models"
-}
-
-export function modelOptions(models: string[], query: string) {
-  const catalog = models.filter(selectable)
+export function modelOptions(models: ReadonlyMap<string, string>, query: string) {
+  const catalog = [...models.keys()].filter(selectable)
+  function providerOf(id: string) {
+    const slash = id.indexOf("/")
+    return slash > 0 ? id.slice(0, slash) : models.get(id) || "models"
+  }
   // On open, show a mix of providers even if one provider fills the whole menu.
   if (!query.trim() && catalog.length > selectOptionLimit) {
     const counts = new Map<string, number>()
@@ -191,7 +190,7 @@ export function modelOptions(models: string[], query: string) {
     }
     catalog.sort((a, b) => ranks.get(a)! - ranks.get(b)!)
   }
-  const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1)])
+  const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1), providerOf(id), models.get(id) ?? ""])
   const groups = new Map<string, SelectOption[]>()
   for (const id of ids) {
     const provider = providerOf(id)

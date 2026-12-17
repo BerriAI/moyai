@@ -74,6 +74,10 @@ test("the agent picker renders a dropdown plus Save with the active agent presel
   assert.equal(save.action_id, "save")
 })
 
+function catalog(ids: string[]) {
+  return new Map(ids.map(id => [id, "litellm"]))
+}
+
 test("the model picker groups the catalog by provider within Slack's option limits", () => {
   const ids = ["anthropic/claude-fable-5", "anthropic/claude-opus-5-5", "openai/gpt-5", "local-model"]
   const reply = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "anthropic/claude-fable-5" }, ids, id => id, logo)
@@ -85,11 +89,11 @@ test("the model picker groups the catalog by provider within Slack's option limi
   assert.equal(select.action_id, "pick_model")
   assert.equal(select.type, "external_select")
   assert.equal(select.min_query_length, 0)
-  assert.deepEqual(modelOptions(ids, "").option_groups!.map(group =>
+  assert.deepEqual(modelOptions(catalog(ids), "").option_groups!.map(group =>
     [group.label.text, ...group.options.map((option: any) => [option.value, option.text.text])]), [
     ["anthropic", ["anthropic/claude-fable-5", "claude-fable-5"], ["anthropic/claude-opus-5-5", "claude-opus-5-5"]],
     ["openai", ["openai/gpt-5", "gpt-5"]],
-    ["models", ["local-model", "local-model"]],
+    ["litellm", ["local-model", "local-model"]],
   ])
   assert.deepEqual(select.initial_option, { text: { type: "plain_text", text: "claude-fable-5" }, value: "anthropic/claude-fable-5" })
   assert.equal(save.action_id, "save")
@@ -97,20 +101,20 @@ test("the model picker groups the catalog by provider within Slack's option limi
   const long = modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151), "m1"], id => id, logo)
   const longSelect = (long.blocks as Array<Record<string, any>>).find(block => block.block_id === "moyai_pick_model:1700.100")!
   assert.equal(longSelect.elements[0].initial_option.value, "m1")
-  assert.deepEqual(modelOptions(["x".repeat(151)], ""), { options: [] })
+  assert.deepEqual(modelOptions(catalog(["x".repeat(151)]), ""), { options: [] })
   assert.deepEqual(modelPickerReply("fallback", "1700.100", { harnessId: "codex", modelId: "m1" }, ["x".repeat(151)], id => id, logo),
     { text: "fallback" })
 })
 
 test("large menus browse across providers and search before applying Slack's response limit", () => {
   const ids = [...Array.from({ length: 150 }, (_, i) => `a/gpt-${i}`), "openai/gpt-5", "openai/gpt"]
-  const results = (query: string) => modelOptions(ids, query).option_groups!.flatMap(group => group.options.map(item => item.value))
+  const results = (query: string) => modelOptions(catalog(ids), query).option_groups!.flatMap(group => group.options.map(item => item.value))
   assert.equal(results("").length, 100)
   assert.ok(results("").includes("openai/gpt-5"))
   assert.equal(results("gpt").length, 100)
   assert.equal(results("gpt")[0], "openai/gpt")
   assert.deepEqual(results(" OPENAI gpt-5 "), ["openai/gpt-5"])
-  assert.deepEqual(modelOptions(ids, "absent"), { options: [] })
+  assert.deepEqual(modelOptions(catalog(ids), "absent"), { options: [] })
   const agents = ids.map((id, i) => ({ id: `agent-${i}`, name: id }))
   assert.equal(agentOptions(agents, "").options.length, 100)
   assert.equal(agentOptions(agents, "openai/gpt-5").options[0].value, "agent-150")
