@@ -240,7 +240,8 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, onOpenSession, onManage }: {
+export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse }: {
+  collapse?: React.ReactNode
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -259,6 +260,7 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage }: {
     <header>
       <h2>Bots</h2>
       <Button variant="ghost" size="icon" aria-label="New bot" title="New bot" onClick={() => setCreating(true)}><Plus size={17} /></Button>
+      {collapse}
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">

@@ -55,6 +55,7 @@
   .bot-row .management-actions > :last-child { margin-left: auto; }
 }
 
+.bot-sidebar > header h2 { margin-right: auto; }
 .bot-sidebar-list { flex: 1; min-height: 0; overflow-y: auto; }
 .bot-sidebar-list .sidebar-link { min-height: 46px; margin-bottom: 2px; }
 .bot-sidebar-list .bot-avatar { flex-shrink: 0; }

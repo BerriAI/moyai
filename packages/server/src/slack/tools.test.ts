@@ -1709,12 +1709,16 @@ test("managed bot installation and signed mentions keep public threads separate 
   await assert.rejects(sessions.startTask({
     ...actor, bot, parentSessionId: turn.sessionId, prompt: "Private web request",
   }), /originating turn/)
-  const child = await sessions.startTask({
-    ...actor, bot, parentSessionId: turn.sessionId, parentRunId: turn.runId, prompt: "Check spelling",
+  const parent = (await store.getSession(turn.sessionId))!
+  const settings = { title: "Review spelling", harnessId: parent.harnessId, blueprintId: parent.blueprintId, modelId: parent.modelId }
+  const deferred = await sessions.prepareBotChild(parent, bot, settings)
+  const prepared = await sessions.prepareBotChild(parent, bot, settings)
+  const child = await sessions.startWebTurn({
+    ...actor, sessionId: prepared.id, parentRunId: turn.runId, prompt: "Check spelling", operationKey: "spelling",
   })
   assert.ok(child)
   for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
-  assert.equal(turns[1]?.sessionId, child.session.id)
+  assert.equal(turns[1]?.sessionId, prepared.id)
   assert.ok(turns[1].prompt.includes(bot.systemPrompt))
   for (const request of turns) {
     assert.equal(request.sessionLookup, undefined)
@@ -1731,6 +1735,15 @@ test("managed bot installation and signed mentions keep public threads separate 
   await workspace.recover()
   await workspace.recover()
   assert.deepEqual(notices, ["Done.", "Done."])
+  // After the Slack turn ends, a private message cannot start a task that
+  // silently loses its destination or publishes to a past thread.
+  await assert.rejects(sessions.startWebTurn({
+    ...actor, sessionId: deferred.id, operationKey: "private", prompt: "Private",
+  }), /originating turn/)
+  await assert.rejects(sessions.startWebTurn({
+    ...actor, sessionId: deferred.id, parentRunId: turn.runId, operationKey: "late", prompt: "Late",
+  }), /turn has ended/)
+  assert.deepEqual(await store.listRuns(deferred.id), [])
   await send("app_mention", undefined, undefined, "1700.124")
   for (let i = 0; i < 100 && turns.length < 4; i++) await delay(5)
   assert.equal(turns[3]?.sessionId, turn.sessionId)
