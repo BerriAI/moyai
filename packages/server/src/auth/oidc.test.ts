@@ -1085,6 +1085,7 @@ describe("OIDC recovery during a running turn", () => {
   for (const mode of [
     "silent", "expired", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
+    "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
@@ -1094,7 +1095,8 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
-      const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
+      const gatewayExpires = mode.startsWith("gateway-")
+      const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired"].includes(mode)
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
         if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1115,6 +1117,9 @@ describe("OIDC recovery during a running turn", () => {
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
+        if (gatewayExpires && requests > 1 && (!refreshes || mode === "gateway-still-expired")) {
+          return Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+        }
         return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
       })
       const server = await serverWithSso(accountsConfig)
@@ -1151,6 +1156,17 @@ describe("OIDC recovery during a running turn", () => {
         headers: { "x-api-key": access.gatewayApiKey },
         payload: { model: session.modelId, stream: true, messages: [] },
       })
+      if (gatewayExpires) {
+        assert.equal((await post()).statusCode, 200)
+        now += 60_000 // Still well before the local JWT renewal time.
+        const response = await post()
+        assert.equal(response.statusCode, mode === "gateway-expired" ? 200 : 401)
+        if (mode === "gateway-expired") assert.match(response.body, /data: done/)
+        else assert.equal(response.json().error.message, "Token Expired")
+        assert.equal(refreshes, renewable ? 1 : 0)
+        assert.equal(requests, renewable ? 3 : 2)
+        return
+      }
       if (mode === "new-login") await signIn(cookie)
       else if (mode !== "upstream-401") now += 601_000
       let pause!: () => void

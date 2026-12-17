@@ -5,6 +5,7 @@ import {
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
+import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
@@ -20,6 +21,7 @@ const CLOCK_SKEW_SECONDS = 60
 const DISCOVERY_TTL_MS = 300_000
 const JWKS_TTL_MS = 300_000
 const JWKS_MIN_REFRESH_MS = 10_000
+const modelRequestPaths = new Set(["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"])
 
 const random = () => randomBytes(32).toString("base64url")
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
@@ -607,13 +609,15 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
   }
 
-  private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<OidcGrant> {
+  private async grant(userId: string, revision?: string, scope?: AccountScope | "browser", rejectedBearer?: string): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision, scope) || needsSignIn(current)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
-    if (!current.tokens || current.tokens.renewAt > Date.now()) return current
+    const shouldRenew = (tokens: OidcTokenState) =>
+      tokens.bearerToken === rejectedBearer || tokens.renewAt <= Date.now()
+    if (!current.tokens || !shouldRenew(current.tokens)) return current
 
     let refreshed: OidcGrant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
@@ -621,7 +625,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       if (!saved || !saved.tokens || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope)) {
         return encrypted
       }
-      if (saved.tokens.renewAt > Date.now()) {
+      if (!shouldRenew(saved.tokens)) {
         refreshed = saved
         return encrypted
       }
@@ -710,10 +714,31 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const grant = await this.grant(userId, revision)
     if (!grant.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
-    const headers = new Headers(init.headers)
-    headers.set("authorization", `Bearer ${grant.tokens.bearerToken}`)
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    const send = (bearer: string) => {
+      signal?.throwIfAborted()
+      const headers = new Headers(init.headers)
+      headers.set("authorization", `Bearer ${bearer}`)
+      return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    }
+    const response = await send(grant.tokens.bearerToken)
+    if (response.status !== 401 || !grant.tokens.refreshToken ||
+        init.method !== "POST" || typeof init.body !== "string" || !modelRequestPaths.has(path)) return response
+
+    const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
+    if (error.message !== "Token Expired") return response
+
+    try {
+      signal?.throwIfAborted()
+      const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
+      if (!renewed.tokens || renewed.tokens.bearerToken === grant.tokens.bearerToken) return response
+      void response.body?.cancel().catch(() => {})
+      return send(renewed.tokens.bearerToken)
+    } catch (error) {
+      if (error instanceof RenewalUnavailable) return response
+      void response.body?.cancel().catch(() => {})
+      throw error
+    }
   }
 
   private async revoke(grant: OidcGrant) {
