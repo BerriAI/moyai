@@ -397,7 +397,7 @@ test("Slack discovery reports workspace support unavailable when no Slack worksp
   assert.deepEqual(response.json(), { available: false, bot: null, workspace: null, linked: false })
 })
 
-test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
+test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async t => {
   const devConfig = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
@@ -411,14 +411,15 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
   const workspace = new SlackWorkspace(
     store, devConfig, sessions, undefined,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
-    async ({ clientId, clientSecret, code, redirectUri }) => {
-      assert.equal(clientId, appCreds.clientId)
-      assert.equal(clientSecret, appCreds.clientSecret)
-      assert.equal(code, "install-code")
-      assert.equal(redirectUri, workspace.redirectUrl)
-      return { botToken: "bot-token-from-oauth" }
-    },
   )
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, grant: Record<string, unknown>) => {
+    assert.equal(method, "oauth.v2.access")
+    assert.equal(grant.client_id, appCreds.clientId)
+    assert.equal(grant.client_secret, appCreds.clientSecret)
+    assert.equal(grant.code, "install-code")
+    assert.equal(grant.redirect_uri, workspace.redirectUrl)
+    return { ok: true, access_token: "bot-token-from-oauth" }
+  })
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
   registerSlackRoutes(app, devConfig, workspace)

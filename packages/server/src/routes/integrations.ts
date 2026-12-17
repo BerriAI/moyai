@@ -1,11 +1,10 @@
-import { randomUUID, timingSafeEqual } from "node:crypto"
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { signedSlackRequest } from "../slack/receiver.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
@@ -18,6 +17,30 @@ export function equalSecret(actual: string, expected: string): boolean {
   const actualBytes = Buffer.from(actual)
   const expectedBytes = Buffer.from(expected)
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
+}
+
+export function captureWebhookBodies(hooks: FastifyInstance) {
+  const rawBodies = new WeakMap<FastifyRequest, Buffer>()
+  const parseJson = hooks.getDefaultJsonParser("error", "error")
+  hooks.removeContentTypeParser("application/json")
+  hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
+    rawBodies.set(request, body)
+    parseJson(request, body.toString("utf8"), done)
+  })
+  return rawBodies
+}
+
+// Reject malformed or stale requests before looking up a workspace signing secret.
+export function slackSignatureVerifier(request: FastifyRequest, rawBody: Buffer | undefined) {
+  const timestamp = request.headers["x-slack-request-timestamp"]
+  const signature = request.headers["x-slack-signature"]
+  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return
+  const seconds = Number(timestamp)
+  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return
+  return (secret: string) => {
+    const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+    return equalSecret(signature, expected)
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -109,13 +132,7 @@ export function registerIntegrationRoutes(
    */
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
-    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
-    const parseJson = hooks.getDefaultJsonParser("error", "error")
-    hooks.removeContentTypeParser("application/json")
-    hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
-      rawBodies.set(request, body)
-      parseJson(request, body.toString("utf8"), done)
-    })
+    const rawBodies = captureWebhookBodies(hooks)
 
     hooks.post("/hooks/:provider", async (request, reply) => {
       const { provider } = request.params as { provider: string }
@@ -132,7 +149,7 @@ export function registerIntegrationRoutes(
       }
       if (secret) {
         const authorized = parsedProvider.data === "slack"
-          ? signedSlackRequest(request.headers, rawBodies.get(request))?.verify(secret)
+          ? slackSignatureVerifier(request, rawBodies.get(request))?.(secret)
           : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
         if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }

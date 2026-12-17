@@ -100,17 +100,17 @@ export class SlackThreadEvents {
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
   const missing = new Set(senderIds)
-  let cursor: string | undefined
   const seen = new Set<string>()
-  do {
-    const page = await client.conversations.members({ channel, cursor, limit: 200 })
+  for await (const page of client.paginate("conversations.members", { channel, limit: 200 })) {
     if (!page.ok) break
-    for (const id of page.members ?? []) missing.delete(id)
+    if (Array.isArray(page.members)) {
+      for (const id of page.members) missing.delete(id)
+    }
     if (!missing.size) return
-    cursor = page.response_metadata?.next_cursor
+    const cursor = page.response_metadata?.next_cursor
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
-  } while (true)
+  }
   throw new WorkspaceError("Slack channel access is unavailable.", 403)
 }
 
