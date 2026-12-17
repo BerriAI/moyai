@@ -59,10 +59,11 @@ export class PostgresAttachments implements AttachmentStore {
   constructor(private pool: pg.Pool, private db: NodePgDatabase<Record<string, unknown>>) {}
 
   // Runs after each file starts and after it has loaded. Whichever runs last sees every file, so no lock is needed.
+  // A file that finishes loading while this waits on its row is kept: the match includes whether it has loaded.
   private trim(owner: Owner) {
     return this.pool.query(`DELETE FROM web_uploads WHERE session_id IS NULL AND (
-      created_at < now() - $2 * interval '1 second' OR storage_id IN (SELECT storage_id FROM (
-        SELECT storage_id, row_number() OVER (PARTITION BY chunks IS NULL ORDER BY created_at DESC, storage_id) AS place
+      created_at < now() - $2 * interval '1 second' OR (storage_id, chunks IS NULL) IN (SELECT storage_id, loading FROM (
+        SELECT storage_id, chunks IS NULL AS loading, row_number() OVER (PARTITION BY chunks IS NULL ORDER BY created_at DESC, storage_id) AS place
         FROM web_uploads WHERE session_id IS NULL AND owner_id = $1) placed WHERE place > $3))`, [owner.id, draftLifetime / 1000, maxDrafts])
   }
 
