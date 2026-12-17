@@ -254,4 +254,93 @@ describe("control plane orchestration MCP", () => {
 
     releaseChildTurn?.()
   })
+
+  it("deduplicates create_session retries with operationKey and recovers from transient turn start failures", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Idempotent Parent" })
+    await activeRun(store, parent.id, "run-idempotent-parent")
+    const call = toolCaller(app, config)
+
+    // 1. Concurrent promptless retries with the same operationKey create only one child
+    const [p1, p2] = await Promise.all([
+      call("run-idempotent-parent", undefined, "create_session", {
+        title: "Idle Child",
+        operationKey: "op-idle-1",
+      }),
+      call("run-idempotent-parent", undefined, "create_session", {
+        title: "Idle Child",
+        operationKey: "op-idle-1",
+      }),
+    ])
+    const idle1 = parseJson(p1.result)
+    const idle2 = parseJson(p2.result)
+    assert.equal(idle1.session.id, idle2.session.id)
+
+    // 2. Concurrent prompted retries with the same operationKey create one child and one initial run
+    const [r1, r2] = await Promise.all([
+      call("run-idempotent-parent", undefined, "create_session", {
+        title: "Prompted Child",
+        prompt: "Build feature Y",
+        operationKey: "op-prompted-1",
+      }),
+      call("run-idempotent-parent", undefined, "create_session", {
+        title: "Prompted Child",
+        prompt: "Build feature Y",
+        operationKey: "op-prompted-1",
+      }),
+    ])
+    const prompted1 = parseJson(r1.result)
+    const prompted2 = parseJson(r2.result)
+    assert.equal(prompted1.session.id, prompted2.session.id)
+    assert.equal(prompted1.run.id, prompted2.run.id)
+    assert.ok(prompted1.deduplicated === true || prompted2.deduplicated === true)
+
+    // 3. Transient startWebTurn failure with operationKey: retry reuses the child and starts the turn
+    const realStartWebTurn = orchestrator.startWebTurn.bind(orchestrator)
+    let failOnce = true
+    orchestrator.startWebTurn = async (params) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error("transient queue failure")
+      }
+      return realStartWebTurn(params)
+    }
+
+    const failedAttempt = await call("run-idempotent-parent", undefined, "create_session", {
+      title: "Recovered Child",
+      prompt: "Retryable task",
+      operationKey: "op-recover-1",
+    })
+    assert.equal((failedAttempt.result as { isError?: boolean }).isError, true)
+    const failedBody = parseJson(failedAttempt.result)
+    assert.match(failedBody.error, /transient queue failure/)
+    const recoveredChildId = failedBody.session.id as string
+
+    const retryAttempt = parseJson((await call("run-idempotent-parent", undefined, "create_session", {
+      title: "Recovered Child",
+      prompt: "Retryable task",
+      operationKey: "op-recover-1",
+    })).result)
+    assert.equal(retryAttempt.session.id, recoveredChildId)
+    assert.ok(retryAttempt.run?.id)
+
+    // 4. Without operationKey, a startWebTurn failure cleans up the child so no orphan remains
+    const beforeOrphan = (await store.listSessions("alex")).filter((s) => s.parentSessionId === parent.id).length
+    orchestrator.startWebTurn = async () => {
+      throw new Error("unkeyed start failure")
+    }
+    const unkeyedFail = await call("run-idempotent-parent", undefined, "create_session", {
+      title: "Should Not Orphan",
+      prompt: "Fails before turn starts",
+    })
+    assert.equal((unkeyedFail.result as { isError?: boolean }).isError, true)
+    const afterOrphan = (await store.listSessions("alex")).filter((s) => s.parentSessionId === parent.id).length
+    assert.equal(afterOrphan, beforeOrphan)
+
+    orchestrator.startWebTurn = realStartWebTurn
+    const children = (await store.listSessions("alex")).filter((s) => s.parentSessionId === parent.id)
+    assert.equal(children.length, 3)
+  })
 })

@@ -111,8 +111,9 @@ export function registerOrchestration(
         harnessId: z.string().trim().min(1).optional().describe("Harness override. Defaults to this session's harness."),
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
+        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId }) => {
+    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       let child: Session | undefined
       try {
         child = await orchestrator.createSession({
@@ -124,26 +125,38 @@ export function registerOrchestration(
           harnessId: harnessId ?? caller.harnessId,
           blueprintId: blueprintId ?? caller.blueprintId,
           modelId: modelId ?? caller.modelId,
+          ...(operationKey ? { conversation: { key: `orch-create:${caller.id}:${operationKey}` } } : {}),
         })
         let initialRun: { id: string; status: string } | null = null
+        let deduplicated = false
         if (prompt) {
           const started = await orchestrator.startWebTurn({
             sessionId: child.id,
             prompt,
             modelId: child.modelId,
-            operationKey: `orch-create-${randomUUID()}`,
+            operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !caller.botId,
           })
-          if (started) initialRun = { id: started.run.id, status: started.run.status }
+          if (started) {
+            initialRun = { id: started.run.id, status: started.run.status }
+            deduplicated = started.deduplicated
+          }
         }
         const fresh = (await store.getSession(child.id).catch(() => null)) ?? child
-        return textResult({ session: summarizeSession(fresh), run: initialRun })
+        return textResult({
+          session: summarizeSession(fresh),
+          run: initialRun,
+          ...(deduplicated ? { deduplicated: true } : {}),
+        })
       } catch (error) {
+        if (child && !operationKey) {
+          await orchestrator.deleteSession(child.id).catch(() => {})
+        }
         return textResult({
           error: error instanceof Error ? error.message : String(error),
-          ...(child ? { session: summarizeSession(child) } : {}),
+          ...(child && operationKey ? { session: summarizeSession(child) } : {}),
         }, true)
       }
     })
