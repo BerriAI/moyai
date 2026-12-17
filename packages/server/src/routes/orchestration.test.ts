@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
+import platformToolCatalog from "../platform-tools.json" with { type: "json" }
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -69,6 +70,25 @@ function toolCaller(
 function parseJson(result: ToolResult | undefined) {
   assert.ok(result, "Expected MCP tool result")
   return JSON.parse(result.content[0].text)
+}
+
+function toolLister(
+  app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> },
+  config: ReturnType<typeof loadConfig>,
+) {
+  return async (runId: string) => {
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/internal/orchestration/${runId}`,
+      headers: {
+        authorization: `Bearer ${orchestrationAccess(config, runId).token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+    assert.equal(response.statusCode, 200)
+    return (JSON.parse(response.body).result.tools as Array<{ name: string }>).map((tool) => tool.name)
+  }
 }
 
 describe("control plane orchestration MCP", () => {
@@ -398,7 +418,14 @@ describe("control plane orchestration MCP", () => {
     const foreignEdit = await call("run-other-user", undefined, "update_automation", { id: created.automation.id, enabled: true })
     assert.equal(foreignEdit.result?.isError, true)
 
-    // Bot sessions can list but cannot install standing automations
+    // The interactive tool surface is exactly the platform-tools.json catalog
+    const listTools = toolLister(app, config)
+    const writeTools = platformToolCatalog.tools.filter((tool) => tool.feature === "automations:write").map((tool) => tool.name)
+    assert.ok(writeTools.length > 0)
+    const interactiveTools = await listTools("run-auto")
+    assert.deepEqual([...interactiveTools].sort(), platformToolCatalog.tools.map((tool) => tool.name).sort())
+
+    // Bot sessions get the read tool but the write tools are not registered at all
     await store.upsertBot({
       id: "bot-auto", name: "Bot", description: "", ownerId: "alex", avatarIcon: "code", avatarColor: "slate",
       harnessId: "claude-code", blueprintId: "default", modelId: "example", systemPrompt: "",
@@ -406,10 +433,16 @@ describe("control plane orchestration MCP", () => {
     })
     const botSession = await orchestrator.createSession({ userId: "alex", title: "Bot", botId: "bot-auto" })
     await activeRun(store, botSession.id, "run-bot-auto")
+    const botTools = await listTools("run-bot-auto")
+    assert.ok(botTools.includes("list_automations"))
+    for (const name of writeTools) {
+      assert.ok(!botTools.includes(name), `${name} should be hidden from bot sessions`)
+    }
     const botCreate = await call("run-bot-auto", undefined, "create_automation", {
       name: "Sneaky", prompt: "Persist", cron: "* * * * *",
     })
-    assert.equal(botCreate.result?.isError, true)
+    assert.notEqual(botCreate.result?.isError, false)
+    assert.equal((await store.listAutomations()).length, 1)
     const botList = parseJson((await call("run-bot-auto", undefined, "list_automations")).result)
     assert.equal(botList.automations.length, 1)
 

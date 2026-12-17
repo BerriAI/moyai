@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { AutomationSchema, GitHubRepoName, type Automation, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
-import { z } from "zod"
+import { z, type ZodRawShape } from "zod"
+import platformToolCatalog from "../platform-tools.json" with { type: "json" }
+import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
@@ -20,12 +22,26 @@ const MAX_MESSAGE_CHARS = 4000
 const MAX_TOTAL_CHARS = 24000
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
 
+// The catalog is the single source of truth for which platform-level tools
+// exist, what they say, and which feature unlocks them. Handlers and input
+// schemas live below; registration refuses names the catalog does not list.
+type PlatformToolSpec = { name: string; feature: string; title?: string; description: string }
+const PLATFORM_TOOLS = new Map<string, PlatformToolSpec>(
+  (platformToolCatalog.tools as PlatformToolSpec[]).map((tool) => [tool.name, tool]),
+)
+
+export function platformFeatures(restricted: boolean): Set<string> {
+  const features = new Set(Object.keys(platformToolCatalog.features))
+  if (restricted) features.delete("automations:write")
+  return features
+}
+
 const ORCHESTRATION_INSTRUCTIONS = [
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
-  "Use create_automation, list_automations, update_automation, run_automation and delete_automation to manage the owner's standing automations: standalone background tasks that run on a cron schedule, Slack mention, or webhook, independent of this session. Create or change an automation only when the user asks, and confirm the resulting schedule back to them.",
+  "Use create_automation, list_automations, update_automation, run_automation and delete_automation to manage the owner's standing automations: standalone background tasks that run on a cron schedule, Slack mention, or webhook, independent of this session. Create or change an automation only when the user asks, and confirm the resulting schedule back to them. Bot and background sessions get only the read tools.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -95,6 +111,12 @@ export function registerOrchestration(
   orchestrator: SessionOrchestrator,
   scheduler: AutomationScheduler,
 ) {
+  app.get("/api/platform-tools", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return platformToolCatalog
+  })
+
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
     if (!validOrchestration(config, runId, request.headers.authorization)) return reply.code(401).send()
@@ -112,6 +134,22 @@ export function registerOrchestration(
       { instructions: ORCHESTRATION_INSTRUCTIONS },
     )
 
+    const features = platformFeatures(restricted)
+    function platformTool<Shape extends ZodRawShape>(
+      name: string,
+      inputSchema: Shape,
+      handler: ToolCallback<Shape>,
+    ) {
+      const spec = PLATFORM_TOOLS.get(name)
+      if (!spec) throw new Error(`Tool ${name} is missing from platform-tools.json`)
+      if (!features.has(spec.feature)) return
+      server.registerTool(name, {
+        ...(spec.title ? { title: spec.title } : {}),
+        description: spec.description,
+        inputSchema,
+      }, handler)
+    }
+
     const wakes = orchestrator.wakes
     const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
     async function scheduled(action: () => Promise<unknown>) {
@@ -119,53 +157,37 @@ export function registerOrchestration(
       catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
     }
 
-    server.registerTool("schedule_task", {
-      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
-      inputSchema: {
-        prompt: wakePrompt,
-        delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
-        at: z.string().datetime({ offset: true }).optional().describe("One-time ISO 8601 timestamp with UTC offset."),
-        cron: z.string().trim().min(1).optional().describe("Recurring five-field cron, e.g. 0 9 * * 1-5 for weekdays at 9am."),
-        timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron. Defaults to UTC."),
-      },
+    platformTool("schedule_task", {
+      prompt: wakePrompt,
+      delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
+      at: z.string().datetime({ offset: true }).optional().describe("One-time ISO 8601 timestamp with UTC offset."),
+      cron: z.string().trim().min(1).optional().describe("Recurring five-field cron, e.g. 0 9 * * 1-5 for weekdays at 9am."),
+      timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron. Defaults to UTC."),
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
-    server.registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
-      inputSchema: {
-        repository: GitHubRepoName,
-        prNumber: z.number().int().positive(),
-        event: z.enum(["pr_comment", "ci_completed"]),
-        checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
-        once: z.boolean().optional().describe("Stop after the first matching wake. Otherwise watch until PR close or cancellation."),
-        prompt: wakePrompt,
-      },
+    platformTool("watch", {
+      repository: GitHubRepoName,
+      prNumber: z.number().int().positive(),
+      event: z.enum(["pr_comment", "ci_completed"]),
+      checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
+      once: z.boolean().optional().describe("Stop after the first matching wake. Otherwise watch until PR close or cancellation."),
+      prompt: wakePrompt,
     }, async ({ prompt, ...watch }) => scheduled(async () => {
       if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
       return wakes.watch(caller, run, prompt, watch)
     }))
 
-    server.registerTool("list_scheduled_tasks", {
-      description: "List pending timers, recurring tasks and GitHub watches for this session.",
-      inputSchema: {},
-    }, async () => scheduled(() => wakes.list(caller, run)))
+    platformTool("list_scheduled_tasks", {}, async () => scheduled(() => wakes.list(caller, run)))
 
-    server.registerTool("cancel_scheduled_task", {
-      description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
-      inputSchema: { id: z.string().uuid() },
-    }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
+    platformTool("cancel_scheduled_task", { id: z.string().uuid() }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
 
-    server.registerTool("create_session", {
-      title: "Create child session",
-      description: "Create an isolated child session. Include a self-contained prompt to start it immediately.",
-      inputSchema: {
-        title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
-        prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
-        harnessId: z.string().trim().min(1).optional().describe("Harness override. Defaults to this session's harness."),
-        blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
-        modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
-        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
-      },
+    platformTool("create_session", {
+      title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
+      prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
+      harnessId: z.string().trim().min(1).optional().describe("Harness override. Defaults to this session's harness."),
+      blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
+      modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
+      operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
     }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       const settings = {
         title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
@@ -256,14 +278,10 @@ export function registerOrchestration(
       }
     })
 
-    server.registerTool("list_sessions", {
-      title: "List sessions",
-      description: "List sessions in your scope (direct children, all descendants, or all owned sessions).",
-      inputSchema: {
-        scope: z.enum(["children", "descendants", "all"]).optional().describe("Which sessions to list. Defaults to 'children'."),
-        query: z.string().trim().max(200).optional().describe("Optional title filter."),
-        limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
-      },
+    platformTool("list_sessions", {
+      scope: z.enum(["children", "descendants", "all"]).optional().describe("Which sessions to list. Defaults to 'children'."),
+      query: z.string().trim().max(200).optional().describe("Optional title filter."),
+      limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe("Max sessions to return (default 20)."),
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
       const owned = await store.listSessions(caller.userId)
       const descendants = collectDescendantIds(caller.id, owned)
@@ -284,12 +302,8 @@ export function registerOrchestration(
       })
     })
 
-    server.registerTool("get_session", {
-      title: "Get session details",
-      description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running.",
-      inputSchema: {
-        sessionId: z.string().trim().min(1).describe("Target session id."),
-      },
+    platformTool("get_session", {
+      sessionId: z.string().trim().min(1).describe("Target session id."),
     }, async ({ sessionId }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
@@ -314,15 +328,11 @@ export function registerOrchestration(
       })
     })
 
-    server.registerTool("send_message", {
-      title: "Send message or steer session",
-      description: "Send a message to another session. If it has an active turn, steers it mid-turn when supported; otherwise starts a new turn.",
-      inputSchema: {
-        sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
-        prompt: z.string().trim().min(1).describe("Message or steering direction to send."),
-        steerIfRunning: z.boolean().optional().describe("Attempt live mid-turn steering when running (default true)."),
-        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key."),
-      },
+    platformTool("send_message", {
+      sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
+      prompt: z.string().trim().min(1).describe("Message or steering direction to send."),
+      steerIfRunning: z.boolean().optional().describe("Attempt live mid-turn steering when running (default true)."),
+      operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key."),
     }, async ({ sessionId, prompt, steerIfRunning = true, operationKey }) => {
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, true)
@@ -375,14 +385,10 @@ export function registerOrchestration(
       }
     })
 
-    server.registerTool("read_session", {
-      title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default.",
-      inputSchema: {
-        sessionId: z.string().trim().min(1).describe("Target session id."),
-        limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
-        beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
-      },
+    platformTool("read_session", {
+      sessionId: z.string().trim().min(1).describe("Target session id."),
+      limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
+      beforeSeq: z.number().int().positive().optional().describe("Return messages strictly before this sequence number."),
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
@@ -418,12 +424,8 @@ export function registerOrchestration(
       })
     })
 
-    server.registerTool("interrupt_session", {
-      title: "Interrupt active turn",
-      description: "Interrupt the active turn in another session.",
-      inputSchema: {
-        sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
-      },
+    platformTool("interrupt_session", {
+      sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot interrupt the calling session itself." }, true)
@@ -437,12 +439,8 @@ export function registerOrchestration(
       return textResult({ sessionId: target.id, interrupted })
     })
 
-    server.registerTool("delete_session", {
-      title: "Delete session",
-      description: "Delete an idle session in your scope.",
-      inputSchema: {
-        sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
-      },
+    platformTool("delete_session", {
+      sessionId: z.string().trim().min(1).describe("Target session id (cannot be this session)."),
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot delete the calling session itself." }, true)
@@ -460,11 +458,7 @@ export function registerOrchestration(
       }
     })
 
-    server.registerTool("list_bots", {
-      title: "List available bots",
-      description: "List enabled bots that can accept delegated background tasks.",
-      inputSchema: {},
-    }, async () => {
+    platformTool("list_bots", {}, async () => {
       const bots = (await store.listBots())
         .filter((bot) => bot.enabled)
         .map((bot) => ({
@@ -478,14 +472,10 @@ export function registerOrchestration(
       return textResult({ bots })
     })
 
-    server.registerTool("delegate_to_bot", {
-      title: "Delegate task to bot",
-      description: "Start a background child task on an enabled bot. Its result is reported back to this session.",
-      inputSchema: {
-        botId: z.string().trim().min(1).describe("Target enabled bot id (from list_bots)."),
-        prompt: z.string().trim().min(1).describe("Self-contained task brief for the bot."),
-        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional deduplication key."),
-      },
+    platformTool("delegate_to_bot", {
+      botId: z.string().trim().min(1).describe("Target enabled bot id (from list_bots)."),
+      prompt: z.string().trim().min(1).describe("Self-contained task brief for the bot."),
+      operationKey: z.string().trim().min(1).max(200).optional().describe("Optional deduplication key."),
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
       if (!bot || !bot.enabled) {
@@ -533,17 +523,7 @@ export function registerOrchestration(
       const auto = await store.getAutomation(id)
       return auto && auto.ownerId === caller.userId ? auto : null
     }
-    // A background or bot turn must not install standing work that would
-    // outlive it with the owner's permissions.
-    const automationWriteBlocked = restricted
-      ? "Bot and background sessions cannot manage automations. Ask the owner to request this from an interactive session."
-      : null
-
-    server.registerTool("list_automations", {
-      title: "List automations",
-      description: "List the owner's standing automations with their schedules, triggers, last runs and next runs.",
-      inputSchema: {},
-    }, async () => {
+    platformTool("list_automations", {}, async () => {
       const automations = (await store.listAutomations()).filter((auto) => auto.ownerId === caller.userId)
       return textResult({
         schedulerTimezone: schedulerTimezone(),
@@ -551,19 +531,14 @@ export function registerOrchestration(
       })
     })
 
-    server.registerTool("create_automation", {
-      title: "Create automation",
-      description: "Create a standing automation: a prompt that runs in fresh sessions on a cron schedule, Slack mention, or webhook, independent of this session, until paused or deleted. It appears live in the owner's Automations panel. Create one only when the user asks, and confirm the schedule back to them.",
-      inputSchema: {
-        name: z.string().trim().min(1).max(160).describe("Short human-readable name."),
-        prompt: z.string().trim().min(1).describe("Self-contained instructions for each run. Runs start without this session's context."),
-        trigger: z.enum(["schedule", "slack_mention", "webhook"]).optional().describe("Defaults to schedule (cron)."),
-        cron: z.string().trim().min(1).optional().describe("Five-field cron for schedule triggers, e.g. 0 9 * * 1-5. Runs in the scheduler timezone returned by list_automations."),
-        botId: z.string().trim().min(1).optional().describe("Run with an enabled bot (from list_bots). Defaults to the standard agent."),
-        enabled: z.boolean().optional().describe("Defaults to true. Pass false to create it paused."),
-      },
+    platformTool("create_automation", {
+      name: z.string().trim().min(1).max(160).describe("Short human-readable name."),
+      prompt: z.string().trim().min(1).describe("Self-contained instructions for each run. Runs start without this session's context."),
+      trigger: z.enum(["schedule", "slack_mention", "webhook"]).optional().describe("Defaults to schedule (cron)."),
+      cron: z.string().trim().min(1).optional().describe("Five-field cron for schedule triggers, e.g. 0 9 * * 1-5. Runs in the scheduler timezone returned by list_automations."),
+      botId: z.string().trim().min(1).optional().describe("Run with an enabled bot (from list_bots). Defaults to the standard agent."),
+      enabled: z.boolean().optional().describe("Defaults to true. Pass false to create it paused."),
     }, async ({ name, prompt, trigger = "schedule", cron, botId, enabled }) => {
-      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
       const now = new Date().toISOString()
       const parsed = AutomationSchema.safeParse({
         id: `auto-${randomUUID()}`,
@@ -597,19 +572,14 @@ export function registerOrchestration(
       return textResult({ automation: automationSummary(auto), schedulerTimezone: schedulerTimezone() })
     })
 
-    server.registerTool("update_automation", {
-      title: "Update automation",
-      description: "Update one of the owner's automations: rename it, change its instructions or schedule, switch bots, or pause/resume it. Change one only when the user asks.",
-      inputSchema: {
-        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
-        name: z.string().trim().min(1).max(160).optional(),
-        prompt: z.string().trim().min(1).optional().describe("New self-contained instructions for each run."),
-        cron: z.string().trim().min(1).optional().describe("New five-field cron. Setting this makes the automation schedule-triggered."),
-        botId: z.string().nullable().optional().describe("Enabled bot id to run with, or null for the standard agent."),
-        enabled: z.boolean().optional().describe("false pauses the automation, true resumes it."),
-      },
+    platformTool("update_automation", {
+      id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
+      name: z.string().trim().min(1).max(160).optional(),
+      prompt: z.string().trim().min(1).optional().describe("New self-contained instructions for each run."),
+      cron: z.string().trim().min(1).optional().describe("New five-field cron. Setting this makes the automation schedule-triggered."),
+      botId: z.string().nullable().optional().describe("Enabled bot id to run with, or null for the standard agent."),
+      enabled: z.boolean().optional().describe("false pauses the automation, true resumes it."),
     }, async ({ id, name, prompt, cron, botId, enabled }) => {
-      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
       const current = await ownedAutomation(id)
       if (!current) return textResult({ error: "Automation not found." }, true)
       const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
@@ -634,14 +604,9 @@ export function registerOrchestration(
       }
     })
 
-    server.registerTool("run_automation", {
-      title: "Run automation now",
-      description: "Trigger one of the owner's automations immediately in a fresh session, outside its schedule.",
-      inputSchema: {
-        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
-      },
+    platformTool("run_automation", {
+      id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
     }, async ({ id }) => {
-      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
       const auto = await ownedAutomation(id)
       if (!auto) return textResult({ error: "Automation not found." }, true)
       if (auto.botId && !(await store.getBot(auto.botId))?.enabled) {
@@ -656,14 +621,9 @@ export function registerOrchestration(
       }
     })
 
-    server.registerTool("delete_automation", {
-      title: "Delete automation",
-      description: "Delete one of the owner's automations. Running sessions it already started continue. Delete one only when the user asks; prefer update_automation with enabled false to pause.",
-      inputSchema: {
-        id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
-      },
+    platformTool("delete_automation", {
+      id: z.string().trim().min(1).describe("Automation id (from list_automations)."),
     }, async ({ id }) => {
-      if (automationWriteBlocked) return textResult({ error: automationWriteBlocked }, true)
       if (!(await ownedAutomation(id))) return textResult({ error: "Automation not found." }, true)
       const deleted = await store.deleteAutomation(id)
       if (!config.temporalEnabled) await scheduler.syncAll()

@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "features": {
+    "sessions": "Create, inspect, steer and delete the owner's sessions. Bot and background turns are scoped to their own descendants.",
+    "scheduling": "Schedule wake-ups for this session and watch GitHub pull requests.",
+    "bots": "List enabled bots and delegate background tasks to them.",
+    "automations:read": "List the owner's standing automations.",
+    "automations:write": "Create, change, run and delete the owner's standing automations. Interactive sessions only: bot and background turns cannot install standing work that outlives them with the owner's permissions."
+  },
+  "tools": [
+    {
+      "name": "schedule_task",
+      "feature": "scheduling",
+      "description": "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling."
+    },
+    {
+      "name": "watch",
+      "feature": "scheduling",
+      "description": "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event."
+    },
+    {
+      "name": "list_scheduled_tasks",
+      "feature": "scheduling",
+      "description": "List pending timers, recurring tasks and GitHub watches for this session."
+    },
+    {
+      "name": "cancel_scheduled_task",
+      "feature": "scheduling",
+      "description": "Cancel a pending timer, recurring task or watch in this session. Already started work continues."
+    },
+    {
+      "name": "create_session",
+      "feature": "sessions",
+      "title": "Create child session",
+      "description": "Create an isolated child session. Include a self-contained prompt to start it immediately."
+    },
+    {
+      "name": "list_sessions",
+      "feature": "sessions",
+      "title": "List sessions",
+      "description": "List sessions in your scope (direct children, all descendants, or all owned sessions)."
+    },
+    {
+      "name": "get_session",
+      "feature": "sessions",
+      "title": "Get session details",
+      "description": "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running."
+    },
+    {
+      "name": "send_message",
+      "feature": "sessions",
+      "title": "Send message or steer session",
+      "description": "Send a message to another session. If it has an active turn, steers it mid-turn when supported; otherwise starts a new turn."
+    },
+    {
+      "name": "read_session",
+      "feature": "sessions",
+      "title": "Read session transcript",
+      "description": "Read conversation messages from a session in your scope, newest page by default."
+    },
+    {
+      "name": "interrupt_session",
+      "feature": "sessions",
+      "title": "Interrupt active turn",
+      "description": "Interrupt the active turn in another session."
+    },
+    {
+      "name": "delete_session",
+      "feature": "sessions",
+      "title": "Delete session",
+      "description": "Delete an idle session in your scope."
+    },
+    {
+      "name": "list_bots",
+      "feature": "bots",
+      "title": "List available bots",
+      "description": "List enabled bots that can accept delegated background tasks."
+    },
+    {
+      "name": "delegate_to_bot",
+      "feature": "bots",
+      "title": "Delegate task to bot",
+      "description": "Start a background child task on an enabled bot. Its result is reported back to this session."
+    },
+    {
+      "name": "list_automations",
+      "feature": "automations:read",
+      "title": "List automations",
+      "description": "List the owner's standing automations with their schedules, triggers, last runs and next runs."
+    },
+    {
+      "name": "create_automation",
+      "feature": "automations:write",
+      "title": "Create automation",
+      "description": "Create a standing automation: a prompt that runs in fresh sessions on a cron schedule, Slack mention, or webhook, independent of this session, until paused or deleted. It appears live in the owner's Automations panel. Create one only when the user asks, and confirm the schedule back to them."
+    },
+    {
+      "name": "update_automation",
+      "feature": "automations:write",
+      "title": "Update automation",
+      "description": "Update one of the owner's automations: rename it, change its instructions or schedule, switch bots, or pause/resume it. Change one only when the user asks."
+    },
+    {
+      "name": "run_automation",
+      "feature": "automations:write",
+      "title": "Run automation now",
+      "description": "Trigger one of the owner's automations immediately in a fresh session, outside its schedule."
+    },
+    {
+      "name": "delete_automation",
+      "feature": "automations:write",
+      "title": "Delete automation",
+      "description": "Delete one of the owner's automations. Running sessions it already started continue. Delete one only when the user asks; prefer update_automation with enabled false to pause."
+    }
+  ]
+}
