@@ -4,7 +4,7 @@ import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
-import type { SlackSessionCommands } from "./commands.js"
+import { opensSession, type SlackSessionCommands } from "./commands.js"
 import type { Admission, SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
 
@@ -48,14 +48,20 @@ export class SlackSteering {
     return this.box.open<Thread>(id, await this.store.getGatewayGrant(id))
   }
 
-  private async thread(request: SlackRequest, sender: SenderProfile) {
+  private async thread(request: SlackRequest, sender: SenderProfile, validateOpening?: () => Promise<object | string>) {
     const { installation, channel, threadTs, isMention, command } = request
     if (!threadTs) return
     const id = key(installation, channel, threadTs)
     let thread = await this.read(id)
     if (thread) return thread
     const existing = await this.threads.owner(installation, channel, threadTs)
-    if (!existing && (!isMention || command || !request.message.text.trim())) return
+    // A mentioned /model, /agent or /profile opens a session; other commands need one first.
+    if (!existing && (!isMention || (command && !opensSession(command)) || !request.message.text.trim())) return
+    // Refused setup commands must not reserve an unowned thread.
+    if (!existing && validateOpening) {
+      const selection = await validateOpening()
+      if (typeof selection === "string") return selection
+    }
     // Serialize competing first mentions across replicas before creating a
     // private session. Never silently hand an existing thread to a new author.
     await this.store.updateGatewayGrant(id, async raw => {
@@ -143,14 +149,20 @@ export class SlackSteering {
     }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
-    const thread = await this.thread(request, sender)
+    const prepared = this.sessionCommands.prepare(request, sender, current)
+    const thread = await this.thread(request, sender, prepared?.validateOpening)
+    if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
-      if (command) return "Start a session in this thread first."
+      if (command) {
+        return opensSession(command)
+          ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+          : "Start a session in this thread first."
+      }
       return
     }
     if (isOwner(thread.owner, sender)) {
       if (steers) return this.change(request, workspaceId, sender, current)
-      return { owner: sender, ...this.sessionCommands.prepare(request, sender, current) }
+      return { owner: sender, ...prepared }
     }
     if (command?.action === "feedback") {
       // Anyone linked in the thread can report; the session itself is untouched.

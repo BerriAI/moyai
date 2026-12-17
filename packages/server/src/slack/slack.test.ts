@@ -2613,6 +2613,80 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   assert.equal(starts.length, 1)
 })
 
+test("a mentioned /model opens the thread's session and shows the picker", async t => {
+  const { send, store, starts, delivered } = await sharedThread(t,
+    async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
+  // A bare slash reply in a thread Moyai doesn't know still explains how to start.
+  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.099", threadTs: "1799.100", type: "message" })))!,
+    /Start a session in this thread first, or mention me/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" }))
+  assert.match(opened!, /Started a session running Claude Code with model `anthropic\/claude-fable-5`/)
+  const created = (await store.listSessions()).find(session => session.id !== starts[0].sessionId)!
+  assert.equal(created.harnessId, "claude-code")
+  const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>)
+    .find(block => block.block_id === "moyai_pick_model:1800.100")
+  assert.ok(picker, "the opener reply carries the model picker")
+  assert.equal(starts.length, 1)
+  // Simulate inbox recovery after binding but before admission.
+  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" })))!, /Started a session/)
+  assert.equal(starts.length, 1)
+  assert.equal((await store.listSessions()).length, 2)
+  // The next reply becomes the session's first turn.
+  await send(slackEvent("do the thing", "channel", "U2", { ts: "1800.101", threadTs: "1800.100", type: "message" }))
+  assert.equal(starts.length, 2)
+  assert.equal(starts[1].sessionId, created.id)
+})
+
+test("all opening pickers show the session link and first task instructions in Slack", async t => {
+  const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  for (const [i, command] of ["/agent", "/model", "/profile"].entries()) {
+    const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
+    assert.match(fallback!, /Reply in this thread to give it a task/)
+    const blocks = JSON.stringify(delivered.at(-1)!.blocks)
+    assert.match(blocks, /Session started.*\/sessions\/.*Reply in this thread to give it a task/)
+  }
+  assert.equal(starts.length, 1)
+})
+
+test("an opening /agent mention starts the session on that agent and model directly", async t => {
+  const { send, store, starts } = await sharedThread(t)
+  assert.match((await send(slackEvent("/agent warp", "channel", "U2", { ts: "1800.200" })))!,
+    /don’t know the agent `warp`/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/agent codex test/model-y", "channel", "U2", { ts: "1800.201" }))
+  assert.match(opened!, /Started a session running Codex with model `test\/model-y`/)
+  const created = (await store.listSessions()).find(session => session.harnessId === "codex")!
+  assert.equal(created.modelId, "test/model-y")
+  assert.equal(starts.length, 1)
+})
+
+test("profile edits need a session and rejected openers do not reserve a thread", async t => {
+  const { send, store, starts } = await sharedThread(t)
+  for (const [ts, op] of [["1800.210", "save"], ["1800.211", "delete"]]) {
+    assert.match((await send(slackEvent(`/profile ${op} fast`, "channel", "U2", { ts })))!, /Start a session/)
+  }
+  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.212" })))!, /No profile named/)
+  assert.equal((await store.listSessions()).length, 1)
+  const opened = await send(slackEvent("/agent codex", "channel", "U3", { ts: "1800.213", threadTs: "1800.212" }))
+  assert.match(opened!, /Started a session running Codex/)
+  assert.equal(starts.length, 1)
+})
+
+test("an opening /profile mention starts the session with the saved pair", async t => {
+  const { send, reply, store, starts } = await sharedThread(t)
+  assert.match((await send(reply("1700.150", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.match((await send(reply("1700.151", "/profile save fast", "U2")))!, /Saved `fast`/)
+  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.300" })))!,
+    /No profile named `missing`/)
+  const opened = await send(slackEvent("/profile fast", "channel", "U2", { ts: "1800.301" }))
+  assert.match(opened!, /Started a session running Claude Code with model `test\/model-x`/)
+  const created = (await store.listSessions()).find(session =>
+    session.id !== starts[0].sessionId && session.modelId === "test/model-x")!
+  assert.equal(created.harnessId, "claude-code")
+  assert.equal(starts.length, 1)
+})
+
 test("a model Save waits for an in-flight agent Save and updates the linked session", async t => {
   const { store, starts, turns, workspace, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!

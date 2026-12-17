@@ -111,6 +111,8 @@ export interface ConversationRoute {
   source?: Record<string, string>
   configure?(session?: Session): Promise<string | WorkspaceReply | null | undefined>
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
+  /** Replies for a command that opens the conversation's session itself; no turn is started. */
+  openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
   allowed?(): Promise<boolean>
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -718,6 +720,8 @@ export class WorkspaceMessages {
       }
       let threadContext: string | undefined
       await context.onSession?.(session.id, owner.senderId)
+      // A retry after binding must repeat the setup reply, never submit the command as a task.
+      if (!configure && route.openingCommand) return await route.openingCommand(session) ?? undefined
       // A receiver can exit after creating the conversation but before
       // enqueueing its first turn. Thread notifications may already exist.
       if (context.loadThreadContext && (!session.latestEventSeq
