@@ -204,6 +204,10 @@ spec:
             - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
               value: {{ . | mustToJson | quote }}
             {{- end }}
+            {{- with .Values.opensandbox.blueprintIdleTimeouts }}
+            - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
             {{- if .Values.opensandbox.staticEndpoints }}
             - name: MOYAI_SANDBOX_ENDPOINTS
               value: {{ .Values.opensandbox.staticEndpoints | quote }}

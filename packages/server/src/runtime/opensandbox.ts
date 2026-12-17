@@ -199,8 +199,8 @@ export interface RunnerEndpoint {
 }
 
 // Leave time for the last renewal interval, idle reaping and checkpoint upload.
-export function leaseSeconds(blueprint: Blueprint) {
-  return blueprint.idleTimeoutSeconds + 180
+export function leaseSeconds(blueprint: Blueprint, config: Pick<AppConfig, "blueprintIdleTimeouts">) {
+  return (config.blueprintIdleTimeouts?.[blueprint.id] ?? blueprint.idleTimeoutSeconds) + 180
 }
 
 export interface AllocatedSandbox extends RunnerEndpoint {
@@ -630,7 +630,7 @@ export class OpenSandboxProvider implements SandboxProvider {
                   if (!(activity.canStartTurn ?? activity.canRelease)) {
                     throw new Error(`Warm sandbox is not admission-ready: ${activity.reason ?? "active work detected"}`)
                   }
-                  await this.renew(entry.sandboxId, leaseSeconds(blueprint), deadline)
+                  await this.renew(entry.sandboxId, leaseSeconds(blueprint, this.config), deadline)
                   deadline.throwIfAborted()
                   return runner
                 })
@@ -665,7 +665,7 @@ export class OpenSandboxProvider implements SandboxProvider {
           span.setAttribute("moyai.sandbox.overflow_queued", true)
           throw new WarmPoolExhausted(reason)
         }
-        const { sandbox, runner } = await this.createReady(blueprint, leaseSeconds(blueprint))
+        const { sandbox, runner } = await this.createReady(blueprint, leaseSeconds(blueprint, this.config))
         await sandbox.close()
         span.setAttribute("moyai.sandbox.id", sandbox.id)
         return { ...runner, sandboxId: sandbox.id, fromWarmPool: false, profile: blueprint.runtimeProfile }

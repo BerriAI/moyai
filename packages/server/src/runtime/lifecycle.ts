@@ -1695,6 +1695,8 @@ export class SessionOrchestrator {
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
       const cancelOnAbort = () => { void cancelPreparedMcp?.() }
       let followup: QueuedFollowup | undefined
+      let releaseOnIdle = false
+      let reapAfterTurn = false
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
         reclaimed?: Session,
@@ -1725,6 +1727,7 @@ export class SessionOrchestrator {
           ? await this.store.withSession(sessionId, tx => apply(tx))
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
         if (finished && released) this.releaseStaleSandbox(released)
+        reapAfterTurn = Boolean(finished && !released && !followup && releaseOnIdle)
         if (finished && status === "failed") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
@@ -1735,6 +1738,7 @@ export class SessionOrchestrator {
         let current = await this.store.getSession(sessionId)
         if (!current) return
         const blueprint = this.getBlueprint(current.blueprintId)
+        releaseOnIdle = this.config.blueprintIdleTimeouts?.[blueprint.id] === 0
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         recovery?.signal.throwIfAborted()
         const githubContext = !submitted ? this.prepareGitHubContext(current, actor) : undefined
@@ -1794,7 +1798,7 @@ export class SessionOrchestrator {
             }
             await withSpan("moyai.sandbox.lease_renew",
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
-              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint)))
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.config)))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -2113,6 +2117,11 @@ export class SessionOrchestrator {
         clearInterval(renewal)
         await response?.body?.cancel().catch(() => {})
         this.dispatchTaskFollowup(followup)
+        if (reapAfterTurn) {
+          await this.store.getSession(sessionId).then(session => session && this.reapIdleSession(session)).catch(() => {
+            console.warn(`Could not check sandbox for immediate release on session ${sessionId}.`)
+          })
+        }
       }
     }, { parentContext })
   }
@@ -2399,7 +2408,7 @@ export class SessionOrchestrator {
           // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
           // sandbox mid-checkpoint. Never shorten the regular lease.
           const seconds = Math.max(
-            leaseSeconds(this.getBlueprint(session.blueprintId)),
+            leaseSeconds(this.getBlueprint(session.blueprintId), this.config),
             Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
           )
           // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
@@ -2776,32 +2785,36 @@ export class SessionOrchestrator {
     return current ? clear(this.store, current) : false
   }
 
+  private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
+    if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
+    const blueprint = this.blueprints.get(s.blueprintId)
+    const timeout = this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
+      blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
+    if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
+    try {
+      await this.checkpointAndRelease(s.id)
+      return true
+    } catch (error) {
+      if (isUnusableSandbox(error)) {
+        if (await this.forgetDeletedSandbox(s).catch(() => false)) {
+          if (!isDeletedSandbox(error)) this.releaseStaleSandbox(s)
+          await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
+            console.warn(`Could not publish sandbox release for session ${s.id}.`)
+          })
+        }
+      } else if (!(error instanceof SandboxNotReady) && blueprint) {
+        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
+      }
+      return false
+    }
+  }
+
   async reapIdleSessions(): Promise<number> {
     const sessions = await this.store.listSessions()
     const now = Date.now()
     let released = 0
     for (const s of sessions) {
-      if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) continue
-      const blueprint = this.blueprints.get(s.blueprintId)
-      const timeoutMs =
-        (blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds) * 1000
-      if (now - new Date(s.lastActiveAt).getTime() < timeoutMs) continue
-      try {
-        await this.checkpointAndRelease(s.id)
-        released += 1
-      } catch (error) {
-        if (isUnusableSandbox(error)) {
-          if (await this.forgetDeletedSandbox(s).catch(() => false)) {
-            if (!isDeletedSandbox(error)) this.releaseStaleSandbox(s)
-            await this.emitEvent(s.id, null, "sandbox_released", { sandboxId: s.sandboxId }).catch(() => {
-              console.warn(`Could not publish sandbox release for session ${s.id}.`)
-            })
-          }
-          continue
-        }
-        if (error instanceof SandboxNotReady) continue
-        if (blueprint) await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint)).catch(() => {})
-      }
+      if (await this.reapIdleSession(s, now)) released += 1
     }
     return released
   }

@@ -476,7 +476,7 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
   assert.equal(invalid.statusCode, 400, invalid.body)
 })
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
@@ -535,6 +535,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     LITELLM_API_KEY: gatewayApiKey,
     DATABASE_URL: databaseUrl,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
   }) })
   t.after(() => server.close())
 
@@ -728,6 +729,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const { createSource, prompts } = await harnessSwitchFixture(t)
     await createSource("Use the fake gateway")
     assert.deepEqual(prompts, ["Use the fake gateway"])
+  })
+
+  it("checkpoints and releases a zero-idle-timeout sandbox when its turn finishes", async t => {
+    const { server, checkpointDir } = await harnessSwitchFixture(
+      t, undefined, undefined, undefined, JSON.stringify({ "portable-default": 0 }),
+    )
+    const response = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt: "Do work" } })
+    assert.equal(response.statusCode, 201, response.body)
+    const { session, run } = response.json()
+    let released = false
+    for (let attempt = 0; attempt < 150; attempt++) {
+      released = (await server.store.listEvents(session.id)).some(event => event.kind === "sandbox_released")
+      if (released) break
+      await delay(20)
+    }
+    assert.ok(released, "the turn should release the sandbox without waiting for the periodic reaper")
+    assert.equal((await server.store.getRun(run.id))?.status, "completed")
+    const paused = await server.store.getSession(session.id)
+    assert.equal(paused?.status, "paused")
+    assert.equal(paused.sandboxId, null)
+    assert.ok(paused.latestCheckpointKey)
+    await access(join(checkpointDir, paused.latestCheckpointKey))
   })
 
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
@@ -975,6 +998,19 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(portable.cpuLimit, "1")
     assert.equal(portable.cpuRequest, "250m")
     assert.equal(portable.memoryLimit, "4Gi")
+  })
+
+  it("parses non-negative integer idle timeouts by blueprint ID", () => {
+    const parse = (timeouts?: Record<string, unknown>) => loadConfig({
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+    })
+    assert.equal(parse().blueprintIdleTimeouts, undefined)
+    assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
+      "portable-default": 0, "fast-sandbox-kvm": 42,
+    })
+    for (const invalid of [{ unknown: 0 }, { "portable-default": -1 }, { "portable-default": 1.5 }, { "portable-default": "0" }]) {
+      assert.throws(() => parse(invalid), /blueprintIdleTimeouts/)
+    }
   })
 
   it("rejects CPU requests above the blueprint's effective limit", () => {
