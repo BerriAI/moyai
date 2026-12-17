@@ -111,38 +111,11 @@ export function registerOrchestration(
         harnessId: z.string().trim().min(1).optional().describe("Harness override. Defaults to this session's harness."),
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
-        operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key for the initial turn (requires prompt)."),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
-      if (operationKey && !prompt) {
-        return textResult({ error: "operationKey requires prompt so retries can recover the created child session." }, true)
-      }
-      const reservationId = operationKey ? `orch-create:${caller.id}:${operationKey}` : null
-      let reservedHere = false
-      let createdChildId: string | null = null
+    }, async ({ title, prompt, harnessId, blueprintId, modelId }) => {
+      let child: Session | undefined
       try {
-        if (reservationId && operationKey) {
-          reservedHere = await store.recordWebhookDelivery(reservationId, "orchestration")
-          if (!reservedHere) {
-            const children = (await store.listSessions(caller.userId)).filter((s) => s.parentSessionId === caller.id)
-            for (const existing of children) {
-              const runs = await store.listRuns(existing.id)
-              const matched = runs.find((r) => r.operationKey === operationKey)
-              if (matched) {
-                return textResult({
-                  session: summarizeSession(existing),
-                  run: { id: matched.id, status: matched.status },
-                  deduplicated: true,
-                })
-              }
-            }
-            return textResult({
-              error: `Child creation for operationKey "${operationKey}" is currently in progress. Retry shortly.`,
-              deduplicated: true,
-            }, true)
-          }
-        }
-        const child = await orchestrator.createSession({
+        child = await orchestrator.createSession({
           userId: caller.userId,
           teamId: caller.teamId,
           parentSessionId: caller.id,
@@ -152,14 +125,13 @@ export function registerOrchestration(
           blueprintId: blueprintId ?? caller.blueprintId,
           modelId: modelId ?? caller.modelId,
         })
-        createdChildId = child.id
         let initialRun: { id: string; status: string } | null = null
         if (prompt) {
           const started = await orchestrator.startWebTurn({
             sessionId: child.id,
             prompt,
             modelId: child.modelId,
-            operationKey: operationKey ?? `orch-create-${randomUUID()}`,
+            operationKey: `orch-create-${randomUUID()}`,
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !caller.botId,
@@ -169,18 +141,10 @@ export function registerOrchestration(
         const fresh = (await store.getSession(child.id).catch(() => null)) ?? child
         return textResult({ session: summarizeSession(fresh), run: initialRun })
       } catch (error) {
-        let runCommitted = false
-        if (createdChildId && operationKey) {
-          const runs = await store.listRuns(createdChildId).catch(() => [])
-          runCommitted = runs.some((r) => r.operationKey === operationKey)
-        }
-        if (createdChildId && !runCommitted) {
-          await orchestrator.deleteSession(createdChildId).catch(() => {})
-        }
-        if (reservedHere && reservationId && !runCommitted) {
-          await store.deleteWebhookDelivery(reservationId).catch(() => {})
-        }
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({
+          error: error instanceof Error ? error.message : String(error),
+          ...(child ? { session: summarizeSession(child) } : {}),
+        }, true)
       }
     })
 

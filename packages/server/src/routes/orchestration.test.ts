@@ -229,18 +229,8 @@ describe("control plane orchestration MCP", () => {
     const created = parseJson((await call("run-parent", undefined, "create_session", {
       title: "Steerable Child",
       prompt: "Start working on feature X",
-      operationKey: "op-child-unique-1",
     })).result)
     const childId = created.session.id as string
-
-    // Retrying create_session with the same operationKey deduplicates instead of creating a duplicate child
-    const retried = parseJson((await call("run-parent", undefined, "create_session", {
-      title: "Steerable Child",
-      prompt: "Start working on feature X",
-      operationKey: "op-child-unique-1",
-    })).result)
-    assert.equal(retried.session.id, childId)
-    assert.equal(retried.deduplicated, true)
 
     // Wait until the child turn reaches the runner
     for (let i = 0; i < 50 && turns.length === 0; i++) {
