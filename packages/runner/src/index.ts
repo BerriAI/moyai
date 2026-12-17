@@ -14,6 +14,7 @@ import {
   RunnerTurnRequestSchema,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
+  RUNNER_SANDBOX_ID_HEADER,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
@@ -153,6 +154,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
   const sandboxId = process.env.OPENSANDBOX_ID
+  const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
+  if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
+  app.addHook("onRequest", async request => {
+    if (requireSandboxId && request.routeOptions.url !== "/health" &&
+        request.headers[RUNNER_SANDBOX_ID_HEADER] !== sandboxId) {
+      throw new StaleWriterError("Request is addressed to another sandbox")
+    }
+  })
   const bridge = new AcpBridge()
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
@@ -498,6 +507,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (computer?.busy) throw new StaleWriterError("The desktop is in use")
     if (isRestorePending()) {
       throw new StaleWriterError("Workspace restore did not complete")
+    }
+    if (requireSandboxId && activity.getActivity().sessionId !== parsed.sessionId) {
+      throw new StaleWriterError("Checkpoint requires an existing session binding")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     resetting = true
