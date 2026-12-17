@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from 
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, type RunnerGitPush, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -129,11 +129,11 @@ async function inspectRepo(
   }
 }
 
-function invalidRelativePath(path: string) {
+export function invalidRelativePath(path: string) {
   return isAbsolute(path) || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")
 }
 
-async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
+export async function withCheckout<T>(root: string, path: string, use: (cwd: string) => Promise<T>): Promise<T | undefined> {
   const actualRoot = await realpath(root).catch(() => undefined)
   if (!actualRoot) return
   const prefix = actualRoot.endsWith(sep) ? actualRoot : actualRoot + sep
@@ -208,6 +208,67 @@ export async function workspaceRepositories(root: string, path?: string): Promis
 
 export class GitPatchError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
+}
+
+/** Reads the path that follows a porcelain v2 entry's fixed-width fields; paths may contain spaces. */
+function entryPath(entry: string, fixedFields: number): string | undefined {
+  let index = 0
+  for (let field = 0; field < fixedFields; field++) {
+    index = entry.indexOf(" ", index) + 1
+    if (index === 0) return
+  }
+  return entry.slice(index) || undefined
+}
+
+export function parseChangedFiles(output: string): SessionGitChanges {
+  const files: SessionGitChange[] = []
+  let truncated = false
+  const fields = output.split("\0")
+  for (let i = 0; i < fields.length; i++) {
+    const entry = fields[i]
+    if (!entry || entry.startsWith("# ") || entry.startsWith("! ")) continue
+    if (files.length >= SESSION_WORKSPACE_LIMITS.changedFiles) {
+      truncated = true
+      break
+    }
+    if (entry.startsWith("? ")) {
+      files.push({ file: entry.slice(2), status: "untracked" })
+    } else if (entry.startsWith("1 ")) {
+      const xy = entry.slice(2, 4)
+      const file = entryPath(entry, 8)
+      if (file) files.push({ file, status: xy.includes("D") ? "deleted" : xy.includes("A") ? "added" : "modified" })
+    } else if (entry.startsWith("2 ")) {
+      // A rename entry carries its original path as the following NUL-separated field.
+      const file = entryPath(entry, 9)
+      const from = fields[++i]
+      if (file) files.push({ file, status: "renamed", ...(from ? { from } : {}) })
+    } else if (entry.startsWith("u ")) {
+      const file = entryPath(entry, 10)
+      if (file) files.push({ file, status: "modified" })
+    }
+  }
+  return { files, truncated }
+}
+
+/** Lists a checkout's changed files, or undefined when the path is not a Git checkout anymore. */
+export async function checkoutChanges(root: string, path: string): Promise<SessionGitChanges | undefined> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  return withCheckout(root, path, async cwd => {
+    if (!await repositoryIdentity(cwd, signal).catch(() => undefined)) return undefined
+    let output: string
+    try {
+      output = await git(cwd, [
+        "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=dirty",
+      ], gitEnv, undefined, signal)
+    } catch (error) {
+      // A worktree with more changes than the status buffer holds still reports, just incompletely.
+      const failure = error as { code?: unknown; stdout?: unknown }
+      if (failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error
+      const partial = typeof failure.stdout === "string" ? failure.stdout : ""
+      return { ...parseChangedFiles(partial.slice(0, partial.lastIndexOf("\0") + 1)), truncated: true }
+    }
+    return parseChangedFiles(output)
+  })
 }
 
 const PATCH_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--binary"]

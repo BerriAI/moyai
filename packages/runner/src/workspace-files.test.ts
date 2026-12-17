@@ -1,0 +1,133 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { it } from "node:test"
+import { checkoutChanges, parseChangedFiles } from "./session-git.js"
+import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+
+async function workspaceFixture(t: { after(fn: () => Promise<unknown>): void }) {
+  const root = await mkdtemp(join(tmpdir(), "moyai-workspace-files-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  return root
+}
+
+it("lists workspace folders with directories first and file sizes", async t => {
+  const root = await workspaceFixture(t)
+  await mkdir(join(root, "src"))
+  await writeFile(join(root, "zebra.txt"), "stripes")
+  await writeFile(join(root, "src", "app.ts"), "export {}\n")
+  await symlink("zebra.txt", join(root, "alias"))
+
+  const listing = await listWorkspaceDirectory(root, ".")
+  assert.equal(listing.truncated, false)
+  assert.deepEqual(listing.entries, [
+    { name: "src", kind: "dir" },
+    { name: "alias", kind: "symlink" },
+    { name: "zebra.txt", kind: "file", size: 7 },
+  ])
+  const nested = await listWorkspaceDirectory(root, "src")
+  assert.deepEqual(nested.entries, [{ name: "app.ts", kind: "file", size: 10 }])
+})
+
+it("rejects traversal, absolute paths and folders outside the workspace", async t => {
+  const root = await workspaceFixture(t)
+  await mkdir(join(root, "src"))
+  for (const dir of ["..", "../", "/etc", "src/../..", "a//b"]) {
+    await assert.rejects(listWorkspaceDirectory(root, dir), (error: WorkspaceReadError) => error.statusCode === 400)
+  }
+  await assert.rejects(listWorkspaceDirectory(root, "missing"), (error: WorkspaceReadError) => error.statusCode === 404)
+})
+
+it("reads a text file, flags binary content and truncates long files", async t => {
+  const root = await workspaceFixture(t)
+  await mkdir(join(root, "src"))
+  await writeFile(join(root, "src", "app.ts"), "const value = 1\n")
+  const text = await readWorkspaceFile(root, "src/app.ts")
+  assert.deepEqual(text, {
+    content: Buffer.from("const value = 1\n").toString("base64"),
+    size: 16, truncated: false, binary: false,
+  })
+
+  await writeFile(join(root, "logo.bin"), Buffer.from([0x89, 0x50, 0x00, 0x47]))
+  const binary = await readWorkspaceFile(root, "logo.bin")
+  assert.equal(binary.binary, true)
+
+  await writeFile(join(root, "big.txt"), "x".repeat(300 * 1024))
+  const long = await readWorkspaceFile(root, "big.txt")
+  assert.equal(long.truncated, true)
+  assert.equal(long.size, 300 * 1024)
+  assert.equal(Buffer.from(long.content, "base64").byteLength, 256 * 1024)
+})
+
+it("refuses to follow symlinks or read directories as files", async t => {
+  const root = await workspaceFixture(t)
+  const outside = await mkdtemp(join(tmpdir(), "moyai-outside-"))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  await writeFile(join(outside, "secret.txt"), "secret")
+  await symlink(join(outside, "secret.txt"), join(root, "leak.txt"))
+  await symlink(outside, join(root, "leakdir"))
+  await mkdir(join(root, "src"))
+
+  await assert.rejects(readWorkspaceFile(root, "leak.txt"), (error: WorkspaceReadError) => error.statusCode === 404)
+  await assert.rejects(readWorkspaceFile(root, "leakdir/secret.txt"), (error: WorkspaceReadError) => error.statusCode === 404)
+  await assert.rejects(readWorkspaceFile(root, "src"), (error: WorkspaceReadError) => error.statusCode === 404)
+  await assert.rejects(listWorkspaceDirectory(root, "leakdir"), (error: WorkspaceReadError) => error.statusCode === 404)
+})
+
+it("parses porcelain v2 change entries, including renames and spaces in paths", () => {
+  const h = "0".repeat(40)
+  const output = [
+    "# branch.head main",
+    `1 .M N... 100644 100644 100644 ${h} ${h} src/app file.ts`,
+    `1 A. N... 000000 100644 100644 ${h} ${h} added.ts`,
+    `1 .D N... 100644 100644 000000 ${h} ${h} gone.ts`,
+    `2 R. N... 100644 100644 100644 ${h} ${h} R100 new name.ts`,
+    "old name.ts",
+    `u UU N... 100644 100644 100644 100644 ${h} ${h} ${h} conflicted.ts`,
+    "? notes.txt",
+    "",
+  ].join("\0")
+  assert.deepEqual(parseChangedFiles(output), {
+    files: [
+      { file: "src/app file.ts", status: "modified" },
+      { file: "added.ts", status: "added" },
+      { file: "gone.ts", status: "deleted" },
+      { file: "new name.ts", status: "renamed", from: "old name.ts" },
+      { file: "conflicted.ts", status: "modified" },
+      { file: "notes.txt", status: "untracked" },
+    ],
+    truncated: false,
+  })
+})
+
+it("lists a real checkout's staged, unstaged and untracked changes", async t => {
+  const root = await workspaceFixture(t)
+  const cwd = join(root, "repo")
+  await mkdir(cwd)
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "kept.txt"), "kept\n")
+  await writeFile(join(cwd, "edited.txt"), "before\n")
+  git("add", ".")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "First commit")
+  await writeFile(join(cwd, "edited.txt"), "after\n")
+  await writeFile(join(cwd, "fresh.txt"), "fresh\n")
+  git("add", "fresh.txt")
+  await writeFile(join(cwd, "untracked.txt"), "untracked\n")
+
+  const changes = await checkoutChanges(root, "repo")
+  assert.ok(changes)
+  assert.equal(changes.truncated, false)
+  assert.deepEqual(changes.files.sort((a, b) => a.file.localeCompare(b.file)), [
+    { file: "edited.txt", status: "modified" },
+    { file: "fresh.txt", status: "added" },
+    { file: "untracked.txt", status: "untracked" },
+  ])
+
+  // A plain folder is not a checkout: the caller reports it as changed/missing, not an empty diff.
+  await mkdir(join(root, "plain"))
+  assert.equal(await checkoutChanges(root, "plain"), undefined)
+})

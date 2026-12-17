@@ -1,0 +1,300 @@
+import React from "react"
+import { ChevronDown, ChevronRight, File, Folder, FolderGit2, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
+import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
+import { api } from "../v2-api"
+import { errorMessage } from "./ManagementUI"
+import { SearchSelect } from "./SearchSelect"
+import { decodeBase64Text, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import "./workspace.css"
+
+export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: () => void }) {
+  if (!session.sandboxId) return null
+  const ready = canUseSessionGit(session.status)
+  return (
+    <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} disabled={!ready && !open}
+      title={ready || open ? "Browse the workspace files and diff" : "The workspace is not ready"} onClick={onToggle}>
+      <FolderGit2 /> Workspace
+    </Button>
+  )
+}
+
+const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
+  added: { letter: "A", label: "Added" },
+  modified: { letter: "M", label: "Modified" },
+  deleted: { letter: "D", label: "Deleted" },
+  renamed: { letter: "R", label: "Renamed" },
+  untracked: { letter: "U", label: "Untracked" },
+}
+
+export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onClose }: {
+  session: Session
+  completedTurn?: string
+  expanded: boolean
+  onExpand: (expanded: boolean) => void
+  onClose: () => void
+}) {
+  const ready = Boolean(session.sandboxId) && canUseSessionGit(session.status)
+  const running = session.status === "running" || session.status === "waiting_approval"
+  const [tab, setTab] = React.useState<"changes" | "files">("changes")
+  return (
+    <aside className="workspace-panel" aria-label="Workspace">
+      <div className="workspace-toolbar">
+        <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
+          <button type="button" role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>Diff</button>
+          <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>Files</button>
+        </div>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand workspace"} className="workspace-expand"
+          aria-label={expanded ? "Show chat" : "Expand workspace"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label="Close workspace" title="Close workspace" onClick={onClose}><X /></Button>
+      </div>
+      {tab === "changes"
+        ? <WorkspaceChanges session={session} ready={ready} running={running} completedTurn={completedTurn} />
+        : <WorkspaceFiles session={session} ready={ready} completedTurn={completedTurn} />}
+    </aside>
+  )
+}
+
+function WorkspaceChanges({ session, ready, running, completedTurn }: {
+  session: Session; ready: boolean; running: boolean; completedTurn?: string
+}) {
+  const { id } = session
+  const [repositories, setRepositories] = React.useState<SessionGitRepository[]>()
+  const [path, setPath] = React.useState("")
+  const [changes, setChanges] = React.useState<SessionGitChange[]>()
+  const [truncated, setTruncated] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const [loading, setLoading] = React.useState(false)
+  const [refreshedAt, setRefreshedAt] = React.useState(0)
+  const repo = repositories?.find(item => item.path === path) ?? repositories?.[0]
+
+  React.useEffect(() => {
+    if (!ready) return
+    const controller = new AbortController()
+    void api.sessionGit(id, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setRepositories(result.repositories) })
+      .catch(() => { if (!controller.signal.aborted) setRepositories(current => current ?? []) })
+    return () => controller.abort()
+    // The checkout list also resolves pull-request state on GitHub, so the 15s poll leaves it alone.
+  }, [id, ready, completedTurn])
+
+  React.useEffect(() => {
+    if (!ready || !repo) return
+    const controller = new AbortController()
+    setLoading(true)
+    void api.sessionGitChanges(id, repo.path, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return
+        setChanges(result.files)
+        setTruncated(result.truncated)
+        setError("")
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [id, ready, repo?.path, completedTurn, refreshedAt])
+
+  // A running agent keeps editing; refresh the list at a gentle cadence while watching it.
+  React.useEffect(() => {
+    if (!running || !ready) return
+    const timer = window.setInterval(() => setRefreshedAt(Date.now()), 15000)
+    return () => window.clearInterval(timer)
+  }, [running, ready])
+
+  if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
+  if (repositories === undefined || (repo && changes === undefined && !error)) return <WorkspaceLoading />
+  if (!repo) return <p className="workspace-note">No Git checkout was found in this workspace yet.</p>
+  return (
+    <div className="workspace-body">
+      <div className="workspace-context">
+        {repositories.length > 1 && <SearchSelect compact label="Repository" value={repo.path}
+          options={repositories.map(item => ({ value: item.path, label: `${item.repository} (${item.path})` }))}
+          onChange={setPath} />}
+        <span className="workspace-repo" title={`${repo.repository} · ${repo.branch ?? "Detached HEAD"}`}>
+          {repo.repository} · {repo.branch ?? "Detached HEAD"}
+        </span>
+        <Button size="icon" variant="ghost" aria-label="Refresh changes" title="Refresh changes"
+          disabled={loading} onClick={() => setRefreshedAt(Date.now())}>
+          {loading ? <LoaderCircle className="spinning" /> : <RefreshCw />}
+        </Button>
+      </div>
+      {error && <p className="workspace-error" role="alert">{error}</p>}
+      {changes && changes.length === 0 && !error && <p className="workspace-note">No uncommitted changes in this checkout.</p>}
+      {changes && changes.length > 0 && (
+        <ul className="workspace-changes" aria-label="Changed files">
+          {changes.map(change => <ChangedFile key={`${change.status}:${change.file}`} sessionId={id}
+            path={repo.path} change={change} completedTurn={completedTurn} refreshedAt={refreshedAt} />)}
+        </ul>
+      )}
+      {truncated && <p className="workspace-note">Additional changed files were omitted.</p>}
+    </div>
+  )
+}
+
+function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
+  sessionId: string; path: string; change: SessionGitChange; completedTurn?: string; refreshedAt: number
+}) {
+  const [open, setOpen] = React.useState(false)
+  const [diff, setDiff] = React.useState<FileDiff>()
+  const [error, setError] = React.useState("")
+  const status = STATUS_LABELS[change.status]
+
+  React.useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    setError("")
+    void api.sessionGitPatch(sessionId, path, change.file, controller.signal)
+      .then(patch => { if (!controller.signal.aborted) setDiff(parseUnifiedDiff(patch)) })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+    return () => controller.abort()
+  }, [open, sessionId, path, change.file, completedTurn, refreshedAt])
+
+  return (
+    <li className="workspace-change">
+      <button type="button" className="workspace-change-row" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+        <span className={`workspace-status status-${change.status}`} title={status.label} aria-label={status.label}>{status.letter}</span>
+        <code className="workspace-change-file">{change.from ? `${change.from} → ${change.file}` : change.file}</code>
+        {open && diff && !diff.binary && (
+          <span className="workspace-change-counts">
+            <span className="diff-added">+{diff.additions}</span> <span className="diff-removed">−{diff.deletions}</span>
+          </span>
+        )}
+      </button>
+      {open && (
+        error ? <p className="workspace-error" role="alert">{error}</p>
+          : !diff ? <WorkspaceLoading />
+            : <DiffView diff={diff} />
+      )}
+    </li>
+  )
+}
+
+function DiffView({ diff }: { diff: FileDiff }) {
+  if (diff.binary) return <p className="workspace-note">This is a binary file.</p>
+  if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only change mode.</p>
+  return (
+    <div className="workspace-diff">
+      {diff.hunks.map((hunk, index) => (
+        <React.Fragment key={index}>
+          <div className="diff-hunk">{hunk.header}</div>
+          {hunk.lines.map((line, lineIndex) => (
+            <div key={lineIndex} className={`diff-line diff-${line.kind}`}>
+              <span className="diff-gutter" aria-hidden>{line.oldLine ?? ""}</span>
+              <span className="diff-gutter" aria-hidden>{line.newLine ?? ""}</span>
+              <span className="diff-sign" aria-hidden>{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span>
+              <span className="diff-text">{line.text}</span>
+            </div>
+          ))}
+        </React.Fragment>
+      ))}
+    </div>
+  )
+}
+
+function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; ready: boolean; completedTurn?: string }) {
+  const { id } = session
+  const [dir, setDir] = React.useState(".")
+  const [entries, setEntries] = React.useState<SessionWorkspaceEntry[]>()
+  const [truncated, setTruncated] = React.useState(false)
+  const [file, setFile] = React.useState<string>()
+  const [content, setContent] = React.useState<SessionWorkspaceFile>()
+  const [error, setError] = React.useState("")
+
+  React.useEffect(() => {
+    if (!ready || file) return
+    const controller = new AbortController()
+    void api.workspaceFiles(id, dir, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return
+        setEntries(result.entries)
+        setTruncated(result.truncated)
+        setError("")
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+    return () => controller.abort()
+  }, [id, ready, dir, file, completedTurn])
+
+  React.useEffect(() => {
+    if (!ready || !file) return
+    const controller = new AbortController()
+    setContent(undefined)
+    void api.workspaceFile(id, file, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return
+        setContent(result)
+        setError("")
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+    return () => controller.abort()
+  }, [id, ready, file, completedTurn])
+
+  if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
+  const segments = dir === "." ? [] : dir.split("/")
+  const crumbs = [
+    <button type="button" key="." onClick={() => { setFile(undefined); setDir(".") }}>workspace</button>,
+    ...segments.map((part, index) => (
+      <button type="button" key={index} onClick={() => { setFile(undefined); setDir(segments.slice(0, index + 1).join("/")) }}>{part}</button>
+    )),
+    ...(file ? [<span key="file">{file.split("/").at(-1)}</span>] : []),
+  ]
+  return (
+    <div className="workspace-body">
+      <nav className="workspace-crumbs" aria-label="Workspace path">
+        {crumbs.flatMap((crumb, index) => index ? [<ChevronRight key={`sep-${index}`} size={12} aria-hidden />, crumb] : [crumb])}
+      </nav>
+      {error && <p className="workspace-error" role="alert">{error}</p>}
+      {file ? (
+        !content && !error ? <WorkspaceLoading /> : content && <FileView file={file} content={content} />
+      ) : entries === undefined && !error ? <WorkspaceLoading /> : (
+        <>
+          <ul className="workspace-entries" aria-label="Folder contents">
+            {entries?.map(entry => (
+              <li key={entry.name}>
+                <button type="button" className="workspace-entry" disabled={entry.kind === "symlink" || entry.kind === "other"}
+                  onClick={() => {
+                    const target = dir === "." ? entry.name : `${dir}/${entry.name}`
+                    if (entry.kind === "dir") setDir(target)
+                    else setFile(target)
+                  }}>
+                  {entry.kind === "dir" ? <Folder size={14} aria-label="Folder" />
+                    : entry.kind === "symlink" ? <Link2 size={14} aria-label="Symbolic link" />
+                      : <File size={14} aria-hidden />}
+                  <code>{entry.name}</code>
+                  {entry.size !== undefined && <span className="workspace-entry-size">{formatByteSize(entry.size)}</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {entries?.length === 0 && <p className="workspace-note">This folder is empty.</p>}
+          {truncated && <p className="workspace-note">Additional entries were omitted.</p>}
+        </>
+      )}
+    </div>
+  )
+}
+
+function FileView({ file, content }: { file: string; content: SessionWorkspaceFile }) {
+  const text = React.useMemo(() => content.binary ? "" : decodeBase64Text(content.content), [content])
+  return (
+    <div className="workspace-file" aria-label={file}>
+      <p className="workspace-file-meta">{formatByteSize(content.size)}{content.truncated && " · showing the first part"}{content.binary && " · binary file"}</p>
+      {content.binary
+        ? <p className="workspace-note">This file is not a text file, so there is no preview.</p>
+        : (
+          <div className="workspace-code">
+            {text.split("\n").map((line, index) => (
+              <div key={index} className="code-line">
+                <span className="diff-gutter" aria-hidden>{index + 1}</span>
+                <span className="diff-text">{line}</span>
+              </div>
+            ))}
+          </div>
+        )}
+    </div>
+  )
+}
+
+function WorkspaceLoading() {
+  return <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading…</p>
+}

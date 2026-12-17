@@ -38,7 +38,8 @@ import { prepareWorkspace, workspacePreparationState } from "./workspace-prepara
 import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
-import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -395,6 +396,53 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     assertCurrentWorkspace()
     return { patch: patch.toString("base64") }
+  })
+
+  app.get("/git/changes", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.path !== "string") return reply.status(400).send({ error: "Invalid checkout path." })
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    const changes = await checkoutChanges(resolve(workspaceDir), query.path)
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (!changes) return reply.status(409).send({ error: "The checkout changed. Refresh the Git status and try again." })
+    return changes
+  })
+
+  app.get("/workspace/list", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; dir?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (query.dir !== undefined && typeof query.dir !== "string") return reply.status(400).send({ error: "Invalid folder path." })
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    try {
+      const listing = await listWorkspaceDirectory(resolve(workspaceDir), query.dir ?? ".")
+      if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+      return listing
+    } catch (error) {
+      if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.get("/workspace/file", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
+    const { sessionId, writerEpoch } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    try {
+      const content = await readWorkspaceFile(resolve(workspaceDir), query.file)
+      if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+      return content
+    } catch (error) {
+      if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
   })
 
   app.post("/git/push", async (request, reply) => {
