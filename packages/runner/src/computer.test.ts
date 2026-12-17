@@ -7,6 +7,9 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { SpanStatusCode, context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { errors } from "playwright-core"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
@@ -17,6 +20,7 @@ import { createRunnerApp } from "./index.js"
 import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
 import { openAttachment } from "./attachments.js"
+import { registerRunnerHttpTelemetry } from "./telemetry.js"
 
 const req = RunnerTurnRequestSchema.parse({
   sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
@@ -60,6 +64,80 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("traces browser actions and exports only safe failure reasons", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const app = Fastify()
+  registerRunnerHttpTelemetry(app)
+  const computer = registerComputer(app)
+  const client = new Client({ name: "test-client", version: "1" })
+  t.after(async () => {
+    await client.close()
+    await app.close()
+    await provider.shutdown()
+    trace.disable()
+    context.disable()
+  })
+
+  const secrets = Array.from({ length: 5 }, () => randomUUID())
+  const [header, cookie, token, env, value] = secrets
+  let failure: unknown
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+    keyboard: { press: async () => { throw failure } },
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+
+  await app.listen({ port: 0, host: "localhost" })
+  const local = computer.begin(req, new AbortController().signal)!
+  const headers = { authorization: "Bearer " + local.token, cookie: "session=" + cookie, "x-private": header }
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+
+  const call = async (action: string, args = {}) => {
+    exporter.reset()
+    const result = await client.callTool({ name: "browser", arguments: { action, ...args } })
+    const spans = exporter.getFinishedSpans()
+    const browser = spans.find(span => span.name === "moyai.runner.computer.browser")
+    assert.ok(browser)
+    assert.ok(spans.some(span => span.name === "POST /computer/mcp" && span.spanContext().spanId === browser.parentSpanId))
+    assert.deepEqual(browser.attributes, { "moyai.tool.name": "browser", "moyai.tool.action": action })
+    return { result, browser }
+  }
+
+  const snapshot = await call("snapshot")
+  assert.deepEqual(snapshot.result, { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  assert.deepEqual(snapshot.browser.status, { code: SpanStatusCode.OK })
+  assert.deepEqual(snapshot.browser.events, [])
+
+  const missingRef = await call("click")
+  const hint = "Use a ref from the current browser snapshot."
+  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })
+  assert.deepEqual(missingRef.browser.status, { code: SpanStatusCode.ERROR, message: hint })
+
+  failure = new errors.TimeoutError([
+    "x-private: " + header, "Cookie: session=" + cookie, "Authorization: Bearer " + token, "PRIVATE_ENV=" + env, value,
+  ].join("\n"))
+  const timeout = await call("press", { value })
+  assert.equal(timeout.result.isError, true)
+  const reason = "Browser operation timed out."
+  assert.deepEqual(timeout.browser.status, { code: SpanStatusCode.ERROR, message: reason })
+  assert.deepEqual(timeout.browser.events.map(({ name, attributes }) => ({ name, attributes })), [
+    { name: "exception", attributes: { "exception.message": reason } },
+  ])
+  const traceData = JSON.stringify(exporter.getFinishedSpans().map(({ attributes, events, status }) => ({ attributes, events, status })))
+  for (const secret of [...secrets, local.token]) assert.ok(!traceData.includes(secret))
+  assert.doesNotMatch(traceData, /x-private|Cookie:|Authorization:|PRIVATE_ENV/)
+
+  failure = undefined
+  const unknown = await call("press")
+  assert.equal(unknown.result.isError, true)
+  assert.deepEqual(unknown.browser.status, { code: SpanStatusCode.ERROR, message: "Browser operation failed." })
 })
 
 it("only a turn with computer access can attach a published desktop capture", async t => {
