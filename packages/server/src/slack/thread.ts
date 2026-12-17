@@ -98,6 +98,12 @@ export class SlackThreadEvents {
   }
 }
 
+export async function localTeammate(client: WebClient, workspaceId: string, id: string) {
+  const { user } = await client.users.info({ user: id })
+  return user?.id === id && user.team_id === workspaceId && !user.deleted && !user.is_stranger
+    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+}
+
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
   const missing = new Set(senderIds)
   let cursor: string | undefined

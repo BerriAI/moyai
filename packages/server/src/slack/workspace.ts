@@ -264,7 +264,7 @@ async function respondToInteraction(responseUrl: string, text: string) {
 }
 
 function stripBotMention(text: string, botUserId: string): string {
-  return text.replaceAll(`<@${botUserId}>`, "").trim()
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
 }
 
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
@@ -915,12 +915,15 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === botUserId || !channel || !ts) return
-    if (isChannelReply && rawText.includes(`<@${botUserId}>`)) return
+    if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
-    const text = stripBotMention(rawText, botUserId) || (files.length ? "Shared a file" : "")
+    // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
+    const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
+    const text = stripBotMention(rawText, botUserId)
+      || (files.length ? "Shared a file" : isMention && rawText.trim() ? greeting : "")
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
