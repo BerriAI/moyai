@@ -151,6 +151,14 @@ it("finishes an unrelated turn while the desktop is still starting", async t => 
 })
 
 it("reports a recording failure without replacing the adapter result", async t => {
+  const home = await mkdtemp(join(tmpdir(), "moyai-recording-home-"))
+  const originalHome = process.env.HOME
+  process.env.HOME = home
+  t.after(async () => {
+    if (originalHome === undefined) delete process.env.HOME
+    else process.env.HOME = originalHome
+    await rm(home, { recursive: true, force: true })
+  })
   const app = createRunnerApp({ computer: true })
   await app.listen({ port: 0, host: "localhost" })
   t.after(() => app.close())
@@ -163,8 +171,9 @@ it("reports a recording failure without replacing the adapter result", async t =
     const response = await app.inject({ method: "POST", url: "/turns", payload: { ...req, runId: result.type } })
     const events = response.body.trim().split("\n").map(line => JSON.parse(line))
     assert.deepEqual(events.at(-1), result)
-    assert.equal(events[0].type, "status")
-    assert.match(events[0].message, /recording/)
+    assert.deepEqual(events.slice(0, -2), result.type === "complete" ? [{ type: "knowledge", entries: [] }] : [])
+    assert.equal(events.at(-2).type, "status")
+    assert.match(events.at(-2).message, /recording/)
   }
 })
 

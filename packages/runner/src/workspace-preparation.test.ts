@@ -17,9 +17,13 @@ it("runs signed preparation before the agent and versions the result in the boun
   const root = await mkdtemp(join(tmpdir(), "moyai-prepare-test-"))
   const { privateKey, publicKey } = generateKeyPairSync("ed25519")
   const app = createRunnerApp({ workspaceDir: root, bindPublicKey: publicKey.export({ type: "spki", format: "pem" }).toString() })
+  const originalHome = process.env.HOME
+  process.env.HOME = root
   const prewarm = process.env.MOYAI_ACP_PREWARM
   process.env.MOYAI_ACP_PREWARM = "true"
   t.after(async () => {
+    if (originalHome === undefined) delete process.env.HOME
+    else process.env.HOME = originalHome
     if (prewarm === undefined) delete process.env.MOYAI_ACP_PREWARM
     else process.env.MOYAI_ACP_PREWARM = prewarm
     await app.close()
@@ -64,16 +68,21 @@ it("runs signed preparation before the agent and versions the result in the boun
   assert.deepEqual(events((await submit(commands, false, undefined, slightlyAhead)).body), [
     { type: "status", message: "Running workspace preparation." },
     { type: "status", message: "Workspace preparation completed.\nfirst log" },
+    { type: "knowledge", entries: [] },
     { type: "complete", text: "a" },
   ])
   assert.equal(await readFile(join(root, "setup-home"), "utf8"), process.env.HOME ?? "")
-  assert.deepEqual(events((await submit(commands)).body), [{ type: "complete", text: "a" }])
+  assert.deepEqual(events((await submit(commands)).body), [
+    { type: "knowledge", entries: [] },
+    { type: "complete", text: "a" },
+  ])
   const failed = events((await submit([`test ! -e ${workspacePreparationState}`, ": > prepared", "exit 7"])).body)
   assert.ok(failed.some(event => event.type === "status" && /Workspace preparation failed \(exit code 7\)/.test(event.message)))
   await assert.rejects(stat(join(root, workspacePreparationState)), { code: "ENOENT" })
   assert.deepEqual(events((await submit(commands)).body), [
     { type: "status", message: "Running workspace preparation." },
     { type: "status", message: "Workspace preparation completed.\nfirst log" },
+    { type: "knowledge", entries: [] },
     { type: "complete", text: "a" },
   ])
   const changed = ["printf b >> prepared", 'printf "%s" "$HOME" > setup-home',
