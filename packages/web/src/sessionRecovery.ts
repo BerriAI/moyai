@@ -39,16 +39,35 @@ export async function recoverEndedSession(deps: SessionRecoveryDeps): Promise<bo
   }
 }
 
+const REDIRECT_COOLDOWN_MS = 10_000
+
 /**
  * Ensures concurrent 401 session-ended events only start one OIDC sign-in flow so they cannot
- * overwrite each other's flow cookie before navigation completes.
+ * overwrite each other's flow cookie before navigation completes, while still allowing retries
+ * if navigation does not unload the page or is restored from bfcache.
  */
-export function createSessionRecovery() {
+export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
   let active = false
-  return async (deps: SessionRecoveryDeps): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const reset = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    active = false
+  }
+  const recover = async (deps: SessionRecoveryDeps): Promise<void> => {
     if (active) return
     active = true
     const redirected = await recoverEndedSession(deps)
-    if (!redirected) active = false
+    if (!redirected) {
+      active = false
+      return
+    }
+    timer = setTimeout(() => {
+      timer = undefined
+      active = false
+    }, cooldownMs)
   }
+  return { recover, reset }
 }

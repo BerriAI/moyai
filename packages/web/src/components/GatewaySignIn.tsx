@@ -98,10 +98,10 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
     if (status !== "ready") return
-    const recover = createSessionRecovery()
+    const recovery = createSessionRecovery()
     const onSessionEnded = () => {
       setAccount(undefined)
-      void recover({
+      void recovery.recover({
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
@@ -111,7 +111,12 @@ export function GatewaySignIn({ children }: {
       })
     }
     window.addEventListener("moyai-session-ended", onSessionEnded)
-    return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
+    window.addEventListener("pageshow", recovery.reset)
+    return () => {
+      window.removeEventListener("moyai-session-ended", onSessionEnded)
+      window.removeEventListener("pageshow", recovery.reset)
+      recovery.reset()
+    }
   }, [status, options])
 
   async function run(action: () => Promise<unknown>) {

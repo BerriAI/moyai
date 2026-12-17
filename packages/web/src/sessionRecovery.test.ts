@@ -63,7 +63,7 @@ test("straightToSso matches the page-load redirect rule", () => {
   assert.equal(straightToSso({ ...ssoOptions, mode: "proxy" }, ""), false)
 })
 
-test("concurrent session-ended events only start one OIDC sign-in flow", async () => {
+test("concurrent session-ended events only start one OIDC sign-in flow and allow retry after reset", async () => {
   let starts = 0
   let resolveStart!: (value: { url: string }) => void
   const { deps, calls } = fakeDeps({
@@ -72,16 +72,28 @@ test("concurrent session-ended events only start one OIDC sign-in flow", async (
       return new Promise(resolve => { resolveStart = resolve })
     },
   })
-  const recover = createSessionRecovery()
-  const first = recover(deps)
-  const second = recover(deps)
+  const recovery = createSessionRecovery(10_000)
+  const first = recovery.recover(deps)
+  const second = recovery.recover(deps)
   assert.equal(starts, 1)
   resolveStart({ url: "https://idp.example.test/authorize?state=first" })
   await Promise.all([first, second])
-  // A third event arriving before navigation unloads also stays ignored.
-  await recover(deps)
+  // A third event arriving before navigation unloads stays ignored during cooldown.
+  await recovery.recover(deps)
   assert.equal(starts, 1)
   assert.equal(calls.saved, 1)
   assert.deepEqual(calls.replaced, ["https://idp.example.test/authorize?state=first"])
   assert.equal(calls.logins, 0)
+
+  // Resetting (e.g. pageshow / bfcache restore) re-enables recovery.
+  recovery.reset()
+  const retry = recovery.recover(deps)
+  assert.equal(starts, 2)
+  resolveStart({ url: "https://idp.example.test/authorize?state=second" })
+  await retry
+  assert.deepEqual(calls.replaced, [
+    "https://idp.example.test/authorize?state=first",
+    "https://idp.example.test/authorize?state=second",
+  ])
+  recovery.reset()
 })
