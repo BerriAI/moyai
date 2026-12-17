@@ -12,7 +12,7 @@ interface ModelAccess extends LoginRef {
 export async function withModelRenewal<T>(
   store: Store, login: DelegatedGatewayLogin, access: ModelAccess,
   run: Run, session: Session, expires: number, signal: AbortSignal,
-  keepAlive: () => void, send: (revision: string) => Promise<T>,
+  keepAlive: () => void, send: (revision: string, checkOwner: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   let revision = access.revision
   let paused: string | undefined
@@ -36,7 +36,7 @@ export async function withModelRenewal<T>(
   for (;;) {
     signal.throwIfAborted()
     try {
-      const result = await send(revision)
+      const result = await send(revision, checkOwner)
       if (paused) await status("auth_resumed", "Sign-in restored. Continuing the task.").catch(() => {})
       return result
     } catch (error) {

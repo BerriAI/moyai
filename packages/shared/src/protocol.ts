@@ -14,6 +14,11 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+// The script relay exposes only inference, never the gateway's administration API.
+export const SCRIPT_GATEWAY_PATHS = [
+  "models", "chat/completions", "responses", "messages", "embeddings",
+  "images/generations", "images/edits", "audio/transcriptions",
+]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -105,6 +110,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
+  gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   slackToken: z.string().min(1).optional(),
   // Also emit each completed assistant message, independently of the transcript.
