@@ -968,7 +968,9 @@ export class PostgresStore implements Store {
 
   async sessionWakes(query: WakeQuery) {
     const where = "sessionId" in query ? sql`session_id = ${query.sessionId}`
-      : "pullRequest" in query ? sql`pull_request = ${query.pullRequest}` : sql`due_at <= ${query.due}`
+      : "pullRequest" in query ? sql`pull_request = ${query.pullRequest}`
+      : "ciRepository" in query ? sql`split_part(pull_request, '#', 1) = ${query.ciRepository} AND payload->'watch'->>'event' = 'ci_completed'`
+      : sql`due_at <= ${query.due}`
     const { rows } = await this.db.execute<{ payload: SessionWake }>(
       sql`SELECT payload FROM session_wakeups WHERE ${where} ORDER BY due_at, id`)
     return rows.map(row => row.payload)
@@ -1962,6 +1964,7 @@ export class MemoryStore implements Store {
 
   async sessionWakes(query: WakeQuery) {
     return [...this.wakes.values()].filter(w => "sessionId" in query ? w.sessionId === query.sessionId
+      : "ciRepository" in query ? w.watch?.event === "ci_completed" && w.watch.repository === query.ciRepository
       : "pullRequest" in query ? w.watch && `${w.watch.repository}#${w.watch.prNumber}` === query.pullRequest
       : w.dueAt && w.dueAt <= query.due).map(w => structuredClone(w))
   }

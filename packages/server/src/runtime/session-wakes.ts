@@ -13,7 +13,8 @@ export type Watch = {
   once?: boolean
 }
 export type WatchEvent = {
-  repository: string; prNumber: number; event: Watch["event"] | "closed"
+  repository: string; prNumber?: number; event: Watch["event"] | "closed"
+  trackedSessionId?: string
   head?: string; checkName?: string; detail: string; deliveryId: string
 }
 export type SessionWake = {
@@ -31,7 +32,7 @@ export type SessionWake = {
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
 }
-export type WakeQuery = { sessionId: string } | { pullRequest: string } | { due: string }
+export type WakeQuery = { sessionId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
 function nextTime(expression: string, timezone: string, now: Date) {
   if (expression.split(/\s+/).length !== 5) throw new Error("Use a five-field cron expression.")
@@ -160,19 +161,38 @@ export class SessionWakes {
   // Coalesce per head. A late event from a superseded commit must never
   // erase a current event while the session is busy.
   async notify(event: WatchEvent) {
-    const pullRequest = event.repository.toLowerCase() + "#" + event.prNumber
+    const repository = event.repository.toLowerCase()
     const matched = new Set<string>()
-    for (const row of await this.store.sessionWakes({ pullRequest })) {
-      if (event.event !== "closed" && (row.watch?.event !== event.event ||
-        (event.event === "ci_completed" && row.watch.checkName !== event.checkName))) continue
-      await this.store.withSession(row.sessionId, async (tx, current) => {
-        const wake = (await tx.sessionWakes({ sessionId: row.sessionId })).find(w => w.id === row.id)
-        if (!wake) return
-        if (event.event === "closed" || current.status === "archived") return tx.removeWake(current.id, row.id)
+    // Fork checks can omit pull_requests. Queue only matching CI subscriptions
+    // in this repository. Delivery verifies access and the live PR head.
+    if (!event.prNumber && (event.event !== "ci_completed" || !event.head)) return matched
+    const query = event.prNumber ? { pullRequest: repository + "#" + event.prNumber } : { ciRepository: repository }
+    const candidates = await this.store.sessionWakes(query)
+    const matching = candidates.filter(row => event.event === "closed" ||
+      (row.watch?.event === event.event && row.watch.checkName === event.checkName))
+    const key = (sessionId: string) => `watch:${sessionId}:${event.prNumber ?? "fork"}:${event.deliveryId}`
+    // A one-shot watch might already be gone when the outer webhook retries.
+    if (event.trackedSessionId && await this.store.hasWebhookDelivery(key(event.trackedSessionId))) {
+      matched.add(event.trackedSessionId)
+    }
+    const ids = new Set(matching.map(row => row.id))
+    for (const sessionId of new Set(matching.map(row => row.sessionId))) {
+      await this.store.withSession(sessionId, async (tx, current) => {
+        const rows = (await tx.sessionWakes({ sessionId })).filter(w => ids.has(w.id))
+        if (!rows.length) return
+        if (event.event === "closed" || current.status === "archived") {
+          for (const wake of rows) await tx.removeWake(sessionId, wake.id)
+          return
+        }
+        matched.add(sessionId)
+        // Commit the receipt and every matching watch together. A later failure
+        // in another session can release the outer delivery claim.
+        if (!await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
         const { head, detail, deliveryId } = event
-        const pending = [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
-        await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending })
-        matched.add(current.id)
+        for (const wake of rows) {
+          const pending = [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
+          await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending })
+        }
       })
     }
     return matched

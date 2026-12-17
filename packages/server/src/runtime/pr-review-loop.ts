@@ -366,7 +366,7 @@ export class PullRequestReviewLoop {
     if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
     const detail = `${author} commented:\n${excerpt(body)}`
     const watching = await this.options.notify?.({
-      event: "pr_comment", repository: repository.full_name, prNumber, head: commitId, detail, deliveryId: eventId,
+      event: "pr_comment", repository: repository.full_name, prNumber, head: commitId, detail, deliveryId: eventId, trackedSessionId: row?.sessionId,
     })
     // An explicit watch supplies the instructions for this session. Don't also
     // enqueue the default auto-fix turn for the same delivery.
@@ -384,15 +384,16 @@ export class PullRequestReviewLoop {
     const name = check.name ?? check.app?.name ?? event
     let woke = false
     let watched = false
-    for (const { number } of check.pull_requests) {
-      const detail = `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`
+    const detail = `CI check "${name}" concluded ${check.conclusion} on commit ${check.head_sha}.`
+    const numbers = check.pull_requests.length ? check.pull_requests.map(pr => pr.number) : [undefined]
+    for (const number of numbers) {
+      const row = number && FAILING_CONCLUSIONS.has(check.conclusion)
+        ? await this.store.getSessionPullRequest(parsed.data.repository.full_name, number) : null
       const watching = event === "check_run" && !check.name ? undefined : await this.options.notify?.({
-        event: "ci_completed", repository: parsed.data.repository.full_name, prNumber: number,
+        event: "ci_completed", repository: parsed.data.repository.full_name, prNumber: number, trackedSessionId: row?.sessionId,
         checkName: event === "check_run" ? check.name : undefined, head: check.head_sha, detail, deliveryId: eventId,
       })
       if (watching?.size) watched = true
-      if (!FAILING_CONCLUSIONS.has(check.conclusion)) continue
-      const row = await this.store.getSessionPullRequest(parsed.data.repository.full_name, number)
       if (!row || row.status === "closed" || check.head_sha !== row.headSha) continue
       // A failing check on the head commit reopens a loop both reviewers had passed.
       const open = row.status === "clean" ? await this.store.updateSessionPullRequest(
