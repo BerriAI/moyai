@@ -27,7 +27,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { buildSessionUrl, buildTabUrl, parseSessionId, parseTab } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -56,7 +56,7 @@ function App({ account, onAccountChange }: {
     return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
   }, [account])
   const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
-    githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
+    githubReturn.result || githubReturn.error || slackReturn ? "settings" : parseTab(window.location.pathname))
   const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(() =>
     githubReturn.result || githubReturn.error ? "github" : slackReturn ? "slack" : "profile")
   React.useEffect(() => {
@@ -201,7 +201,7 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     const onPopState = () => {
       setChat({ id: parseSessionId(window.location.pathname) })
-      setActiveTab("sessions")
+      setActiveTab(parseTab(window.location.pathname))
       setMobileOpen(false)
     }
     window.addEventListener("popstate", onPopState)
@@ -211,6 +211,8 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     setActiveTab(tab)
+    const nextUrl = buildTabUrl(window.location.href, tab, activeSessionIdRef.current)
+    if (nextUrl) window.history.pushState(window.history.state, "", nextUrl)
   }
 
   const selectSession = (id: string | null) => {
@@ -609,7 +611,7 @@ function App({ account, onAccountChange }: {
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
-            onViewBots={() => setActiveTab("bots")}
+            onViewBots={() => selectTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
@@ -682,7 +684,7 @@ function App({ account, onAccountChange }: {
           <AutomationsPanel
             initialTrigger={automationTrigger}
             onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
-            onNavigateIntegrations={() => setActiveTab("integrations")}
+            onNavigateIntegrations={() => selectTab("integrations")}
             onOpenSession={(id) => {
               setActiveTab("sessions")
               navigateSession(id)
@@ -695,7 +697,7 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
+            onCreateAutomation={(provider) => { setAutomationTrigger(provider); selectTab("automations") }}
           />
         )}
         {activeTab === "settings" && account && (

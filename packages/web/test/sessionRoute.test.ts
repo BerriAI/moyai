@@ -2,8 +2,10 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   buildSessionUrl,
+  buildTabUrl,
   consumePendingSessionId,
   parseSessionId,
+  parseTab,
   savePendingSessionId,
   sessionPath,
 } from "../src/sessionRoute"
@@ -44,6 +46,29 @@ test("buildSessionUrl updates pathname without duplicating identical URLs", () =
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", "sess-456"), "/sessions/sess-456")
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", null), "/")
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123?tab=1#top", "sess-456"), "/sessions/sess-456?tab=1#top")
+})
+
+test("parseTab restores the tab from the pathname and defaults to sessions", () => {
+  assert.equal(parseTab("/"), "sessions")
+  assert.equal(parseTab("/sessions/sess-123"), "sessions")
+  assert.equal(parseTab("/skills"), "skills")
+  assert.equal(parseTab("/skills/"), "skills")
+  assert.equal(parseTab("/bots"), "bots")
+  assert.equal(parseTab("/automations"), "automations")
+  assert.equal(parseTab("/integrations"), "integrations")
+  assert.equal(parseTab("/settings"), "settings")
+  assert.equal(parseTab("/skills/extra"), "sessions")
+  assert.equal(parseTab("/unknown"), "sessions")
+})
+
+test("buildTabUrl targets the tab path and keeps the active session for the sessions tab", () => {
+  assert.equal(buildTabUrl("https://moyai.example.com/", "skills", null), "/skills")
+  assert.equal(buildTabUrl("https://moyai.example.com/skills", "skills", null), null)
+  assert.equal(buildTabUrl("https://moyai.example.com/sessions/sess-123", "settings", "sess-123"), "/settings")
+  assert.equal(buildTabUrl("https://moyai.example.com/skills", "sessions", "sess-123"), "/sessions/sess-123")
+  assert.equal(buildTabUrl("https://moyai.example.com/skills", "sessions", null), "/")
+  assert.equal(buildTabUrl("https://moyai.example.com/sessions/sess-123", "sessions", "sess-123"), null)
+  assert.equal(buildTabUrl("https://moyai.example.com/skills?q=1#top", "bots", null), "/bots?q=1#top")
 })
 
 test("savePendingSessionId and consumePendingSessionId preserve deep links across SSO redirects", () => {
