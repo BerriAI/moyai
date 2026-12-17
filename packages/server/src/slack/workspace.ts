@@ -1,7 +1,8 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { WebClient } from "@slack/web-api"
+import { WebAPIPlatformError, WebClient } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { definitelyRejected } from "./delivery.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
@@ -789,11 +790,12 @@ export class SlackWorkspace {
       await this.deliverEphemeral(botToken, target,
         `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
     } catch (error) {
-      console.warn("Slack link notice delivery failed", { channel, ts })
-      if (resume) await admission.withdrawOffer(pending.nonce)
+      const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
+      console.warn(rejected ? "Slack link notice rejected" : "Slack link notice delivery uncertain")
+      if (resume && rejected) await admission.withdrawOffer(pending.nonce)
       throw error
     }
-    console.info("Slack link notice delivered", { channel, ts })
+    console.info("Slack link notice delivered")
   }
 
   async confirmProfileLink(

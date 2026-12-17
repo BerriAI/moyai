@@ -4,7 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { BotSchema, RunSchema } from "@moyai/shared"
-import { WebClient } from "@slack/web-api"
+import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRequestError, WebClient } from "@slack/web-api"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -956,7 +956,7 @@ test("a deletion during resumed session creation stops the turn", async t => {
 test("failing to deliver the latest link notice withdraws its held task", async t => {
   let reject = false
   const { send, confirm, starts, store } = await pendingLink(t, async () => {
-    if (reject) throw new Error("Slack rejected the notice")
+    if (reject) throw new WebAPIPlatformError({ ok: false, error: "user_not_in_channel" })
   })
   await send("first", "1700.101")
   reject = true
@@ -965,6 +965,25 @@ test("failing to deliver the latest link notice withdraws its held task", async 
   assert.deepEqual(starts, [])
   assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
 })
+
+for (const [kind, error] of [
+  ["a request timeout", new WebAPIRequestError(new Error("timed out"))],
+  ["a server HTTP error", new WebAPIHTTPError(503, "Service unavailable", {})],
+  ["an internal Slack error", new WebAPIPlatformError({ ok: false, error: "internal_error" })],
+] as const) {
+  test(`an uncertain link notice delivery keeps the latest task after ${kind}`, async t => {
+    let fail = false
+    const { send, confirm, starts, store } = await pendingLink(t, async () => {
+      if (fail) throw error
+    })
+    await send("first", "1700.101")
+    fail = true
+    await send("latest", "1700.102")
+    assert.equal(await confirm(), true)
+    assert.deepEqual(starts.map(start => start.operationKey), ["C1:1700.102"])
+    assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+  })
+}
 
 for (const edit of ["remove", "replace", "reorder"] as const) {
   test(`an attachment ${edit} is checked before resuming a held task`, async t => {
@@ -1031,6 +1050,58 @@ for (const when of ["after receipt", "before reserving", "after claim"] as const
     assert.deepEqual(starts.map(start => start.operationKey), ["C1:1700.101"])
   })
 }
+
+test("unlinking after confirmation cancels a held task even if the sender relinks", async t => {
+  const { send, confirm, starts, receiver, workspace, store, signIn } = await pendingLink(t)
+  const { installation } = (await receiver.current())!
+  await send("do not resume", "1700.101")
+  const dm = (text: string) => ({
+    message: { id: text, text, metadata: {} }, sender: { id: "U2" },
+    conversation: { id: "D1" }, signal: new AbortController().signal,
+  })
+  const handle = workspace.messages.handle.bind(workspace.messages)
+  const mock = t.mock.method(workspace.messages, "handle", async (...args: Parameters<typeof handle>) => {
+    mock.mock.restore()
+    assert.match(String(await handle(installation, dm("unlink"), true)), /unlinked/)
+    return handle(...args)
+  })
+  assert.equal(await confirm(), true)
+  assert.deepEqual(starts, [])
+
+  const code = await handle(installation, dm("link"), true)
+  assert.ok(typeof code === "string")
+  await workspace.messages.link(installation, code.split("`")[1], user, false)
+  const afterLease = Date.now() + 61_000
+  t.mock.method(Date, "now", () => afterLease)
+  await signIn("first")
+  await receiver.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts, [])
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+})
+
+test("recovery expires a resumed task at its original link deadline", async t => {
+  const { send, confirm, starts, store, receiver, turns, signIn } = await pendingLink(t)
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  await send("do not resume after expiry", "1700.101")
+  now += 290_000
+  await signIn("first")
+  const start = t.mock.method(turns, "startTurn", async () => { throw new Error("temporary failure") })
+  assert.equal(await confirm(), true)
+  assert.equal(start.mock.callCount(), 1)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
+  start.mock.restore()
+
+  now += 11_000
+  await receiver.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+  now += 60_000
+  await receiver.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts, [])
+})
 
 test("a failed post-link turn stays in the inbox for one recovery on another replica", async t => {
   const { send, reply, confirm, store, turns, starts, makeWorkspace, signIn } = await pendingLink(t)

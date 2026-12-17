@@ -691,7 +691,7 @@ export class WorkspaceMessages {
       if (!context.profileLinkRefresh && context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
       let author = await this.activeProfile(sender.id, link)
       if (!author) {
-        if (context.profileLinkRefresh === "resumed") throw new Error("Slack profile changed before admission")
+        if (context.profileLinkRefresh === "resumed") return
         if (context.followUpOnly || !await dedupe()) return
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
         if (!context.offerProfileLink) return instruction
@@ -869,7 +869,7 @@ export class WorkspaceMessages {
     } catch (error) {
       if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
-        if (context.followUpOnly) return
+        if (context.followUpOnly || context.profileLinkRefresh === "resumed") return
         return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
       }
       if (error instanceof SessionBusy) return error.message
