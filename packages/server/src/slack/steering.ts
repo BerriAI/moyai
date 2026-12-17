@@ -182,13 +182,16 @@ export class SlackSteering {
   private async recordMention(
     request: SlackRequest, current?: Admission["current"],
     grant?: { owner: SenderProfile; sender: SenderProfile; permissionId: string },
-  ) {
+  ): Promise<boolean | "admission_blocked"> {
     const { installation, channel, threadTs, ts, isMention, command } = request
     if (!isMention || !threadTs || threadTs === ts) return true
     const id = key(installation, channel, threadTs)
-    let allowed = false
+    let allowed: boolean | "admission_blocked" = false
     await this.store.updateGatewayGrant(id, async (raw, tx) => {
-      if (await current?.(tx) === false) return raw
+      if (await current?.(tx) === false) {
+        allowed = "admission_blocked"
+        return raw
+      }
       const thread = this.box.open<Thread>(id, raw)
       if (!thread) return raw
       if (grant) {
@@ -242,7 +245,7 @@ export class SlackSteering {
       if (isMention && (command || chatCommand)) {
         const canSteer = owner && permissionId
           && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
-          && await this.recordMention(request, current, { owner, sender, permissionId })
+          && await this.recordMention(request, current, { owner, sender, permissionId }) === true
         if (command?.action === "sleep") return canSteer ? undefined : denied
       }
     } catch (error) {

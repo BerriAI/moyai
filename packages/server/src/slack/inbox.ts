@@ -218,16 +218,19 @@ export class SlackInbox {
     }
     const current: Admission["current"] = async tx => {
       if (this.signal.aborted || done) {
-        reason = this.signal.aborted ? "shutdown" : "lease_lost"
+        reason ??= this.signal.aborted ? "shutdown" : "lease_lost"
         return false
       }
       if (await managedWithdrawal(tx ?? this.store, ticket.request)) {
-        reason = "withdrawn"
+        reason ??= "withdrawn"
         return false
       }
       if (!tx && ticket.until - Date.now() > leaseMs / 2) {
         const owned = owns(await this.store.getGatewayGrant(key))
-        reason = owned ? undefined : await lostReason(this.store)
+        if (!owned) {
+          const failure = await lostReason(this.store)
+          reason ??= failure
+        }
         return owned
       }
       // A grant change must serialize with cancellation until its transaction commits.
@@ -238,7 +241,10 @@ export class SlackInbox {
         renewed = true
         return this.box.seal(key, ticket)
       })
-      reason = renewed ? undefined : await lostReason(tx ?? this.store)
+      if (!renewed) {
+        const failure = await lostReason(tx ?? this.store)
+        reason ??= failure
+      }
       return renewed
     }
     const lostReason = async (store: Store) =>

@@ -1031,12 +1031,13 @@ export class SlackWorkspace {
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     const isCurrentInstallation = async () => {
       const current = await this.current()
-      blocker = current?.installation !== settings.installation || (!request.managedBotId && !current.botToken)
+      const reason = current?.installation !== settings.installation || (!request.managedBotId && !current.botToken)
         ? "installation_changed"
         : admission && !await admission.current()
           ? admission.invalidReason() ?? "lease_lost"
           : isChannelReply && await this.steering.ignoresReply(request) ? "thread_muted" : undefined
-      return !blocker
+      blocker ??= reason
+      return !reason
     }
     const onQueued: WorkspaceContext["onQueued"] = async (tx, runId, cursor, ownerId, linkId) => {
       if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()

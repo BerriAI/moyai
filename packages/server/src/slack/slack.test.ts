@@ -2728,6 +2728,31 @@ test("a queued reply rechecks sleep before starting a turn", async t => {
   assert.ok(!output.includes('"slack.reason":"admission_expired"'))
 })
 
+test("a late successful installation check does not erase an earlier blocker", { timeout: 5000 }, async t => {
+  const { workspace, reply } = await sharedThread(t)
+  const info = t.mock.method(console, "info", () => {})
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let checks = 0
+  t.mock.method(workspace.steering, "ignoresReply", async () => {
+    if (++checks === 1) {
+      await pending
+      return false
+    }
+    return true
+  })
+  t.mock.method(workspace.messages, "handle", async (_installation: string, context: Parameters<typeof workspace.messages.handle>[1]) => {
+    const healthy = context.isCurrentInstallation!()
+    assert.equal(await context.isCurrentInstallation!(), false)
+    release()
+    assert.equal(await healthy, true)
+  })
+  await workspace.handleEvent(reply("1700.102", "queued", "U2", "message"))
+  const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
+})
+
 test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {
   const { workspace, starts, reply, send, store, makeWorkspace } = await sharedThread(t)
   const replica = makeWorkspace()
@@ -2905,6 +2930,37 @@ test("a linked teammate steers a shared thread by default until the owner opts o
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
   await send(reply("1700.103", "ignored", "U3", "message"))
   assert.equal(starts.length, 2)
+})
+
+test("a withdrawn steering mention is not a permission denial", { timeout: 5000 }, async t => {
+  const { starts, reply, workspace } = await sharedThread(t)
+  const settings = (await workspace.current())!
+  const ts = "1700.102"
+  const expected = '"slack.disposition":"cancelled","slack.reason":"withdrawn"'
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  const logs = t.mock.method(console, "info", (line: string) => {
+    if (line.includes(expected)) finish()
+  })
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    const result = await route(...args)
+    if (typeof result === "object" && result.allowed) {
+      const allowed = result.allowed
+      result.allowed = async () => {
+        const mention = reply(ts, "steer")
+        await workspace.observeEvent({
+          ...mention, event: { ...mention.event, type: "message", subtype: "message_deleted", deleted_ts: ts },
+        }, settings)
+        return allowed()
+      }
+    }
+    return result
+  })
+  await workspace.handleEvent(reply(ts, "steer"), settings)
+  await finished
+  assert.equal(starts.length, 1)
+  assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"not_allowed_to_steer"')))
 })
 
 test("session commands show and change the model for the thread owner only", async t => {

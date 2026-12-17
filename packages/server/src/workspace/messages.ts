@@ -113,7 +113,7 @@ export interface ConversationRoute {
   openingSettings?(defaultModel: string): Promise<Partial<Pick<Session, "harnessId" | "modelId" | "botId" | "blueprintId">> | string | undefined>
   /** Replies for a command that opens the conversation's session itself; no turn is started. */
   openingCommand?(session: Session): Promise<string | WorkspaceReply | null | undefined>
-  allowed?(): Promise<boolean>
+  allowed?(): Promise<boolean | "admission_blocked">
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
 
@@ -813,7 +813,9 @@ export class WorkspaceMessages {
           }
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
-            if (await route.allowed?.() === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
+            const allowed = await route.allowed?.()
+            if (allowed === "admission_blocked") return
+            if (allowed === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
             if (await this.profileId(installation, owner.senderId) !== owner.linkId
               || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
