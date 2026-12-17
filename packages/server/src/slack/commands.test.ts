@@ -4,6 +4,11 @@ import { parseSlackCommand } from "./commands.js"
 
 const bot = "U1"
 
+test("command identifiers only lose surrounding code formatting", () => {
+  assert.deepEqual(parseSlackCommand("/model ```one`two```", bot), { action: "model", modelId: "one`two" })
+  assert.deepEqual(parseSlackCommand("/model ```", bot), { action: "help" })
+})
+
 test("thread mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })
