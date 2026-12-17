@@ -37,6 +37,8 @@ export interface Admission {
 }
 const leaseMs = 60_000
 const prefix = "slack:incoming:"
+const withdrawn = (installation: string, channel: string, ts: string) =>
+  `slack:withdrawn:${installation}:${channel}:${ts}`
 
 // This inbox spans only the gap between acknowledging Slack and committing
 // the session turn. The run's operation key covers a crash at that boundary.
@@ -53,6 +55,7 @@ export class SlackInbox {
     const ticket: Ticket = { request, linkId, owner: randomUUID(), until: Date.now() + leaseMs }
     let received = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) return raw
       if (raw || !await tx.recordWebhookDelivery(key, "slack")) return raw
       received = true
       return this.box.seal(key, ticket)
@@ -73,8 +76,13 @@ export class SlackInbox {
     await this.store.updateGatewayGrant(key, async (_raw, tx) => {
       // Out-of-order delivery must not revive the previous text.
       await tx.recordWebhookDelivery(key, "slack")
+      await tx.recordWebhookDelivery(withdrawn(installation, channel, ts), "slack")
       return null
     })
+    // One Slack message can mention several managed apps. The shared withdrawal
+    // also covers a delayed delivery or a receive still committing on a replica.
+    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:bot-`, `:${channel}:${ts}`)
+    for (const row of pending) await this.store.updateGatewayGrant(row.key, async () => null)
   }
 
   async recover() {
@@ -97,8 +105,10 @@ export class SlackInbox {
   private process(key: string, ticket: Ticket) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
+    const { installation, channel, ts, managedBotId } = ticket.request
     const current: Admission["current"] = async tx => {
       if (this.signal.aborted || done) return false
+      if (managedBotId && await this.store.hasWebhookDelivery(withdrawn(installation, channel, ts))) return false
       if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
       // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
@@ -115,7 +125,11 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
-    void this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+    const dispatch = async () => {
+      if (managedBotId && !await current()) return
+      await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+    }
+    void dispatch()
       .then(() => this.signal.aborted ? undefined : admitted())
       .catch(() => {
         // Errors can include private message text or Slack credentials.
