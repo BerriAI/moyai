@@ -7,6 +7,8 @@ import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@o
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage, ImageError } from "../gateway/images.js"
+import { isDirectProvider } from "../gateway/identity.js"
+import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
@@ -23,6 +25,7 @@ interface RunAccess extends LoginRef {
 
 const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
+const artifactUploadPath = "/public/artifact/upload"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
@@ -109,9 +112,63 @@ export function extractGatewayRelayTraceparent(
   return access.traceparent || undefined
 }
 
+function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGateway) {
+  void app.register(async scope => {
+    scope.removeAllContentTypeParsers()
+    scope.addContentTypeParser("*", (_request, payload, done) => done(null, payload))
+    for (const path of [artifactUploadPath, `/api/internal/gateway${artifactUploadPath}`]) {
+      scope.all<{ Body: Readable }>(path, async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        if (request.method !== "POST") return reply.header("allow", "POST").code(405).send()
+        const query = request.url.slice(path.length)
+        const ids = new URLSearchParams(query).getAll("upload_id")
+        if (ids.length !== 1 || !/^[a-f0-9]{32}$/.test(ids[0])) {
+          return reply.code(400).send({ error: "Invalid artifact upload ID." })
+        }
+        const contentType = request.headers["content-type"]
+        if (!contentType || contentType.split(";", 1)[0].trim().toLowerCase() !== "multipart/form-data") {
+          return reply.code(415).send({ error: "Expected a multipart artifact upload." })
+        }
+        if (Number(request.headers["content-length"]) > GATEWAY_REQUEST_BYTES) {
+          return reply.code(413).send({ error: "Artifact upload is too large." })
+        }
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        let size = 0
+        async function* upload() {
+          for await (const chunk of request.body.iterator({ destroyOnReturn: false })) {
+            size += chunk.length
+            if (size > GATEWAY_REQUEST_BYTES) throw new Error("Artifact upload is too large.")
+            yield chunk
+          }
+        }
+        try {
+          const { gatewayBaseUrl } = await gateway.endpoints()
+          if (!gatewayBaseUrl || isDirectProvider(gatewayBaseUrl)) return reply.code(404).send({ error: "Artifact uploads are unavailable." })
+          const root = gatewayRoot(gatewayBaseUrl, "LiteLLM gateway", { allowHttp: true })
+          const response = await fetch(root + artifactUploadPath + query, {
+            method: "POST", headers: { "content-type": contentType },
+            body: Readable.toWeb(Readable.from(upload())), duplex: "half", signal: abort.signal, redirect: "error",
+          } as RequestInit)
+          const responseType = response.headers.get("content-type")
+          if (responseType) reply.type(responseType)
+          reply.code(response.status)
+          return response.body ? reply.send(Readable.fromWeb(response.body)) : reply.send()
+        } catch {
+          return size > GATEWAY_REQUEST_BYTES
+            ? reply.code(413).send({ error: "Artifact upload is too large." })
+            : reply.code(502).send({ error: "LiteLLM could not complete the artifact upload." })
+        }
+      })
+    }
+  })
+}
+
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
+  // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
+  registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>

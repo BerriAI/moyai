@@ -78,6 +78,8 @@ const forwardHeaders = [
   "mcp-protocol-version", "mcp-method", "mcp-name",
 ] as const
 const responseHeaders = ["content-type", "retry-after", "allow"] as const
+const artifactUploadPath = "/public/artifact/upload"
+const gatewayMcpPath = "/api/internal/gateway/mcp"
 
 async function requestBody(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
@@ -98,6 +100,12 @@ export class AcpRelaySession {
   constructor(readonly url: string, private readonly remove: () => void) {}
 
   get gatewayUrl(): string { return this.url + "/gateway/v1" }
+
+  artifactUploadTarget(): string | undefined {
+    const turn = this.active
+    const url = turn && !turn.discoveryOnly && !turn.signal.aborted ? turn.mcp.get("litellm")?.url : undefined
+    if (url?.endsWith(gatewayMcpPath)) return url.slice(0, -"/mcp".length) + artifactUploadPath
+  }
 
   localMcp(servers: HttpMcp[]): McpServer[] {
     return servers.map(server => ({ ...server, url: this.url + "/mcp/" + server.name, headers: [] }))
@@ -350,19 +358,52 @@ export class AcpRelaySession {
   }
 }
 
+async function relayArtifactUpload(target: string, query: string, request: IncomingMessage, reply: ServerResponse) {
+  const abort = new AbortController()
+  reply.once("close", () => abort.abort())
+  const contentType = request.headers["content-type"]
+  const response = await fetch(target + query, {
+    method: "POST",
+    headers: contentType ? { "content-type": contentType } : {},
+    body: Readable.toWeb(request), duplex: "half", signal: abort.signal, redirect: "error",
+  } as RequestInit)
+  const responseType = response.headers.get("content-type")
+  reply.writeHead(response.status, { "cache-control": "no-store", ...(responseType && { "content-type": responseType }) })
+  if (response.body) await pipeline(Readable.fromWeb(response.body), reply)
+  else reply.end()
+}
+
 export class AcpRelay {
   private readonly sessions = new Map<string, AcpRelaySession>()
   private readonly server = createServer((req, res) => {
-    const [, secret, ...parts] = (req.url ?? "").split("?")[0].split("/")
+    const url = req.url ?? ""
+    const path = url.split("?", 1)[0]
+    const fail = () => {
+      if (res.headersSent) res.destroy()
+      else if (!res.destroyed) res.writeHead(502).end()
+    }
+    if (path === artifactUploadPath) {
+      if (req.method !== "POST") {
+        res.writeHead(405, { allow: "POST" }).end()
+        return
+      }
+      // The upload ID is the capability; resolving the path against the origin drops the relay session prefix.
+      const targets = new Set([...this.sessions.values()].flatMap(session => session.artifactUploadTarget() ?? []))
+      const [target] = targets
+      if (targets.size !== 1 || !target) {
+        res.writeHead(404).end()
+        return
+      }
+      void relayArtifactUpload(target, url.slice(path.length), req, res).catch(fail)
+      return
+    }
+    const [, secret, ...parts] = path.split("/")
     const session = this.sessions.get(secret)
     if (!session) {
       res.writeHead(404).end()
       return
     }
-    void session.handle(parts.join("/"), req, res).catch(() => {
-      if (res.headersSent) res.destroy()
-      else if (!res.destroyed) res.writeHead(502).end()
-    })
+    void session.handle(parts.join("/"), req, res).catch(fail)
   })
   private listening?: Promise<string>
 
