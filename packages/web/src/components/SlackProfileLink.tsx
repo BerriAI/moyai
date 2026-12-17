@@ -49,7 +49,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
 }) {
   const [profile, setProfile] = React.useState<SlackProfileLinkPreview>()
   const [busy, setBusy] = React.useState(false)
-  const [linked, setLinked] = React.useState(false)
+  const [linked, setLinked] = React.useState<"resuming" | "linked">()
   const [tools, setTools] = React.useState(true)
   const [error, setError] = React.useState("")
 
@@ -68,9 +68,9 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
     setBusy(true)
     setError("")
     try {
-      await api.confirmSlackProfileLink(token, !!allowToolChoice && tools)
+      const { resuming } = await api.confirmSlackProfileLink(token, !!allowToolChoice && tools)
       clearSlackProfileLink()
-      setLinked(true)
+      setLinked(resuming ? "resuming" : "linked")
     } catch (error) {
       setError(errorMessage(error))
     } finally {
@@ -88,7 +88,9 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       <MoyaiBrand />
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
-        ? <p role="status">Mention the bot again in Slack to start a session.</p>
+        ? <p role="status">{linked === "resuming"
+          ? "Moyai is picking up your latest request. Check the Slack thread for a reply."
+          : "Mention Moyai in Slack to start a task. If you sent a command, send it again."}</p>
         : profile
           ? <>
             <SlackIdentity profile={profile} />
