@@ -39,6 +39,7 @@ export interface Admission {
   resumed?: boolean
   current(tx?: Store): Promise<boolean>
   reserve(tx: Store, link: ProfileLink, resume: boolean): Promise<boolean>
+  withdrawOffer(nonce: string): Promise<void>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -181,9 +182,13 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
+    const withdrawOffer: Admission["withdrawOffer"] = nonce => this.store.updateGatewayGrant(key, async raw => {
+      const held = this.box.open<Ticket>(key, raw)
+      return held?.waitingForLink && held.owner === nonce ? null : raw
+    })
     const dispatch = async () => {
       if (managedBotId && !await current()) return
-      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, admitted })
+      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, withdrawOffer, admitted })
     }
     void dispatch()
       .then(() => this.signal.aborted ? undefined : admitted())
