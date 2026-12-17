@@ -60,6 +60,8 @@ opensandbox:
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
+  # Enable only after all server replicas and the rollback target send sandbox IDs.
+  requireRunnerSandboxId: false
   # Shared idle capacity for the default blueprint (defaults to 2–10).
   # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
   warmPoolMin: null
@@ -150,6 +152,8 @@ gateway:
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""
   defaultModel: "anthropic/claude-fable-5"
+  requestTagsEnabled: true
+  extraRequestTags: []
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
@@ -244,3 +248,11 @@ resources:
 
 networkPolicy:
   enabled: false
+  sandbox:
+    # Allow sandbox-to-sandbox ACP (TCP 8788) and sandbox-to-control-plane MCP (TCP 8787).
+    enabled: false
+    # Namespace where sandbox pods run (defaults to the chart release namespace when empty).
+    namespace: ""
+    # Pod selector matching sandbox runner pods.
+    podSelector: {}
+    acpPort: 8788

@@ -9,8 +9,21 @@ import { z } from "zod"
 import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
+import {
+  ORCHESTRATION_SKILL_CONTENT,
+  ORCHESTRATION_SKILL_DESCRIPTION,
+  ORCHESTRATION_SKILL_NAME,
+} from "./orchestration-skill.js"
 
-const instructions = "This workspace keeps its skills in LiteLLM. For a requested skill or a task that depends on team procedures, templates or conventions, consult search_skills and use load_skill for relevant matches. Omit the query to browse. If the catalog is unavailable, continue without it."
+const BUILTIN_SKILLS = [
+  {
+    name: ORCHESTRATION_SKILL_NAME,
+    description: ORCHESTRATION_SKILL_DESCRIPTION,
+    content: ORCHESTRATION_SKILL_CONTENT,
+  },
+] as const
+
+const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
   readonly token = randomBytes(32).toString("hex")
@@ -18,9 +31,14 @@ class TurnSkills {
   private readonly directories = new Set<string>()
   private readonly loaded = new Map<string, Promise<string>>()
 
-  constructor(private readonly endpoint: string, private readonly credential: string, readonly signal: AbortSignal) {}
+  constructor(
+    private readonly endpoint: string | undefined,
+    private readonly credential: string | undefined,
+    readonly signal: AbortSignal,
+  ) {}
 
   private async request(body: object) {
+    if (!this.endpoint || !this.credential) throw new Error("Skills Hub unavailable.")
     return fetch(this.endpoint, {
       method: "POST", body: JSON.stringify(body), redirect: "error",
       headers: { authorization: `Bearer ${this.credential}`, "content-type": "application/json" },
@@ -28,21 +46,44 @@ class TurnSkills {
     })
   }
 
+  private matchingBuiltins(query: string) {
+    const needle = query.trim().toLowerCase()
+    return BUILTIN_SKILLS
+      .filter((s) => !needle || s.name.toLowerCase().includes(needle) || s.description.toLowerCase().includes(needle))
+      .map(({ name, description }) => ({ name, description }))
+  }
+
   async search(query: string, offset: number) {
-    const response = await this.request({ action: "search", query, offset })
-    if (!response.ok) {
-      await response.body?.cancel()
-      throw new Error("Skills Hub unavailable.")
+    const builtins = offset === 0 ? this.matchingBuiltins(query) : []
+    if (!this.endpoint || !this.credential) {
+      return JSON.stringify({ skills: builtins, nextOffset: null })
     }
-    const { skills, nextOffset } = await response.json() as SkillPage
-    return JSON.stringify({
-      skills: skills.filter(s => s.portable).map(({ name, description }) => ({ name, description })),
-      nextOffset,
-    })
+    try {
+      const response = await this.request({ action: "search", query, offset })
+      if (!response.ok) {
+        await response.body?.cancel()
+        if (builtins.length > 0) return JSON.stringify({ skills: builtins, nextOffset: null })
+        throw new Error("Skills Hub unavailable.")
+      }
+      const { skills, nextOffset } = await response.json() as SkillPage
+      const remote = skills.filter(s => s.portable).map(({ name, description }) => ({ name, description }))
+      const seen = new Set(remote.map(s => s.name))
+      return JSON.stringify({
+        skills: [...builtins.filter(s => !seen.has(s.name)), ...remote],
+        nextOffset,
+      })
+    } catch (error) {
+      if (builtins.length > 0) return JSON.stringify({ skills: builtins, nextOffset: null })
+      throw error
+    }
   }
 
   load(skill: string | SkillRef) {
     const name = typeof skill === "string" ? skill : skill.name
+    const builtin = BUILTIN_SKILLS.find((s) => s.name === name)
+    if (builtin) {
+      return Promise.resolve(`Skill /${builtin.name}\n\n${builtin.content}`)
+    }
     // Reuse an explicitly selected version if the agent asks for it again.
     let operation = this.loaded.get(name)
     if (!operation) {
@@ -118,10 +159,28 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
 
   return {
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
-      if (!req.skills) return
+      if (!req.skills) {
+        if (!req.orchestration) return
+        const turn = new TurnSkills(undefined, undefined, signal)
+        current = turn
+        const address = app.server.address()
+        return {
+          prompt: req.prompt,
+          skillServer: address && typeof address !== "string"
+            ? { url: `http://localhost:${address.port}/skills/mcp`, token: turn.token, instructions } : undefined,
+        }
+      }
       if (!relay || relay !== configuredServer(req.gatewayBaseUrl)) {
         if (req.skills.selected.length) throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
-        return
+        if (!req.orchestration) return
+        const turn = new TurnSkills(undefined, undefined, signal)
+        current = turn
+        const address = app.server.address()
+        return {
+          prompt: req.prompt,
+          skillServer: address && typeof address !== "string"
+            ? { url: `http://localhost:${address.port}/skills/mcp`, token: turn.token, instructions } : undefined,
+        }
       }
       const turn = new TurnSkills(relay + "/skills", req.skills.token, signal)
       current = turn

@@ -177,6 +177,10 @@ spec:
             {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
+            - name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED
+              value: {{ .Values.gateway.requestTagsEnabled | quote }}
+            - name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS
+              value: {{ join "," .Values.gateway.extraRequestTags | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}
             - name: OTEL_SERVICE_NAME
@@ -186,6 +190,8 @@ spec:
               value: {{ .Values.opensandbox.domain | quote }}
             - name: OPENSANDBOX_PROTOCOL
               value: {{ .Values.opensandbox.protocol | quote }}
+            - name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID
+              value: {{ .Values.opensandbox.requireRunnerSandboxId | quote }}
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}

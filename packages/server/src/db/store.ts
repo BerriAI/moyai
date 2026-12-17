@@ -2492,8 +2492,12 @@ export class MemoryStore implements Store {
     return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
   }
 
-  async withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
-    return fn(this)
+  private directoryUpdates: Promise<void> = Promise.resolve()
+
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = this.directoryUpdates.then(() => fn(this))
+    this.directoryUpdates = result.then(() => {}, () => {})
+    return result
   }
 
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {

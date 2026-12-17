@@ -14,6 +14,30 @@ import type { DelegatedGatewayLogin } from "./login.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
 
+describe("gateway request identity", () => {
+  it("adds deployment tags to the model catalog request without a harness tag", async t => {
+    const tags: (string | null)[] = []
+    const agents: (string | null)[] = []
+    t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      tags.push(headers.get("x-litellm-tags"))
+      agents.push(headers.get("user-agent"))
+      return Response.json({ data: [] })
+    })
+    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ MOYAI_AUTH_MODE: "dev", ...env }))
+    const extra = { MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , moyai, env:qa, project:tools " }
+    await build(extra).listModels()
+    await build({ ...extra, MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
+    await build({ ...extra, LITELLM_API_BASE: "https://api.openai.com/v1" }).listModels()
+    assert.deepEqual(tags, ["moyai,env:qa,project:tools", null, null])
+    assert.deepEqual(agents, ["Moyai", null, null])
+  })
+
+  it("rejects tags that cannot be sent in an HTTP header", () => {
+    assert.throws(() => loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
+  })
+})
+
 describe("gateway model discovery diagnostics", () => {
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })

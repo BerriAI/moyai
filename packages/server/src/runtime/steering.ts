@@ -47,7 +47,7 @@ export async function steer(
   const id = steeringOperationId(sessionId, operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
-  if (session.teamId !== input.teamId || session.status === "archived" || session.taskKey || session.automationId || session.parentSessionId
+  if (session.teamId !== input.teamId || session.status === "archived" || session.taskKey || session.automationId
     || session.botId || session.isBotChat) return input.webFollowup && !previous ? "pending" : "uncertain"
   const turn = await store.openTurn(sessionId)
   const active = turn?.run

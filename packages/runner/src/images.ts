@@ -53,6 +53,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         const reason = response.headers.get("x-moyai-image-error")
         if (reason && Object.hasOwn(imageFailureReasons, reason)) {
           const detail = imageFailureReasons[reason as keyof typeof imageFailureReasons]
+          if (reason === "no_model") return failure(`${detail} Don’t retry without asking.`)
           return failure(`Image request failed (HTTP ${response.status}). ${detail} Don’t retry without asking.`)
         }
         if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")

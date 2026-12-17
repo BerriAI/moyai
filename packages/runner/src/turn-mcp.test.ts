@@ -11,14 +11,15 @@ const http = { mcpCapabilities: { http: true } }
 const gatewayBaseUrl = "https://gateway.example.test/api/internal/gateway/v1"
 const delegation = { url: "https://app.example.test/api/internal/delegation/run-1", token: "example-delegation" }
 const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: "example-lookup" }
+const orchestration = { url: "https://app.example.test/api/internal/orchestration/run-1", token: "example-orch" }
 const hindsight = { url: "https://memory.example.test/mcp/bank-1", token: "example-memory" }
 
 it("offers each authorized MCP independently and only over negotiated HTTP", () => {
-  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, hindsight }
+  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, orchestration, hindsight }
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
-  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "hindsight"])
+  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "orchestration", "hindsight"])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, hindsight }, http), [{
     name: "hindsight", type: "http", url: hindsight.url,
     headers: [{ name: "Authorization", value: "Bearer example-memory" }],
@@ -26,6 +27,10 @@ it("offers each authorized MCP independently and only over negotiated HTTP", () 
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http), [{
     name: "sessions", type: "http", url: sessionLookup.url,
     headers: [{ name: "Authorization", value: "Bearer example-lookup" }],
+  }])
+  assert.deepEqual(turnMcpServers({ gatewayBaseUrl, orchestration }, http), [{
+    name: "orchestration", type: "http", url: orchestration.url,
+    headers: [{ name: "Authorization", value: "Bearer example-orch" }],
   }])
 })
 
@@ -44,6 +49,10 @@ it("limits the gateway host exception to the delegation route", t => {
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: hindsight }, http), /Invalid session lookup/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: delegation }, http), /Invalid session lookup/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: { ...sessionLookup, url: "file:///example" } }, http))
+  assert.equal(turnMcpServers({ gatewayBaseUrl, orchestration }, http)[0]?.name, "orchestration")
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: hindsight }, http), /Invalid orchestration/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: delegation }, http), /Invalid orchestration/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: { ...orchestration, url: "file:///example" } }, http))
 })
 
 it("passes fresh credentials to ACP new and load and redacts echoes before streaming", async t => {

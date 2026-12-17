@@ -218,7 +218,7 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(team.members.map((m: { email: string }) => m.email), ["grace@example.test"])
     await call("POST", "/api/admin/users", admin, { name: "Solo", email: "solo@example.test", role: "member", password: memberPassword })
     const solo = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "solo@example.test", password: memberPassword }), "__Host-moyai_account")
-    assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, members: [] })
+    assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, alias: null, members: [] })
 
     const promoted = await call("PATCH", `/api/admin/users/${grace.id}`, admin, { role: "admin" })
     assert.equal(promoted.json().user.role, "admin")
