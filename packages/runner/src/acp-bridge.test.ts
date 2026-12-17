@@ -3210,9 +3210,10 @@ describe("ACP process reuse", () => {
 
   it("instructs agents to verify checks, browser surfaces, and background waits", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /open and verify every affected UI surface with Moyai's Computer browser tool \(computer\.browser, mcp__computer__browser in Claude Code\)/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
-    assert.match(MOYAI_PRODUCT_PROMPT, /Only fall back to reporting a surface as visually unverified when no browser tool is available/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
     assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
   })
 
