@@ -10,11 +10,12 @@ const icons = new Map([["github", Github], ["slack", Slack], ["calendar", Calend
 // logoUrl comes from the gateway's MCP registry; the server only forwards
 // values that resolve to http(s). Anything that fails to load falls back here.
 export function ConnectorIcon({ name, logoUrl }: { name: string; logoUrl?: string }) {
-  const [failed, setFailed] = React.useState(false)
+  // Remember which URL failed, not that one did, so a corrected logo retries.
+  const [failedUrl, setFailedUrl] = React.useState<string>()
   const Icon = icons.get(name.toLowerCase()) ?? Plug
-  if (!logoUrl || failed) return <Icon size={16} aria-hidden />
+  if (!logoUrl || failedUrl === logoUrl) return <Icon size={16} aria-hidden />
   return <img className="connector-logo" src={logoUrl} alt="" referrerPolicy="no-referrer" loading="lazy"
-    onError={() => setFailed(true)} />
+    onError={() => setFailedUrl(logoUrl)} />
 }
 
 export function InlineMention({ item }: { item: MentionRef }) {

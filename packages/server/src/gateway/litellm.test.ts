@@ -243,6 +243,20 @@ describe("gateway MCP registry", () => {
     ])
   })
 
+  it("keeps the gateway path prefix when resolving gateway-relative logos", async (t) => {
+    const prefixed = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/litellm/v1", LITELLM_API_KEY: "private-test-key" })
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/litellm/v1/mcp/server") return Response.json([
+        { server_id: "docs", alias: "docs", mcp_info: { logo_url: "/ui/assets/logos/docs.svg" } },
+      ])
+      throw new Error("unexpected request: " + url)
+    })
+    assert.deepEqual(await new LiteLLMGateway(prefixed).listMcpServers(), [
+      { id: "docs", name: "docs", logoUrl: "https://gateway.example/litellm/ui/assets/logos/docs.svg" },
+    ])
+  })
+
   it("claims nothing about connections when the credential list is unavailable", async (t) => {
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const url = String(input)

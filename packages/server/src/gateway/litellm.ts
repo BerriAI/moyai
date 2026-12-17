@@ -85,7 +85,11 @@ function connectorLogoUrl(info: unknown, gatewayRoot?: string): string | undefin
   const raw = (info as Record<string, unknown>).logo_url
   if (typeof raw !== "string" || !raw.trim()) return
   try {
-    const url = new URL(raw, gatewayRoot ? gatewayRoot + "/" : undefined)
+    // A leading slash is gateway-relative, not host-relative: keep the gateway's
+    // path prefix (e.g. https://host/litellm) instead of resolving to the host root.
+    const url = raw.startsWith("/") && gatewayRoot
+      ? new URL(gatewayRoot + raw)
+      : new URL(raw, gatewayRoot ? gatewayRoot + "/" : undefined)
     return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined
   } catch {
     return undefined

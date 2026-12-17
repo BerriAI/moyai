@@ -586,6 +586,13 @@ describe("accounts, roles and settings", () => {
     assert.throws(() => new GatewayLogin({ ...bootstrapped, litellmApiBase: legacyHttpGateway + "/v1" }, new MemoryStore()), /HTTPS URL or HTTP loopback/)
   })
 
+  it("exposes gateway connector URLs through the account login wrapper", () => {
+    const login = new AccountLogin(config, new MemoryStore(), { startPath: "", callbackPath: "", current: async () => null })
+    assert.equal(login.mcpDashboardUrl, gatewayUrl + "/ui/mcp-servers")
+    assert.equal(login.mcpConnectUrl, gatewayUrl + "/ui/connect")
+    assert.equal(login.gatewayUiRoot, gatewayUrl)
+  })
+
   it("keeps password sender links active across gateway changes without accepting stale run credentials", async () => {
     const store = new MemoryStore()
     const accounts = new Accounts(config, store)
