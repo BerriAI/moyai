@@ -263,7 +263,7 @@ async function respondToInteraction(responseUrl: string, text: string) {
 }
 
 function stripBotMention(text: string, botUserId: string): string {
-  return text.replaceAll(`<@${botUserId}>`, "").trim()
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
 }
 
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
@@ -876,12 +876,14 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === settings.botUserId || !channel || !ts) return
-    if (isChannelReply && rawText.includes(`<@${settings.botUserId}>`)) return
+    if (isChannelReply && (rawText.includes(`<@${settings.botUserId}>`) || rawText.includes(`<@${settings.botUserId}|`))) return
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
-    const text = stripBotMention(rawText, settings.botUserId) || (files.length ? "Shared a file" : "")
+    const stripped = stripBotMention(rawText, settings.botUserId)
+    // Keep a direct tag as a greeting without inventing a task or swallowing file-only turns.
+    const text = stripped || (files.length ? "Shared a file" : isMention && rawText.trim() ? "@Moyai" : "")
     const command = direct ? undefined : parseSlackCommand(rawText, settings.botUserId)
     const request: SlackRequest = {
       installation: settings.installation, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
@@ -928,6 +930,7 @@ export class SlackWorkspace {
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
+        ...(!direct && threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,

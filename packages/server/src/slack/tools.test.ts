@@ -43,6 +43,10 @@ async function fixture(
     channels: new Map<string, Record<string, unknown>>(),
     afterHistory: undefined as (() => void) | undefined,
     reads: [] as string[],
+    history: [] as Record<string, unknown>[],
+    historyArgs: [] as Record<string, unknown>[],
+    replies: [] as Record<string, unknown>[],
+    user: {} as Record<string, unknown>,
     tooLong: false, reject: false, timeout: false, missingScope: false,
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
@@ -120,7 +124,7 @@ async function fixture(
       ] }
       case "users.info":
         await controls.lookup()
-        return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile } }
+        return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
       case "conversations.info": return { ok: true, channel: {
         id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
@@ -134,11 +138,14 @@ async function fixture(
           : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
         controls.reads.push(String(args.channel))
+        controls.historyArgs.push(args)
         controls.afterHistory?.()
+        if (controls.history.length) return { ok: true, messages: controls.history }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
+        if (controls.replies.length) return { ok: true, messages: controls.replies }
         return { ok: true, messages: [{ ts: args.ts, user: "U3", text: "Thread context", files: attachment ? [attachment] : [] }] }
       case "files.info":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
@@ -1242,15 +1249,111 @@ for (const origin of ["channel", "dm"] as const) {
     for (const command of ["/model", "/agent", "/harness", "/allow", "/revoke", "/help", "/commands"]) {
       assert.ok(turn.prompt.includes(command), `Slack turn prompt missing ${command}`)
     }
-    for (const target of [{}, { channel: "C1" }, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
+    for (const target of [{}, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {
       assert.ok((await call(1, "send_message", { ...target, text: "Done." })).isError)
     }
+    if (origin === "dm") assert.ok((await call(1, "send_message", { channel: "C1", text: "Done." })).isError)
     await complete()
     await workspace.recover()
     assert.deepEqual(sends, [])
     assert.deepEqual(notices, ["Done."])
   })
 }
+
+test("the runner can resolve 'above' without a keyword, including after a live follow-up", async t => {
+  const { start, store, call, controls } = await fixture(t)
+  controls.question = "Look at the message above"
+  const { prompt, sessionId, runId } = await start()
+  assert.match(prompt, /channel C1, threadTs 1700\.123, message ts 1700\.123/)
+  assert.match(prompt, /read_channel_history with no arguments/)
+  assert.match(prompt, /search_messages/)
+  assert.match(prompt, /bare @Moyai is a greeting/)
+  assert.deepEqual(controls.reads, [])
+  controls.history = [
+    { ts: "1700.124", text: "later" }, { ts: "1700.123", text: "current" },
+    { ts: "1700.122", user: "U2", text: "<@U1>", metadata: { private: true } },
+    { ts: "1700.121", text: "(aside) ignore" }, { ts: "1700.120", text: "deleted", subtype: "tombstone" },
+  ]
+  const read = (id: number) => call(id, "read_channel_history", {})
+  assert.ok((await call(1, "read_channel_history", { channel: "C5" })).isError)
+  const page = JSON.parse((await read(2)).content[0].text)
+  assert.deepEqual(page.messages, [{ ts: "1700.122", threadTs: "1700.122", author: "U2", senderId: "U2", text: "@Moyai" }])
+  assert.equal(controls.historyArgs[0].latest, "1700.123")
+  assert.equal(controls.historyArgs[0].inclusive, false)
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts: "1700.125" }, text: "Check again" })
+  assert.equal(JSON.parse((await read(3)).content[0].text).messages[0].text, "later")
+  assert.deepEqual(controls.reads, ["C1", "C1"])
+  controls.afterHistory = () => { controls.member = false }
+  const revoked = await read(4)
+  assert.ok(revoked.isError)
+  assert.doesNotMatch(revoked.content[0].text, /later/)
+})
+
+for (const origin of ["web", "dm"] as const) {
+  test(origin + " has no implicit channel history", async t => {
+    const { start, call, controls } = await fixture(t, undefined, "dm")
+    const { prompt } = await start(origin !== "web")
+    assert.doesNotMatch(prompt, /read_channel_history/)
+    assert.ok((await call(1, "read_channel_history", {})).isError)
+    assert.deepEqual(controls.reads, [])
+  })
+}
+
+test("a poll can start in the current channel without a tag and its replies can be read", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.question = "Send an @here poll in the main channel"
+  const turn = await start()
+  assert.match(turn.prompt, /<!here>/)
+  const poll = { channel: "C1", text: "@here Vote in the thread\n1. Red\n2. Blue" }
+  const receipt = JSON.parse((await call(1, "send_message", poll)).content[0].text)
+  await call(1, "send_message", poll)
+  assert.equal(sends.length, 1)
+  assert.equal(sends[0].channel, "C1")
+  assert.equal(sends[0].thread_ts, undefined)
+  assert.match(String(sends[0].text), /^<!here> Vote in the thread/)
+  controls.replies = [
+    { ts: receipt.ts, user: "U1", text: sends[0].text },
+    { ts: "1800.101", thread_ts: receipt.ts, user: "U3", text: "2" },
+    { ts: "1800.102", thread_ts: "1700.123", user: "U4", text: "1" },
+  ]
+  const votes = await call(2, "read_thread", { threadTs: receipt.ts })
+  assert.deepEqual(JSON.parse(votes.content[0].text).messages.map((m: { text: string }) => m.text), [sends[0].text, "2"])
+  assert.ok((await call(3, "send_message", { ...poll, channel: "C5" })).isError)
+})
+
+test("shared turns can post locally but cannot redirect to another channel or DM", async t => {
+  const { start, join, call, sends, store } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await join(runId)
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...source, senderId: "U3", ownerId: "U2", ts: "1700.124" }, text: "Post in this channel",
+  })
+  const post = (channel: string) => call(1, "send_message", { channel, text: "The @here example" })
+  for (const id of ["C5", "U2", "U3"]) assert.ok((await post(id)).isError)
+  assert.equal((await post("C1")).isError, undefined)
+  assert.equal(sends[0].text, "The @here example")
+})
+
+test("Slack DMs use active workspace user IDs, never another DM conversation ID", async t => {
+  const { start, controls, call, sends } = await fixture(t)
+  controls.question = "DM <@U3> the results and send me a copy"
+  await start()
+  const dm = (id: number, channel: string) => call(id, "send_message", { channel, text: "@here is a literal example" })
+  for (const id of ["D2", "U4", "U1"]) assert.ok((await dm(1, id)).isError)
+  for (const user of [{ team_id: "T2" }, { is_bot: true }, { deleted: true }, { is_restricted: true }]) {
+    controls.user = user
+    assert.ok((await dm(1, "U3")).isError)
+  }
+  controls.user = {}
+  for (const [id, channel] of [[1, "U3"], [1, "U3"], [2, "U2"]] as const) {
+    assert.equal((await dm(id, channel)).isError, undefined)
+  }
+  assert.deepEqual(sends.map(s => s.channel), ["U3", "U2"])
+  assert.equal(sends[0].text, "@here is a literal example")
+  assert.equal(sends[0].thread_ts, undefined)
+})
 
 test("older grants still use send_message for their original thread only", async t => {
   const { start, rpc, sends } = await fixture(t)
