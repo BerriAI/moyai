@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, CommitUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@commit/shared"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -114,18 +114,18 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   </div>
 }
 
-function Person({ user, you }: { user: Pick<CommitUser, "name" | "email">; you?: boolean }) {
+function Person({ user, you }: { user: Pick<MoyaiUser, "name" | "email">; you?: boolean }) {
   return <div className="settings-person">
     <Initials name={user.name} />
     <span><strong>{user.name}{you && <em> You</em>}</strong><small>{user.email}</small></span>
   </div>
 }
 
-function SignInLabel({ user }: { user: CommitUser }) {
+function SignInLabel({ user }: { user: MoyaiUser }) {
   return <span className="settings-tag">{user.signIn === "sso" ? "SSO" : "Password"}</span>
 }
 
-function lastActive(user: CommitUser) {
+function lastActive(user: MoyaiUser) {
   if (!user.lastSignInAt) return "Never"
   return new Date(user.lastSignInAt).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
 }
@@ -265,7 +265,7 @@ function RolesSettings() {
   </section>
 }
 
-type UserDialog = { kind: "add" } | { kind: "edit"; user: CommitUser } | { kind: "remove"; user: CommitUser }
+type UserDialog = { kind: "add" } | { kind: "edit"; user: MoyaiUser } | { kind: "remove"; user: MoyaiUser }
 
 function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: string; passwordAccounts: boolean }) {
   const { data, setData, error, refresh } = useLoad(api.listUsers)
@@ -278,7 +278,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   const shown = users.filter(user => userSearchText(user, teamAliases).includes(query))
   const teams = [...new Set(users.map(user => user.teamId).filter((team): team is string => Boolean(team)))].sort()
 
-  async function change(user: CommitUser, update: Parameters<typeof api.updateUser>[1]) {
+  async function change(user: MoyaiUser, update: Parameters<typeof api.updateUser>[1]) {
     setActionError("")
     try {
       const { user: next } = await api.updateUser(user.id, update)
@@ -335,7 +335,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   </section>
 }
 
-function UserEditor({ user, teamAlias, passwordAccounts, onClose, onSaved }: { user?: CommitUser; teamAlias?: string; passwordAccounts: boolean; onClose: () => void; onSaved: () => void }) {
+function UserEditor({ user, teamAlias, passwordAccounts, onClose, onSaved }: { user?: MoyaiUser; teamAlias?: string; passwordAccounts: boolean; onClose: () => void; onSaved: () => void }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const sso = user?.signIn === "sso"
@@ -381,7 +381,7 @@ function UserEditor({ user, teamAlias, passwordAccounts, onClose, onSaved }: { u
   </ManagementDialog>
 }
 
-function RemoveUser({ user, onClose, onRemoved }: { user: CommitUser; onClose: () => void; onRemoved: () => void }) {
+function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: () => void; onRemoved: () => void }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   async function remove() {

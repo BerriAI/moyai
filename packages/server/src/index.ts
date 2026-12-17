@@ -64,7 +64,7 @@ export interface ServerDeps {
   github?: GitHubAccess
 }
 
-export interface CommitServer {
+export interface MoyaiServer {
   app: FastifyInstance
   config: AppConfig
   store: Store
@@ -74,14 +74,14 @@ export interface CommitServer {
   close(): Promise<void>
 }
 
-export async function createServer(deps: ServerDeps = {}): Promise<CommitServer> {
+export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> {
   const config = deps.config ?? loadConfig()
   validateDeploymentAuth(config)
   const checkpointBackend = deps.storage ? undefined : assertCheckpointStorage(config)
   initTelemetry(config)
 
   if (config.authMode === "accounts" && !deps.store && !config.databaseUrl) {
-    throw new Error("COMMIT_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
+    throw new Error("MOYAI_AUTH_MODE=accounts requires DATABASE_URL so accounts and settings survive restarts.")
   }
   const mainPool = !deps.store && config.databaseUrl ? new pg.Pool({
     connectionString: config.databaseUrl,
@@ -112,9 +112,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<CommitServer>
   await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
-    console.warn("Single sign-on from COMMIT_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
   } else if (seeded === "needs-password-admin") {
-    console.warn("Single sign-on from COMMIT_SSO_ISSUER was not saved: add an admin who signs in with a password before switching identity providers.")
+    console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: add an admin who signs in with a password before switching identity providers.")
   }
 
   const storage = deps.storage ?? createCheckpointStorage(config)
@@ -369,14 +369,14 @@ if (isMain) {
     await server.scheduler.syncAll()
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
-      `[commit-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
+      `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,
     )
     const stop = async () => {
       try {
         await server.close()
         process.exit(process.exitCode ?? 0)
       } catch (error) {
-        console.error("Commit shutdown failed", error)
+        console.error("Moyai shutdown failed", error)
         process.exit(1)
       }
     }

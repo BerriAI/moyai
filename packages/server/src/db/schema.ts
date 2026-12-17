@@ -1,5 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@commit/shared"
+import type { Bot, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -96,7 +96,7 @@ export const botsTable = pgTable("bots", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
-  avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("commit"),
+  avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("moyai"),
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
@@ -418,7 +418,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
-  avatar_icon TEXT NOT NULL DEFAULT 'commit',
+  avatar_icon TEXT NOT NULL DEFAULT 'moyai',
   avatar_color TEXT NOT NULL DEFAULT 'original',
   owner_id TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
@@ -430,9 +430,9 @@ CREATE TABLE IF NOT EXISTS session_commands (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
-`ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'commit'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
-`ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'commit', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
+`ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,

@@ -1,5 +1,5 @@
 const SESSION_PATH_RE = /^\/sessions\/([^/]+)\/?$/
-const PENDING_SESSION_KEY = "commit:sign-in-session"
+const PENDING_SESSION_KEY = "moyai:sign-in-session"
 
 type RouteStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
 

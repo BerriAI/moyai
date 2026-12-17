@@ -7,12 +7,12 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@commit/shared"
+import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { registerImages } from "./images.js"
 
 it("gives HTTP adapters a turn-local image tool, a file path and no image bytes", async t => {
-  const workspace = await mkdtemp(join(tmpdir(), "commit-images-"))
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-images-"))
   const app = Fastify()
   const runner = Fastify()
   const bytes = Buffer.from("test-only raster bytes")
@@ -25,9 +25,9 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
     calls++
     assert.equal(request.headers.authorization, "Bearer example-image")
     assert.deepEqual(request.body, { prompt: "A paper boat", quality: "low", ...(referenceBase64 && { referenceBase64 }) })
-    if (failureReason) reply.header("x-commit-image-error", failureReason)
+    if (failureReason) reply.header("x-moyai-image-error", failureReason)
     if (status !== 200) return reply.code(status).send("upstream detail")
-    return reply.type("image/png").header("x-commit-image", name).send(bytes)
+    return reply.type("image/png").header("x-moyai-image", name).send(bytes)
   })
   const root = await app.listen({ port: 0, host: "localhost" })
   const images = registerImages(runner, workspace, root)
@@ -43,7 +43,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
     sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Draw a paper boat",
     harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
     gatewayBaseUrl: root + "/api/internal/gateway/v1",
-    attribution: { "x-commit-user-id": "sample", "x-commit-session-id": "example", "x-commit-run-id": "first", "x-commit-harness-id": "codex" },
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "codex" },
   })
   const controller = new AbortController()
   const req = { ...base, gatewayImageToken: "example-image" }

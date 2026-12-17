@@ -9,9 +9,9 @@ export interface SessionProfile {
 
 export const profileLimit = 10
 export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
-export const profileActionBlock = "commit_profile"
-export const pickAgentBlock = "commit_pick"
-export const pickModelBlock = "commit_pick_model"
+export const profileActionBlock = "moyai_profile"
+export const pickAgentBlock = "moyai_pick"
+export const pickModelBlock = "moyai_pick_model"
 const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
@@ -24,7 +24,7 @@ function profilesKey(installation: string, userId: string) {
   return `slack:profiles:${installation}:${userId}`
 }
 
-// Profiles belong to the linked Commit account, not the Slack sender, so they
+// Profiles belong to the linked Moyai account, not the Slack sender, so they
 // follow the owner across threads and survive a Slack profile relink.
 export class SlackProfiles {
   constructor(private readonly store: Store, private readonly box: SecretBox) {}

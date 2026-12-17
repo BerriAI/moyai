@@ -18,8 +18,8 @@ import {
 } from "./background-wait.js"
 
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
-  const workspace = await mkdtemp(join(tmpdir(), "commit-wait-"))
-  const outside = await mkdtemp(join(tmpdir(), "commit-wait-outside-"))
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-"))
+  const outside = await mkdtemp(join(tmpdir(), "moyai-wait-outside-"))
   const runner = Fastify()
   const wait = registerBackgroundWait(runner, workspace)
   t.after(async () => {
@@ -156,7 +156,7 @@ it("keeps the Codex launch recipe alive until the status file is written, generi
   // The documented wrapper, run exactly as written with a short deterministic
   // job, confirms the launch before the job ends, holds the launching shell
   // until the job exits, and leaves the status file wait_for_task resolves on.
-  const workspace = await mkdtemp(join(tmpdir(), "commit-wait-codex-"))
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-codex-"))
   const runner = Fastify()
   const wait = registerBackgroundWait(runner, workspace)
   t.after(async () => {

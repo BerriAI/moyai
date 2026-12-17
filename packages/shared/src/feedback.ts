@@ -244,13 +244,13 @@ export function renderAtifTrajectory(
   return {
     schema_version: ATIF_SCHEMA_VERSION,
     session_id: session.id,
-    agent: { name: "commit", version: session.harnessId, model_name: session.modelId },
+    agent: { name: "moyai", version: session.harnessId, model_name: session.modelId },
     steps,
     ...((totals.prompt || totals.completion) && {
       final_metrics: { total_prompt_tokens: totals.prompt, total_completion_tokens: totals.completion },
     }),
     extra: {
-      commit: {
+      moyai: {
         session_title: session.title,
         harness_id: session.harnessId,
         feedback: {

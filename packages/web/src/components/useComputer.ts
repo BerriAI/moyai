@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { ComputerAction, ComputerState, Session } from "@commit/shared"
+import type { ComputerAction, ComputerState, Session } from "@moyai/shared"
 import { api } from "../v2-api"
 
 /**

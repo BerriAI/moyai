@@ -1,6 +1,6 @@
 import React from "react"
 import { BookOpen, CalendarDays, Github, Plug, Slack } from "lucide-react"
-import { Mentions, mentionText, type Mention, type MentionRef } from "@commit/shared"
+import { Mentions, mentionText, type Mention, type MentionRef } from "@moyai/shared"
 
 export interface MessageDraft { text: string; mentions: Mention[] }
 

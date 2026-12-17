@@ -11,7 +11,7 @@ import { ContentEditable } from "@lexical/react/LexicalContentEditable"
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin"
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
-import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@commit/shared"
+import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $readDraft, MentionNode } from "./MentionNode"
@@ -75,7 +75,7 @@ interface PromptInputProps {
 export default function PromptInput(props: PromptInputProps) {
   return <LexicalComposer initialConfig={{
     editorState: props.value ? () => { $getRoot().selectEnd().insertRawText(props.value) } : undefined,
-    namespace: "commit-message", nodes: [MentionNode], onError: error => { throw error },
+    namespace: "moyai-message", nodes: [MentionNode], onError: error => { throw error },
   }}>
     <HistoryPlugin />
     <Editor {...props} />

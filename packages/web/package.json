@@ -1,5 +1,5 @@
 {
-  "name": "@commit/web",
+  "name": "@moyai/web",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@lexical/react": "0.54.0",
-    "@commit/shared": "*",
+    "@moyai/shared": "*",
     "@novnc/novnc": "1.7.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

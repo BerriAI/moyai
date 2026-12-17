@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import { GitHubRepoName, type Session, type SessionEvent } from "@commit/shared"
+import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"

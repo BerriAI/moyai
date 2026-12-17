@@ -42,7 +42,7 @@ COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 \
-      -w @commit/shared -w @commit/runner -w @commit/server
+      -w @moyai/shared -w @moyai/runner -w @moyai/server
 
 FROM node AS builder
 WORKDIR /app
@@ -57,7 +57,7 @@ COPY packages ./packages
 RUN npm run build
 
 FROM node AS sandbox-tools
-COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/commit/
+COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
 # codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
 # sandbox_workspace_write configuration; the runner relies on that to enable
 # workspace-write network access inside the OpenSandbox boundary (acp-bridge
@@ -71,14 +71,14 @@ RUN --mount=type=cache,target=/root/.npm \
       @openai/codex@0.178.0 \
       open-computer-use@1.1.7 && \
     adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
-    patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/commit/claude-acp-0.118.0.patch && \
-    cp /opt/commit/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/commit-prepared-mcp.mjs" && \
+    patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
+    cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
-ENV COMMIT_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
+ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
 
-FROM sandbox-tools AS commit
+FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
@@ -106,11 +106,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
-    > /etc/chromium/policies/managed/commit.json
+    > /etc/chromium/policies/managed/moyai.json
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
-ENV COMMIT_STATIC_DIR=/app/packages/web/dist COMMIT_COMPUTER_ENABLED=true
+ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/

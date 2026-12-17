@@ -1,6 +1,6 @@
 import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
-import type { Session } from "@commit/shared"
+import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import { botContext, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
@@ -116,7 +116,7 @@ export class SlackTools {
       inChannel
         ? "For the message above or recent channel context, call read_channel_history with no arguments. It and search_messages default to this channel."
         : "Use list_channels to find shared channels.",
-      !grant.fromSlack && "This is a private Commit chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Commit.",
+      !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
       grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. No tag or extra confirmation needed.",
       grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",

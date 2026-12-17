@@ -25,12 +25,12 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: commit_test
+          POSTGRES_DB: moyai_test
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d commit_test"
+          --health-cmd "pg_isready -U postgres -d moyai_test"
           --health-interval 2s
           --health-timeout 3s
           --health-retries 10
@@ -45,20 +45,20 @@ jobs:
         run: |
           for workspace in shared runner server web; do
             npm exec -- tsc -b --clean
-            npm run typecheck --workspace "@commit/$workspace"
+            npm run typecheck --workspace "@moyai/$workspace"
           done
       - run: npm run build
       - name: Run tests
         env:
-          COMMIT_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/commit_test
-          COMMIT_TEST_TEMPORAL_ADDRESS: 127.0.0.1:7233
+          MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test
+          MOYAI_TEST_TEMPORAL_ADDRESS: 127.0.0.1:7233
         run: |
           curl -fsSL https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_amd64.tar.gz | tar -xz -C "$RUNNER_TEMP" temporal
           "$RUNNER_TEMP/temporal" server start-dev --headless > "$RUNNER_TEMP/temporal.log" 2>&1 &
           temporal_pid=$!
           trap 'kill "$temporal_pid" 2>/dev/null || true' EXIT
           for attempt in {1..30}; do
-            if "$RUNNER_TEMP/temporal" operator cluster health --address "$COMMIT_TEST_TEMPORAL_ADDRESS" --command-timeout 1s > /dev/null 2>&1; then
+            if "$RUNNER_TEMP/temporal" operator cluster health --address "$MOYAI_TEST_TEMPORAL_ADDRESS" --command-timeout 1s > /dev/null 2>&1; then
               break
             fi
             if [ "$attempt" -eq 30 ]; then
@@ -69,24 +69,24 @@ jobs:
           done
           npm test
       - uses: azure/setup-helm@v4
-      - run: helm lint charts/commit
+      - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
         run: |
-          helm template demo charts/commit \
+          helm template demo charts/moyai \
             | yq -o=json | jq -se '
-              all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "commit")
-              and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "COMMIT_TEMPORAL_ENABLED" and .value == "false")
+              all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
+              and any(.[] | .spec.template.spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "false")
             '
-          helm template demo charts/commit \
+          helm template demo charts/moyai \
             --set temporal.address=remote:7233,temporal.namespace=team,nodeSelector.pool=agents,podLabels.team=platform \
             | yq -o=json | jq -se '
               [ .[] | select(.kind == "Deployment") | .spec.template ] as $pods
-              | all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "commit")
+              | all(.[]; .kind != "Job" and .metadata.labels["app.kubernetes.io/name"] == "moyai")
               and ($pods | length == 1)
               and all($pods[]; .spec.nodeSelector.pool == "agents" and .metadata.labels.team == "platform")
-              and any($pods[] | .spec.containers[]?.env[]?; .name == "COMMIT_TEMPORAL_ENABLED" and .value == "true")
-              and any($pods[] | .spec.containers[]?.env[]?; .name == "COMMIT_TEMPORAL_ADDRESS" and .value == "remote:7233")
-              and any($pods[] | .spec.containers[]?.env[]?; .name == "COMMIT_TEMPORAL_NAMESPACE" and .value == "team")
-              and any($pods[] | .spec.containers[]?.env[]?; .name == "COMMIT_TEMPORAL_TASK_QUEUE" and .value == "default-demo-commit-sessions")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ENABLED" and .value == "true")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_ADDRESS" and .value == "remote:7233")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_NAMESPACE" and .value == "team")
+              and any($pods[] | .spec.containers[]?.env[]?; .name == "MOYAI_TEMPORAL_TASK_QUEUE" and .value == "default-demo-moyai-sessions")
             '
-      - run: node --test charts/commit/chart.test.mjs
+      - run: node --test charts/moyai/chart.test.mjs

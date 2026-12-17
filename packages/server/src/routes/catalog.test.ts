@@ -10,14 +10,14 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerCatalogRoutes } from "./catalog.js"
 
 const env = {
-  COMMIT_CHECKPOINT_STORAGE: "local",
-  COMMIT_AUTH_MODE: "dev",
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_AUTH_MODE: "dev",
   LITELLM_API_BASE: "http://127.0.0.1:9/v1",
   LITELLM_API_KEY: "unit-test-key",
 }
 
 async function harnessesPayload(t: TestContext, temporalEnabled: boolean, store: Store) {
-  const config = loadConfig({ ...env, COMMIT_TEMPORAL_ENABLED: String(temporalEnabled) })
+  const config = loadConfig({ ...env, MOYAI_TEMPORAL_ENABLED: String(temporalEnabled) })
   const gateway = new LiteLLMGateway(config)
   const orchestrator = new SessionOrchestrator(
     config, store, createSandboxProvider(config), createCheckpointStorage(config), gateway,

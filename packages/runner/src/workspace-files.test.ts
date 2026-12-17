@@ -8,7 +8,7 @@ import { checkoutChanges, parseChangedFiles, workspaceFilePatch } from "./sessio
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 
 async function workspaceFixture(t: { after(fn: () => Promise<unknown>): void }) {
-  const root = await mkdtemp(join(tmpdir(), "commit-workspace-files-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-workspace-files-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   return root
 }
@@ -76,7 +76,7 @@ it("diffs a staged rename against the original path instead of a full addition",
   const cwd = join(root, "repo")
   await mkdir(cwd)
   const git = (...args: string[]) => execFileSync("git", [
-    "-c", "user.name=Commit Test", "-c", "user.email=test@example.com", ...args,
+    "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", ...args,
   ], { cwd, stdio: "pipe" }).toString().trim()
   git("init", "-b", "main")
   git("remote", "add", "origin", "https://github.com/example/project.git")
@@ -98,7 +98,7 @@ it("diffs a staged rename against the original path instead of a full addition",
 
 it("refuses to follow symlinks or read directories as files", async t => {
   const root = await workspaceFixture(t)
-  const outside = await mkdtemp(join(tmpdir(), "commit-outside-"))
+  const outside = await mkdtemp(join(tmpdir(), "moyai-outside-"))
   t.after(() => rm(outside, { recursive: true, force: true }))
   await writeFile(join(outside, "secret.txt"), "secret")
   await symlink(join(outside, "secret.txt"), join(root, "leak.txt"))
@@ -180,7 +180,7 @@ it("lists a real checkout's staged, unstaged and untracked changes", async t => 
   await writeFile(join(cwd, "kept.txt"), "kept\n")
   await writeFile(join(cwd, "edited.txt"), "before\n")
   git("add", ".")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "First commit")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "First commit")
   await writeFile(join(cwd, "edited.txt"), "after\n")
   await writeFile(join(cwd, "fresh.txt"), "fresh\n")
   git("add", "fresh.txt")

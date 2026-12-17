@@ -8,7 +8,7 @@ const localSecret = randomBytes(32)
 // never receives a user cookie or a credential for the general sessions API.
 function runScopedAccess(config: AppConfig, kind: "delegation" | "session-lookup" | "orchestration", runId: string) {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
-  const token = createHmac("sha256", secret).update(`commit-${kind}-v1:${runId}`).digest("base64url")
+  const token = createHmac("sha256", secret).update(`moyai-${kind}-v1:${runId}`).digest("base64url")
   const url = new URL(`/api/internal/${kind}/${encodeURIComponent(runId)}`, config.internalUrl).toString()
   return { url, token }
 }
@@ -49,5 +49,5 @@ export function validOrchestration(config: AppConfig, runId: string, authorizati
 /** Peer bearer token for direct sandbox-to-sandbox ACP calls, fenced by session and writerEpoch. */
 export function acpPeerToken(config: AppConfig, sessionId: string, writerEpoch: number): string {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
-  return createHmac("sha256", secret).update(`commit-acp-peer-v1:${sessionId}:${writerEpoch}`).digest("base64url")
+  return createHmac("sha256", secret).update(`moyai-acp-peer-v1:${sessionId}:${writerEpoch}`).digest("base64url")
 }

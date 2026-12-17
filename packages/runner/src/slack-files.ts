@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@commit/shared"
+import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
@@ -15,7 +15,7 @@ const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack 
 async function failure(response: Response, upload = false) {
   await response.body?.cancel()
   if (upload) {
-    const reason = response.headers.get("x-commit-slack-upload-error")
+    const reason = response.headers.get("x-moyai-slack-upload-error")
     if (response.status === 504 && reason === "transfer_timeout") {
       return result("Slack’s file upload server timed out. No file was shared.", true)
     }
@@ -92,7 +92,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Commit in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
     inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
@@ -106,8 +106,8 @@ function fileMcp(
       const init = {
         method: "POST", redirect: "error", duplex: "half", signal: active,
         headers: {
-          authorization, "content-type": "application/vnd.commit.slack-file",
-          "content-length": String(metadata.length + file.size), "x-commit-upload-length": String(metadata.length),
+          authorization, "content-type": "application/vnd.moyai.slack-file",
+          "content-length": String(metadata.length + file.size), "x-moyai-upload-length": String(metadata.length),
         },
         body,
       } as const

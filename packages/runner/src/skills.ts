@@ -6,8 +6,8 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@commit/shared"
-import { readSkillArchive, readSkillZip } from "@commit/shared/skill-archive"
+import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import {
   ORCHESTRATION_SKILL_CONTENT,
@@ -23,7 +23,7 @@ const BUILTIN_SKILLS = [
   },
 ] as const
 
-const instructions = "This workspace has built-in Commit skills (including commit-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
+const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
   readonly token = randomBytes(32).toString("hex")
@@ -101,7 +101,7 @@ class TurnSkills {
     const zip = await readSkillZip(await this.request({ action: "load", skill }))
     // A fresh directory outside the checkout cannot shadow a local skill or
     // be captured by a workspace checkpoint. Nothing in the ZIP is executed.
-    const directory = await mkdtemp(join(tmpdir(), "commit-skill-"))
+    const directory = await mkdtemp(join(tmpdir(), "moyai-skill-"))
     this.directories.add(directory)
     const { instructions, files } = await readSkillArchive(zip, async (file, data, executable) => {
       this.signal.throwIfAborted()
@@ -171,7 +171,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         }
       }
       if (!relay || relay !== configuredServer(req.gatewayBaseUrl)) {
-        if (req.skills.selected.length) throw new Error("Match the runner's COMMIT_INTERNAL_URL or COMMIT_PUBLIC_URL to the server to use skills.")
+        if (req.skills.selected.length) throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
         if (!req.orchestration) return
         const turn = new TurnSkills(undefined, undefined, signal)
         current = turn

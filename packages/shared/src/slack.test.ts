@@ -6,9 +6,9 @@ import {
 } from "./slack.js"
 
 const urls = {
-  eventsUrl: "https://commit.example.test/hooks/slack/events",
-  interactiveUrl: "https://commit.example.test/hooks/slack/interactive",
-  redirectUrl: "https://commit.example.test/api/admin/integrations/slack/oauth/callback",
+  eventsUrl: "https://moyai.example.test/hooks/slack/events",
+  interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
+  redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
 
 test("the Slack credential form requires both secrets for a new app", () => {
@@ -72,7 +72,7 @@ test("manifest review keeps app-specific features, scopes, events and configures
 })
 
 test("new apps get the same OAuth + Events API requirements and malformed sections are rejected", () => {
-  const app = { display_information: { name: "Commit" } }
+  const app = { display_information: { name: "Moyai" } }
   const { updated } = reviewSlackManifest(app, urls)
   assert.equal(updated.settings.socket_mode_enabled, false)
   assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
@@ -98,7 +98,7 @@ test("Slack command summary documents every supported slash command keyword", ()
   for (const keyword of SLACK_COMMAND_KEYWORDS) {
     assert.ok(SLACK_COMMANDS_SUMMARY.includes(`/${keyword}`), `missing /${keyword} in SLACK_COMMANDS_SUMMARY`)
   }
-  assert.match(SLACK_COMMANDS_SUMMARY, /@Commit/)
+  assert.match(SLACK_COMMANDS_SUMMARY, /@Moyai/)
   assert.match(SLACK_COMMANDS_SUMMARY, /plain English/)
   assert.match(SLACK_COMMANDS_SUMMARY, /`link` or `unlink`/)
 })

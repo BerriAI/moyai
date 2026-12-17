@@ -1,4 +1,4 @@
-import { SLACK_COMMANDS_SUMMARY } from "@commit/shared"
+import { SLACK_COMMANDS_SUMMARY } from "@moyai/shared"
 
 // Delivery is part of the signed turn, independent of connector availability.
 // Older queued turns still require their original explicit reply transport.
@@ -7,7 +7,7 @@ export function workspaceReply(source: unknown) {
   const { kind, senderId, ownerId, delivery, intent, botUserId, channel, threadTs, ts } = source as Record<string, string>
   const name = kind[0].toUpperCase() + kind.slice(1)
   if (delivery !== "dm" && delivery !== "thread") {
-    return { replyServer: kind, instructions: `Use ${name} send_message to reply. Plain text stays private in Commit.` }
+    return { replyServer: kind, instructions: `Use ${name} send_message to reply. Plain text stays private in Moyai.` }
   }
   const conversation = delivery === "dm" ? "direct message" : "shared thread"
   return {
@@ -23,7 +23,7 @@ export function workspaceReply(source: unknown) {
       ...(kind === "slack" ? [
         ...(delivery === "thread" ? [
           `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,
-          "A bare @Commit or a lone mention of your Slack ID is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
+          "A bare @Moyai or a lone mention of your Slack ID is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
         ] : []),
         "Write like an engineer replying in Slack. Use 1 or 2 short, plain sentences for the answer, result, or blocker, even for how or why questions.",
         "Give the most useful link and any requested @mention or action right there.",

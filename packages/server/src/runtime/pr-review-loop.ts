@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { z } from "zod"
-import type { OpenSessionPullRequest, Session } from "@commit/shared"
+import type { OpenSessionPullRequest, Session } from "@moyai/shared"
 import type { WatchEvent } from "./session-wakes.js"
 import type { PullRequestReviewer, SessionPullRequest, Store } from "../db/store.js"
 
@@ -421,8 +421,8 @@ export class PullRequestReviewLoop {
     const prompt = [
       `GitHub reported activity on your pull request ${row.repository}#${row.prNumber} (branch ${row.branch}, commit ${row.headSha}).`,
       detail,
-      "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Commit pull request flow for this branch.",
-      `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Commit re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
+      "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
+      `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
     ].join("\n\n")
     const operationKey = `pr-review:${row.prNumber}:${row.headSha}:${eventId}`
     try {

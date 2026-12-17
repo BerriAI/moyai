@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { after, before, describe, it } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { GATEWAY_REQUEST_BYTES } from "@commit/shared"
+import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -17,18 +17,18 @@ import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
 const issuer = "https://sse-relay.example.test"
-const publicUrl = "https://commit-sse.example.test"
+const publicUrl = "https://moyai-sse.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 
 const config = loadConfig({
-  COMMIT_CHECKPOINT_STORAGE: "local",
-  COMMIT_TEMPORAL_ENABLED: "false",
-  COMMIT_AUTH_MODE: "litellm",
-  COMMIT_PUBLIC_URL: publicUrl,
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_AUTH_MODE: "litellm",
+  MOYAI_PUBLIC_URL: publicUrl,
   LITELLM_API_URL: issuer,
-  COMMIT_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
+  MOYAI_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
   LITELLM_API_KEY: "<API_KEY>",
-  COMMIT_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "sse-client",
   }),
 })
@@ -47,7 +47,7 @@ it("streams artifact uploads through the loopback and direct gateways without fo
   const internalPath = "/api/internal/gateway" + path
   const uploadId = "1".repeat(32)
   const query = `?upload_id=${uploadId}&label=A%20B`
-  const boundary = "commit-artifact-test"
+  const boundary = "moyai-artifact-test"
   const contentType = `multipart/form-data; boundary=${boundary}`
   const prefix = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="image.png"\r\n\r\n`)
   const suffix = Buffer.concat([Buffer.from([0xff, 0x00, 0x8f]), Buffer.from(`\r\n--${boundary}--\r\n`)])
@@ -224,15 +224,15 @@ describe("gateway-relay SSE stream timing", () => {
     })
 
     assert.equal(res.statusCode, 200, res.body)
-    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `commit,commit-harness:${run.harnessId}`)
-    assert.equal(upstreamHeaders?.get("user-agent"), "Commit")
-    assert.equal(upstreamHeaders?.get("x-commit-session-id"), session.id)
+    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId}`)
+    assert.equal(upstreamHeaders?.get("user-agent"), "Moyai")
+    assert.equal(upstreamHeaders?.get("x-moyai-session-id"), session.id)
     assert.match(String(res.headers["content-type"]), /text\/event-stream/)
 
     // Wire transparency: exact bytes must be preserved.
     assert.equal(res.body, fullSse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan, "relay span not found")
     const eventNames = relaySpan.events.map(e => e.name)
     assert.deepEqual(eventNames, [
@@ -285,7 +285,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, sse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan)
     const eventNames = relaySpan.events.map(e => e.name)
     assert.deepEqual(eventNames, ["sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_text_delta"])
@@ -327,7 +327,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, jsonBody)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "no SSE events expected for application/json response")
@@ -368,7 +368,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, sse)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "SSE timing only activates for /v1/messages")
@@ -424,7 +424,7 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, fullBody)
 
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.ok(relaySpan)
     assert.deepEqual(relaySpan.events.map(event => event.name), [
       "sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_thinking", "sse.first_text_delta",
@@ -495,7 +495,7 @@ describe("gateway-relay SSE stream timing", () => {
 
     assert.equal(res.statusCode, 401)
     // No relay span should be created for rejected requests.
-    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "commit.gateway.model_request")
+    const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.equal(relaySpan, undefined)
   })
 })

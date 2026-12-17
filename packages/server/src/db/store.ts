@@ -1,4 +1,4 @@
-import type { SessionFolder } from "@commit/shared"
+import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
@@ -7,7 +7,7 @@ import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
-import { slackVisibleText, summarizeFeedback } from "@commit/shared"
+import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
   Automation,
@@ -21,7 +21,7 @@ import type {
   SessionEventKind,
   SessionFeedback,
   SessionFeedbackSummary,
-} from "@commit/shared"
+} from "@moyai/shared"
 import {
   approvalsTable,
   automationsTable,
@@ -326,9 +326,9 @@ export type SessionCommand = {
 
 export type DeliveredTurn = SessionCommand & { workflowRunId: string | null }
 
-const SESSION_EVENTS_CHANNEL = "commit_session_events"
-const SESSION_COMMANDS_CHANNEL = "commit_session_commands"
-const USER_SESSIONS_CHANNEL = "commit_user_sessions"
+const SESSION_EVENTS_CHANNEL = "moyai_session_events"
+const SESSION_COMMANDS_CHANNEL = "moyai_session_commands"
+const USER_SESSIONS_CHANNEL = "moyai_user_sessions"
 const LISTENER_MIN_BACKOFF_MS = 500
 const LISTENER_MAX_BACKOFF_MS = 10_000
 const LISTENER_PROBE_TIMEOUT_MS = 2_000
@@ -345,7 +345,7 @@ const recoverableTurn = sql`
   )`
 
 function commandDispatchLock(sessionId: string) {
-  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`commit:session-command:${sessionId}`}, 0)) AS locked`
+  return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
 }
 
 // One statement per implicit transaction: a single multi-statement batch holds every
@@ -356,7 +356,7 @@ function commandDispatchLock(sessionId: string) {
 async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   const client = await pool.connect()
   try {
-    await client.query("SELECT pg_advisory_lock(hashtextextended('commit:schema-bootstrap', 0))")
+    await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
     for (const statement of BOOTSTRAP_STATEMENTS) await client.query(statement)
   } finally {
     // Discard the connection; closing it also releases the session advisory lock.
@@ -1682,7 +1682,7 @@ export class PostgresStore implements Store {
       } catch (error) {
         // Give other schedules a chance to sync even when a batch keeps failing.
         await tx.execute(sql`UPDATE schedule_changes SET changed_at = now() + interval '10 seconds' WHERE automation_id = ${id}`)
-        console.warn(`Commit will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
+        console.warn(`Moyai will retry syncing schedule ${id}: ${error instanceof Error ? error.message : String(error)}`)
         return
       }
       await tx.execute(sql`DELETE FROM schedule_changes WHERE automation_id = ${id}`)
@@ -1898,7 +1898,7 @@ export class PostgresStore implements Store {
   // Admin changes serialize on one lock so concurrent edits cannot remove every admin.
   private withAdminLock<T>(fn: (tx: PostgresStore) => Promise<T>): Promise<T> {
     return this.db.transaction(async tx => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('commit-directory-admins', 0))`)
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai-directory-admins', 0))`)
       return fn(new PostgresStore(this.pool, tx))
     })
   }

@@ -8,9 +8,9 @@ import Fastify from "fastify"
 import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { createRunnerApp } from "@commit/runner"
+import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
-import { createServer as createCommitServer } from "./index.js"
+import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
 import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
 
@@ -31,7 +31,7 @@ it("observes current PostgreSQL pool utilization and acquire waiters by pool", a
   const collect = async (name: string) => {
     const { resourceMetrics } = await reader.collect()
     return resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
-      .find(metric => metric.descriptor.name === "commit.postgres.pool." + name)?.dataPoints
+      .find(metric => metric.descriptor.name === "moyai.postgres.pool." + name)?.dataPoints
       .map(point => ({ ...point.attributes, value: point.value }))
   }
   assert.deepEqual(await collect("waiting"), [{ pool: "main", value: 3 }, { pool: "checkpoint", value: 0 }])
@@ -46,7 +46,7 @@ it("observes current PostgreSQL pool utilization and acquire waiters by pool", a
   assert.deepEqual((await reader.collect()).errors, [])
 })
 
-describe("@commit/server end-to-end OTel traces", () => {
+describe("@moyai/server end-to-end OTel traces", () => {
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({
     spanProcessors: [new SimpleSpanProcessor(exporter)],
@@ -78,8 +78,8 @@ describe("@commit/server end-to-end OTel traces", () => {
   }
 
   it("links one turn into a single trace across server, runner, and LiteLLM", async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-e2e-otel-"))
-    const cpDir = await mkdtemp(join(tmpdir(), "commit-e2e-otel-cp-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-"))
+    const cpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-cp-"))
     const gatewayRequests: Array<{ url: string; traceparent?: string; tracestate?: string }> = []
 
     const fakeGateway = createServer((req, res) => {
@@ -113,17 +113,17 @@ describe("@commit/server end-to-end OTel traces", () => {
 
     // Real control-plane server pointed at the real runner + fake gateway
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_SANDBOX_ENDPOINTS: runnerUrl,
-      COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
-      COMMIT_LOCAL_CHECKPOINT_DIR: cpDir,
+      MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
     })
-    const { app, store, orchestrator } = await createCommitServer({ config })
+    const { app, store, orchestrator } = await createMoyaiServer({ config })
 
     // Register a non-ACP direct harness so the real runner calls fakeGateway directly
     ;(orchestrator as unknown as { harnesses: Map<string, unknown> }).harnesses.set("direct-test", {
@@ -172,7 +172,7 @@ describe("@commit/server end-to-end OTel traces", () => {
         headers: {
           "content-type": "application/json",
           traceparent: incomingTraceparent,
-          tracestate: "vendor=commit",
+          tracestate: "vendor=moyai",
         },
         body: JSON.stringify({ content: "verify single trace" }),
       })
@@ -191,30 +191,30 @@ describe("@commit/server end-to-end OTel traces", () => {
 
       const spans = await waitForSpans([
         "POST /api/sessions/:id/messages",
-        "commit.session.run",
-        "commit.sandbox.allocate",
-        "commit.sandbox.turn",
+        "moyai.session.run",
+        "moyai.sandbox.allocate",
+        "moyai.sandbox.turn",
         "POST /turns",
-        "commit.runner.turn",
-        "commit.runner.gateway_direct",
+        "moyai.runner.turn",
+        "moyai.runner.gateway_direct",
       ])
       const byName = (name: string) => spans.find((s) => s.name === name)
 
       const httpServerSpan = byName("POST /api/sessions/:id/messages")
-      const runSpan = byName("commit.session.run")
-      const allocSpan = byName("commit.sandbox.allocate")
-      const sandboxTurnSpan = byName("commit.sandbox.turn")
+      const runSpan = byName("moyai.session.run")
+      const allocSpan = byName("moyai.sandbox.allocate")
+      const sandboxTurnSpan = byName("moyai.sandbox.turn")
       const runnerHttpSpan = byName("POST /turns")
-      const runnerTurnSpan = byName("commit.runner.turn")
-      const runnerGatewaySpan = byName("commit.runner.gateway_direct")
+      const runnerTurnSpan = byName("moyai.runner.turn")
+      const runnerGatewaySpan = byName("moyai.runner.gateway_direct")
 
       assert.ok(httpServerSpan, "missing POST /api/sessions/:id/messages span")
-      assert.ok(runSpan, "missing commit.session.run span")
-      assert.ok(allocSpan, "missing commit.sandbox.allocate span")
-      assert.ok(sandboxTurnSpan, "missing commit.sandbox.turn span")
+      assert.ok(runSpan, "missing moyai.session.run span")
+      assert.ok(allocSpan, "missing moyai.sandbox.allocate span")
+      assert.ok(sandboxTurnSpan, "missing moyai.sandbox.turn span")
       assert.ok(runnerHttpSpan, "missing runner POST /turns span")
-      assert.ok(runnerTurnSpan, "missing commit.runner.turn span")
-      assert.ok(runnerGatewaySpan, "missing commit.runner.gateway_direct span")
+      assert.ok(runnerTurnSpan, "missing moyai.runner.turn span")
+      assert.ok(runnerGatewaySpan, "missing moyai.runner.gateway_direct span")
 
       // Every single span across server and runner shares the exact same traceId
       for (const s of [
@@ -245,7 +245,7 @@ describe("@commit/server end-to-end OTel traces", () => {
         completionReq.traceparent,
         `00-${turnTraceId}-${runnerGatewaySpan.spanContext().spanId}-01`,
       )
-      assert.equal(completionReq.tracestate, "vendor=commit")
+      assert.equal(completionReq.tracestate, "vendor=moyai")
 
       // 3. Verify checkpoint propagates trace context into runner
       exporter.reset()
@@ -260,15 +260,15 @@ describe("@commit/server end-to-end OTel traces", () => {
       assert.equal(ckptRes.status, 200)
 
       const ckptSpans = exporter.getFinishedSpans()
-      const serverCkpt = ckptSpans.find((s) => s.name === "commit.sandbox.checkpoint")
+      const serverCkpt = ckptSpans.find((s) => s.name === "moyai.sandbox.checkpoint")
       const runnerCkptHttp = ckptSpans.find((s) => s.name === "POST /checkpoint")
-      const runnerCkpt = ckptSpans.find((s) => s.name === "commit.runner.checkpoint")
-      const releaseSpan = ckptSpans.find((s) => s.name === "commit.sandbox.release")
+      const runnerCkpt = ckptSpans.find((s) => s.name === "moyai.runner.checkpoint")
+      const releaseSpan = ckptSpans.find((s) => s.name === "moyai.sandbox.release")
 
-      assert.ok(serverCkpt, "missing commit.sandbox.checkpoint")
+      assert.ok(serverCkpt, "missing moyai.sandbox.checkpoint")
       assert.ok(runnerCkptHttp, "missing runner POST /checkpoint")
-      assert.ok(runnerCkpt, "missing commit.runner.checkpoint")
-      assert.ok(releaseSpan, "missing commit.sandbox.release")
+      assert.ok(runnerCkpt, "missing moyai.runner.checkpoint")
+      assert.ok(releaseSpan, "missing moyai.sandbox.release")
 
       for (const s of [serverCkpt, runnerCkptHttp, runnerCkpt, releaseSpan]) {
         assert.equal(s.spanContext().traceId, ckptTraceId, `span ${s.name} has wrong checkpoint traceId`)
@@ -295,11 +295,11 @@ describe("@commit/server end-to-end OTel traces", () => {
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     const address = runner.address()
     assert.ok(address && typeof address === "object")
-    const { app, store } = await createCommitServer({ config: loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
+    const { app, store } = await createMoyaiServer({ config: loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
     }) })
     try {
       const response = await app.inject({
@@ -307,9 +307,9 @@ describe("@commit/server end-to-end OTel traces", () => {
       })
       assert.equal(response.statusCode, 201)
       const { run } = response.json()
-      const spans = await waitForSpans(["commit.session.run"])
-      const span = spans.find(span => span.name === "commit.session.run")
-      assert.equal(span?.attributes["commit.runner.disconnect.cause_code"], "UND_ERR_SOCKET")
+      const spans = await waitForSpans(["moyai.session.run"])
+      const span = spans.find(span => span.name === "moyai.session.run")
+      assert.equal(span?.attributes["moyai.runner.disconnect.cause_code"], "UND_ERR_SOCKET")
       assert.ok(!span?.events.some(event => event.name === "first_token"))
       assert.equal((await store.getRun(run.id))?.status, "failed")
     } finally {
@@ -320,7 +320,7 @@ describe("@commit/server end-to-end OTel traces", () => {
   })
 
   it("links automation trigger, session creation, and run into a single trace", async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-auto-otel-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-auto-otel-"))
     const fakeGateway = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream" })
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "auto ok" } }] })}\n\n`)
@@ -336,16 +336,16 @@ describe("@commit/server end-to-end OTel traces", () => {
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
+      MOYAI_CHECKPOINT_STORAGE: "local",
       PORT: "0",
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_SANDBOX_ENDPOINTS: runnerUrl,
-      COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: runnerUrl,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-local-key",
     })
-    const { app, store, orchestrator, scheduler } = await createCommitServer({ config })
+    const { app, store, orchestrator, scheduler } = await createMoyaiServer({ config })
     ;(orchestrator as unknown as { harnesses: Map<string, unknown> }).harnesses.set("direct-test", {
       id: "direct-test",
       slug: "direct-test",
@@ -400,20 +400,20 @@ describe("@commit/server end-to-end OTel traces", () => {
       assert.equal(runs[0]?.status, "completed", `automation run failed: ${runs[0]?.error}`)
 
       const spans = await waitForSpans([
-        "commit.automation.trigger",
-        "commit.session.create",
-        "commit.session.run",
-        "commit.runner.turn",
+        "moyai.automation.trigger",
+        "moyai.session.create",
+        "moyai.session.run",
+        "moyai.runner.turn",
       ])
-      const autoSpan = spans.find((s) => s.name === "commit.automation.trigger")
-      const createSpan = spans.find((s) => s.name === "commit.session.create")
-      const runSpan = spans.find((s) => s.name === "commit.session.run")
-      const runnerTurnSpan = spans.find((s) => s.name === "commit.runner.turn")
+      const autoSpan = spans.find((s) => s.name === "moyai.automation.trigger")
+      const createSpan = spans.find((s) => s.name === "moyai.session.create")
+      const runSpan = spans.find((s) => s.name === "moyai.session.run")
+      const runnerTurnSpan = spans.find((s) => s.name === "moyai.runner.turn")
 
-      assert.ok(autoSpan, "missing commit.automation.trigger")
-      assert.ok(createSpan, "missing commit.session.create")
-      assert.ok(runSpan, "missing commit.session.run")
-      assert.ok(runnerTurnSpan, "missing commit.runner.turn")
+      assert.ok(autoSpan, "missing moyai.automation.trigger")
+      assert.ok(createSpan, "missing moyai.session.create")
+      assert.ok(runSpan, "missing moyai.session.run")
+      assert.ok(runnerTurnSpan, "missing moyai.runner.turn")
 
       const autoTraceId = autoSpan.spanContext().traceId
       assert.equal(createSpan.spanContext().traceId, autoTraceId)
@@ -442,7 +442,7 @@ describe("@commit/server end-to-end OTel traces", () => {
       resolveFallbackTraceparent: () => sealedTraceparent,
     })
     app.post("/api/internal/gateway/v1/chat/completions", async () => {
-      await withSpan("commit.gateway.model_request", {}, async () => "ok", {
+      await withSpan("moyai.gateway.model_request", {}, async () => "ok", {
         parentContext: context.active(),
       })
       return { ok: true }
@@ -457,7 +457,7 @@ describe("@commit/server end-to-end OTel traces", () => {
 
       let spans = exporter.getFinishedSpans()
       const fallbackHttp = spans.find((s) => s.name === "POST /api/internal/gateway/v1/chat/completions")
-      const fallbackChild = spans.find((s) => s.name === "commit.gateway.model_request")
+      const fallbackChild = spans.find((s) => s.name === "moyai.gateway.model_request")
       assert.ok(fallbackHttp)
       assert.ok(fallbackChild)
       assert.equal(fallbackHttp.spanContext().traceId, sealedTraceId)
@@ -476,7 +476,7 @@ describe("@commit/server end-to-end OTel traces", () => {
 
       spans = exporter.getFinishedSpans()
       const headerHttp = spans.find((s) => s.name === "POST /api/internal/gateway/v1/chat/completions")
-      const headerChild = spans.find((s) => s.name === "commit.gateway.model_request")
+      const headerChild = spans.find((s) => s.name === "moyai.gateway.model_request")
       assert.ok(headerHttp)
       assert.ok(headerChild)
       assert.equal(headerHttp.spanContext().traceId, incomingTraceId)
@@ -489,14 +489,14 @@ describe("@commit/server end-to-end OTel traces", () => {
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {
-    await withSpan("commit.test.explicit_error", {}, async (span) => {
+    await withSpan("moyai.test.explicit_error", {}, async (span) => {
       span.setStatus({ code: SpanStatusCode.ERROR, message: "runner returned error event" })
     })
-    await withSpan("commit.test.default_ok", {}, async () => "ok")
+    await withSpan("moyai.test.default_ok", {}, async () => "ok")
 
     const spans = exporter.getFinishedSpans()
-    const errSpan = spans.find((s) => s.name === "commit.test.explicit_error")
-    const okSpan = spans.find((s) => s.name === "commit.test.default_ok")
+    const errSpan = spans.find((s) => s.name === "moyai.test.explicit_error")
+    const okSpan = spans.find((s) => s.name === "moyai.test.default_ok")
     assert.ok(errSpan)
     assert.ok(okSpan)
     assert.equal(errSpan.status.code, SpanStatusCode.ERROR)

@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { slackMessageUrl, slackVisibleText, type SlackThreadMessage } from "@commit/shared"
+import { slackMessageUrl, slackVisibleText, type SlackThreadMessage } from "@moyai/shared"
 import { WebAPIRateLimitedError, type WebClient } from "@slack/web-api"
 import { z } from "zod"
 import { WorkspaceError } from "../workspace/messages.js"

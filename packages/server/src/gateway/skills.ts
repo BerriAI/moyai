@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@commit/shared"
-import { readSkillArchive, readSkillZip } from "@commit/shared/skill-archive"
+import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
+import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 

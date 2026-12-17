@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
-import type { Approval, ComputerMedia, HarnessEntry, Session } from "@commit/shared"
+import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"

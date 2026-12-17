@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath } from "node:url"
 import { Agent } from "undici"
-import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@commit/shared"
+import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
 
@@ -153,7 +153,7 @@ export async function createWorkspaceBundle<T>(
   archiveDeadline?: number,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
-  const scratch = await mkdtemp(join(tmpdir(), "commit-checkpoint-"))
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
   const outPath = join(scratch, "workspace.tar.gz")
   // Codex refreshes its plugin cache in the background, even between turns.
   const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
@@ -332,7 +332,7 @@ export async function downloadBundle<T>(
     return use({ path, bytes: info.size })
   }
   const target = trustedCheckpointUrl(parsed, allowed)
-  const scratch = await mkdtemp(join(tmpdir(), "commit-restore-"))
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-restore-"))
   const path = join(scratch, "workspace.tar.gz")
   try {
     const res = await fetch(target, { redirect: "error", signal })

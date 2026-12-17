@@ -1,4 +1,4 @@
-import type { RunnerStreamEvent } from "@commit/shared"
+import type { RunnerStreamEvent } from "@moyai/shared"
 
 export function computerToolName(title: string, envelope: Record<string, unknown>) {
   if (/^Computer(?: · (?:browser|desktop|capture|request_handoff))?$/.test(title)) return title

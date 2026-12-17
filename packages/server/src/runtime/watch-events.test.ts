@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks"
 import { setTimeout as delay } from "node:timers/promises"
 import { describe, it } from "node:test"
 import pg from "pg"
-import type { SessionEvent } from "@commit/shared"
+import type { SessionEvent } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "./lifecycle.js"
@@ -111,7 +111,7 @@ async function waitUntil(predicate: () => boolean, message: string): Promise<voi
 describe("SessionOrchestrator.watchEvents push catch-up", () => {
   it("rejects invalid cursors before creating a watcher or reading events", async () => {
     const store = new InspectablePushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "invalid cursor" })
     for (const cursor of [0.5, -1, NaN, Infinity, 2_147_483_648]) {
@@ -122,7 +122,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("delivers cross-process events immediately via store push notifications and cleans up on unsubscribe", async () => {
     const store = new PushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "push test" })
 
@@ -166,7 +166,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
   it("coalesces one live catch-up across viewers and releases the shared subscription after the last watcher", async () => {
     const store = new InspectablePushMemoryStore()
     store.pauseFirstReadSnapshot()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "fan-out" })
 
@@ -210,7 +210,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("pages historical catch-up without truncating the replay", async () => {
     const store = new InspectablePushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "paged replay" })
 
@@ -246,7 +246,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
   it("keeps viewers with different cursors ordered and exact without starving the live tail", async () => {
     const store = new InspectablePushMemoryStore()
     store.pauseReplayReads()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "cursor split" })
 
@@ -292,7 +292,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("does not move the live frontier when a viewer requests a future cursor", async () => {
     const store = new InspectablePushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "future cursor" })
     const live: number[] = []
@@ -313,7 +313,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("uses the committed tail when the first viewer requests a future cursor", async t => {
     const store = new InspectablePushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "future cursor first" })
     for (let seq = 1; seq <= 150; seq++) await store.appendEvent(session.id, "run-1", "assistant_delta", { seq })
@@ -331,7 +331,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
   it("falls back to 500ms polling when push notifications are disconnected", async () => {
     const store = new PushMemoryStore()
     store.pushConnected = false
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "fallback test" })
 
@@ -366,7 +366,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("switches an already scheduled poll to 500ms when push disconnects", async t => {
     const store = new PushMemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "u1", title: "disconnect test" })
     t.mock.timers.enable({ apis: ["setTimeout"] })
@@ -383,8 +383,8 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.equal(received[0]?.payload.text, "after disconnect")
   })
 
-  it("keeps polling and leaves the sole Postgres connection available for queries", { skip: !process.env.COMMIT_TEST_DATABASE_URL, timeout: 1000 }, async (t) => {
-    const pool = new pg.Pool({ connectionString: process.env.COMMIT_TEST_DATABASE_URL, max: 1 })
+  it("keeps polling and leaves the sole Postgres connection available for queries", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 1000 }, async (t) => {
+    const pool = new pg.Pool({ connectionString: process.env.MOYAI_TEST_DATABASE_URL, max: 1 })
     const store = new PostgresStore(pool)
     t.after(() => store.close())
     store.subscribeEvents("single-connection", () => {})
@@ -393,8 +393,8 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.equal(pool.idleCount, 1)
   })
 
-  it("rejects a notification probe routed back to the listening backend", { skip: !process.env.COMMIT_TEST_DATABASE_URL, timeout: 3000 }, async (t) => {
-    const pool = new pg.Pool({ connectionString: process.env.COMMIT_TEST_DATABASE_URL, max: 2 })
+  it("rejects a notification probe routed back to the listening backend", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 3000 }, async (t) => {
+    const pool = new pg.Pool({ connectionString: process.env.MOYAI_TEST_DATABASE_URL, max: 2 })
     const store = new PostgresStore(pool)
     t.after(() => store.close())
     pool.once("acquire", client => {
@@ -408,8 +408,8 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     assert.equal(store.isEventPushConnected(), false)
   })
 
-  it("does not queue a listener probe while the other Postgres connection is busy", { skip: !process.env.COMMIT_TEST_DATABASE_URL, timeout: 5000 }, async t => {
-    const pool = new pg.Pool({ connectionString: process.env.COMMIT_TEST_DATABASE_URL, max: 2 })
+  it("does not queue a listener probe while the other Postgres connection is busy", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 5000 }, async t => {
+    const pool = new pg.Pool({ connectionString: process.env.MOYAI_TEST_DATABASE_URL, max: 2 })
     const store = new PostgresStore(pool)
     const busy = await pool.connect()
     t.after(async () => {
@@ -426,16 +426,16 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
   })
 
   it("pushes cross-instance Postgres events via LISTEN/NOTIFY", async (t) => {
-    const dbUrl = process.env.COMMIT_TEST_DATABASE_URL
+    const dbUrl = process.env.MOYAI_TEST_DATABASE_URL
     if (!dbUrl) {
-      t.skip("COMMIT_TEST_DATABASE_URL not set")
+      t.skip("MOYAI_TEST_DATABASE_URL not set")
       return
     }
     const writer = new PostgresStore(dbUrl)
     const reader = new PostgresStore(dbUrl)
     await writer.init()
     try {
-      const config = loadConfig({ DATABASE_URL: dbUrl, COMMIT_TEMPORAL_ENABLED: "false" })
+      const config = loadConfig({ DATABASE_URL: dbUrl, MOYAI_TEMPORAL_ENABLED: "false" })
       const orchestrator = new SessionOrchestrator(config, reader, {} as never, {} as never, {} as never)
       const session = await orchestrator.createSession({ userId: "pg-test", title: "pg notify" })
 
@@ -475,14 +475,14 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     }
   })
 
-  it("notifies other Postgres connections about abandoned run errors", { skip: !process.env.COMMIT_TEST_DATABASE_URL, timeout: 3000 }, async t => {
-    const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL!
+  it("notifies other Postgres connections about abandoned run errors", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 3000 }, async t => {
+    const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL!
     const pool = new pg.Pool({ connectionString: databaseUrl })
     const writer = new PostgresStore(pool)
     const reader = new PostgresStore(databaseUrl)
     t.after(() => Promise.all([writer.close(), reader.close()]))
     await writer.init()
-    const config = loadConfig({ DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "pg-test", title: "abandoned run" })
     await writer.createRun({
@@ -501,7 +501,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
 
   it("streams user session list updates on create, update, and delete with user isolation", async () => {
     const store = new MemoryStore()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const orchestrator = new SessionOrchestrator(config, store, {} as never, {} as never, {} as never)
 
     const aliceSnapshots: Array<Array<{ id: string; title: string; status: string; sandboxEndpoint: string | null }>> = []
@@ -544,8 +544,8 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
     }
   })
 
-  it("streams session list changes across Postgres replicas via LISTEN/NOTIFY", { skip: !process.env.COMMIT_TEST_DATABASE_URL, timeout: 3000 }, async t => {
-    const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL!
+  it("streams session list changes across Postgres replicas via LISTEN/NOTIFY", { skip: !process.env.MOYAI_TEST_DATABASE_URL, timeout: 3000 }, async t => {
+    const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL!
     const writer = new PostgresStore(databaseUrl)
     const reader = new PostgresStore(databaseUrl)
     let createdId: string | null = null
@@ -557,7 +557,7 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       }
     })
     await writer.init()
-    const config = loadConfig({ DATABASE_URL: databaseUrl, COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false" })
     const writerOrch = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
     const readerOrch = new SessionOrchestrator(config, reader, {} as never, {} as never, {} as never)
 

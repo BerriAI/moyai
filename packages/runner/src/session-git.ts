@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from 
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@commit/shared"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { withGitHubCredentials } from "./github-credentials.js"
 
@@ -70,7 +70,7 @@ const CatalogRepository = z.object({ fullName: GitHubRepoName, defaultBranch: z.
 async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {
   const branches = new Map<string, string>()
   try {
-    const file = join(root, ".commit", "repositories.json")
+    const file = join(root, ".moyai", "repositories.json")
     const stats = await lstat(file)
     if (!stats.isFile() || stats.size > 8 * 1024 * 1024) return branches
     const catalog = z.object({ repositories: z.unknown().array() }).safeParse(JSON.parse(await readFile(file, "utf8")))
@@ -357,7 +357,7 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
     git(cwd, ["rev-parse", "--show-object-format"], gitEnv, undefined, signal),
     git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"], gitEnv, undefined, signal),
   ])
-  const bare = await mkdtemp(join(tmpdir(), "commit-push-"))
+  const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
   try {
     await git(bare, ["init", "--bare", `--object-format=${format.trim()}`], gitEnv, undefined, signal)
     await copyFile(shallow.trimEnd(), join(bare, "shallow")).catch((error: NodeJS.ErrnoException) => {

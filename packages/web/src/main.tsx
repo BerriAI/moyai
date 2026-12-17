@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@commit/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@commit/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -10,7 +10,7 @@ import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfil
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import type { SettingsSection } from "./components/Settings"
-import { CommitBrand, SidebarToggle } from "./brand"
+import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
@@ -568,7 +568,7 @@ function App({ account, onAccountChange }: {
       <main className="main" inert={mobileOpen}>
         <div className="mobile-menu">
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
-          <CommitBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
+          <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">

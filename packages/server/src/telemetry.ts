@@ -54,7 +54,7 @@ export async function shutdownTelemetry(): Promise<void> {
 }
 
 export function getTracer(): Tracer {
-  return trace.getTracer("commit-server", "2.0.0")
+  return trace.getTracer("moyai-server", "2.0.0")
 }
 
 export function extractTraceContext(
@@ -104,17 +104,17 @@ export function currentTracestate(ctx: Context = context.active()): string | und
   return injectTraceHeaders({}, ctx).tracestate
 }
 
-const meter = metrics.getMeter("commit-server", "2.0.0")
+const meter = metrics.getMeter("moyai-server", "2.0.0")
 
 export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
 ): () => void {
-  const poolMeter = metrics.getMeter("commit-server", "2.0.0")
-  const connections = poolMeter.createObservableGauge("commit.postgres.pool.connections", {
+  const poolMeter = metrics.getMeter("moyai-server", "2.0.0")
+  const connections = poolMeter.createObservableGauge("moyai.postgres.pool.connections", {
     description: "PostgreSQL connections currently in the pool",
   })
-  const waiting = poolMeter.createObservableGauge("commit.postgres.pool.waiting", {
+  const waiting = poolMeter.createObservableGauge("moyai.postgres.pool.waiting", {
     description: "Requests currently queued for a PostgreSQL connection",
   })
   const collect: Parameters<typeof poolMeter.addBatchObservableCallback>[0] = result => {
@@ -127,22 +127,22 @@ export function observePostgresPool(
   return () => poolMeter.removeBatchObservableCallback(collect, instruments)
 }
 
-export const commitMetrics = {
-  warmPoolHits: meter.createCounter("commit.sandbox.warm_pool_hits", {
+export const moyaiMetrics = {
+  warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
     description: "Number of sandbox allocations served from warm pool",
   }),
-  warmPoolMisses: meter.createCounter("commit.sandbox.warm_pool_misses", {
+  warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
     description: "Number of sandbox allocations that missed warm pool",
   }),
-  timeToFirstOutputMs: meter.createHistogram("commit.run.time_to_first_output_ms", {
+  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
     description: "Latency from run start to first streamed token",
     unit: "ms",
   }),
-  checkpointLatencyMs: meter.createHistogram("commit.sandbox.checkpoint_latency_ms", {
+  checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
     description: "Duration of workspace + harness state checkpointing",
     unit: "ms",
   }),
-  runFailures: meter.createCounter("commit.run.failures", {
+  runFailures: meter.createCounter("moyai.run.failures", {
     description: "Total failed runs",
   }),
 }

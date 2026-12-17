@@ -1,6 +1,6 @@
 import React from "react"
 import { Camera, Circle, Download, Film, Image, Maximize, Minimize, Monitor, MousePointer2, PanelRight, Square, X } from "lucide-react"
-import type { ComputerMedia, Session } from "@commit/shared"
+import type { ComputerMedia, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { mediaName, mediaUrl } from "./computerMedia"
 import { DesktopStream } from "./DesktopStream"
@@ -141,7 +141,7 @@ function Captures({ media, sessionId }: { media: ComputerMedia[]; sessionId: str
         {selected && <>
           <div className="computer-toolbar">
             <span>{video ? "Recording" : "Screenshot"}</span>
-            <Button variant="outline" asChild><a href={url} download={"commit-" + mediaName(selected)}><Download /> Download</a></Button>
+            <Button variant="outline" asChild><a href={url} download={"moyai-" + mediaName(selected)}><Download /> Download</a></Button>
             <Button variant="ghost" size="icon" aria-label="Close preview" onClick={() => dialog.current?.close()}><X /></Button>
           </div>
           {video ? <video controls autoPlay muted playsInline src={url} /> : <img alt="Desktop screenshot" src={url} />}

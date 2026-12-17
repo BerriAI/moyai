@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { Run, SessionEvent } from "@commit/shared"
+import type { Run, SessionEvent } from "@moyai/shared"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"

@@ -13,7 +13,7 @@ import { GatewaySettings } from "../gateway/settings.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
-const publicUrl = "https://commit.example.test"
+const publicUrl = "https://moyai.example.test"
 const idpIssuer = "https://idp.example.test"
 const gatewayUrl = "https://gateway.example.test"
 const nextGatewayUrl = "https://next-gateway.example.test"
@@ -24,13 +24,13 @@ const adminPassword = "correct horse battery"
 const memberPassword = "member password 42"
 
 const config = loadConfig({
-  COMMIT_CHECKPOINT_STORAGE: "local",
-  COMMIT_AUTH_MODE: "accounts",
-  COMMIT_PUBLIC_URL: publicUrl,
-  COMMIT_SESSION_SECRET: sessionSecret,
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_AUTH_MODE: "accounts",
+  MOYAI_PUBLIC_URL: publicUrl,
+  MOYAI_SESSION_SECRET: sessionSecret,
   LITELLM_API_URL: gatewayUrl,
   LITELLM_API_KEY: deploymentKey,
-  COMMIT_TEMPORAL_ENABLED: "false",
+  MOYAI_TEMPORAL_ENABLED: "false",
 })
 
 function identityProvider(t: TestContext) {
@@ -41,7 +41,7 @@ function identityProvider(t: TestContext) {
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
     const now = Math.floor(Date.now() / 1000)
     const input = `${encode({ typ: "JWT", alg: "ES256", kid: "idp-key" })}.${encode({
-      iss: idpIssuer, aud: "commit-web", sub: idp.sub, nonce: idp.nonce, iat: now, exp: now + 600,
+      iss: idpIssuer, aud: "moyai-web", sub: idp.sub, nonce: idp.nonce, iat: now, exp: now + 600,
       email: idp.email, email_verified: idp.emailVerified, name: idp.email.split("@")[0], groups: idp.groups,
     })}`
     return `${input}.${sign("sha256", Buffer.from(input), { key: pair.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`
@@ -66,19 +66,19 @@ function identityProvider(t: TestContext) {
   return idp
 }
 
-type Call = Awaited<ReturnType<typeof commit>>["call"]
-type CookieFrom = Awaited<ReturnType<typeof commit>>["cookieFrom"]
+type Call = Awaited<ReturnType<typeof moyai>>["call"]
+type CookieFrom = Awaited<ReturnType<typeof moyai>>["cookieFrom"]
 
 async function signInWithSso(call: Call, cookieFrom: CookieFrom, idp: ReturnType<typeof identityProvider>) {
   const start = await call("POST", "/api/auth/oidc/start")
   const authorize = new URL(start.json().url)
-  assert.equal(authorize.searchParams.get("client_id"), "commit-web")
+  assert.equal(authorize.searchParams.get("client_id"), "moyai-web")
   idp.nonce = authorize.searchParams.get("nonce")!
-  const flow = cookieFrom(start, "__Host-commit_oidc_login")
+  const flow = cookieFrom(start, "__Host-moyai_oidc_login")
   return call("GET", `/auth/oidc/callback?code=code&state=${encodeURIComponent(authorize.searchParams.get("state")!)}`, flow)
 }
 
-async function commit(t: TestContext, options = config, store = new MemoryStore()) {
+async function moyai(t: TestContext, options = config, store = new MemoryStore()) {
   const server = await createServer({ config: options, store })
   t.after(() => server.close())
   const { app } = server
@@ -109,26 +109,26 @@ describe("accounts, roles and settings", () => {
 
   it("keeps an admin who can sign in through SSO shutdown and identity provider changes", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom, store } = await commit(t)
-    const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom, store } = await moyai(t)
+    const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
-    await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "commit-web" })
+    await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)
-    const flow = cookieFrom(start, "__Host-commit_oidc_login")
+    const flow = cookieFrom(start, "__Host-moyai_oidc_login")
     const state = encodeURIComponent(authorize.searchParams.get("state")!)
     idp.nonce = authorize.searchParams.get("nonce")!
-    cookieFrom(await call("GET", `/auth/oidc/callback?code=code&state=${state}`, flow), "__Host-commit_session")
+    cookieFrom(await call("GET", `/auth/oidc/callback?code=code&state=${state}`, flow), "__Host-moyai_session")
     const aliceId = (await call("GET", "/api/admin/users", ada)).json().users.find((u: { email: string }) => u.email === "alice@example.test").id
     await call("PATCH", `/api/admin/users/${aliceId}`, ada, { role: "admin" })
     const again = await call("POST", "/api/auth/oidc/start")
     const againUrl = new URL(again.json().url)
     idp.nonce = againUrl.searchParams.get("nonce")!
-    const relogin = await call("GET", `/auth/oidc/callback?code=code&state=${encodeURIComponent(againUrl.searchParams.get("state")!)}`, cookieFrom(again, "__Host-commit_oidc_login"))
-    const alice = cookieFrom(relogin, "__Host-commit_session")
+    const relogin = await call("GET", `/auth/oidc/callback?code=code&state=${encodeURIComponent(againUrl.searchParams.get("state")!)}`, cookieFrom(again, "__Host-moyai_oidc_login"))
+    const alice = cookieFrom(relogin, "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", alice)).json().user.role, "admin")
     await call("PATCH", `/api/admin/users/${adaId}`, alice, { role: "member" })
-    const switched = await call("PUT", "/api/admin/sso", alice, { issuer: "https://other-idp.example.test", clientId: "commit-web" })
+    const switched = await call("PUT", "/api/admin/sso", alice, { issuer: "https://other-idp.example.test", clientId: "moyai-web" })
     assert.equal(switched.statusCode, 409)
     await call("PATCH", `/api/admin/users/${adaId}`, alice, { role: "admin" })
 
@@ -136,27 +136,27 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { role: "member" })).statusCode, 409)
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { disabled: true })).statusCode, 409)
     assert.equal((await call("DELETE", `/api/admin/users/${adaId}`, ada)).statusCode, 409)
-    await store.putSetting("sso", { issuer: idpIssuer, clientId: "commit-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
+    await store.putSetting("sso", { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ada, { role: "member" })).statusCode, 409)
     assert.equal((await call("GET", "/api/me", ada)).json().user.role, "admin")
   })
 
   it("keeps password sign-in working when saved SSO settings cannot be read or the gateway has no key", async (t) => {
     identityProvider(t)
-    const { call, cookieFrom, store } = await commit(t, loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret,
-      LITELLM_API_URL: gatewayUrl, COMMIT_TEMPORAL_ENABLED: "false",
+    const { call, cookieFrom, store } = await moyai(t, loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret,
+      LITELLM_API_URL: gatewayUrl, MOYAI_TEMPORAL_ENABLED: "false",
     }))
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
-    await store.putSetting("sso", { issuer: idpIssuer, clientId: "commit-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await store.putSetting("sso", { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "unreadable", scopes: "openid", teamClaim: "groups", audience: null })
     const options = await call("GET", "/api/auth/config")
     assert.equal(options.statusCode, 200)
     assert.equal(options.json().ssoSignIn, false)
     assert.equal((await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword })).statusCode, 200)
     const unreadable = (await call("GET", "/api/admin/sso", admin)).json()
     assert.deepEqual([unreadable.configured, unreadable.hasClientSecret], [true, false])
-    const resaved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })
+    const resaved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     assert.equal(resaved.statusCode, 200)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
     const models = await call("GET", "/api/models", admin)
@@ -166,14 +166,14 @@ describe("accounts, roles and settings", () => {
   })
 
   it("creates the platform admin once on first run and signs them in with a password", async (t) => {
-    const { call, cookieFrom } = await commit(t)
+    const { call, cookieFrom } = await moyai(t)
     assert.deepEqual((await call("GET", "/api/auth/config")).json(),
       { mode: "accounts", setupRequired: true, passwordSignIn: true, ssoSignIn: false })
     assert.equal((await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: "short" })).statusCode, 400)
 
     const setup = await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "Ada@Example.test", password: adminPassword })
     assert.equal(setup.statusCode, 200)
-    const admin = cookieFrom(setup, "__Host-commit_account")
+    const admin = cookieFrom(setup, "__Host-moyai_account")
     const me = (await call("GET", "/api/me", admin)).json()
     assert.equal(me.user.role, "admin")
     assert.equal(me.user.email, "ada@example.test")
@@ -188,15 +188,15 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("POST", "/api/auth/password", {}, { email: "nobody@example.test", password: adminPassword })).statusCode, 401)
     const signIn = await call("POST", "/api/auth/password", {}, { email: "ADA@example.test", password: adminPassword })
     assert.equal(signIn.statusCode, 200)
-    assert.equal((await call("GET", "/api/me", cookieFrom(signIn, "__Host-commit_account"))).json().user.role, "admin")
+    assert.equal((await call("GET", "/api/me", cookieFrom(signIn, "__Host-moyai_account"))).json().user.role, "admin")
 
     await call("POST", "/api/auth/logout", admin)
-    assert.equal((await call("GET", "/api/me", { "__Host-commit_account": "forged.value" })).statusCode, 401)
+    assert.equal((await call("GET", "/api/me", { "__Host-moyai_account": "forged.value" })).statusCode, 401)
   })
 
   it("lets admins manage users while members only see their own team", async (t) => {
-    const { call, cookieFrom } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
 
     const created = await call("POST", "/api/admin/users", admin,
       { name: "Grace", email: "grace@example.test", role: "member", teamId: "team-alpha", password: memberPassword })
@@ -207,7 +207,7 @@ describe("accounts, roles and settings", () => {
       { name: "Twin", email: "GRACE@example.test", role: "member", password: memberPassword })).statusCode, 409)
     await call("POST", "/api/admin/users", admin, { name: "Linus", email: "linus@example.test", role: "member", teamId: "team-beta", password: memberPassword })
 
-    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-commit_account")
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     for (const [method, url] of [["GET", "/api/admin/users"], ["POST", "/api/admin/users"], ["GET", "/api/admin/sso"],
       ["PUT", "/api/admin/sso"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
       ["GET", "/api/admin/integrations/slack"]] as const) {
@@ -217,7 +217,7 @@ describe("accounts, roles and settings", () => {
     assert.equal(team.id, "team-alpha")
     assert.deepEqual(team.members.map((m: { email: string }) => m.email), ["grace@example.test"])
     await call("POST", "/api/admin/users", admin, { name: "Solo", email: "solo@example.test", role: "member", password: memberPassword })
-    const solo = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "solo@example.test", password: memberPassword }), "__Host-commit_account")
+    const solo = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "solo@example.test", password: memberPassword }), "__Host-moyai_account")
     assert.deepEqual((await call("GET", "/api/settings/team", solo)).json(), { id: null, alias: null, members: [] })
 
     const promoted = await call("PATCH", `/api/admin/users/${grace.id}`, admin, { role: "admin" })
@@ -241,28 +241,28 @@ describe("accounts, roles and settings", () => {
   })
 
   it("rotates the session when a password user changes their password", async (t) => {
-    const { call, cookieFrom } = await commit(t)
-    const first = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const first = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("POST", "/api/settings/password", first, { currentPassword: "not my password", password: memberPassword })).statusCode, 400)
     const changed = await call("POST", "/api/settings/password", first, { currentPassword: adminPassword, password: memberPassword })
     assert.equal(changed.statusCode, 200)
     assert.equal((await call("GET", "/api/me", first)).statusCode, 401)
-    assert.equal((await call("GET", "/api/me", cookieFrom(changed, "__Host-commit_account"))).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", cookieFrom(changed, "__Host-moyai_account"))).statusCode, 200)
     assert.equal((await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: memberPassword })).statusCode, 200)
 
-    const renamed = await call("PATCH", "/api/settings/profile", cookieFrom(changed, "__Host-commit_account"), { name: "Ada Lovelace" })
+    const renamed = await call("PATCH", "/api/settings/profile", cookieFrom(changed, "__Host-moyai_account"), { name: "Ada Lovelace" })
     assert.equal(renamed.json().user.name, "Ada Lovelace")
   })
 
   it("lets only admins save or clear session defaults and exposes effective defaults to members", async t => {
-    const { call, cookieFrom, store } = await commit(t)
+    const { call, cookieFrom, store } = await moyai(t)
     const path = "/api/admin/settings/session-defaults"
     const input = { harnessId: "codex", modelId: "openai/gpt-5.4" }
     assert.equal((await call("GET", path)).statusCode, 401)
     assert.equal((await call("PUT", path, {}, input)).statusCode, 401)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
-    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-commit_account")
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, member)).statusCode, 403)
     assert.equal((await call("PUT", path, member, input)).statusCode, 403)
     const fallback = { harnessId: "claude-code", modelId: config.defaultModel }
@@ -274,7 +274,7 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(saved.json(), { ...input, fallback })
     assert.deepEqual((await store.getSetting("session_defaults"))?.value, input)
     assert.equal((await call("PUT", path, admin, { harnessId: "not-a-harness" })).statusCode, 400)
-    const replica = await commit(t, config, store)
+    const replica = await moyai(t, config, store)
     assert.deepEqual((await replica.call("GET", path, admin)).json(), saved.json())
     assert.deepEqual((await replica.call("GET", "/api/harnesses", member)).json().defaults, input)
     assert.equal((await call("PUT", path, admin, { harnessId: "" })).statusCode, 200)
@@ -285,13 +285,13 @@ describe("accounts, roles and settings", () => {
   })
 
   it("lets only admins disable harnesses and always keeps at least one enabled", async t => {
-    const { call, cookieFrom, store } = await commit(t)
+    const { call, cookieFrom, store } = await moyai(t)
     const path = "/api/admin/settings/harnesses"
     assert.equal((await call("GET", path)).statusCode, 401)
     assert.equal((await call("PUT", path, {}, { disabledHarnessIds: ["codex"] })).statusCode, 401)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
-    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-commit_account")
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, member)).statusCode, 403)
     assert.equal((await call("PUT", path, member, { disabledHarnessIds: ["codex"] })).statusCode, 403)
 
@@ -336,8 +336,8 @@ describe("accounts, roles and settings", () => {
       ["anthropic/claude-fable-5", "claude-code"],
     ]) {
       const options = { ...config, defaultModel }
-      const { call, cookieFrom, store } = await commit(t, options)
-      const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+      const { call, cookieFrom, store } = await moyai(t, options)
+      const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
       const path = "/api/admin/settings/session-defaults"
       const assertEffective = async (expected: { modelId: string; harnessId: string }) => {
         assert.deepEqual(await resolveSessionDefaults(store, options), expected)
@@ -355,8 +355,8 @@ describe("accounts, roles and settings", () => {
   })
 
   it("keeps the effective default enabled after saving a configured or model-inferred disabled harness", async t => {
-    const { call, cookieFrom } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("PUT", "/api/admin/settings/harnesses", admin, { disabledHarnessIds: ["codex"] })).statusCode, 200)
     for (const harnessId of ["codex", null]) {
       const modelId = "openai/gpt-5.4"
@@ -373,10 +373,10 @@ describe("accounts, roles and settings", () => {
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
     const idp = identityProvider(t)
     const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }
-    const { call, cookieFrom, store } = await commit(t, standalone)
+    const { call, cookieFrom, store } = await moyai(t, standalone)
     const path = "/api/admin/integrations/gateway"
     assert.equal((await call("GET", path)).statusCode, 401)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, admin)).json().url, "")
     assert.deepEqual((await call("GET", "/api/models", admin)).json(), { models: [] })
 
@@ -399,7 +399,7 @@ describe("accounts, roles and settings", () => {
 
     const created = await call("POST", "/api/admin/users", admin, { name: "Bob", email: "bob@example.test", password: memberPassword, role: "member" })
     assert.equal(created.statusCode, 201)
-    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-commit_account")
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, member)).statusCode, 403)
     assert.equal((await call("PUT", path, member, input)).statusCode, 403)
     assert.equal((await call("POST", path + "/test", member)).statusCode, 403)
@@ -407,17 +407,17 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(idp.gatewayRequests, Array(4).fill(`${gatewayUrl}/v1/models`))
     assert.deepEqual(idp.gatewayAuth, Array(4).fill(`Bearer ${token}`))
 
-    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })).statusCode, 200)
-    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/models", sso)).statusCode, 200)
     assert.equal(idp.gatewayAuth.at(-1), `Bearer ${token}`)
     assert.equal((await call("GET", "/api/me", sso)).json().gatewaySignIn, false)
 
-    const replica = await commit(t, standalone, store)
+    const replica = await moyai(t, standalone, store)
     assert.equal((await replica.call("GET", "/api/models", admin)).statusCode, 200)
     const nextToken = randomUUID()
     assert.equal((await call("PUT", path, admin, { ...input, url: nextGatewayUrl, token: nextToken })).statusCode, 200)
-    const nextAdmin = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const nextAdmin = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.deepEqual((await replica.call("POST", path + "/test", nextAdmin)).json(), { modelCount: 1 })
     assert.equal(idp.gatewayRequests.at(-1), `${nextGatewayUrl}/v1/models`)
     assert.equal(idp.gatewayAuth.at(-1), `Bearer ${nextToken}`)
@@ -427,17 +427,17 @@ describe("accounts, roles and settings", () => {
     const idp = identityProvider(t)
     idp.email = "ada@example.test"
     const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }
-    const { call, cookieFrom } = await commit(t, standalone)
+    const { call, cookieFrom } = await moyai(t, standalone)
     const path = "/api/admin/integrations/gateway"
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: idp.email, password: adminPassword }), "__Host-commit_account")
-    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })).statusCode, 200)
-    const before = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: idp.email, password: adminPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
+    const before = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", before)).json().gatewaySignIn, false)
     const exchange = { url: gatewayUrl, method: "token-exchange" }
     assert.equal((await call("POST", path + "/test", before)).statusCode, 400)
     assert.equal((await call("PUT", path, admin, exchange)).statusCode, 200)
     assert.equal((await call("GET", "/api/me", before)).statusCode, 401)
-    const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.deepEqual((await call("POST", path + "/test", alice)).json(), { modelCount: 1 })
     assert.match(idp.gatewayAuth.at(-1) ?? "", /^Bearer [^.]+\.[^.]+\.[^.]+$/)
     const me = (await call("GET", "/api/me", alice)).json()
@@ -453,9 +453,9 @@ describe("accounts, roles and settings", () => {
 
   it("seeds the gateway with an encrypted marker and keeps a seeded connection through an unchanged save", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom, store } = await commit(t)
+    const { call, cookieFrom, store } = await moyai(t)
     const path = "/api/admin/integrations/gateway"
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const seed = await store.getSetting("ai_gateway_seed")
     assert.deepEqual(Object.keys(seed?.value ?? {}), ["marker"])
     assert.ok(typeof seed?.value.marker === "string")
@@ -478,8 +478,8 @@ describe("accounts, roles and settings", () => {
     assert.equal(after?.value.revision, undefined)
 
     idp.email = "ada@example.test"
-    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })).statusCode, 200)
-    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    assert.equal((await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })).statusCode, 200)
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("PUT", path, admin, { url: gatewayUrl, method: "token-exchange" })).statusCode, 200)
     assert.equal((await store.getSetting("ai_gateway"))?.value.revision, undefined)
     assert.equal((await call("GET", "/api/me", sso)).statusCode, 200)
@@ -501,11 +501,11 @@ describe("accounts, roles and settings", () => {
 
   it("tells a password administrator to use single sign-on when the gateway exchanges tokens, without the service key", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const changed = await call("PUT", "/api/admin/integrations/gateway", admin, { url: nextGatewayUrl, method: "token-exchange" })
     assert.equal(changed.statusCode, 200)
-    const login = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const login = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const models = await call("GET", "/api/models", login)
     assert.equal(models.statusCode, 403)
     assert.match(models.json().error, /single sign-on/i)
@@ -515,27 +515,27 @@ describe("accounts, roles and settings", () => {
 
   it("seeds an accounts-only LITELLM_API_BASE and key as a service account, and rejects unsafe gateway roots", async (t) => {
     const idp = identityProvider(t)
-    const local = { COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret, COMMIT_TEMPORAL_ENABLED: "false" }
+    const local = { MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false" }
     const env = { ...local, LITELLM_API_KEY: deploymentKey }
-    const base = await commit(t, loadConfig({ ...env, LITELLM_API_BASE: gatewayUrl + "/v1/" }))
+    const base = await moyai(t, loadConfig({ ...env, LITELLM_API_BASE: gatewayUrl + "/v1/" }))
     const row = await base.store.getSetting("ai_gateway")
     assert.equal(row?.value.method, "service-account")
     assert.equal(row?.value.original, true)
     assert.ok(typeof row?.value.token === "string")
     assert.ok(!Object.values(row?.value ?? {}).includes(deploymentKey))
 
-    const legacy = await commit(t, loadConfig({ ...env, LITELLM_API_BASE: nextGatewayUrl, LITELLM_API_URL: gatewayUrl }))
+    const legacy = await moyai(t, loadConfig({ ...env, LITELLM_API_BASE: nextGatewayUrl, LITELLM_API_URL: gatewayUrl }))
     const legacyRow = await legacy.store.getSetting("ai_gateway")
     assert.equal(legacyRow?.value.method, "token-exchange")
     assert.equal((await legacy.call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword })).statusCode, 200)
 
-    const unsafe = await commit(t, loadConfig({ ...env, LITELLM_API_BASE: ["https://", "user", ":", "pass", "@gateway.example.test/v1"].join("") }))
+    const unsafe = await moyai(t, loadConfig({ ...env, LITELLM_API_BASE: ["https://", "user", ":", "pass", "@gateway.example.test/v1"].join("") }))
     assert.ok(!(await unsafe.store.getSetting("ai_gateway")))
 
     const stored = new MemoryStore()
     await stored.putSetting("ai_gateway", { url: "https://gateway.example.test?x=1", method: "service-account" })
-    const persisted = await commit(t, loadConfig(local), stored)
-    const admin = persisted.cookieFrom(await persisted.call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const persisted = await moyai(t, loadConfig(local), stored)
+    const admin = persisted.cookieFrom(await persisted.call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await persisted.call("GET", "/api/admin/integrations/gateway", admin)).json().url, "")
     assert.deepEqual(idp.gatewayAuth, [])
   })
@@ -543,12 +543,12 @@ describe("accounts, roles and settings", () => {
   it("preserves a deployment-configured HTTP gateway without allowing other non-loopback HTTP settings", async t => {
     const idp = identityProvider(t)
     const options = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret, COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false",
       LITELLM_API_BASE: legacyHttpGateway + "/v1/", LITELLM_API_KEY: deploymentKey,
     })
-    const { call, cookieFrom } = await commit(t, options)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t, options)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const path = "/api/admin/integrations/gateway"
     assert.equal((await call("GET", path, admin)).json().url, legacyHttpGateway)
     assert.equal((await call("PUT", path, admin, { url: legacyHttpGateway + "/v1/", method: "service-account" })).statusCode, 200)
@@ -562,15 +562,15 @@ describe("accounts, roles and settings", () => {
 
   it("accepts a freshly saved in-cluster HTTP gateway and an HTTP accounts bootstrap, but not unsafe or browser-facing HTTP", async t => {
     const idp = identityProvider(t)
-    const env = { COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret, COMMIT_TEMPORAL_ENABLED: "false", LITELLM_API_KEY: deploymentKey }
+    const env = { MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false", LITELLM_API_KEY: deploymentKey }
     const bootstrapped = loadConfig({ ...env, LITELLM_API_URL: legacyHttpGateway + "/v1" })
     assert.equal(bootstrapped.litellmApiUrl, legacyHttpGateway)
     assert.equal(bootstrapped.litellmApiBase, legacyHttpGateway + "/v1")
-    const seeded = await commit(t, bootstrapped)
+    const seeded = await moyai(t, bootstrapped)
     assert.deepEqual([(await seeded.store.getSetting("ai_gateway"))?.value.url, (await seeded.store.getSetting("ai_gateway"))?.value.method], [legacyHttpGateway, "token-exchange"])
 
-    const { call, cookieFrom } = await commit(t, loadConfig(env))
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t, loadConfig(env))
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const path = "/api/admin/integrations/gateway"
     const saved = await call("PUT", path, admin, { url: legacyHttpGateway + "/", method: "service-account", token: "fresh-credential" })
     assert.equal(saved.statusCode, 200)
@@ -581,8 +581,8 @@ describe("accounts, roles and settings", () => {
       assert.equal((await call("PUT", path, admin, { url, method: "service-account", token: "fresh-credential" })).statusCode, 400)
     }
 
-    const browserFacing = { COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret }
-    assert.throws(() => loadConfig({ ...browserFacing, COMMIT_AUTH_MODE: "litellm", LITELLM_API_URL: legacyHttpGateway }), /HTTPS URL or HTTP loopback/)
+    const browserFacing = { MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret }
+    assert.throws(() => loadConfig({ ...browserFacing, MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: legacyHttpGateway }), /HTTPS URL or HTTP loopback/)
     assert.throws(() => new GatewayLogin({ ...bootstrapped, litellmApiBase: legacyHttpGateway + "/v1" }, new MemoryStore()), /HTTPS URL or HTTP loopback/)
   })
 
@@ -714,9 +714,9 @@ describe("accounts, roles and settings", () => {
       assert.deepEqual(await settings.test(async () => assert.fail("unexpected token exchange")), { modelCount: 0 })
       const tagged = url === gatewayUrl
       assert.deepEqual(requests.splice(0), [
-        { url: url + "/v1/models", tags: tagged ? "commit" : null, agent: tagged ? "Commit" : null },
-        { url: url + "/v1/chat/completions", tags: tagged ? "commit,commit-harness:codex" : null, agent: tagged ? "Commit" : null },
-        { url: url + "/v1/models", tags: tagged ? "commit" : null, agent: tagged ? "Commit" : null },
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
       ])
     }
   })
@@ -751,29 +751,29 @@ describe("accounts, roles and settings", () => {
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("POST", "/api/auth/oidc/start")).statusCode, 503)
 
-    const invalid = await call("PUT", "/api/admin/sso", admin, { issuer: "https://unreachable.example.test", clientId: "commit-web" })
+    const invalid = await call("PUT", "/api/admin/sso", admin, { issuer: "https://unreachable.example.test", clientId: "moyai-web" })
     assert.equal(invalid.statusCode, 400)
-    const saved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web", clientSecret: "idp-client-value" })
+    const saved = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), {
-      configured: true, issuer: idpIssuer, clientId: "commit-web", hasClientSecret: true, scopes: "openid profile email offline_access",
+      configured: true, issuer: idpIssuer, clientId: "moyai-web", hasClientSecret: true, scopes: "openid profile email offline_access",
       teamClaim: "groups", audience: "", callbackUrl: `${publicUrl}/auth/oidc/callback`, updatedAt: saved.json().updatedAt,
     })
     assert.doesNotMatch(saved.body, /idp-client-value/)
-    const kept = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web", teamClaim: "groups" })
+    const kept = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", teamClaim: "groups" })
     assert.equal(kept.json().hasClientSecret, true)
-    const removedSecret = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web", removeClientSecret: true })
+    const removedSecret = await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", removeClientSecret: true })
     assert.equal(removedSecret.json().hasClientSecret, false)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, true)
 
     const signIn = () => signInWithSso(call, cookieFrom, idp)
     const callback = await signIn()
     assert.equal(callback.headers.location, "/")
-    const alice = cookieFrom(callback, "__Host-commit_session")
+    const alice = cookieFrom(callback, "__Host-moyai_session")
     const me = (await call("GET", "/api/me", alice)).json()
     assert.deepEqual([me.user.role, me.user.teamId, me.signIn], ["member", "team-alpha", "sso"])
     assert.equal((await call("GET", "/api/admin/users", alice)).statusCode, 403)
@@ -803,7 +803,7 @@ describe("accounts, roles and settings", () => {
 
     await call("PATCH", `/api/admin/users/${aliceRow.id}`, admin, { disabled: false })
     assert.equal((await call("GET", "/api/me", alice)).statusCode, 401)
-    const ssoAdmin = cookieFrom(await signIn(), "__Host-commit_session")
+    const ssoAdmin = cookieFrom(await signIn(), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/settings/team", ssoAdmin)).json().id, "team-beta")
     const adaId = (await call("GET", "/api/me", admin)).json().user.id
     assert.equal((await call("PATCH", `/api/admin/users/${adaId}`, ssoAdmin, { role: "member" })).statusCode, 200)
@@ -814,57 +814,57 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/me", ssoAdmin)).statusCode, 401)
     assert.deepEqual((await call("GET", "/api/admin/users", admin)).json().users.map((u: { email: string }) => u.email), ["ada@example.test"])
 
-    const beforeReconnect = cookieFrom(await signIn(), "__Host-commit_session")
+    const beforeReconnect = cookieFrom(await signIn(), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 200)
     assert.equal((await call("DELETE", "/api/admin/sso", admin)).statusCode, 200)
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, false)
-    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })
+    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 401)
   })
 
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {
     const idp = identityProvider(t)
     const seeded = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: sessionSecret, COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_SSO_ISSUER: `${idpIssuer}/`, COMMIT_SSO_CLIENT_ID: "commit-web", COMMIT_SSO_CLIENT_SECRET: "idp-client-value",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret, MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SSO_ISSUER: `${idpIssuer}/`, MOYAI_SSO_CLIENT_ID: "moyai-web", MOYAI_SSO_CLIENT_SECRET: "idp-client-value",
     })
     const store = new MemoryStore()
-    const { call, cookieFrom } = await commit(t, seeded, store)
+    const { call, cookieFrom } = await moyai(t, seeded, store)
     assert.deepEqual((await call("GET", "/api/auth/config")).json(), { mode: "accounts", setupRequired: false, passwordSignIn: true, ssoSignIn: true })
     assert.equal((await call("POST", "/api/auth/setup", {}, { name: "Mallory", email: "mallory@example.test", password: adminPassword })).statusCode, 409)
 
-    const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", alice)).json().user.role, "admin")
     const sso = (await call("GET", "/api/admin/sso", alice)).json()
-    assert.deepEqual([sso.issuer, sso.clientId, sso.hasClientSecret], [idpIssuer, "commit-web", true])
+    assert.deepEqual([sso.issuer, sso.clientId, sso.hasClientSecret], [idpIssuer, "moyai-web", true])
     Object.assign(idp, { sub: "okta-carol", email: "carol@example.test" })
-    const carol = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const carol = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", carol)).json().user.role, "member")
 
     const ids = Object.fromEntries((await call("GET", "/api/admin/users", alice)).json().users.map((u: { email: string; id: string }) => [u.email, u.id]))
     assert.equal((await call("PATCH", `/api/admin/users/${ids["carol@example.test"]}`, alice, { role: "admin" })).statusCode, 200)
     assert.equal((await call("PATCH", `/api/admin/users/${ids["alice@example.test"]}`, alice, { role: "member" })).statusCode, 200)
     Object.assign(idp, { sub: "okta-alice", email: "alice@example.test" })
-    const again = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const again = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", again)).json().user.role, "member")
 
-    assert.equal((await call("PUT", "/api/admin/sso", carol, { issuer: idpIssuer, clientId: "commit-web", teamClaim: "teams" })).statusCode, 200)
-    const restarted = await commit(t, seeded, store)
+    assert.equal((await call("PUT", "/api/admin/sso", carol, { issuer: idpIssuer, clientId: "moyai-web", teamClaim: "teams" })).statusCode, 200)
+    const restarted = await moyai(t, seeded, store)
     assert.equal((await restarted.call("GET", "/api/admin/sso", carol)).json().teamClaim, "teams")
   })
 
   it("attaches an SSO sign-in to the password account with the same email instead of adding a user", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Mo", email: "mo@example.test", password: memberPassword, role: "member", teamId: "team-alpha" })
-    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web", clientSecret: "idp-client-value" })
+    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
     const adminId = (await call("GET", "/api/me", admin)).json().user.id
 
     // Entra ID and other common identity providers omit email_verified from the ID token.
     Object.assign(idp, { sub: "okta-ada", email: "ADA@example.test", emailVerified: undefined })
-    const ada = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const ada = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     const me = (await call("GET", "/api/me", ada)).json()
     assert.deepEqual([me.user.role, me.user.teamId, me.signIn, me.directoryId], ["admin", "team-alpha", "sso", adminId])
 
@@ -875,7 +875,7 @@ describe("accounts, roles and settings", () => {
 
     // The identity provider moves them to another team; still the same single directory row.
     idp.groups = ["team-beta"]
-    const moved = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const moved = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", moved)).json().user.teamId, "team-beta")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.find((u: { id: string }) => u.id === adminId).teamId, "team-beta")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
@@ -883,30 +883,30 @@ describe("accounts, roles and settings", () => {
     // The password sign-in stays available alongside the SSO sign-in.
     const password = await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword })
     assert.equal(password.statusCode, 200)
-    const viaPassword = (await call("GET", "/api/me", cookieFrom(password, "__Host-commit_account"))).json()
+    const viaPassword = (await call("GET", "/api/me", cookieFrom(password, "__Host-moyai_account"))).json()
     assert.deepEqual([viaPassword.user.id, viaPassword.signIn, viaPassword.directoryId], [adminId, "password", adminId])
 
     Object.assign(idp, { sub: "okta-mo", email: "mo@example.test", emailVerified: true, groups: ["team-alpha"] })
-    const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", mo)).json().user.role, "member")
     Object.assign(idp, { sub: "okta-impostor", email: "ada@example.test", emailVerified: false })
-    const impostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const impostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", impostor)).json().user.role, "member")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 3)
 
     // Only boolean true or an absent email_verified claim vouches for the email; "false" does not link.
     Object.assign(idp, { sub: "okta-string-impostor", email: "ada@example.test", emailVerified: "false" })
-    const stringImpostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const stringImpostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", stringImpostor)).json().user.role, "member")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 4)
   })
 
   it("rejects an SSO sign-in for a disabled password account and revokes grants without adding a user", async (t) => {
     const idp = identityProvider(t)
-    const { call, cookieFrom, store } = await commit(t)
-    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-commit_account")
+    const { call, cookieFrom, store } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", password: memberPassword, role: "member" })
-    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "commit-web" })
+    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     const graceId = (await call("GET", "/api/admin/users", admin)).json().users
       .find((u: { email: string }) => u.email === "grace@example.test").id
     await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: true })
@@ -914,13 +914,13 @@ describe("accounts, roles and settings", () => {
     Object.assign(idp, { sub: "okta-grace", email: "grace@example.test" })
     const blocked = await signInWithSso(call, cookieFrom, idp)
     assert.equal(blocked.headers.location, "/?signin=disabled")
-    assert.ok(!blocked.cookies.some(c => c.name === "__Host-commit_session" && c.value))
+    assert.ok(!blocked.cookies.some(c => c.name === "__Host-moyai_session" && c.value))
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
     assert.deepEqual(await store.listGatewayGrants("oidc-"), [])
 
     // Restoring access links the next SSO sign-in to the same row; disabling signs both methods out again.
     await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: false })
-    const grace = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-commit_session")
+    const grace = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.deepEqual([(await call("GET", "/api/me", grace)).json().user.role, (await call("GET", "/api/me", grace)).json().directoryId], ["member", graceId])
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
     await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: true })
@@ -932,7 +932,7 @@ describe("accounts, roles and settings", () => {
   it("merges a duplicate SSO row created before linking into the password account on the next sign-in", async () => {
     const store = new MemoryStore()
     const accounts = new Accounts(config, store)
-    // A password member plus the duplicate SSO admin row an earlier Commit created for the same email.
+    // A password member plus the duplicate SSO admin row an earlier Moyai created for the same email.
     await store.createUser({
       id: "user-mo", email: "mo@example.test", name: "Mo", role: "member", teamId: "team-old",
       passwordHash: await hashPassword(memberPassword), disabled: false, sessionEpoch: 0, grantIds: [],
@@ -1090,13 +1090,13 @@ describe("accounts, roles and settings", () => {
     identityProvider(t)
     const store = new MemoryStore()
     const sso = new SsoConfiguration(config, store)
-    const seed = { issuer: idpIssuer, clientId: "commit-web", clientSecret: "idp-client-value" }
+    const seed = { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" }
     assert.equal(await sso.seed({ ...seed, issuer: "https://typo.example.test" }), "unreachable")
     assert.equal((await sso.view()).configured, false)
 
     assert.equal(await sso.seed(seed), "applied")
     assert.equal((await sso.view()).issuer, idpIssuer)
-    const rotated = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_PUBLIC_URL: publicUrl, COMMIT_SESSION_SECRET: `${sessionSecret}-rotated` })
+    const rotated = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: `${sessionSecret}-rotated` })
     assert.equal(await new SsoConfiguration(rotated, store).seed(seed), "applied")
     assert.equal(await sso.seed(seed), "applied")
     await store.putSetting(SSO_SETTING_KEY, null)

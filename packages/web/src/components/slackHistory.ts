@@ -1,4 +1,4 @@
-import type { SlackThreadPage } from "@commit/shared"
+import type { SlackThreadPage } from "@moyai/shared"
 
 export function accessDenied(error: unknown) {
   return error instanceof Error && "status" in error && [401, 403, 404, 409].includes(Number(error.status))

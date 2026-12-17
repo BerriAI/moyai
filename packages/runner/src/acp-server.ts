@@ -85,7 +85,7 @@ export function registerAcpServer(
     if (method === "initialize") {
       return rpcResult(id, {
         protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: "commit-sandbox-acp", version: "1.0.0" },
+        agentInfo: { name: "moyai-sandbox-acp", version: "1.0.0" },
         capabilities: {
           status: true,
           steer: true,

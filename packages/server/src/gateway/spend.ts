@@ -117,16 +117,16 @@ function normalizeSpendRow(row: z.infer<typeof SpendLogRowSchema>): GatewaySpend
   const metaSession = typeof metadata?.session_id === "string" && metadata.session_id.trim()
     ? metadata.session_id.trim() : null
   const sessionId =
-    readHeaderValue(metadata, "x-commit-session-id")
+    readHeaderValue(metadata, "x-moyai-session-id")
     ?? (row.session_id?.trim() || null)
     ?? readHeaderValue(metadata, "x-litellm-session-id")
     ?? metaSession
   const userId =
-    readHeaderValue(metadata, "x-commit-user-id")
+    readHeaderValue(metadata, "x-moyai-user-id")
     ?? (row.end_user?.trim() || null)
     ?? (row.user?.trim() || null)
   const teamId =
-    readHeaderValue(metadata, "x-commit-team-id")
+    readHeaderValue(metadata, "x-moyai-team-id")
     ?? (row.team_id?.trim() || null)
   const model = (row.model_group?.trim() || row.model?.trim() || "unknown")
   const provider = (row.custom_llm_provider?.trim() || inferProvider(model))

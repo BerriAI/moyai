@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Slack, Trash2 } from "lucide-react"
-import type { Session, SessionFolder } from "@commit/shared"
+import type { Session, SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })

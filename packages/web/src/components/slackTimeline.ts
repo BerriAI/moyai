@@ -1,4 +1,4 @@
-import { slackVisibleText, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@commit/shared"
+import { slackVisibleText, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
 
 export interface SlackMessageView extends SlackThreadMessage {
   channel: string

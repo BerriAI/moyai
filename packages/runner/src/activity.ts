@@ -1,4 +1,4 @@
-import type { RunnerActivity } from "@commit/shared"
+import type { RunnerActivity } from "@moyai/shared"
 
 export class ActivityTracker {
   private sessionId: string | null = null

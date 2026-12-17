@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { it } from "node:test"
-import { DEFAULT_HARNESSES } from "@commit/shared"
+import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
 
@@ -19,7 +19,7 @@ it("offers each authorized MCP independently and only over negotiated HTTP", () 
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
-  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "commit", "sessions", "orchestration", "hindsight"])
+  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "orchestration", "hindsight"])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, hindsight }, http), [{
     name: "hindsight", type: "http", url: hindsight.url,
     headers: [{ name: "Authorization", value: "Bearer example-memory" }],
@@ -35,14 +35,14 @@ it("offers each authorized MCP independently and only over negotiated HTTP", () 
 })
 
 it("limits the gateway host exception to the delegation route", t => {
-  const previous = process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
+  const previous = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
   t.after(() => {
-    if (previous === undefined) delete process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
-    else process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = previous
+    if (previous === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
+    else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous
   })
-  process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
-  assert.equal(turnMcpServers({ gatewayBaseUrl, delegation }, http)[0]?.name, "commit")
-  assert.throws(() => turnMcpServers({ gatewayBaseUrl, hindsight }, http), /COMMIT_ALLOWED_GATEWAY_HOSTS/)
+  process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
+  assert.equal(turnMcpServers({ gatewayBaseUrl, delegation }, http)[0]?.name, "moyai")
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, hindsight }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: hindsight }, http), /Invalid delegation/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: { ...delegation, url: "file:///example" } }, http))
   assert.equal(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http)[0]?.name, "sessions")
@@ -56,33 +56,33 @@ it("limits the gateway host exception to the delegation route", t => {
 })
 
 it("passes fresh credentials to ACP new and load and redacts echoes before streaming", async t => {
-  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-turn-mcp-"))
-  const previousServer = process.env.COMMIT_INTERNAL_URL
-  const previousAllowlist = process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
-  process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = new URL(gatewayBaseUrl).hostname
-  process.env.COMMIT_INTERNAL_URL = "https://commit.example"
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-turn-mcp-"))
+  const previousServer = process.env.MOYAI_INTERNAL_URL
+  const previousAllowlist = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
+  process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = new URL(gatewayBaseUrl).hostname
+  process.env.MOYAI_INTERNAL_URL = "https://moyai.example"
   t.after(() => {
-    if (previousServer === undefined) delete process.env.COMMIT_INTERNAL_URL
-    else process.env.COMMIT_INTERNAL_URL = previousServer
-    if (previousAllowlist === undefined) delete process.env.COMMIT_ALLOWED_GATEWAY_HOSTS
-    else process.env.COMMIT_ALLOWED_GATEWAY_HOSTS = previousAllowlist
+    if (previousServer === undefined) delete process.env.MOYAI_INTERNAL_URL
+    else process.env.MOYAI_INTERNAL_URL = previousServer
+    if (previousAllowlist === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
+    else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previousAllowlist
   })
   const app = createRunnerApp({ workspaceDir })
   const path = process.env.PATH
-  const previousAuthFlag = process.env.COMMIT_TEST_AUTH_FLAG
-  const previousTokenFlag = process.env.COMMIT_TEST_TOKEN_FLAG
+  const previousAuthFlag = process.env.MOYAI_TEST_AUTH_FLAG
+  const previousTokenFlag = process.env.MOYAI_TEST_TOKEN_FLAG
   t.after(async () => {
     process.env.PATH = path
-    if (previousAuthFlag === undefined) delete process.env.COMMIT_TEST_AUTH_FLAG
-    else process.env.COMMIT_TEST_AUTH_FLAG = previousAuthFlag
-    if (previousTokenFlag === undefined) delete process.env.COMMIT_TEST_TOKEN_FLAG
-    else process.env.COMMIT_TEST_TOKEN_FLAG = previousTokenFlag
+    if (previousAuthFlag === undefined) delete process.env.MOYAI_TEST_AUTH_FLAG
+    else process.env.MOYAI_TEST_AUTH_FLAG = previousAuthFlag
+    if (previousTokenFlag === undefined) delete process.env.MOYAI_TEST_TOKEN_FLAG
+    else process.env.MOYAI_TEST_TOKEN_FLAG = previousTokenFlag
     await app.close()
     await rm(workspaceDir, { recursive: true, force: true })
   })
-  process.env.COMMIT_TEST_AUTH_FLAG = "true"
-  process.env.COMMIT_TEST_TOKEN_FLAG = "1"
-  await writeFile(join(workspaceDir, "commit-custom-acp"), `#!${process.execPath}
+  process.env.MOYAI_TEST_AUTH_FLAG = "true"
+  process.env.MOYAI_TEST_TOKEN_FLAG = "1"
+  await writeFile(join(workspaceDir, "moyai-custom-acp"), `#!${process.execPath}
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
 let observed
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
@@ -129,7 +129,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
         sessionLookup: { ...sessionLookup, token: "example-lookup-" + method },
         gatewayBaseUrl, gatewayApiKey: "example-key", delegation: { ...delegation, token: "example-" + method },
-        attribution: { "x-commit-user-id": "sample", "x-commit-session-id": sessionId, "x-commit-run-id": runId, "x-commit-harness-id": "custom" },
+        attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
       },
     })
     assert.equal(response.statusCode, 200)
@@ -141,8 +141,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
       continue
     }
     assert.equal(unavailable.length, 0)
-    assert.ok(response.body.includes(`session/${method} commit Bearer [REDACTED]`))
-    assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://commit.example/api/internal/slack`))
+    assert.ok(response.body.includes(`session/${method} moyai Bearer [REDACTED]`))
+    assert.ok(response.body.includes(`session/${method} slack Bearer [REDACTED] https://moyai.example/api/internal/slack`))
     assert.ok(response.body.includes(`session/${method} sessions Bearer [REDACTED]`))
     assert.ok(!response.body.includes("example-lookup-" + method))
     assert.ok(!response.body.includes("wrong.example"))

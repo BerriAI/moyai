@@ -1,7 +1,7 @@
 import {
   GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
-} from "@commit/shared"
+} from "@moyai/shared"
 
 export interface ToolStep {
   id: string
@@ -41,7 +41,7 @@ export function toolLabel(title: unknown, details?: ToolActivityDetails): string
   if (details?.command || (details?.kind === "execute" && !details.path)) return "Run command"
   const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
   if (typeof title !== "string") return fallback
-  const name = title.replace(/^mcp__(?:slack|slack_files)__(?=[a-z_]+$)/i, "Slack ").replace(/^(?:mcp__)?(?:litellm|skills|images|commit)(?::\s*|__|\.|\s+)/i, "")
+  const name = title.replace(/^mcp__(?:slack|slack_files)__(?=[a-z_]+$)/i, "Slack ").replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
   if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
   if (/^(run|exec|bash|shell|terminal)(?=$|[\s_:(-])/i.test(name)) return "Run command"
   if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {

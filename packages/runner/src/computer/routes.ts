@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import websocket from "@fastify/websocket"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@commit/shared"
+import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { StaleWriterError } from "../activity.js"
 import { Computer } from "./computer.js"
 import { computerMcp } from "./mcp.js"
@@ -38,7 +38,7 @@ export function registerComputer(app: FastifyInstance) {
   void app.register(async routes => {
     routes.addHook("preHandler", async (request, reply) => {
       reply.header("cache-control", "no-store")
-      if (!ownerKey || request.headers["x-commit-computer"] !== ownerKey) return reply.code(403).send()
+      if (!ownerKey || request.headers["x-moyai-computer"] !== ownerKey) return reply.code(403).send()
     })
     routes.get("/computer", async () => computer.state())
     routes.post("/computer", async (request, reply) => {

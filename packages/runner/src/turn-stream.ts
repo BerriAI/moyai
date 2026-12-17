@@ -1,5 +1,5 @@
 import type { ServerResponse } from "node:http"
-import type { RunnerStreamEvent } from "@commit/shared"
+import type { RunnerStreamEvent } from "@moyai/shared"
 import { StaleWriterError } from "./activity.js"
 
 // Postgres holds committed output. Retain a bounded tail only for the interval

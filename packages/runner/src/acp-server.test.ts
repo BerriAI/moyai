@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
-import { DEFAULT_HARNESSES, type RunnerTurnRequest } from "@commit/shared"
+import { DEFAULT_HARNESSES, type RunnerTurnRequest } from "@moyai/shared"
 import { ActivityTracker } from "./activity.js"
 import { registerAcpServer } from "./acp-server.js"
 import { ORCHESTRATION_SKILL_NAME } from "./orchestration-skill.js"
@@ -206,7 +206,7 @@ describe("sandbox peer ACP adapter", () => {
 })
 
 describe("built-in orchestration skill", () => {
-  it("exposes commit-orchestration via search_skills and load_skill even without LiteLLM Skills Hub", async (t) => {
+  it("exposes moyai-orchestration via search_skills and load_skill even without LiteLLM Skills Hub", async (t) => {
     const app = Fastify({ logger: false })
     const skills = registerSkills(app)
     await app.listen({ host: "127.0.0.1", port: 0 })
@@ -226,14 +226,14 @@ describe("built-in orchestration skill", () => {
       gatewayBaseUrl: "https://gateway.example.test/v1",
       gatewayApiKey: randomBytes(12).toString("hex"),
       orchestration: {
-        url: "https://commit.example.test/api/internal/orchestration/run-orch",
+        url: "https://moyai.example.test/api/internal/orchestration/run-orch",
         token: randomBytes(16).toString("hex"),
       },
       attribution: {
-        "x-commit-user-id": "user-1",
-        "x-commit-session-id": "sess-orch",
-        "x-commit-run-id": "run-orch",
-        "x-commit-harness-id": DEFAULT_HARNESSES[0].id,
+        "x-moyai-user-id": "user-1",
+        "x-moyai-session-id": "sess-orch",
+        "x-moyai-run-id": "run-orch",
+        "x-moyai-harness-id": DEFAULT_HARNESSES[0].id,
       },
     } as unknown as RunnerTurnRequest
 

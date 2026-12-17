@@ -2,7 +2,7 @@
 // no longer exist; one reload fetches the new index.html and recovers. The
 // sessionStorage guard keeps a genuinely broken deploy from turning that
 // recovery into an infinite reload loop.
-const RELOAD_STATE_KEY = "commit:chunk-reload"
+const RELOAD_STATE_KEY = "moyai:chunk-reload"
 const RELOAD_WINDOW_MS = 60_000
 
 const chunkErrorMessages = [

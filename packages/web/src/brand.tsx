@@ -1,18 +1,18 @@
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import markWhite from "./assets/commit-mark-white.svg"
-import markBlue from "./assets/commit-mark-blue.svg"
+import markWhite from "./assets/moyai-mark-white.svg"
+import markBlue from "./assets/moyai-mark-blue.svg"
 import "./brand.css"
 
-export function CommitBrand({ onClick, compact }: { onClick?: () => void; compact?: boolean }) {
+export function MoyaiBrand({ onClick, compact }: { onClick?: () => void; compact?: boolean }) {
   const brand = <>
-    <img className="commit-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
-    <img className="commit-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
+    <img className="moyai-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
+    <img className="moyai-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
     {!compact && "Commit"}
   </>
   return onClick
-    ? <button type="button" className="commit-brand" aria-label="Commit home" onClick={onClick}>{brand}</button>
-    : <span className="commit-brand">{brand}</span>
+    ? <button type="button" className="moyai-brand" aria-label="Commit home" onClick={onClick}>{brand}</button>
+    : <span className="moyai-brand">{brand}</span>
 }
 
 export function Initials({ name }: { name: string }) {

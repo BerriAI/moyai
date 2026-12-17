@@ -13,9 +13,9 @@ import { SsoConfiguration, type SsoInput } from "./sso.js"
 
 const idpIssuer = "https://idp.example.test"
 const gatewayUrl = "https://gateway.example.test"
-const publicUrl = "https://commit.example.test"
+const publicUrl = "https://moyai.example.test"
 const callback = `${publicUrl}/auth/oidc/callback`
-const clientId = "commit-web-client"
+const clientId = "moyai-web-client"
 const testSecret = ["unit", "test", "oidc", "session", "secret", "32chars"].join("-")
 
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
@@ -70,12 +70,12 @@ function discoveryDoc() {
 }
 
 const accountsConfig = loadConfig({
-  COMMIT_CHECKPOINT_STORAGE: "local",
-  COMMIT_AUTH_MODE: "accounts",
-  COMMIT_PUBLIC_URL: publicUrl,
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_AUTH_MODE: "accounts",
+  MOYAI_PUBLIC_URL: publicUrl,
   LITELLM_API_URL: gatewayUrl,
-  COMMIT_SESSION_SECRET: testSecret,
-  COMMIT_TEMPORAL_ENABLED: "false",
+  MOYAI_SESSION_SECRET: testSecret,
+  MOYAI_TEMPORAL_ENABLED: "false",
 })
 
 const ssoSettings = { issuer: idpIssuer, clientId, clientSecret: "test-client-value", audience: "litellm-gateway" }
@@ -96,27 +96,27 @@ async function serverWithSso(config: AppConfig, settings: SsoInput = ssoSettings
 describe("OIDC login and direct LiteLLM JWT forwarding", () => {
   it("replaces environment OIDC settings with SSO configured in Settings", () => {
     assert.throws(
-      () => loadConfig({ COMMIT_AUTH_MODE: "oidc", COMMIT_OIDC_ISSUER: idpIssuer, COMMIT_OIDC_CLIENT_ID: clientId }),
-      /COMMIT_AUTH_MODE=accounts/,
+      () => loadConfig({ MOYAI_AUTH_MODE: "oidc", MOYAI_OIDC_ISSUER: idpIssuer, MOYAI_OIDC_CLIENT_ID: clientId }),
+      /MOYAI_AUTH_MODE=accounts/,
     )
     assert.equal(
-      loadConfig({ COMMIT_AUTH_MODE: "accounts", COMMIT_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }).litellmApiUrl,
+      loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }).litellmApiUrl,
       "http://gateway.example.test",
     )
     assert.throws(
-      () => loadConfig({ COMMIT_AUTH_MODE: "accounts", LITELLM_API_URL: "http://gateway.example.test?team=a" }),
+      () => loadConfig({ MOYAI_AUTH_MODE: "accounts", LITELLM_API_URL: "http://gateway.example.test?team=a" }),
       /LITELLM_API_URL/,
     )
     assert.throws(
-      () => loadConfig({ COMMIT_AUTH_MODE: "litellm", COMMIT_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }),
+      () => loadConfig({ MOYAI_AUTH_MODE: "litellm", MOYAI_SESSION_SECRET: testSecret, LITELLM_API_URL: "http://gateway.example.test" }),
       /LITELLM_API_URL/,
     )
-    const standalone = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_SESSION_SECRET: testSecret })
+    const standalone = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: testSecret })
     assert.equal(standalone.litellmApiUrl, undefined)
 
     assert.throws(
       () => new OidcLogin({ ...oidcWithGatewayConfig, sessionSecret: "short" }, new MemoryStore()),
-      /COMMIT_SESSION_SECRET/,
+      /MOYAI_SESSION_SECRET/,
     )
     assert.throws(
       () => new OidcLogin({ ...oidcWithGatewayConfig, issuer: "http://idp.example.test" }, new MemoryStore()),
@@ -431,7 +431,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         const nowSec = Math.floor(now / 1000)
         if (body.get("grant_type") === "authorization_code") {
           const headers = new Headers(init?.headers)
-          const expectedBasic = `Basic ${Buffer.from("commit-web-client:test-client-value").toString("base64")}`
+          const expectedBasic = `Basic ${Buffer.from("moyai-web-client:test-client-value").toString("base64")}`
           assert.equal(headers.get("authorization"), expectedBasic)
           assert.equal(body.get("client_secret"), null)
           accessJwt1 = signJwt(key, {
@@ -573,7 +573,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       assert.equal(start1.statusCode, 200)
       const authUrl1 = new URL(start1.json().url)
       nextNonce = authUrl1.searchParams.get("nonce")!
-      const flowCookie1 = start1.cookies.find((c) => c.name === "__Host-commit_oidc_login")!
+      const flowCookie1 = start1.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
       assert.ok(flowCookie1)
 
       const cb1 = await server.app.inject({
@@ -583,7 +583,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       })
       assert.equal(cb1.statusCode, 303)
       assert.equal(cb1.headers.location, "/")
-      const sessionCookie1 = cb1.cookies.find((c) => c.name === "__Host-commit_session")!
+      const sessionCookie1 = cb1.cookies.find((c) => c.name === "__Host-moyai_session")!
       assert.ok(sessionCookie1)
 
       const me1 = await server.app.inject({
@@ -626,13 +626,13 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       const start2 = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
       const authUrl2 = new URL(start2.json().url)
       nextNonce = authUrl2.searchParams.get("nonce")!
-      const flowCookie2 = start2.cookies.find((c) => c.name === "__Host-commit_oidc_login")!
+      const flowCookie2 = start2.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
       const cb2 = await server.app.inject({
         method: "GET",
         url: `/auth/oidc/callback?code=code-bob&state=${encodeURIComponent(authUrl2.searchParams.get("state")!)}`,
         cookies: { [flowCookie2.name]: flowCookie2.value },
       })
-      const sessionCookie2 = cb2.cookies.find((c) => c.name === "__Host-commit_session")!
+      const sessionCookie2 = cb2.cookies.find((c) => c.name === "__Host-moyai_session")!
       const forbidden = await server.app.inject({
         method: "GET",
         url: `/api/sessions/${aliceSessionId}`,
@@ -685,7 +685,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         assert.equal(start.statusCode, 200)
         const authUrl = new URL(start.json().url)
         nextNonce = authUrl.searchParams.get("nonce")!
-        const flowCookie = start.cookies.find((c) => c.name === "__Host-commit_oidc_login")!
+        const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
         const cookies: Record<string, string> = { [flowCookie.name]: flowCookie.value }
         if (existing) cookies[existing.name] = existing.value
         const cb = await server.app.inject({
@@ -695,7 +695,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         })
         assert.equal(cb.statusCode, 303)
         assert.equal(cb.headers.location, "/")
-        return cb.cookies.find((c) => c.name === "__Host-commit_session")!
+        return cb.cookies.find((c) => c.name === "__Host-moyai_session")!
       }
       const me = (cookie: { name: string; value: string }) =>
         server.app.inject({ method: "GET", url: "/api/me", cookies: { [cookie.name]: cookie.value } })
@@ -755,25 +755,25 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     })
 
     const standaloneConfig = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "accounts",
-      COMMIT_PUBLIC_URL: publicUrl,
-      COMMIT_SESSION_SECRET: testSecret,
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "accounts",
+      MOYAI_PUBLIC_URL: publicUrl,
+      MOYAI_SESSION_SECRET: testSecret,
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
     const server = await serverWithSso(standaloneConfig, { issuer: idpIssuer, clientId })
     try {
       const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
       const authUrl = new URL(start.json().url)
       expectedNonce = authUrl.searchParams.get("nonce")!
-      const flowCookie = start.cookies.find((c) => c.name === "__Host-commit_oidc_login")!
+      const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
       const cb = await server.app.inject({
         method: "GET",
         url: `/auth/oidc/callback?code=code-1&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`,
         cookies: { [flowCookie.name]: flowCookie.value },
       })
       assert.equal(cb.statusCode, 303)
-      const sessionCookie = cb.cookies.find((c) => c.name === "__Host-commit_session")!
+      const sessionCookie = cb.cookies.find((c) => c.name === "__Host-moyai_session")!
       const me = await server.app.inject({
         method: "GET",
         url: "/api/me",
@@ -1275,7 +1275,7 @@ describe("OIDC recovery during a running turn", () => {
         const start = await app.inject({ method: "POST", url: oidc.startPath })
         const params = new URL(start.json().url).searchParams
         nonce = params.get("nonce")!
-        const flow = start.cookies.find(c => c.name.endsWith("commit_oidc_login"))!
+        const flow = start.cookies.find(c => c.name.endsWith("moyai_oidc_login"))!
         const callback = await app.inject({
           method: "GET", url: oidc.callbackPath, query: { code: "example-code", state: params.get("state")! },
           cookies: { [flow.name]: flow.value, ...(previous && { [oidc.sessionCookie]: previous }) },

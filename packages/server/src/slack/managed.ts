@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { WebClient } from "@slack/web-api"
-import { managerCallback, slackManagerScopes, type Session } from "@commit/shared"
+import { managerCallback, slackManagerScopes, type Session } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
@@ -75,7 +75,7 @@ export class ManagedApps {
       || session.userId !== user.id || session.teamId !== user.teamId) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
     if (!settings?.workspaceId || !settings.botToken || !this.publicUrl.startsWith("https://")) {
-      throw new WorkspaceError("Ask an admin to connect Slack to Commit first.")
+      throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
     }
     const sender = await this.workspace.messages.linkedSender(settings.installation, { userId: user.id, teamId: user.teamId })
     if (!sender) throw new WorkspaceError("Link your Slack account in Integrations first.")

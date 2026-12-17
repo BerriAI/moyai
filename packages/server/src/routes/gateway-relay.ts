@@ -5,7 +5,7 @@ import { botContext } from "../runtime/tasks.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@commit/shared"
+import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage, ImageError } from "../gateway/images.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import { gatewayRoot } from "../gateway/url.js"
@@ -206,7 +206,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         const expires = Math.max(access.expires, activityExpiry)
         if (expires <= Date.now()) {
           // The run id comes from the authenticated credential and names no secret.
-          console.warn(`[commit-gateway] expired run credential refused run=${access.runId} path=${path}`)
+          console.warn(`[moyai-gateway] expired run credential refused run=${access.runId} path=${path}`)
           return reply.code(401).send({ error: "Run credential expired" })
         }
         const run = await store.getRun(access.runId)
@@ -238,10 +238,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             ? activeCtx
             : extractTraceContext(request.headers, access.traceparent)
         const spanName = catalog
-          ? "commit.gateway.models_list"
+          ? "moyai.gateway.models_list"
           : mcp
-            ? "commit.gateway.mcp_request"
-            : "commit.gateway.model_request"
+            ? "moyai.gateway.mcp_request"
+            : "moyai.gateway.model_request"
         const mcpMethod =
           mcp && request.body && typeof request.body === "object" && !Array.isArray(request.body)
             && typeof (request.body as { method?: unknown }).method === "string"
@@ -252,15 +252,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           {
             kind: SpanKind.CLIENT,
             attributes: {
-              "commit.session_id": session.id,
-              "commit.run_id": run.id,
-              "commit.user_id": session.userId,
-              ...(session.teamId ? { "commit.team_id": session.teamId } : {}),
-              "commit.harness_id": run.harnessId,
+              "moyai.session_id": session.id,
+              "moyai.run_id": run.id,
+              "moyai.user_id": session.userId,
+              ...(session.teamId ? { "moyai.team_id": session.teamId } : {}),
+              "moyai.harness_id": run.harnessId,
               "gen_ai.request.model": run.modelId,
               "http.request.method": request.method,
               "url.path": path,
-              "commit.gateway.kind": catalog ? "catalog" : mcp ? "mcp" : "model",
+              "moyai.gateway.kind": catalog ? "catalog" : mcp ? "mcp" : "model",
               ...(mcpMethod ? { "mcp.method": mcpMethod } : {}),
             },
           },
@@ -348,7 +348,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             }
             await store.saveImage(session.id, image.name, image.bytes)
             endSpan()
-            return reply.type(image.type).header("x-commit-image", image.name).send(image.bytes)
+            return reply.type(image.type).header("x-moyai-image", image.name).send(image.bytes)
           }
           const allowedHeaders = mcp
             ? ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"]
@@ -399,7 +399,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             const fallback = `LiteLLM could not complete this ${kind} request.`
             const safeMessage = parsed.message || fallback
             console.error(
-              `[commit-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${run.modelId} path=${path}: ${safeMessage}`,
+              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${run.modelId} path=${path}: ${safeMessage}`,
             )
             relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
@@ -452,7 +452,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           }
           return reply.type(type).header("x-accel-buffering", "no").send(stream)
         } catch (err) {
-          if (err instanceof ImageError) reply.header("x-commit-image-error", err.reason)
+          if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           endSpan(err)
           if (reply.raw.headersSent && !reply.raw.destroyed) return streamError("The task could not continue after sign-in.")
           throw err

@@ -1,4 +1,4 @@
-import { botAvatarColors, botAvatarPresets, type Bot, type BotAvatarPreset } from "@commit/shared"
+import { botAvatarColors, botAvatarPresets, type Bot, type BotAvatarPreset } from "@moyai/shared"
 import { Check } from "lucide-react"
 import { portraits } from "./botPortraits"
 
@@ -17,7 +17,7 @@ function presetFor(icon: Bot["avatarIcon"]): BotAvatarPreset {
 }
 
 export function BotAvatar({ bot }: { bot: Appearance }) {
-  const src = portraits[presetFor(bot.avatarIcon)] ?? portraits.commit
+  const src = portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai
   return <span className="bot-avatar" data-bot-color={bot.avatarColor} aria-hidden="true">
     <img src={src} alt="" draggable={false} decoding="async" />
   </span>

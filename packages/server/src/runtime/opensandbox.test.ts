@@ -8,8 +8,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@commit/shared"
-import { createRunnerApp } from "@commit/runner"
+import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
+import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
@@ -24,11 +24,11 @@ const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true,
 describe("OpenSandbox ready timeout configuration", () => {
   it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
     assert.equal(loadConfig({}).openSandboxReadyTimeoutSeconds, 180)
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "" }).openSandboxReadyTimeoutSeconds, 180)
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "240" }).openSandboxReadyTimeoutSeconds, 240)
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "0" }))
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "-5" }))
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "abc" }))
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "" }).openSandboxReadyTimeoutSeconds, 180)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "240" }).openSandboxReadyTimeoutSeconds, 240)
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "0" }))
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "-5" }))
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "abc" }))
   })
 
   it("propagates openSandboxReadyTimeoutSeconds to ConnectionConfig and Sandbox.create", async (t) => {
@@ -50,12 +50,12 @@ describe("OpenSandbox ready timeout configuration", () => {
     const { privateKey, publicKey } = runnerBindKeys()
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "210",
-      COMMIT_INTERNAL_URL: "https://callbacks.example.test",
-      COMMIT_PUBLIC_URL: "https://app.example.test",
-      COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
-      COMMIT_S3_BUCKET: "commit-test-checkpoints",
-      COMMIT_S3_REGION: "us-west-2",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "210",
+      MOYAI_INTERNAL_URL: "https://callbacks.example.test",
+      MOYAI_PUBLIC_URL: "https://app.example.test",
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      MOYAI_S3_BUCKET: "moyai-test-checkpoints",
+      MOYAI_S3_REGION: "us-west-2",
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector.example.internal:4318",
     })
     const provider = new OpenSandboxProvider(config)
@@ -67,12 +67,12 @@ describe("OpenSandbox ready timeout configuration", () => {
       210,
     )
     assert.equal(capturedCreateOptions?.readyTimeoutSeconds, 210)
-    assert.equal(capturedCreateOptions?.metadata?.["commit.memory-limit"], DEFAULT_BLUEPRINTS[0].memoryLimit)
-    assert.equal(capturedCreateOptions?.env?.COMMIT_INTERNAL_URL, config.internalUrl)
-    assert.equal(capturedCreateOptions?.env?.COMMIT_PUBLIC_URL, config.publicUrl)
-    assert.equal(capturedCreateOptions?.env?.COMMIT_RUNNER_BIND_PUBLIC_KEY, publicKey)
-    assert.equal(capturedCreateOptions?.env?.COMMIT_ALLOWED_CHECKPOINT_ORIGINS,
-      "https://callbacks.example.test,https://commit-test-checkpoints.s3.us-west-2.amazonaws.com")
+    assert.equal(capturedCreateOptions?.metadata?.["moyai.memory-limit"], DEFAULT_BLUEPRINTS[0].memoryLimit)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_INTERNAL_URL, config.internalUrl)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_PUBLIC_URL, config.publicUrl)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_RUNNER_BIND_PUBLIC_KEY, publicKey)
+    assert.equal(capturedCreateOptions?.env?.MOYAI_ALLOWED_CHECKPOINT_ORIGINS,
+      "https://callbacks.example.test,https://moyai-test-checkpoints.s3.us-west-2.amazonaws.com")
     assert.equal(Object.values(capturedCreateOptions!.env!).includes(privateKey), false)
     assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
@@ -90,12 +90,12 @@ describe("OpenSandbox ready timeout configuration", () => {
     for (const setting of [undefined, "true"]) {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-        COMMIT_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID: setting,
+        MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID: setting,
       }))
       t.after(() => provider.close())
       const runner = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
       assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
-      assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.COMMIT_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
+      assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
     }
   })
 
@@ -118,8 +118,8 @@ describe("OpenSandbox ready timeout configuration", () => {
     })
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "300",
-      COMMIT_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "300",
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
     }))
     t.after(() => provider.close())
 
@@ -144,7 +144,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     const warn = t.mock.method(console, "warn", () => {})
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
     }))
     t.after(() => provider.close())
 
@@ -186,7 +186,7 @@ it("cancels the OpenSandbox checkpoint lease renewal request", { timeout: 5000 }
 
 it("provisions relay and S3 origins when binding a static runner", async t => {
   const { privateKey, publicKey } = runnerBindKeys()
-  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-bind-test-"))
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-bind-test-"))
   const runner = createRunnerApp({ workspaceDir, bindPublicKey: publicKey, computer: false })
   const uploads: string[] = []
   const storage = createServer(async (req, res) => {
@@ -205,9 +205,9 @@ it("provisions relay and S3 origins when binding a static runner", async t => {
   })
   const url = await runner.listen({ host: "127.0.0.1", port: 0 })
   const provider = createSandboxProvider(loadConfig({
-    COMMIT_SANDBOX_ENDPOINTS: url, COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
-    COMMIT_INTERNAL_URL: "https://relay.example.test", COMMIT_S3_BUCKET: "commit-checkpoints",
-    COMMIT_S3_ENDPOINT: storageOrigin + "/checkpoints",
+    MOYAI_SANDBOX_ENDPOINTS: url, MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+    MOYAI_INTERNAL_URL: "https://relay.example.test", MOYAI_S3_BUCKET: "moyai-checkpoints",
+    MOYAI_S3_ENDPOINT: storageOrigin + "/checkpoints",
   }))
   t.after(() => provider.close())
   const sandbox = await provider.allocate("session", DEFAULT_BLUEPRINTS[0])
@@ -274,8 +274,8 @@ describe("OpenSandbox rollout recovery", () => {
         }
         if (req.method === "GET" && url.pathname === "/v1/sandboxes") {
           lists++
-          assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("commit.create-id"),
-            (sandbox?.metadata as Record<string, string>)["commit.create-id"])
+          assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id"),
+            (sandbox?.metadata as Record<string, string>)["moyai.create-id"])
           return json(200, { items: failure === "unavailable-without-match" ? [] : [sandbox] })
         }
         if (url.pathname.startsWith("/v1/sandboxes/sandbox-created/endpoints/")) {
@@ -312,8 +312,8 @@ describe("OpenSandbox rollout recovery", () => {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: host,
         OPENSANDBOX_PROTOCOL: "http",
-        COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
-        COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
       }))
       t.after(() => provider.close())
       const started = performance.now()
@@ -343,9 +343,9 @@ describe("OpenSandbox warm capacity", () => {
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
-      COMMIT_AUTH_MODE: "accounts",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+      MOYAI_AUTH_MODE: "accounts",
     }), undefined, slots)
     const sandbox = {
       id: "warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
@@ -384,7 +384,7 @@ describe("OpenSandbox warm capacity", () => {
   it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
     const blueprint = DEFAULT_BLUEPRINTS[0]
     let yieldCreate!: () => void
@@ -427,7 +427,7 @@ describe("OpenSandbox warm capacity", () => {
   })
 
   it("handles a failed warmup spec without an unhandled generation rejection", async t => {
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", COMMIT_OPENSANDBOX_READY_RESERVE: "17" })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_READY_RESERVE: "17" })
     const provider = new OpenSandboxProvider({ ...config, internalUrl: "invalid URL" })
     t.after(() => provider.close())
     provider.warmup(DEFAULT_BLUEPRINTS[0])
@@ -438,7 +438,7 @@ describe("OpenSandbox warm capacity", () => {
   it("reports quota rejection while keeping the new generation unready", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
     t.after(() => provider.close())
     t.mock.method(Sandbox, "create", async () => {
@@ -454,9 +454,9 @@ describe("OpenSandbox warm capacity", () => {
   it("reports the runner health deadline as a readiness timeout", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
-      COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
     }))
     t.after(() => provider.close())
     t.mock.method(Sandbox, "create", async () => ({
@@ -478,8 +478,8 @@ describe("OpenSandbox warm capacity", () => {
     const reserve = 17
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: String(reserve),
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+      MOYAI_OPENSANDBOX_READY_RESERVE: String(reserve),
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
     }), undefined, unscopedSlots)
     t.after(() => provider.close())
     t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
@@ -511,23 +511,23 @@ describe("OpenSandbox warm capacity", () => {
   it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMin, 0)
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMax, 0)
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "3" }).openSandboxWarmPoolMin, 3)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMin, 0)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMax, 0)
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3" }).openSandboxWarmPoolMin, 3)
     assert.equal(loadConfig({
-      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "3", COMMIT_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3", MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
     }).openSandboxWarmPoolMin, 0)
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_MIN: "4", COMMIT_OPENSANDBOX_WARM_POOL_MAX: "3" }))
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "0" }))
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MIN: "4", MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3" }))
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "0" }))
   })
 
   it("refills after taking an idle sandbox and releases only idle sandboxes on close", async t => {
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "1",
-      COMMIT_AUTH_MODE: "accounts",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+      MOYAI_AUTH_MODE: "accounts",
     })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
@@ -555,7 +555,7 @@ describe("OpenSandbox warm capacity", () => {
     }
     provider.warmup(blueprint)
     await ready()
-    assert.equal(create.mock.calls[0]?.arguments[0]?.env?.COMMIT_ACP_PREWARM, "true")
+    assert.equal(create.mock.calls[0]?.arguments[0]?.env?.MOYAI_ACP_PREWARM, "true")
     assert.deepEqual(fetch.mock.calls.slice(0, 2).map(call => call.arguments[0]),
       ["http://runner.test/health", "http://runner.test/acp/prewarm"])
     const first = await provider.allocate("session-first", blueprint)
@@ -576,9 +576,9 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "3",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
     })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
@@ -628,9 +628,9 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "2",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "2",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
     })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
@@ -675,9 +675,9 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "2",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "2",
     })
     const provider = new OpenSandboxProvider(config)
     let ready!: () => void
@@ -723,7 +723,7 @@ describe("OpenSandbox warm capacity", () => {
 
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
     }), undefined, slots)
     let ready!: () => void
     const waitForReady = new Promise<void>(resolve => { ready = resolve })
@@ -765,7 +765,7 @@ describe("OpenSandbox warm capacity", () => {
 
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "2",
     }), undefined, slots)
     t.after(() => provider.close())
     let killFails = true
@@ -798,7 +798,7 @@ describe("OpenSandbox warm capacity", () => {
     it(`retries warm attachments after ${failure} failure within the claim limit`, async t => {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-        COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "4",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "4",
       }))
       t.after(() => provider.close())
       const sandbox = (id: string) => ({
@@ -842,8 +842,8 @@ describe("OpenSandbox warm capacity", () => {
     it(`falls back to a cold create when a warm ${hang} stalls past the shared attach deadline`, async t => {
       const provider = new OpenSandboxProvider(loadConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-        COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "3",
-        COMMIT_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+        MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
       }))
       t.after(() => provider.close())
       const sandbox = (id: string) => ({
@@ -898,8 +898,8 @@ describe("OpenSandbox warm capacity", () => {
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "3",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
     }), undefined, slots)
     let releaseDemand!: () => void
     const demandGate = new Promise<void>(resolve => { releaseDemand = resolve })
@@ -945,7 +945,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("preserves refill backoff while an ambiguous create holds the last reservation", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
     t.after(() => provider.close())
@@ -982,7 +982,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("backs off failed refills and recovers without an allocation request", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
     t.after(() => provider.close())
@@ -1015,15 +1015,15 @@ describe("OpenSandbox durable overflow queue", () => {
 
   it("validates the overflow setting and defaults to queueing durable turns", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolOverflow, "queue")
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_OVERFLOW: "create" }).openSandboxWarmPoolOverflow, "create")
-    assert.equal(loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_OVERFLOW: "" }).openSandboxWarmPoolOverflow, "queue")
-    assert.throws(() => loadConfig({ COMMIT_OPENSANDBOX_WARM_POOL_OVERFLOW: "sometimes" }))
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "create" }).openSandboxWarmPoolOverflow, "create")
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "" }).openSandboxWarmPoolOverflow, "queue")
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "sometimes" }))
   })
 
   it("parks a durable turn on overflow instead of waiting in process or creating, then retries onto a warm runner", async t => {
     const provider = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
     let yieldCreate!: () => void
     const allowRefill = new Promise<void>(resolve => { yieldCreate = resolve })
@@ -1086,7 +1086,7 @@ describe("OpenSandbox durable overflow queue", () => {
     // An explicitly disabled pool always creates per turn, even for durable callers.
     const disabled = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
     }))
     t.after(() => disabled.close())
     const direct = await disabled.allocate("session-disabled", blueprint, undefined, { queueOnOverflow: true })
@@ -1097,9 +1097,9 @@ describe("OpenSandbox durable overflow queue", () => {
     // a legacy pool whose refill has not produced a ready sandbox yet.
     const createFallback = new OpenSandboxProvider(loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_OVERFLOW: "create",
+      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "create",
     }), undefined, new LocalWarmSlots())
     t.after(() => createFallback.close())
     createFallback.warmup(blueprint)
@@ -1139,7 +1139,7 @@ describe("OpenSandbox durable overflow queue", () => {
   })
 })
 
-const rolloutDatabaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const rolloutDatabaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool: string, release?: () => void) {
   const providers: OpenSandboxProvider[] = []
@@ -1173,7 +1173,7 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
       if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
-      const generation = options.image === "registry.example.test/commit:next" ? "next" : "previous"
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
       const id = `${generation}-${randomUUID().slice(0, 8)}`
       if (generation === "next") {
         markNextStarted()
@@ -1197,13 +1197,13 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       : new Response(null, { status: 200 }))
     const environment = {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "10",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "10",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:previous" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:next" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 15_000
@@ -1253,7 +1253,7 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
       if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
-      const generation = options.image === "registry.example.test/commit:next" ? "next" : "previous"
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
       const id = `${generation}-${randomUUID().slice(0, 8)}`
       return {
         id, close: async () => {},
@@ -1273,13 +1273,13 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
       : new Response(null, { status: 200 }))
     const environment = {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "1",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:previous" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:next" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 10_000
@@ -1316,7 +1316,7 @@ it("warms the next immutable generation's full minimum while the previous one se
     let coldCreates = 0
     t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
       if (options.timeoutSeconds !== blueprint.idleTimeoutSeconds) coldCreates++
-      const generation = options.image === "registry.example.test/commit:next" ? "next" : "previous"
+      const generation = options.image === "registry.example.test/moyai:next" ? "next" : "previous"
       return fakeRolloutSandbox(`${generation}-${randomUUID().slice(0, 8)}`)
     })
     t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => fakeRolloutSandbox(sandboxId))
@@ -1328,13 +1328,13 @@ it("warms the next immutable generation's full minimum while the previous one se
       url.endsWith("/activity") ? Response.json(idleActivity) : new Response(null, { status: 200 }))
     const environment = {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "2",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "2",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:previous" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, COMMIT_SANDBOX_IMAGE: "registry.example.test/commit:next" }), undefined, store.warmSlots(pool))
+      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 10_000

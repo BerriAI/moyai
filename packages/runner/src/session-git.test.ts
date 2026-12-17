@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { promisify } from "node:util"
-import { SESSION_GIT_TIMEOUTS } from "@commit/shared"
+import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
@@ -19,11 +19,11 @@ it("reads porcelain branch and worktree status, including detached HEAD", () => 
 })
 
 it("pushes a new commit from a shallow checkout through the isolated object store", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-shallow-git-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-shallow-git-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
   const commit = (cwd: string, subject: string) =>
-    git(cwd, "-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", subject)
+    git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", subject)
   git(root, "init", "-b", "main", "origin")
   const origin = join(root, "origin")
   commit(origin, "First commit")
@@ -42,7 +42,7 @@ it("pushes a new commit from a shallow checkout through the isolated object stor
 })
 
 it("reads an actual checkout and rejects a stale push before contacting GitHub", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-test-git-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-test-git-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const path = "repositories/example/project"
   const cwd = join(root, path)
@@ -53,10 +53,10 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   git("remote", "add", "origin", "https://github.com/example/project.git")
   await writeFile(join(cwd, "README.md"), "Hello\n")
   git("add", "README.md")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add README")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add README")
   git("update-ref", "refs/remotes/origin/main", "HEAD")
   git("switch", "-c", "feature/docs", "--track", "origin/main")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Improve docs", "-m", "Describe the workflow.")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Improve docs", "-m", "Describe the workflow.")
   await writeFile(join(cwd, "notes.txt"), "Not committed\n")
   const expected = {
     path, repository: "example/project", branch: "feature/docs", upstream: "origin/main", ahead: 1, dirty: true,
@@ -84,7 +84,7 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-catalog-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-catalog-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const checkout = async (path: string, repository: string, branch: string) => {
     const cwd = join(root, path)
@@ -92,14 +92,14 @@ it("labels checkouts with default branches from the workspace repository catalog
     const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
     git("init", "-b", branch)
     git("remote", "add", "origin", `https://github.com/${repository}.git`)
-    git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+    git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
     return { path, repository, branch, dirty: false, ahead: null, upstream: null,
       lastCommit: { id: git("rev-parse", "HEAD"), subject: "Update docs", body: "" } }
   }
   const other = await checkout("repositories/example/other", "example/other", "main")
   const project = await checkout("repositories/example/project", "example/project", "develop")
-  await mkdir(join(root, ".commit"))
-  await writeFile(join(root, ".commit", "repositories.json"), JSON.stringify({
+  await mkdir(join(root, ".moyai"))
+  await writeFile(join(root, ".moyai", "repositories.json"), JSON.stringify({
     organization: "Example",
     repositories: [
       { id: "1", fullName: "Example/Project", defaultBranch: "develop", archived: false },
@@ -118,14 +118,14 @@ it("labels checkouts with default branches from the workspace repository catalog
 })
 
 it("keeps a scoped Git read on its checked directory if the checkout name is replaced", { skip: process.platform !== "linux" }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-pinned-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-pinned-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   await mkdir(cwd)
   const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
   git("init", "-b", "feature/docs")
   git("remote", "add", "origin", "https://github.com/example/project.git")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
   const id = git("rev-parse", "HEAD")
   await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
   await writeFile(join(root, "git"), `#!/bin/sh
@@ -152,7 +152,7 @@ it("allows both checkout inspection and isolated Git setup before the runner pus
 })
 
 it("returns a retryable error without Git diagnostics when a selected checkout cannot be inspected", async t => {
-  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-git-status-"))
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-status-"))
   const app = createRunnerApp({ workspaceDir })
   t.after(async () => {
     await app.close()
@@ -177,14 +177,14 @@ it("returns a retryable error without Git diagnostics when a selected checkout c
 })
 
 it("keeps a usable selected checkout when optional upstream discovery exhausts the deadline", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-upstream-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-upstream-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
   await mkdir(cwd)
   git("init", "-b", "feature/docs")
   git("remote", "add", "origin", "https://github.com/example/project.git")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
   const realGit = execFileSync("which", ["git"]).toString().trim()
   await symlink(realGit, join(root, "real-git"))
   const shim = join(root, "git")
@@ -206,7 +206,7 @@ esac
 })
 
 it("downloads a session file patch byte-exact past the 8 KiB transcript preview, bound to the writer epoch", async t => {
-  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-git-patch-"))
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-patch-"))
   const app = createRunnerApp({ workspaceDir })
   t.after(async () => {
     await app.close()
@@ -220,7 +220,7 @@ it("downloads a session file patch byte-exact past the 8 KiB transcript preview,
   await writeFile(join(workspaceDir, "src", "notes.txt"), "start\n")
   await writeFile(join(workspaceDir, "src", "stable.txt"), "unchanged\n")
   git("add", "src/notes.txt", "src/stable.txt")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
   // Latin-1 bytes are invalid UTF-8, so any text-decoding hop would corrupt the patch.
   const edited = Buffer.from(Array.from({ length: 400 }, (_, i) => `line ${i} caf\xe9 ${"x".repeat(24)}\n`).join(""), "latin1")
   await writeFile(join(workspaceDir, "src", "notes.txt"), edited)
@@ -269,14 +269,14 @@ it("downloads a session file patch byte-exact past the 8 KiB transcript preview,
 })
 
 it("downloads applicable patches for tracked and untracked binary files", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-binary-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-binary-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" })
   git("init", "-b", "main")
   git("remote", "add", "origin", "https://github.com/example/project.git")
   await writeFile(join(root, "tracked.bin"), Buffer.from([0, 1, 2]))
   git("add", "tracked.bin")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add binary file")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add binary file")
   const contents = new Map([
     ["tracked.bin", Buffer.from([0, 3, 4])],
     ["untracked.bin", Buffer.from([0, 5, 6])],
@@ -290,7 +290,7 @@ it("downloads applicable patches for tracked and untracked binary files", async 
 })
 
 it("downloads a staged file patch from a checkout that has no commits yet", async t => {
-  const workspaceDir = await mkdtemp(join(tmpdir(), "commit-git-unborn-"))
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-git-unborn-"))
   const app = createRunnerApp({ workspaceDir })
   t.after(async () => {
     await app.close()
@@ -317,7 +317,7 @@ it("downloads a staged file patch from a checkout that has no commits yet", asyn
 })
 
 it("rejects a patch if a restore completed during the read at the same writer epoch", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-patch-restore-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-patch-restore-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   await mkdir(cwd)
@@ -326,7 +326,7 @@ it("rejects a patch if a restore completed during the read at the same writer ep
   git("remote", "add", "origin", "https://github.com/example/project.git")
   await writeFile(join(cwd, "notes.txt"), "base\n")
   git("add", "notes.txt")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
   await writeFile(join(cwd, "notes.txt"), "restored\n")
   await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
   await writeFile(join(root, "git"), `#!/bin/sh
@@ -385,7 +385,7 @@ exec "$dir/real-git" "$@"
 })
 
 it("fails explicitly instead of serving an empty-tree patch when the HEAD lookup fails transiently", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-headfail-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-headfail-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   await mkdir(cwd)
@@ -395,7 +395,7 @@ it("fails explicitly instead of serving an empty-tree patch when the HEAD lookup
   git("remote", "add", "origin", "https://github.com/example/project.git")
   await writeFile(join(cwd, "notes.txt"), "committed\n")
   git("add", "notes.txt")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
   await writeFile(join(cwd, "notes.txt"), "edited\n")
   await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
   await writeFile(join(root, "git"), `#!/bin/sh
@@ -416,14 +416,14 @@ esac
 })
 
 it("reads a patch without using checkout filter configuration", async t => {
-  const cwd = await mkdtemp(join(tmpdir(), "commit-git-patch-filter-"))
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-git-patch-filter-"))
   t.after(() => rm(cwd, { recursive: true, force: true }))
   const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
   git("init", "-b", "main")
   git("remote", "add", "origin", "https://github.com/example/project.git")
   await writeFile(join(cwd, "notes.txt"), "committed\n")
   git("add", "notes.txt")
-  git("-c", "user.name=Commit Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", "Add notes")
   await writeFile(join(cwd, "notes.txt"), "edited\n")
   const expected = git("diff", "HEAD", "--", "notes.txt")
   await writeFile(join(cwd, ".gitattributes"), "notes.txt filter=fixture\n")
@@ -433,7 +433,7 @@ it("reads a patch without using checkout filter configuration", async t => {
 })
 
 it("finds untracked files in the selected checkout despite a different core.worktree", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-untracked-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-untracked-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   const other = join(root, "other")
@@ -454,7 +454,7 @@ it("finds untracked files in the selected checkout despite a different core.work
 })
 
 it("reports a transient origin lookup failure as retryable", async t => {
-  const root = await mkdtemp(join(tmpdir(), "commit-git-originfail-"))
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-originfail-"))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cwd = join(root, "checkout")
   await mkdir(cwd)

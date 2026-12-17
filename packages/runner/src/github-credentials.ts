@@ -5,9 +5,9 @@ import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-const scopedTokensKey = "COMMIT_GITHUB_REPO_TOKENS"
-const scopedFileKey = "COMMIT_GITHUB_CREDENTIAL_FILE"
-const socketKey = "COMMIT_GITHUB_CREDENTIAL_SOCKET"
+const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
+const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
+const socketKey = "MOYAI_GITHUB_CREDENTIAL_SOCKET"
 
 interface InstallationCredential {
   token: string
@@ -23,8 +23,8 @@ interface GitHubCredentialRefresh {
 
 const usable = (credential: InstallationCredential, now: number) =>
   Boolean(credential.token) && !/[\r\n]/.test(credential.token) && credential.expiresAt > now + 30_000
-const identityKey = "COMMIT_GIT_COMMITTER"
-const workspaceGitConfig = ".commit-gitconfig"
+const identityKey = "MOYAI_GIT_COMMITTER"
+const workspaceGitConfig = ".moyai-gitconfig"
 
 function excludeWorkspaceGitConfig(workspaceRoot: string): void {
   if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
@@ -109,7 +109,7 @@ function gitIdentityConfig(identity: GitIdentity): string {
  * writable and is the only file checkpointed.
  */
 class SessionGitDefaults {
-  private readonly dir = mkdtempSync(join(tmpdir(), "commit-git-"))
+  private readonly dir = mkdtempSync(join(tmpdir(), "moyai-git-"))
   private readonly defaultsConfig = join(this.dir, "gitconfig")
   private readonly identityConfig = join(this.dir, "identity")
 
@@ -194,7 +194,7 @@ export async function withGitHubCredentialFile<T>(
   const identity = gitIdentity(turnEnv)
   if (!scoped && !identity && workspaceRoot === undefined) return run()
   if (scoped && scopedGitHubTokens(scoped).length === 0) throw new Error("Invalid GitHub installation credentials")
-  const dir = await mkdtemp(join(tmpdir(), "commit-github-"))
+  const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
   const defaults = workspaceRoot !== undefined ? new SessionGitDefaults(workspaceRoot) : undefined
   try {
     const files: GitHubTurnFiles = {}
@@ -246,7 +246,7 @@ export function withGitHubCredentials(
   const helper = scoped ? `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
-      const tokens = JSON.parse(require("node:fs").readFileSync(process.env.COMMIT_GITHUB_CREDENTIAL_FILE, "utf8"));
+      const tokens = JSON.parse(require("node:fs").readFileSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE, "utf8"));
       if (path && Object.hasOwn(tokens, path) && typeof tokens[path] === "string") {
         process.stdout.write("username=x-access-token\\npassword=" + tokens[path] + "\\n");
       }
@@ -257,7 +257,7 @@ export function withGitHubCredentials(
 }
 
 export class GitHubCredentialLease {
-  private readonly dir = mkdtempSync(join(tmpdir(), "commit-github-"))
+  private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
   private readonly socket = join(this.dir, "git.sock")
@@ -278,9 +278,9 @@ export class GitHubCredentialLease {
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
-      const file = process.env.COMMIT_GITHUB_CREDENTIAL_FILE;
+      const file = process.env.MOYAI_GITHUB_CREDENTIAL_FILE;
       const fs = require("node:fs");
-      const socketPath = process.env.COMMIT_GITHUB_CREDENTIAL_SOCKET;
+      const socketPath = process.env.MOYAI_GITHUB_CREDENTIAL_SOCKET;
       const output = token => {
         if (typeof token === "string" && token && !/[\\r\\n]/.test(token)) {
           process.stdout.write("username=x-access-token\\npassword=" + token + "\\n");

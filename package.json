@@ -1,5 +1,5 @@
 {
-  "name": "commit",
+  "name": "moyai",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -10,12 +10,12 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "npm run build -w @commit/shared && sh -c 'tsc -b & p1=$!; npm run build -w @commit/web & p2=$!; wait $p1 && wait $p2'",
-    "typecheck": "tsc -b && npm run typecheck -w @commit/web",
-    "test": "tsc -b packages/shared packages/runner && npm run test -w @commit/shared && npm run test -w @commit/runner && npm run test -w @commit/server && npm run test -w @commit/web",
+    "build": "npm run build -w @moyai/shared && sh -c 'tsc -b & p1=$!; npm run build -w @moyai/web & p2=$!; wait $p1 && wait $p2'",
+    "typecheck": "tsc -b && npm run typecheck -w @moyai/web",
+    "test": "tsc -b packages/shared packages/runner && npm run test -w @moyai/shared && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
     "test:computer": "sh packages/runner/test/computer.sh",
-    "dev": "npm run dev -w @commit/server",
-    "dev:web": "npm run dev -w @commit/web"
+    "dev": "npm run dev -w @moyai/server",
+    "dev:web": "npm run dev -w @moyai/web"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

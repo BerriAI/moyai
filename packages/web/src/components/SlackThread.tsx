@@ -1,9 +1,9 @@
-import { slackMessageUrl } from "@commit/shared"
+import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
 import { Markdown } from "./Markdown"
-import type { Session, SessionEvent, SlackThreadPage } from "@commit/shared"
+import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
 import { slackTimeline, type SlackMessageView } from "./slackTimeline"
@@ -40,12 +40,12 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
     }
     sync()
     document.addEventListener("visibilitychange", sync)
-    window.addEventListener("commit-slack-changed", sync)
+    window.addEventListener("moyai-slack-changed", sync)
     return () => {
       clearTimeout(timer)
       request?.abort()
       document.removeEventListener("visibilitychange", sync)
-      window.removeEventListener("commit-slack-changed", sync)
+      window.removeEventListener("moyai-slack-changed", sync)
     }
   }, [key])
   return ids

@@ -6,7 +6,7 @@ import { z } from "zod"
 import {
   AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
   type WorkloadIdentitySettingsView, type WorkloadIdentityTarget, type WorkloadSubjectKey,
-} from "@commit/shared"
+} from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
@@ -123,7 +123,7 @@ export class WorkloadIdentity {
   ) {
     let requirement: string | null = null
     if (!config.sessionSecret || config.sessionSecret === DEFAULT_SESSION_SECRET || config.sessionSecret.length < 32) {
-      requirement = "Workload identity requires COMMIT_SESSION_SECRET with at least 32 characters."
+      requirement = "Workload identity requires MOYAI_SESSION_SECRET with at least 32 characters."
     }
     let issuer = ""
     try {
@@ -131,20 +131,20 @@ export class WorkloadIdentity {
       const url = new URL(issuer)
       // AWS and GCP only trust HTTPS issuers; keep localhost available for development.
       if (url.protocol !== "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") {
-        requirement ??= "Workload identity requires an https COMMIT_PUBLIC_URL: cloud providers only trust HTTPS issuers."
+        requirement ??= "Workload identity requires an https MOYAI_PUBLIC_URL: cloud providers only trust HTTPS issuers."
       }
     } catch {
       issuer = ""
-      requirement ??= "Workload identity requires a valid https COMMIT_PUBLIC_URL."
+      requirement ??= "Workload identity requires a valid https MOYAI_PUBLIC_URL."
     }
     this.issuer = issuer
     this.requirement = requirement
-    this.box = new SecretBox(config.sessionSecret, "commit-workload-identity-v1")
+    this.box = new SecretBox(config.sessionSecret, "moyai-workload-identity-v1")
   }
 
   /**
    * Whether tokens may be issued right now. Admin settings win; the
-   * COMMIT_WORKLOAD_IDENTITY environment value is the default until an admin
+   * MOYAI_WORKLOAD_IDENTITY environment value is the default until an admin
    * saves. Replicas pick up changes within a few seconds.
    */
   async enabled(): Promise<boolean> {
@@ -383,7 +383,7 @@ export class WorkloadIdentity {
     return parsed.data.keys.map(({ kid, key }) => {
       const opened = this.box.open<{ pem: string }>("signing-key", key)
       if (!opened) {
-        throw new Error("Workload identity signing keys could not be decrypted. They are sealed with COMMIT_SESSION_SECRET; restore the secret or remove the workload_identity_signing setting to generate new keys.")
+        throw new Error("Workload identity signing keys could not be decrypted. They are sealed with MOYAI_SESSION_SECRET; restore the secret or remove the workload_identity_signing setting to generate new keys.")
       }
       return { kid, privateKey: createPrivateKey(opened.pem) }
     })
@@ -421,15 +421,15 @@ export function workloadAccessPrompt(targets: readonly WorkloadIdentityTarget[])
       const flags = [`--role-arn ${target.roleArn}`, target.region && `--region ${target.region}`,
         target.audience !== "sts.amazonaws.com" && `--audience ${shellQuote(target.audience)}`]
         .filter(Boolean).join(" ") + subjectKeys
-      return `- ${plain(target.name)}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`commit-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
+      return `- ${plain(target.name)}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`moyai-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
     }
     const kind = target.provider === "gcp" ? "Google Cloud workload identity federation"
       : target.provider === "vault" ? "HashiCorp Vault JWT auth" : "OIDC federation"
-    return `- ${plain(target.name)}: ${kind}, audience "${plain(target.audience)}".${notes} Mint an identity token with \`commit-oidc token --audience ${shellQuote(target.audience)}${subjectKeys}\`.`
+    return `- ${plain(target.name)}: ${kind}, audience "${plain(target.audience)}".${notes} Mint an identity token with \`moyai-oidc token --audience ${shellQuote(target.audience)}${subjectKeys}\`.`
   })
   return [
     "## Cloud access",
-    "This session has OIDC workload identity: the `commit-oidc` CLI (already on PATH) mints short-lived identity tokens that cloud providers exchange for temporary credentials. Tokens only work while this turn is active; no stored cloud secrets are involved. Use these targets when the task needs them:",
+    "This session has OIDC workload identity: the `moyai-oidc` CLI (already on PATH) mints short-lived identity tokens that cloud providers exchange for temporary credentials. Tokens only work while this turn is active; no stored cloud secrets are involved. Use these targets when the task needs them:",
     ...lines,
   ].join("\n")
 }

@@ -6,9 +6,9 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "commit.fullname" . }}
+  name: {{ include "moyai.fullname" . }}
   labels:
-    {{- include "commit.labels" . | nindent 4 }}
+    {{- include "moyai.labels" . | nindent 4 }}
   annotations:
     {{- $attributesKey := "alb.ingress.kubernetes.io/target-group-attributes" }}
     {{- $targetGroupAttributes := dict }}
@@ -44,7 +44,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ include "commit.fullname" . }}
+                name: {{ include "moyai.fullname" . }}
                 port:
                   name: http
 {{- end }}

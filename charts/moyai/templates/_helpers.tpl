@@ -1,8 +1,8 @@
-{{- define "commit.name" -}}
+{{- define "moyai.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "commit.fullname" -}}
+{{- define "moyai.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
@@ -15,25 +15,25 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "commit.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "commit.name" . }}
+{{- define "moyai.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "moyai.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{- define "commit.labels" -}}
-{{ include "commit.selectorLabels" . }}
+{{- define "moyai.labels" -}}
+{{ include "moyai.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
-{{- define "commit.image" -}}
+{{- define "moyai.image" -}}
 {{- printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
 {{- end -}}
 
-{{- define "commit.sandboxImage" -}}
-{{- .Values.opensandbox.sandboxImage | default (include "commit.image" .) -}}
+{{- define "moyai.sandboxImage" -}}
+{{- .Values.opensandbox.sandboxImage | default (include "moyai.image" .) -}}
 {{- end -}}
 
-{{- define "commit.minReplicas" -}}
+{{- define "moyai.minReplicas" -}}
 {{- if .Values.autoscaling.enabled -}}
 {{- .Values.autoscaling.minReplicas -}}
 {{- else -}}

@@ -1,12 +1,12 @@
-.commit-brand {
+.moyai-brand {
   display: inline-flex; align-items: center; gap: 9px;
   min-height: var(--ui-control-height); font: 640 20px/1 var(--ui-font);
   letter-spacing: -.05em; border-radius: var(--ui-radius);
 }
-.commit-brand img { flex: none; }
-.commit-brand-mark-light { display: none; }
-html[data-theme="light"] .commit-brand-mark-dark { display: none; }
-html[data-theme="light"] .commit-brand-mark-light { display: block; }
+.moyai-brand img { flex: none; }
+.moyai-brand-mark-light { display: none; }
+html[data-theme="light"] .moyai-brand-mark-dark { display: none; }
+html[data-theme="light"] .moyai-brand-mark-light { display: block; }
 .initials {
   display: grid; place-items: center; flex: none; width: 32px; height: 32px;
   border-radius: 50%; background: var(--ui-secondary);

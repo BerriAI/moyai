@@ -1,5 +1,5 @@
 {{- $prepull := .Values.sandboxImagePrepull | default dict }}
-{{- $prepullName := printf "%s-sandbox-prepull" (include "commit.fullname" . | trunc 47 | trimSuffix "-") }}
+{{- $prepullName := printf "%s-sandbox-prepull" (include "moyai.fullname" . | trunc 47 | trimSuffix "-") }}
 {{- /* Any explicit placement fully replaces the built-in default, so non-Karpenter
        installs never inherit pieces of it through Helm map merging. */}}
 {{- $explicitPlacement := or $prepull.nodeSelector $prepull.affinity $prepull.tolerations }}
@@ -9,17 +9,17 @@ kind: DaemonSet
 metadata:
   name: {{ $prepullName }}
   labels:
-    {{- include "commit.labels" . | nindent 4 }}
+    {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
 spec:
   selector:
     matchLabels:
-      {{- include "commit.selectorLabels" . | nindent 6 }}
+      {{- include "moyai.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: sandbox-image-prepull
   template:
     metadata:
       labels:
-        {{- include "commit.selectorLabels" . | nindent 8 }}
+        {{- include "moyai.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: sandbox-image-prepull
     spec:
       {{- if $prepull.startupTaintKey }}
@@ -86,7 +86,7 @@ spec:
           {{- end }}
         {{- end }}
         - name: sandbox-image
-          image: {{ include "commit.sandboxImage" . | quote }}
+          image: {{ include "moyai.sandboxImage" . | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/true"]
           securityContext:
@@ -103,7 +103,7 @@ spec:
         # startup taint cannot come off — before every image above is cached locally.
         # It also waits for the node to report Ready before removing the taint.
         - name: remove-startup-taint
-          image: {{ include "commit.sandboxImage" . | quote }}
+          image: {{ include "moyai.sandboxImage" . | quote }}
           imagePullPolicy: IfNotPresent
           command: ["node", "-e"]
           args:
@@ -224,7 +224,7 @@ kind: ServiceAccount
 metadata:
   name: {{ $prepullName }}
   labels:
-    {{- include "commit.labels" . | nindent 4 }}
+    {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
 automountServiceAccountToken: false
 ---
@@ -235,7 +235,7 @@ kind: ClusterRole
 metadata:
   name: {{ $prepullName }}-{{ .Release.Namespace }}
   labels:
-    {{- include "commit.labels" . | nindent 4 }}
+    {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
 rules:
   - apiGroups: [""]
@@ -247,7 +247,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ $prepullName }}-{{ .Release.Namespace }}
   labels:
-    {{- include "commit.labels" . | nindent 4 }}
+    {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
 roleRef:
   apiGroup: rbac.authorization.k8s.io

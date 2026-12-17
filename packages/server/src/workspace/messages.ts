@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { InputFiles, Session, SessionEvent } from "@commit/shared"
+import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -8,7 +8,7 @@ import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { signInNotice } from "./sign-in-notice.js"
 
-/** Resolves the Commit account behind a linked sender, whether it signs in with a password or through LiteLLM. */
+/** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
   & Partial<Pick<GatewayLogin, "grantStatus" | "accountForSubject">>
 import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -23,7 +23,7 @@ export class WorkspaceAccessRevoked extends Error {
 }
 
 export function invalidProfileLink() {
-  return new WorkspaceError("This Slack link is invalid or expired. Mention Commit again for a new one.")
+  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
 }
 
 class WatchError extends Error {}
@@ -31,7 +31,7 @@ class WatchError extends Error {}
 export function assertWorkspaceEncryptionSecret(secret: string) {
   if (!secret || secret === DEFAULT_SESSION_SECRET || secret.length < 32) {
     throw new WorkspaceError(
-      "Set COMMIT_SESSION_SECRET to a random string of at least 32 characters before saving workspace credentials.",
+      "Set MOYAI_SESSION_SECRET to a random string of at least 32 characters before saving workspace credentials.",
       503,
     )
   }
@@ -40,7 +40,7 @@ export function assertWorkspaceEncryptionSecret(secret: string) {
 export class SecretBox {
   private readonly key: Buffer
 
-  constructor(secret: string, salt = "commit-workspace-v1") {
+  constructor(secret: string, salt = "moyai-workspace-v1") {
     this.key = Buffer.from(hkdfSync("sha256", secret, salt, "workspace", 32))
   }
 
@@ -82,7 +82,7 @@ function toolProgress({ name, details }: SessionEvent["payload"]) {
 
 function statusProgress(payload: SessionEvent["payload"]) {
   // Fixed activity text only. Never forward the private sign-in notice.
-  if (payload.code === "auth_required") return "is waiting for you to open Commit…"
+  if (payload.code === "auth_required") return "is waiting for you to open Moyai…"
   if (payload.code === "auth_resumed") return "is continuing the task…"
   if (payload.code || payload.status === "interrupted" || typeof payload.message !== "string") return
   const text = payload.message.trim()
@@ -136,7 +136,7 @@ export function workspaceInputs(source: unknown, box: SecretBox) {
   return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
 }
 
-// Normalized workspace message context passed to Commit.
+// Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
   message: {
@@ -192,7 +192,7 @@ interface SenderLink {
   profileLink?: ProfileLink
 }
 
-// Carry over the steering choice only for the same Slack sender and Commit
+// Carry over the steering choice only for the same Slack sender and Moyai
 // account. New link IDs still invalidate per-thread grants and queued input.
 function steeringPreference(previous: SenderLink, account: LinkedAccount) {
   return previous.account?.userId === account.userId && previous.account.teamId === account.teamId
@@ -651,7 +651,7 @@ export class WorkspaceMessages {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const current = this.sender(key, await this.store.getGatewayGrant(key))
     if (current?.account?.userId !== userId || current.linkId !== linkId) return false
-    if (!(await this.accountActive(current.account))) throw new SignInRequired("This Commit account is disabled or was removed.")
+    if (!(await this.accountActive(current.account))) throw new SignInRequired("This Moyai account is disabled or was removed.")
     if (this.login && !(await this.login.hasActiveGrant(userId, revision))) throw new SignInRequired()
     return true
   }
@@ -682,7 +682,7 @@ export class WorkspaceMessages {
       })
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
-    const instruction = "Send me `link` in a direct message to connect your Commit account."
+    const instruction = "Send me `link` in a direct message to connect your Moyai account."
     const signIn = () => this.signInNotice(installation, sender.id)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
@@ -924,7 +924,7 @@ export class WorkspaceMessages {
       // An inbox owns this event until admission succeeds. Let it retry
       // transient failures rather than acknowledging an unsaved turn.
       if (context.admitted && (!(error instanceof WorkspaceError) || error.statusCode >= 500)) throw error
-      if (!signal.aborted) return "I couldn’t finish this task. Check the session in Commit."
+      if (!signal.aborted) return "I couldn’t finish this task. Check the session in Moyai."
     } finally {
       await releaseAdmission()
       await release()

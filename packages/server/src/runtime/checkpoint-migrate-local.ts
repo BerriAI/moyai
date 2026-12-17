@@ -110,7 +110,7 @@ async function main() {
   const [sourceDir, ...extra] = process.argv.slice(2)
   const url = process.env.DATABASE_URL
   if (!sourceDir || extra.length || !url) throw new Error("Usage: DATABASE_URL=<database> node packages/server/dist/runtime/checkpoint-migrate-local.js <staged-checkpoints-directory>")
-  const { checkpointMaxBytes } = loadConfig({ COMMIT_CHECKPOINT_MAX_BYTES: process.env.COMMIT_CHECKPOINT_MAX_BYTES })
+  const { checkpointMaxBytes } = loadConfig({ MOYAI_CHECKPOINT_MAX_BYTES: process.env.MOYAI_CHECKPOINT_MAX_BYTES })
   const pool = createCheckpointPool(url)
   try {
     const db = await pool.connect()

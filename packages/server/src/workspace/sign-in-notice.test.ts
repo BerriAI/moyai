@@ -2,15 +2,15 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { signInNotice } from "./sign-in-notice.js"
 
-const publicUrl = "https://commit.example.test"
+const publicUrl = "https://moyai.example.test"
 
 describe("sign-in notice", () => {
   it("asks plainly when nothing more is known", () => {
     assert.equal(
       signInNotice("Slack", publicUrl, undefined),
-      "Your Slack profile is still linked. Sign in to Commit at https://commit.example.test with the same account, then try again.",
+      "Your Slack profile is still linked. Sign in to Moyai at https://moyai.example.test with the same account, then try again.",
     )
-    assert.match(signInNotice("Slack", publicUrl, { active: true, signedInAt: 1 }), /still linked\. Sign in to Commit/)
+    assert.match(signInNotice("Slack", publicUrl, { active: true, signedInAt: 1 }), /still linked\. Sign in to Moyai/)
   })
 
   it("explains each way a sign-in stops working, with dates when known", () => {
@@ -19,7 +19,7 @@ describe("sign-in notice", () => {
     assert.equal(
       signInNotice("Slack", publicUrl, { active: false, reason: "rejected", signedInAt, parkedAt }),
       "Your Slack profile is still linked. Your sign-in from 2026-12-10 stopped working because the gateway ended it"
-        + " on 2026-12-17. Sign in to Commit at https://commit.example.test with the same account, then try again.",
+        + " on 2026-12-17. Sign in to Moyai at https://moyai.example.test with the same account, then try again.",
     )
     assert.match(
       signInNotice("Slack", publicUrl, { active: false, reason: "interrupted", parkedAt }),
@@ -27,7 +27,7 @@ describe("sign-in notice", () => {
     )
     assert.match(
       signInNotice("Slack", publicUrl, { active: false, reason: "expired" }),
-      /Your sign-in stopped working because it expired\. Sign in to Commit/,
+      /Your sign-in stopped working because it expired\. Sign in to Moyai/,
     )
   })
 })

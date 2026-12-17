@@ -8,7 +8,7 @@ export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:r
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
 const strings = z.array(z.string()).default([])
 
-// Only inspect the fields Commit uses. Preserve other app features and permissions on export.
+// Only inspect the fields Moyai uses. Preserve other app features and permissions on export.
 const manifest = z.object({
   display_information: z.object({ name: z.string().trim().min(1) }).passthrough(),
   features: z.object({
@@ -64,7 +64,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
   const replacesEventsUrl = Boolean(urls.eventsUrl && events.request_url && events.request_url !== urls.eventsUrl)
-  features.bot_user ??= { display_name: "Commit" }
+  features.bot_user ??= { display_name: "Moyai" }
   home.messages_tab_enabled = true
   home.messages_tab_read_only_enabled = false
   settings.socket_mode_enabled = false
@@ -155,7 +155,7 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
 }
 
 export function slackVisibleText(text: string, botUserId?: string) {
-  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Commit") : text)
+  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
     .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^<>]+)>/g, "#$1")
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
@@ -164,7 +164,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Commit /model`): " +
+  "Slack thread commands work as a thread reply, sent bare (`/model`) or tagged (`@Moyai /model`): " +
   "`/model` (show current agent and model, with a dropdown plus Save button), " +
   "`/model <model-id>` (switch model from the next turn), " +
   "`/agent` (pick an agent from a dropdown and tap Save to switch; alias `/harness`), " +
@@ -174,9 +174,9 @@ export const SLACK_COMMANDS_SUMMARY =
   "`/allow @teammate` and `/revoke @teammate` (change who can steer), " +
   "`/flag <what you expected>` (flag this session for admin review; alias `/feedback`, though Slack's own /feedback command shadows the bare form), and " +
   "`/help` (list commands; alias `/commands`). " +
-  "Send `@Commit sleep` to pause replies in this thread. Mention the bot again to resume. " +
-  "In a thread without a session yet, mentioning the bot with `/model`, `/agent <agent> [model-id]`, or `/profile <name>` (for example `@Commit /model`) starts a session with that setup. " +
-  "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Commit switch model to <model>` or `@Commit use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
+  "Send `@Moyai sleep` to pause replies in this thread. Mention the bot again to resume. " +
+  "In a thread without a session yet, mentioning the bot with `/model`, `/agent <agent> [model-id]`, or `/profile <name>` (for example `@Moyai /model`) starts a session with that setup. " +
+  "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
   const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`

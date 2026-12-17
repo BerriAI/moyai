@@ -37,13 +37,13 @@ test("parseSessionId extracts session IDs from deep links and ignores other path
 })
 
 test("buildSessionUrl updates pathname without duplicating identical URLs", () => {
-  assert.equal(buildSessionUrl("https://commit.example.com/", null), null)
-  assert.equal(buildSessionUrl("https://commit.example.com/", "sess-123"), "/sessions/sess-123")
-  assert.equal(buildSessionUrl("https://commit.example.com/sessions/sess-123", "sess-123"), null)
-  assert.equal(buildSessionUrl("https://commit.example.com/sessions/sess-123/", "sess-123"), "/sessions/sess-123")
-  assert.equal(buildSessionUrl("https://commit.example.com/sessions/sess-123", "sess-456"), "/sessions/sess-456")
-  assert.equal(buildSessionUrl("https://commit.example.com/sessions/sess-123", null), "/")
-  assert.equal(buildSessionUrl("https://commit.example.com/sessions/sess-123?tab=1#top", "sess-456"), "/sessions/sess-456?tab=1#top")
+  assert.equal(buildSessionUrl("https://moyai.example.com/", null), null)
+  assert.equal(buildSessionUrl("https://moyai.example.com/", "sess-123"), "/sessions/sess-123")
+  assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", "sess-123"), null)
+  assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123/", "sess-123"), "/sessions/sess-123")
+  assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", "sess-456"), "/sessions/sess-456")
+  assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123", null), "/")
+  assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123?tab=1#top", "sess-456"), "/sessions/sess-456?tab=1#top")
 })
 
 test("savePendingSessionId and consumePendingSessionId preserve deep links across SSO redirects", () => {

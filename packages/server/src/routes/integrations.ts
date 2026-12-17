@@ -1,7 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema } from "@commit/shared"
+import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -173,9 +173,9 @@ export function registerIntegrationRoutes(
       const isNew = await store.recordWebhookDelivery(deliveryId, parsedProvider.data)
       const activeSpan = trace.getActiveSpan()
       activeSpan?.setAttributes({
-        "commit.hook.provider": parsedProvider.data,
-        "commit.hook.delivery_id": deliveryId,
-        "commit.hook.deduplicated": !isNew,
+        "moyai.hook.provider": parsedProvider.data,
+        "moyai.hook.delivery_id": deliveryId,
+        "moyai.hook.deduplicated": !isNew,
       })
       if (!isNew) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
@@ -193,7 +193,7 @@ export function registerIntegrationRoutes(
           if (sessionId) triggered.push(sessionId)
         }
       }
-      activeSpan?.setAttribute("commit.hook.triggered_count", triggered.length)
+      activeSpan?.setAttribute("moyai.hook.triggered_count", triggered.length)
       return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
     })
   })

@@ -1,4 +1,4 @@
-import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@commit/shared"
+import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
@@ -49,7 +49,7 @@ export async function saveAttachment(
   workspace: string, response: Response, signal: AbortSignal, prefix: "slack" | "attachment" = "slack", digest?: Hash,
 ) {
   if (!response.body) throw new Error("No attachment received.")
-  const suffix = response.headers.get("x-commit-extension") ?? ""
+  const suffix = response.headers.get("x-moyai-extension") ?? ""
   const path = join(workspace, prefix + "-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
   const file = await open(path, "wx", 0o600).catch(async error => {
     await response.body?.cancel()

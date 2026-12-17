@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
-import type { Bot, Mention, Session } from "@commit/shared"
+import type { Bot, Mention, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
@@ -9,7 +9,7 @@ import "./bots.css"
 
 type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor">
 const TEMPLATES: Array<BotDraft & { id: string }> = [
-  { id: "custom", name: "", description: "", avatarIcon: "commit", avatarColor: "original", systemPrompt: "" },
+  { id: "custom", name: "", description: "", avatarIcon: "moyai", avatarColor: "original", systemPrompt: "" },
   { id: "engineer", name: "Product Engineer", description: "Build and test a change.", avatarIcon: "fox", avatarColor: "original", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
   { id: "reviewer", name: "Code Reviewer", description: "Review a pull request for regressions.", avatarIcon: "owl", avatarColor: "original", systemPrompt: "Review changes for correctness, security, and regressions. Read the surrounding code and relevant tests. Prioritize actionable findings with file locations and concrete scenarios. Explain the impact and a practical fix. Avoid style-only feedback unless it prevents a real problem." },
   { id: "ci", name: "CI Doctor", description: "Diagnose failing checks.", avatarIcon: "frog", avatarColor: "original", systemPrompt: "Investigate failing tests and builds. Reproduce the failure when possible, distinguish flaky tests from regressions, and fix the underlying cause. Keep the change focused, rerun the relevant checks, and report the result with evidence." },
@@ -143,7 +143,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
       await api.deleteBot(deleting.id)
       setBots(old => old.filter(b => b.id !== deleting.id))
       setDeleting(null)
-      window.dispatchEvent(new Event("commit:bots-updated"))
+      window.dispatchEvent(new Event("moyai:bots-updated"))
     } catch (e) { setDeleteError(errorMessage(e)) } finally { setDeleteBusy(false) }
   }
   const load = React.useCallback(async () => {
@@ -189,7 +189,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
         if (editing === "new") void chat.open(saved)
-        window.dispatchEvent(new Event("commit:bots-updated"))
+        window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
     <BotTaskDialog bot={active} onClose={() => setActive(null)} onOpenSession={onOpenSession} />
     <ManagementDialog open={Boolean(deleting)} onOpenChange={value => { if (!value && !deleteBusy) setDeleting(null) }}
@@ -216,10 +216,10 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
       }).catch(() => { if (request === revision) setBots(null) })
     }
     load()
-    window.addEventListener("commit:bots-updated", load)
+    window.addEventListener("moyai:bots-updated", load)
     return () => {
       revision++
-      window.removeEventListener("commit:bots-updated", load)
+      window.removeEventListener("moyai:bots-updated", load)
     }
   }, [])
   if (bots === undefined) return null
@@ -280,7 +280,7 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
     <button className="sidebar-link" onClick={onManage}>Manage bots</button>
     {creating && <BotEditor open onClose={() => setCreating(false)} onSaved={saved => {
       setBots(old => [saved, ...old])
-      window.dispatchEvent(new Event("commit:bots-updated"))
+      window.dispatchEvent(new Event("moyai:bots-updated"))
       void chat.open(saved)
     }} />}
   </>

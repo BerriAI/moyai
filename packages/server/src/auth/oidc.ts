@@ -212,11 +212,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   constructor(options: OidcOptions, private readonly store: Store) {
     if (options.sessionSecret.trim().length < 32) {
-      throw new Error("SSO requires COMMIT_SESSION_SECRET with at least 32 characters.")
+      throw new Error("SSO requires MOYAI_SESSION_SECRET with at least 32 characters.")
     }
     if (!options.clientId.trim()) throw new Error("Enter the client ID from your identity provider.")
-    this.publicUrl = signInEndpoint(options.publicUrl, "COMMIT_PUBLIC_URL")
-    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-commit_session" : "commit_session"
+    this.publicUrl = signInEndpoint(options.publicUrl, "MOYAI_PUBLIC_URL")
+    this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}${this.callbackPath}`
     this.issuer = signInEndpoint(options.issuer.trim(), "Issuer URL")
     this.clientId = options.clientId.trim()
@@ -235,7 +235,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     this.key = Buffer.from(hkdfSync(
       "sha256",
       options.sessionSecret,
-      "commit-oidc-v2",
+      "moyai-oidc-v2",
       JSON.stringify([
         this.issuer, this.clientId, this.callback, this.gatewayRoot ?? "", options.connectionId ?? "",
         ...(options.gatewayRevision ? [options.gatewayRevision] : []),

@@ -1,7 +1,7 @@
 import { constants } from "node:fs"
 import { lstat, open, opendir } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
-import { SESSION_WORKSPACE_LIMITS, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@commit/shared"
+import { SESSION_WORKSPACE_LIMITS, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
 import { invalidRelativePath, withCheckout } from "./session-git.js"
 
 export class WorkspaceReadError extends Error {

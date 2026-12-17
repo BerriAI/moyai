@@ -14,7 +14,7 @@ diff --git a/gateway/run_platform_reconcile.py b/gateway/run_platform_reconcile.
          return False, None
      recovery = _recover_beside_start()
 -    done, _pending = await asyncio.wait({recovery}, timeout=_RECOVERY_HEAD_START_SECS)
-+    head_start = 0.25 if os.environ.get("COMMIT_HERMES_ACP") == "1" else _RECOVERY_HEAD_START_SECS
++    head_start = 0.25 if os.environ.get("MOYAI_HERMES_ACP") == "1" else _RECOVERY_HEAD_START_SECS
 +    done, _pending = await asyncio.wait({recovery}, timeout=head_start)
      if done:
          return bool(recovery.result()), None
@@ -26,9 +26,9 @@ diff --git a/hermes_cli/gateway_runtime_start.py b/hermes_cli/gateway_runtime_st
          raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
      with output:
          remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
-+        # A Commit ACP gateway must not outlive the process group that owns its relay.
-+        commit_acp = sys.platform == "linux" and idle_exit and env.get("COMMIT_HERMES_ACP") == "1"
-+        detach = {} if commit_acp else windows_detach_popen_kwargs()
++        # A Moyai ACP gateway must not outlive the process group that owns its relay.
++        moyai_acp = sys.platform == "linux" and idle_exit and env.get("MOYAI_HERMES_ACP") == "1"
++        detach = {} if moyai_acp else windows_detach_popen_kwargs()
          try:
              child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
                                       stdin=subprocess.DEVNULL, stdout=output, stderr=output,

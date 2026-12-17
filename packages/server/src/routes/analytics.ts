@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify"
-import { UsageAnalyticsQuerySchema } from "@commit/shared"
+import { UsageAnalyticsQuerySchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { UsageAnalyticsService } from "../analytics/usage.js"

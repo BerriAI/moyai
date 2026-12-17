@@ -10,17 +10,17 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@commit/shared"
+import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
-import { createRunnerApp } from "@commit/runner"
-import type { RunnerTurnRequest, Session } from "@commit/shared"
+import { createRunnerApp } from "@moyai/runner"
+import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
-import { createServer, type CommitServer } from "./index.js"
+import { createServer, type MoyaiServer } from "./index.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import {
   SessionOrchestrator,
@@ -38,10 +38,10 @@ import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
   const config = loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local",
-    COMMIT_AUTH_MODE: "dev",
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
     OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-    COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
   })
   const store = new PostgresStore("postgresql://localhost/postgres")
   t.mock.method(store, "init", async () => {})
@@ -68,10 +68,10 @@ it("serves readiness without connecting the Temporal worker until the reserve is
 
 it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
   const config = loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local",
-    COMMIT_AUTH_MODE: "dev",
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
     OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-    COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
   })
   const store = new PostgresStore("postgresql://localhost/postgres")
   t.mock.method(store, "init", async () => {})
@@ -126,10 +126,10 @@ it("does not report readiness until the Temporal worker starts after the reserve
 for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
   it(`closes the server without waiting for ${phase}`, { timeout: 5000 }, async t => {
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     })
     const store = new PostgresStore("postgresql://localhost/postgres")
     t.mock.method(store, "init", async () => {})
@@ -205,9 +205,9 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {
-    const dir = await mkdtemp(join(tmpdir(), "commit-static-"))
-    const html = "<!doctype html><title>Commit</title>"
-    const script = "console.log('Built Commit');\n".repeat(100)
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
+    const html = "<!doctype html><title>Moyai</title>"
+    const script = "console.log('Built Moyai');\n".repeat(100)
     const css = "body { background: black; }\n".repeat(100)
     await mkdir(join(dir, "assets"))
     try {
@@ -223,8 +223,8 @@ describe("built web delivery", () => {
         writeFile(join(dir, "api"), html),
       ])
       const server = await createServer({ config: loadConfig({
-        COMMIT_STATIC_DIR: dir, COMMIT_CHECKPOINT_STORAGE: "local",
-        COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false",
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
       }) })
       t.after(async () => {
         await server.close()
@@ -375,7 +375,7 @@ it("allows Git status during a turn but rejects a checkpointing workspace", asyn
   assert.ok(address && typeof address !== "string")
   const endpoint = `http://127.0.0.1:${address.port}`
   const server = await createServer({
-    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
   t.after(() => server.close())
   const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
@@ -410,7 +410,7 @@ it("uses GitHub rather than the workspace catalog for the session Git default br
     defaultBranch: "main", openPullRequest: undefined,
   }))
   const server = await createServer({
-    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
   t.after(() => server.close())
   const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
@@ -447,7 +447,7 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
   assert.ok(address && typeof address !== "string")
   const endpoint = `http://127.0.0.1:${address.port}`
   const server = await createServer({
-    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
   t.after(() => server.close())
 
@@ -503,7 +503,7 @@ it("proxies workspace browsing and changed files to the runner for the session o
   assert.ok(address && typeof address !== "string")
   const endpoint = `http://127.0.0.1:${address.port}`
   const server = await createServer({
-    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
   })
   t.after(() => server.close())
 
@@ -546,7 +546,7 @@ it("proxies workspace browsing and changed files to the runner for the session o
 })
 
 async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
-  const directory = await mkdtemp(join(tmpdir(), "commit-switch-"))
+  const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
     const workspace = join(directory, name)
@@ -595,16 +595,16 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   const address = gateway.address()
   assert.ok(address && typeof address !== "string")
   const server = await createServer({ config: loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local",
-    COMMIT_AUTH_MODE: "dev",
-    COMMIT_TEMPORAL_ENABLED: "false",
-    COMMIT_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
-    COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
+    MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
     LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
     LITELLM_API_KEY: gatewayApiKey,
     DATABASE_URL: databaseUrl,
-    COMMIT_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
-    COMMIT_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
+    MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
   }) })
   t.after(() => server.close())
 
@@ -677,7 +677,7 @@ async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unk
   assert.ok(address && typeof address !== "string")
   const server = await createServer({
     config: loadConfig({
-      COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
+      MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
     }),
     storage: {
       async getUploadUrl(key) { return `https://checkpoints.example/upload/${key}` },
@@ -700,10 +700,10 @@ async function scriptedRunnerFixture(t: TestContext, streams: Record<string, unk
   return { server, submissions, turn }
 }
 
-describe("@commit/server end-to-end lifecycle", () => {
+describe("@moyai/server end-to-end lifecycle", () => {
   it("reserves delegation continuation keys on both client message routes", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const operationKey = "delegation-result:child-run"
@@ -722,7 +722,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("defaults new sessions to Claude Code with Fable 5 when no harness or model is supplied", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const response = await server.app.inject({ method: "POST", url: "/api/sessions" })
@@ -744,11 +744,11 @@ describe("@commit/server end-to-end lifecycle", () => {
     }
   })
 
-  const database = process.env.COMMIT_TEST_DATABASE_URL
+  const database = process.env.MOYAI_TEST_DATABASE_URL
   for (const databaseUrl of database ? [undefined, database] : [undefined]) {
     it(`hides execution context on session reads (${databaseUrl ? "postgres" : "memory"})`, async t => {
       const server = await createServer({
-        config: loadConfig({ DATABASE_URL: databaseUrl, COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+        config: loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
       })
       t.after(() => server.close())
       const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
@@ -785,7 +785,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   }
 
   it("uses the fake gateway even when claude-code-acp is on PATH", async t => {
-    const bin = await mkdtemp(join(tmpdir(), "commit-fixture-bin-"))
+    const bin = await mkdtemp(join(tmpdir(), "moyai-fixture-bin-"))
     const path = process.env.PATH
     t.after(async () => {
       if (path === undefined) delete process.env.PATH
@@ -992,7 +992,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("refreshes session state without reloading the transcript or run history", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
@@ -1027,7 +1027,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     t.after(() => server.close())
     const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
@@ -1041,7 +1041,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("drains active HTTP requests and ends session event streams on shutdown", async () => {
-    const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
     const server = await createServer({ config })
     let start!: () => void
     let release!: () => void
@@ -1076,7 +1076,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("closes unfinished HTTP connections after the configured drain timeout", async t => {
-    const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_HTTP_DRAIN_SECONDS: "1" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_HTTP_DRAIN_SECONDS: "1" })
     const server = await createServer({ config })
     let start!: () => void
     let release!: () => void
@@ -1104,12 +1104,12 @@ describe("@commit/server end-to-end lifecycle", () => {
     let start!: (image: unknown) => void
     const started = new Promise(resolve => { start = resolve })
     t.mock.method(Sandbox, "create", (options: Parameters<typeof Sandbox.create>[0]) => {
-      start(options.metadata?.["commit.blueprint"])
+      start(options.metadata?.["moyai.blueprint"])
       return new Promise((_resolve, reject) => {
         options.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true })
       })
     })
-    const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_TEMPORAL_ENABLED: "false", OPENSANDBOX_DOMAIN: "opensandbox.example.internal" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", OPENSANDBOX_DOMAIN: "opensandbox.example.internal" })
     const server = await createServer({ config })
     t.after(() => server.close())
     assert.equal(server.app.server.listening, false)
@@ -1127,12 +1127,12 @@ describe("@commit/server end-to-end lifecycle", () => {
       return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
     })
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      COMMIT_OPENSANDBOX_WARM_POOL_MIN: "0",
-      COMMIT_OPENSANDBOX_WARM_POOL_MAX: "0",
-      ...(blueprintResources ? { COMMIT_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -1173,19 +1173,19 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
-    const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local" })
     assert.equal(config.temporalEnabled, true)
     assert.equal(config.temporalAddress, "127.0.0.1:7233")
     await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
-    assert.throws(() => loadConfig({ COMMIT_TEMPORAL_ENABLED: "flase" }), /temporalEnabled/)
-    assert.throws(() => loadConfig({ COMMIT_TEMPORAL_ADDRESS: " " }), /temporalAddress/)
+    assert.throws(() => loadConfig({ MOYAI_TEMPORAL_ENABLED: "flase" }), /temporalEnabled/)
+    assert.throws(() => loadConfig({ MOYAI_TEMPORAL_ADDRESS: " " }), /temporalAddress/)
   })
 
   it("applies per-blueprint resource overrides and inherits omitted limits", async t => {
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_BLUEPRINT_RESOURCES: JSON.stringify({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
         "portable-default": { cpu: 4, memory: "32Gi" },
         "fast-sandbox-kvm": { memory: "16Gi" },
       }),
@@ -1204,9 +1204,9 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("applies an explicit cpuRequest override to the blueprint", async t => {
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -1218,7 +1218,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("parses non-negative integer idle timeouts by blueprint ID", () => {
     const parse = (timeouts?: Record<string, unknown>) => loadConfig({
-      COMMIT_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
     })
     assert.equal(parse().blueprintIdleTimeouts, undefined)
     assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
@@ -1231,7 +1231,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("rejects CPU requests above the blueprint's effective limit", () => {
     const parse = (cpuRequest: string, cpu?: number) => loadConfig({
-      COMMIT_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
     })
     assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
     assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
@@ -1240,7 +1240,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
     t.mock.method(WebClient.prototype, "apiCall", async () => assert.fail("No Slack requests expected"))
-    const tmpDir = await mkdtemp(join(tmpdir(), "commit-e2e-"))
+    const tmpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-"))
     const wsDir = join(tmpDir, "workspace")
     const cpDir = join(tmpDir, "checkpoints")
 
@@ -1269,9 +1269,9 @@ describe("@commit/server end-to-end lifecycle", () => {
         res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
         return
       }
-      assert.ok(req.headers["x-commit-user-id"], "must attach user attribution header")
-      assert.ok(req.headers["x-commit-session-id"], "must attach session attribution header")
-      const runId = req.headers["x-commit-run-id"]
+      assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
+      assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
+      const runId = req.headers["x-moyai-run-id"]
       assert.ok(typeof runId === "string" && runId, "must attach run attribution header")
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
@@ -1297,7 +1297,7 @@ describe("@commit/server end-to-end lifecycle", () => {
         return
       }
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`)
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "from Commit v2!" } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "from Moyai v2!" } }] })}\n\n`)
       res.write("data: [DONE]\n\n")
       res.end()
     })
@@ -1323,19 +1323,19 @@ describe("@commit/server end-to-end lifecycle", () => {
     const runnerPort = (runner.server.address() as { port: number }).port
 
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_TEMPORAL_ADDRESS: "unused.invalid:7233",
-      COMMIT_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
-      COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_TEMPORAL_ADDRESS: "unused.invalid:7233",
+      MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${runnerPort}`,
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
       LITELLM_API_BASE: `http://127.0.0.1:${gwPort}/v1`,
       LITELLM_API_KEY: "test-gateway-key",
-      DATABASE_URL: process.env.COMMIT_TEST_DATABASE_URL,
-      COMMIT_LOCAL_CHECKPOINT_DIR: cpDir,
+      DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
+      MOYAI_LOCAL_CHECKPOINT_DIR: cpDir,
     })
     const server = await createServer({ config })
-    let replica: CommitServer | undefined
+    let replica: MoyaiServer | undefined
 
     try {
       if (config.databaseUrl) replica = await createServer({ config })
@@ -1386,7 +1386,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       const assistantMsg = detail.events.find(
         (e: { kind: string }) => e.kind === "assistant_message",
       )
-      assert.equal(assistantMsg.payload.text, "Hello from Commit v2!")
+      assert.equal(assistantMsg.payload.text, "Hello from Moyai v2!")
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
@@ -1471,7 +1471,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       }
       const handoffPrompt = stoppedPrompt()
       assert.ok(handoffPrompt, "the interrupted turn must reach the gateway")
-      assert.match(handoffPrompt.user, /\[Commit Harness Handoff\][\s\S]+Pause during handoff/)
+      assert.match(handoffPrompt.user, /\[Moyai Harness Handoff\][\s\S]+Pause during handoff/)
       const interrupt = await server.app.inject({ method: "POST", url: `/api/sessions/${linked.id}/interrupt` })
       assert.equal(interrupt.json().ok, true)
       for (let i = 0; i < 40; i++) {
@@ -1481,7 +1481,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       }
       assert.equal((await server.store.getRun(stoppedRunId))?.status, "interrupted")
 
-      // 6b. Turn 1 on linked session writes .commit/handoff-context.md and injects handoff prompt
+      // 6b. Turn 1 on linked session writes .moyai/handoff-context.md and injects handoff prompt
       const linkedTurn1 = await server.app.inject({
         method: "POST",
         url: `/api/sessions/${linked.id}/messages`,
@@ -1495,18 +1495,18 @@ describe("@commit/server end-to-end lifecycle", () => {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal((await server.store.getRun(linkedRun1))?.status, "completed")
-      const handoffFile = await readFile(join(wsDir, ".commit/handoff-context.md"), "utf8")
+      const handoffFile = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.equal(await readFile(join(repoDir, sourceFile), "utf8"), "export const version = 2\n")
       await assert.rejects(access(join(repoDir, ".env")), { code: "ENOENT" })
       await assert.rejects(access(join(repoDir, "credentials.json")), { code: "ENOENT" })
       await assert.rejects(access(join(repoDir, "stored-credentials")), { code: "ENOENT" })
       assert.match(handoffFile, /Say hello/)
       assert.ok(handoffFile.includes(context))
-      assert.match(handoffFile, /Hello from Commit v2!/)
+      assert.match(handoffFile, /Hello from Moyai v2!/)
       assert.match(handoffFile, /\.claude/)
       const turn1Prompt = capturedPrompts.at(-1)!
-      assert.match(turn1Prompt.user, /\[Commit Harness Handoff\]/)
-      assert.match(turn1Prompt.user, /\.commit\/handoff-context\.md/)
+      assert.match(turn1Prompt.user, /\[Moyai Harness Handoff\]/)
+      assert.match(turn1Prompt.user, /\.moyai\/handoff-context\.md/)
       assert.match(turn1Prompt.user, /Continue from where Claude Code left off/)
 
       // 6c. Turn 2 on linked session does NOT re-inject the turn-1 handoff prompt
@@ -1528,7 +1528,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       assert.equal(turn2Prompt.user, "Second turn without handoff")
       assert.ok(turn2Prompt.messages.some(m => m.role === "user" && m.content.includes(context)))
       assert.ok(
-        turn2Prompt.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Commit v2!")),
+        turn2Prompt.messages.some((m) => m.role === "assistant" && m.content.includes("Hello from Moyai v2!")),
         "turn 2 must receive prior assistant message for continuity",
       )
 
@@ -1614,7 +1614,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       }
       assert.equal((await server.store.getRun(resumedRun))?.status, "completed")
       assert.equal(await readFile(draft, "utf8"), "Uncommitted workspace change")
-      const resumedHandoff = await readFile(join(wsDir, ".commit/handoff-context.md"), "utf8")
+      const resumedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.match(resumedHandoff, /### Assistant \(Claude Code\)/)
       assert.match(resumedHandoff, /### Assistant \(Codex\)/)
       assert.match(resumedHandoff, /I started checking\./)
@@ -1641,7 +1641,7 @@ describe("@commit/server end-to-end lifecycle", () => {
         await new Promise((r) => setTimeout(r, 50))
       }
       assert.equal((await server.store.getRun(longRun.id))?.status, "completed")
-      const boundedHandoff = await readFile(join(wsDir, ".commit/handoff-context.md"), "utf8")
+      const boundedHandoff = await readFile(join(wsDir, ".moyai/handoff-context.md"), "utf8")
       assert.ok(boundedHandoff.length <= 64_000)
       assert.match(boundedHandoff, /Earlier transcript content omitted/)
       assert.match(boundedHandoff, /Newest transcript marker/)
@@ -1689,7 +1689,7 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
     const sessionIds: string[] = []
     t.after(async () => {
@@ -1749,10 +1749,10 @@ describe("@commit/server end-to-end lifecycle", () => {
     const failed = await send(linkedId, first, "failed")
     assert.match(failed.error ?? "", new RegExp(expectedFailure))
     assert.equal((await server.store.getSession(linkedId))?.nativeSessionId, null)
-    assert.match(prompts.at(-1) ?? "", /\[Commit Harness Handoff\]/)
+    assert.match(prompts.at(-1) ?? "", /\[Moyai Harness Handoff\]/)
 
     await send(linkedId, "Retry in Codex")
-    assert.match(prompts.at(-1) ?? "", /\[Commit Harness Handoff\]/)
+    assert.match(prompts.at(-1) ?? "", /\[Moyai Harness Handoff\]/)
   })
 
   it("hands off the switch-time transcript even when the source chat continues", async t => {
@@ -1762,7 +1762,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     await send(sourceId, "Unrelated decision after the switch")
     await send(linkedId, "Continue from the switch")
 
-    const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(handoff, /Decision made before the switch/)
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
@@ -1777,12 +1777,12 @@ describe("@commit/server end-to-end lifecycle", () => {
     const linkedId = await switchToCodex(sourceId)
     await send(linkedId, "Continue from the switch")
 
-    const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(handoff, /Partial progress[\s\S]+### Background task: Review changes/)
   })
 
   it("hands off tool outcomes after another turn queues with the same call ID", async t => {
-    for (const databaseUrl of [undefined, process.env.COMMIT_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const sourceId = await createSource("Start the conversation")
@@ -1798,14 +1798,14 @@ describe("@commit/server end-to-end lifecycle", () => {
         const linkedId = await switchToCodex(sourceId)
         await send(linkedId, "Continue from the switch")
 
-        const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+        const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool call: Read[\s\S]+Queued prompt[\s\S]+Tool failed: Read[\s\S]+Tool call: Search[\s\S]+Tool completed: Search/)
       })
     }
   })
 
   it("keeps copied run identity and image access across queued prompts and subsequent switches", async t => {
-    for (const databaseUrl of [undefined, process.env.COMMIT_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { server, switchToCodex } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const { session } = (await server.app.inject({
@@ -1850,7 +1850,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("includes prior answers emitted after the current prompt was queued", async t => {
-    for (const databaseUrl of [undefined, process.env.COMMIT_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { server } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const session = await server.orchestrator.createSession({ userId: "tester", harnessId: "claude-code" })
@@ -1873,21 +1873,21 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("keeps the ending of a long message that fits the handoff budget", async t => {
-    for (const databaseUrl of [undefined, process.env.COMMIT_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const original = "Beginning " + "x".repeat(5000) + " Original ending"
         const sourceId = await createSource(original)
         const linkedId = await switchToCodex(sourceId)
         await send(linkedId, "Continue")
-        const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+        const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
         assert.ok(handoff.includes(original), "the whole message fits the total context budget")
       })
     }
   })
 
   it("keeps more than 100 short messages that fit the context budget", async t => {
-    for (const databaseUrl of [undefined, process.env.COMMIT_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
       await t.test(databaseUrl ? "Postgres" : "memory", async t => {
         const { server, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
         const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code" } })
@@ -1898,7 +1898,7 @@ describe("@commit/server end-to-end lifecycle", () => {
         const run = await send(linkedId, "Continue")
         const { history } = await server.orchestrator["turnContext"](run)
         assert.equal(history.length, 110)
-        const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+        const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Short message 0\./)
         assert.match(handoff, /Short message 109\./)
         assert.doesNotMatch(handoff, /Earlier transcript content omitted/)
@@ -1976,7 +1976,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     const copiedToolCalls = (await server.store.listEvents(linkedId)).filter(e => e.kind === "tool_call")
     assert.deepEqual(new Set(copiedToolCalls.map(e => e.payload.sourceRunId)), runIds)
     await send(linkedId, "Continue from the switch")
-    const handoff = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+    const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.equal(handoff.split(text).length - 1, 2)
     assert.equal(handoff.match(/> Tool call: Run tests/g)?.length, runIds.size)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
@@ -2050,7 +2050,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     assert.ok(address && typeof address !== "string")
     const endpoint = `http://127.0.0.1:${address.port}`
     const server = await createServer({
-      config: loadConfig({ COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
       storage: {
         async getUploadUrl() { throw new Error("Unexpected upload") },
         async getDownloadUrl(key) {
@@ -2136,7 +2136,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     const failed = await turn(linked.id, "Continue on Codex")
     assert.equal(failed.status, "failed")
     assert.match(failed.error ?? "", /Handoff prompt failed/)
-    assert.match(submissions[1]?.prompt ?? "", /\[Commit Harness Handoff\][\s\S]*Source question[\s\S]*Source answer[\s\S]*Continue on Codex/)
+    assert.match(submissions[1]?.prompt ?? "", /\[Moyai Harness Handoff\][\s\S]*Source question[\s\S]*Source answer[\s\S]*Continue on Codex/)
     assert.match(submissions[1]?.prompt ?? "", /follow the current request if it changes direction/)
     assert.equal(submissions[1]?.priorContext, "handoff")
     assert.equal(submissions[1]?.nativeSessionId, null)
@@ -2144,12 +2144,12 @@ describe("@commit/server end-to-end lifecycle", () => {
     assert.equal((await server.store.getSession(linked.id))?.nativeSessionId, "target-native")
 
     assert.equal((await turn(linked.id, "Retry on Codex")).status, "completed")
-    assert.match(submissions[2]?.prompt ?? "", /\[Commit Harness Handoff\]/)
+    assert.match(submissions[2]?.prompt ?? "", /\[Moyai Harness Handoff\]/)
     assert.equal(submissions[2]?.priorContext, "handoff")
     assert.equal(submissions[2]?.nativeSessionId, "target-native")
 
     assert.equal((await turn(linked.id, "Carry on")).status, "completed")
-    assert.doesNotMatch(submissions[3]?.prompt ?? "", /\[Commit Harness Handoff\]/)
+    assert.doesNotMatch(submissions[3]?.prompt ?? "", /\[Moyai Harness Handoff\]/)
     assert.equal(submissions[3]?.priorContext, undefined)
 
     // Losing the fork's workspace restores the source archive, which holds none of the fork's native sessions.
@@ -2166,7 +2166,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     assert.equal(lost?.nativeSessionId, null)
   })
 
-  it("does not replay a submitted turn on a replacement runner", { skip: !process.env.COMMIT_TEST_DATABASE_URL }, async t => {
+  it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
     const requests: string[] = []
     const restoreUrl = "https://checkpoints.example/evicted.tar.gz"
     const runner = createHttpServer(async (req, res) => {
@@ -2194,8 +2194,8 @@ describe("@commit/server end-to-end lifecycle", () => {
     const address = runner.address()
     assert.ok(address && typeof address !== "string")
     const endpoint = `http://127.0.0.1:${address.port}`
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "true", COMMIT_SANDBOX_ENDPOINTS: endpoint })
-    const store = new PostgresStore(process.env.COMMIT_TEST_DATABASE_URL!)
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SANDBOX_ENDPOINTS: endpoint })
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
     await store.init()
     const sandboxes = createSandboxProvider(config, async () => 0)
     const orchestrator = new SessionOrchestrator(config, store, sandboxes, {
@@ -2440,8 +2440,8 @@ describe("@commit/server end-to-end lifecycle", () => {
     assert.ok(deadlines.includes(checkpointRunnerBudgetMs(relay)), "the request retains the full relay transfer window")
   })
 
-  it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.COMMIT_TEST_DATABASE_URL }, async t => {
-    const store = new PostgresStore(process.env.COMMIT_TEST_DATABASE_URL!)
+  it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
     await store.init()
     const connects: string[] = []
     const provider: SandboxProvider = {
@@ -2455,7 +2455,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "true" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true" })
     const orchestrator = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
     const userId = "user-dev"
     const { id: sessionId } = await orchestrator.createSession({ userId, harnessId: "codex" })
@@ -2574,7 +2574,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     await send(linkedId, "Without using tools, which repository was requested?")
 
     const injectedPrompt = prompts.at(-1) ?? ""
-    const handoffFile = await readFile(join(await workspaceFor(linkedId), ".commit", "handoff-context.md"), "utf8")
+    const handoffFile = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(injectedPrompt, /BerriAI\/litellm-lens-example/)
     assert.doesNotMatch(injectedPrompt, /BerriAI\/litel(?![lm])/)
     assert.match(handoffFile, /BerriAI\/litellm-lens-example/)
@@ -2635,7 +2635,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   })
 
   it("bounds inline handoff transcripts to recent context without splitting surrogate pairs", () => {
-    const path = ".commit/handoff-context.md"
+    const path = ".moyai/handoff-context.md"
     assert.equal(formatInlineHandoffTranscript([], path), "(No prior conversation messages recorded.)")
     assert.equal(
       formatInlineHandoffTranscript(["### User\n\nfirst\n", "### Assistant\n\nsecond\n"], path, 1000),
@@ -2647,7 +2647,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       140,
     )
     assert.match(bounded, /Earlier transcript omitted/)
-    assert.match(bounded, /\.commit\/handoff-context\.md/)
+    assert.match(bounded, /\.moyai\/handoff-context\.md/)
     assert.match(bounded, /recent answer/)
     assert.doesNotMatch(bounded, /a{50}/)
 
@@ -2685,9 +2685,9 @@ describe("@commit/server end-to-end lifecycle", () => {
     const address = opensandbox.address()
     assert.ok(address && typeof address !== "string")
     const server = await createServer({ config: loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
       OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}`,
     }) })
     t.after(() => server.close())
@@ -2718,7 +2718,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     assert.equal(reaped?.latestCheckpointKey, checkpointKey)
   })
 
-  const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+  const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
   it("keeps the sandbox bound while a non-Temporal turn is connecting", { skip: !databaseUrl, timeout: 5000 }, async t => {
     const store = new PostgresStore(databaseUrl!)
     await store.init()
@@ -2748,7 +2748,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
-    const orchestrator = new SessionOrchestrator(loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
+    const orchestrator = new SessionOrchestrator(loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "reaper-test" })
     t.after(async () => {
       try { await store.deleteSession(session.id) } finally { await store.close() }
@@ -2799,7 +2799,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
-    const orchestrator = new SessionOrchestrator(loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
+    const orchestrator = new SessionOrchestrator(loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }), store, provider, {} as never, {} as never)
     const session = await orchestrator.createSession({ userId: "terminal-commit-test" })
     t.after(async () => {
       try { await store.deleteSession(session.id) } finally { await Promise.all([store.close(), reader.close(), pool.end()]) }
@@ -2837,7 +2837,7 @@ describe("@commit/server end-to-end lifecycle", () => {
       status: () => assert.fail("unexpected pool status"),
       close: async () => {},
     }
-    const server = await createServer({ config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }), sandboxes: provider })
+    const server = await createServer({ config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }), sandboxes: provider })
     t.after(() => server.close())
     for (const sandboxId of ["deleted-1", "deleted-2"]) {
       const session = await server.orchestrator.createSession({ userId: "reaper-test" })
@@ -2862,9 +2862,9 @@ describe("@commit/server end-to-end lifecycle", () => {
   it("streams live session list updates over SSE on GET /api/sessions/stream", async t => {
     const server = await createServer({
       config: loadConfig({
-        COMMIT_AUTH_MODE: "dev",
-        COMMIT_CHECKPOINT_STORAGE: "local",
-        COMMIT_TEMPORAL_ENABLED: "false",
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
       }),
     })
     t.after(() => server.close())
@@ -2915,11 +2915,11 @@ describe("@commit/server end-to-end lifecycle", () => {
   it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {
     const server = await createServer({
       config: loadConfig({
-        COMMIT_AUTH_MODE: "proxy",
-        COMMIT_PUBLIC_URL: "https://commit.example.test",
-        COMMIT_AUTH_PROXY_SECRET: "x".repeat(48),
-        COMMIT_CHECKPOINT_STORAGE: "local",
-        COMMIT_TEMPORAL_ENABLED: "false",
+        MOYAI_AUTH_MODE: "proxy",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test",
+        MOYAI_AUTH_PROXY_SECRET: "x".repeat(48),
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
       }),
     })
     t.after(() => server.close())
@@ -2929,9 +2929,9 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("closes GET /api/sessions/stream without sending the initial snapshot if login is already revoked", async t => {
     const config = loadConfig({
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
     const store = new MemoryStore()
     await store.init()
@@ -2951,9 +2951,9 @@ describe("@commit/server end-to-end lifecycle", () => {
 
   it("closes GET /api/sessions/stream without sending updates after login is revoked", async t => {
     const config = loadConfig({
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
     const store = new MemoryStore()
     await store.init()
@@ -2961,7 +2961,7 @@ describe("@commit/server end-to-end lifecycle", () => {
     let revoked = false
     const app = Fastify()
     registerSessionRoutes(app, config, store, orchestrator, {} as never, async () =>
-      revoked ? null : { id: "user-dev", email: "dev@commit.local", name: "Developer", role: "admin", teamId: null },
+      revoked ? null : { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null },
     )
     t.after(async () => {
       await app.close()
@@ -2996,9 +2996,9 @@ describe("@commit/server end-to-end lifecycle", () => {
   it("keeps GET /api/sessions/stream open during transient auth errors and resumes after recovery", { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ["setInterval"] })
     const config = loadConfig({
-      COMMIT_AUTH_MODE: "dev",
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
     const store = new MemoryStore()
     await store.init()
@@ -3011,7 +3011,7 @@ describe("@commit/server end-to-end lifecycle", () => {
         failedAttempts++
         throw new Error("Transient database timeout")
       }
-      return { id: "user-dev", email: "dev@commit.local", name: "Developer", role: "admin", teamId: null }
+      return { id: "user-dev", email: "dev@moyai.local", name: "Developer", role: "admin", teamId: null }
     })
     t.after(async () => {
       await app.close()
@@ -3055,7 +3055,7 @@ describe("@commit/server end-to-end lifecycle", () => {
   it("preserves a replacement binding during deleted-sandbox cleanup without Temporal", { skip: !databaseUrl, timeout: 5000 }, async t => {
     const store = new PostgresStore(databaseUrl!)
     await store.init()
-    const config = loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
     const provider: SandboxProvider = {
       connect: async () => { throw new SandboxApiException({ statusCode: 404 }) },
       allocate: async () => assert.fail("unexpected allocation"),
@@ -3131,7 +3131,7 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
   const workspaceContext = t.mock.fn(() => new Promise<never>((_, rej) => setImmediate(() => rej(githubError))))
   const store = new MemoryStore()
   const orchestrator = new SessionOrchestrator(
-    loadConfig({ COMMIT_TEMPORAL_ENABLED: "false" }),
+    loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" }),
     store,
     {} as never,  // sandboxes (not reached)
     {} as never,  // storage (not reached)
@@ -3176,7 +3176,7 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
 describe("stale approval expiry", () => {
   it("listApprovals returns expired for a pending approval whose run has already finished", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_CHECKPOINT_STORAGE: "local" }),
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
     })
     t.after(() => server.close())
     const session = await server.orchestrator.createSession({ userId: "user-dev" })
@@ -3214,7 +3214,7 @@ describe("stale approval expiry", () => {
 
   it("decide on a stale pending approval returns 409 instead of 500", async t => {
     const server = await createServer({
-      config: loadConfig({ COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_CHECKPOINT_STORAGE: "local" }),
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
     })
     t.after(() => server.close())
     const session = await server.orchestrator.createSession({ userId: "user-dev" })
@@ -3253,7 +3253,7 @@ describe("stale approval expiry", () => {
     assert.ok(address && typeof address !== "string")
     const endpoint = `http://127.0.0.1:${address.port}`
     const server = await createServer({
-      config: loadConfig({ COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false", COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_SANDBOX_ENDPOINTS: endpoint }),
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
     })
     t.after(() => server.close())
 

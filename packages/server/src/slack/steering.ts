@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
-import type { Session } from "@commit/shared"
+import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
@@ -142,7 +142,7 @@ export class SlackSteering {
       other = await this.otherProfile(installation, target)
       if (!other) {
         if (await this.messages.hasProfileBinding(installation, target)) {
-          return "Your teammate is linked. Ask them to sign in to Commit with the same account, then try `allow` again."
+          return "Your teammate is linked. Ask them to sign in to Moyai with the same account, then try `allow` again."
         }
         return "Ask your teammate to mention me in this channel and follow the private link to connect or reconnect. Then try `allow` again."
       }
@@ -164,7 +164,7 @@ export class SlackSteering {
     })
     if (!changed) return
     return other
-      ? `<@${target}> can now steer this thread using your session. Reply with \`@Commit revoke @teammate\` to remove access.`
+      ? `<@${target}> can now steer this thread using your session. Reply with \`@Moyai revoke @teammate\` to remove access.`
       : `<@${target}> can no longer steer this thread.`
   }
 
@@ -217,7 +217,7 @@ export class SlackSteering {
       if (command?.action === "help") return slackCommandHelp
       if (command) {
         return opensSession(command)
-          ? "Start a session in this thread first, or mention me with the command (like `@Commit /model`) to start one."
+          ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
           : "Start a session in this thread first."
       }
       return
@@ -231,7 +231,7 @@ export class SlackSteering {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
-    const denied = `You can’t steer <@${thread.owner.senderId}>’s session. Ask them to reply with \`@Commit allow @yourname\` in this thread.`
+    const denied = `You can’t steer <@${thread.owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
     let owner: SenderProfile | undefined
     let permissionId: string | undefined
     try {
@@ -265,7 +265,7 @@ export class SlackSteering {
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return
       if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
-        return "The session owner needs to sign in to Commit again."
+        return "The session owner needs to sign in to Moyai again."
       }
       return "The owner needs to reconnect this session."
     }

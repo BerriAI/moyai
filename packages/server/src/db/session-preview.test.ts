@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
-import { SessionSchema } from "@commit/shared"
+import { SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "./store.js"
 
-const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 for (const backend of ["memory", "postgres"]) {
   it(`${backend} projects only the latest authored input into the owner's sidebar`, {
     skip: backend === "postgres" && !databaseUrl,

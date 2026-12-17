@@ -1,12 +1,12 @@
 import React from "react"
 import { $getRoot, $isElementNode, DecoratorNode, type NodeKey } from "lexical"
-import { mentionText, type Mention, type MentionRef } from "@commit/shared"
+import { mentionText, type Mention, type MentionRef } from "@moyai/shared"
 import { InlineMention, type MessageDraft } from "./Mention"
 
 // The editor treats the icon and label as one unit for movement, undo and
 // deletion. Plain-text copy and the harness prompt retain the / or @ prefix.
 export class MentionNode extends DecoratorNode<React.ReactNode> {
-  static getType() { return "commit-mention" }
+  static getType() { return "moyai-mention" }
   static clone(node: MentionNode) { return new MentionNode(node.item, node.__key) }
   constructor(readonly item: MentionRef, key?: NodeKey) { super(key) }
   getTextContent() { return mentionText(this.item) }

@@ -4,11 +4,11 @@ import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { serveAttachment } from "../slack/files.js"
-import { managerCallback } from "@commit/shared"
+import { managerCallback } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 
-const oauthStateCookie = "commit_slack_oauth_state"
+const oauthStateCookie = "moyai_slack_oauth_state"
 const revision = z.string().uuid()
 const appCredentials = z.object({
   revision: revision.nullable(),
@@ -151,13 +151,13 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack/threads", async request => ({
       sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
     }))
-    const managerCookie = "commit_bot_slack_state"
+    const managerCookie = "moyai_bot_slack_state"
     routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
       if (!slack) return { available: false }
       return { available: true, ...await slack.managed.status(getRequestUser(request, config)!, request.params.id) }
     })
     routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
-      if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Commit first.")
+      if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
       const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
       const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
       if (!("cookie" in result)) return result

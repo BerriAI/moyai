@@ -6,7 +6,7 @@ import { PostgresStore } from "./store.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 
-const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 it("upserts session pull requests, preserving same-head claims and clearing them on a new head", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
@@ -70,9 +70,9 @@ it("links an SSO sign-in to the password account with the same email in Postgres
   })
   await store.init()
   const accounts = new Accounts(loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_TEMPORAL_ENABLED: "false",
-    COMMIT_PUBLIC_URL: "https://commit.example.test",
-    COMMIT_SESSION_SECRET: ["postgres", "directory", "test", "secret", "32", "chars"].join("-"),
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    MOYAI_SESSION_SECRET: ["postgres", "directory", "test", "secret", "32", "chars"].join("-"),
   }), store)
   const email = `linked-${suffix}@example.test`
   await store.createUser({
@@ -132,12 +132,12 @@ it("merges a duplicate SSO row created before linking into the password account 
   })
   await store.init()
   const accounts = new Accounts(loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "accounts", COMMIT_TEMPORAL_ENABLED: "false",
-    COMMIT_PUBLIC_URL: "https://commit.example.test",
-    COMMIT_SESSION_SECRET: ["postgres", "directory", "test", "secret", "32", "chars"].join("-"),
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "accounts", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test",
+    MOYAI_SESSION_SECRET: ["postgres", "directory", "test", "secret", "32", "chars"].join("-"),
   }), store)
   const email = `duplicate-${suffix}@example.test`
-  // The password account plus the duplicate SSO row an earlier Commit created for the same email.
+  // The password account plus the duplicate SSO row an earlier Moyai created for the same email.
   await store.createUser({
     id: userId, email, name: "Linked", role: "member", teamId: "team-old",
     passwordHash: await hashPassword("linked password 42"), disabled: false, sessionEpoch: 0,

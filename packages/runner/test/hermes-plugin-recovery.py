@@ -13,7 +13,7 @@ from hermes_cli import gateway_runtime_start as runtime
 async def check_acp():
     pending = asyncio.get_running_loop().create_future()
     with (
-        patch.dict(os.environ, {"COMMIT_HERMES_ACP": "1"}),
+        patch.dict(os.environ, {"MOYAI_HERMES_ACP": "1"}),
         patch.object(recovery, "_recover_beside_start", return_value=pending),
         patch.object(recovery.asyncio, "wait", wraps=asyncio.wait) as wait,
     ):
@@ -35,7 +35,7 @@ async def check_direct_gateway():
         patch.object(recovery, "_recover_beside_start", return_value=pending),
         patch.object(recovery.asyncio, "wait", wraps=asyncio.wait) as wait,
     ):
-        os.environ.pop("COMMIT_HERMES_ACP", None)
+        os.environ.pop("MOYAI_HERMES_ACP", None)
         startup = asyncio.create_task(recovery.recover_plugins_for_start())
         await asyncio.sleep(0)
         wait.assert_awaited_once_with({pending}, timeout=5.0)
@@ -63,9 +63,9 @@ def check_gateway_process_group():
             patch.object(runtime.subprocess, "Popen") as spawn,
             patch.object(runtime, "reap_in_background"),
         ):
-            os.environ.pop("COMMIT_HERMES_ACP", None)
+            os.environ.pop("MOYAI_HERMES_ACP", None)
             if acp:
-                os.environ["COMMIT_HERMES_ACP"] = "1"
+                os.environ["MOYAI_HERMES_ACP"] = "1"
             runtime.spawn_unmanaged_gateway(Path(home), deadline=time.monotonic() + 5, idle_exit=True)
             assert spawn.call_args.kwargs.get("start_new_session", False) is not acp, (
                 "ACP gateways must stay in the runner-owned process group; other gateways must detach"

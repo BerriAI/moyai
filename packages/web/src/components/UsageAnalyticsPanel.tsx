@@ -24,7 +24,7 @@ import {
   type UsageAnalyticsUserRow,
   type UsageSessionSizeBucket,
   type UsageSessionSizeCounts,
-} from "@commit/shared"
+} from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
@@ -151,7 +151,7 @@ function exportSessionsCsv(data: UsageAnalyticsResponse) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
-  link.download = `commit-usage-${data.range.startDate}-to-${data.range.endDate}.csv`
+  link.download = `moyai-usage-${data.range.startDate}-to-${data.range.endDate}.csv`
   link.click()
   URL.revokeObjectURL(url)
 }

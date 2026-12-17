@@ -10,12 +10,12 @@ import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { SessionWakes } from "./session-wakes.js"
 
-const database = process.env.COMMIT_TEST_DATABASE_URL
+const database = process.env.MOYAI_TEST_DATABASE_URL
 
 function fixture(store: Store) {
   const config = loadConfig({
-    COMMIT_TEMPORAL_ENABLED: String(store instanceof PostgresStore),
-    COMMIT_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: String(store instanceof PostgresStore),
+    MOYAI_CHECKPOINT_STORAGE: "local",
   })
   return new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
     createCheckpointStorage(config), new LiteLLMGateway(config))

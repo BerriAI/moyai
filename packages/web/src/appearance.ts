@@ -1,7 +1,7 @@
 export type Appearance = "light" | "dark"
 
-const storageKey = "commit-appearance"
-const changeEvent = "commit:appearance-change"
+const storageKey = "moyai-appearance"
+const changeEvent = "moyai:appearance-change"
 
 let preference: Appearance | undefined
 

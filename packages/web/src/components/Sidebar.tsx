@@ -3,9 +3,9 @@ import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
   Bot, BookOpen, Clock3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
-import type { Session, SessionFolder } from "@commit/shared"
+import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, CommitBrand, SidebarToggle } from "../brand"
+import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
@@ -89,7 +89,7 @@ function RailButton({ label, active, onClick, children }: {
   </Tooltip.Root>
 }
 
-const paneWidthKey = "commit.sidebar-pane-width"
+const paneWidthKey = "moyai.sidebar-pane-width"
 const paneMinWidth = 200
 const paneMaxWidth = 480
 
@@ -214,7 +214,7 @@ export function Sidebar({
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          <CommitBrand compact={!mobileOpen} onClick={() => open(null)} />
+          <MoyaiBrand compact={!mobileOpen} onClick={() => open(null)} />
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">

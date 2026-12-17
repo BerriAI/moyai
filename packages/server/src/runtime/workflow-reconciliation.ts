@@ -34,7 +34,7 @@ export function startWorkflowReconciliation(
         }
         if (!(error instanceof WorkflowNotFoundError)) {
           if (!state.successor) throw error
-          console.warn("Commit could not reconcile a Temporal session turn")
+          console.warn("Moyai could not reconcile a Temporal session turn")
         }
         return state
       }
@@ -62,7 +62,7 @@ export function startWorkflowReconciliation(
             successor ? { ...command, workflowRunId: successor } : command, closedStatus,
           )
         } catch {
-          console.warn("Commit could not reconcile a Temporal session turn")
+          console.warn("Moyai could not reconcile a Temporal session turn")
         }
       }
     }))
@@ -71,7 +71,7 @@ export function startWorkflowReconciliation(
   const timer = setInterval(() => {
     if (!pending) {
       pending = reconcile().catch(() => {
-        console.warn("Commit could not scan for closed Temporal session workflows")
+        console.warn("Moyai could not scan for closed Temporal session workflows")
       }).finally(() => { pending = undefined })
     }
   }, 5_000)

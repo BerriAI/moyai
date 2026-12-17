@@ -50,12 +50,12 @@ it("falls back to polling after a lost wakeup and drains queued commands in orde
   }
 })
 
-const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 // These tests count LISTEN/NOTIFY wakes. Parallel test files share the configured
 // database and its notification channels, so every observation must run against an
 // isolated database or concurrent commits elsewhere inflate the counters.
 async function isolatedDatabase(databaseUrl: string) {
-  const database = `commit_outbox_${randomUUID().replaceAll("-", "")}`
+  const database = `moyai_outbox_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
   try {
     await admin.query(`CREATE DATABASE "${database}"`)
@@ -142,7 +142,7 @@ it("wakes two replicas on commit, claims once, and never skips an earlier comman
   const { store: replicaA } = connect()
   const { store: replicaB } = connect()
   await writer.init()
-  const config = loadConfig({ DATABASE_URL: url, COMMIT_TEMPORAL_ENABLED: "false" })
+  const config = loadConfig({ DATABASE_URL: url, MOYAI_TEMPORAL_ENABLED: "false" })
   const sessions = new SessionOrchestrator(config, writer, {} as never, {} as never, {} as never)
   const session = await sessions.createSession({ userId: "outbox", title: "outbox" })
   const first = { id: `${session.id}-1`, sessionId: session.id, runId: `${session.id}-run`, kind: "turn" } as const
@@ -164,7 +164,7 @@ it("wakes two replicas on commit, claims once, and never skips an earlier comman
       return { seen: seen.promise, unsubscribe }
     })
     try {
-      await pool.query("SELECT pg_notify('commit_session_events', $1)", [marker])
+      await pool.query("SELECT pg_notify('moyai_session_events', $1)", [marker])
       await Promise.all(received.map(({ seen }) => seen))
     } finally {
       received.forEach(({ unsubscribe }) => unsubscribe())

@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, GitBranch, GitPullRequest } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitRepository } from "@commit/shared"
+import { canUseSessionGit, type Session, type SessionGitRepository } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"

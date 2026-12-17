@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { ZodError } from "zod"
-import { SessionSchema, type AtifTrajectory } from "@commit/shared"
+import { SessionSchema, type AtifTrajectory } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
@@ -33,7 +33,7 @@ async function seed(store: MemoryStore) {
 
 function adminApp(store: MemoryStore) {
   const app = Fastify()
-  registerFeedbackRoutes(app, loadConfig({ COMMIT_AUTH_MODE: "dev" }), store)
+  registerFeedbackRoutes(app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store)
   return app
 }
 
@@ -99,7 +99,7 @@ describe("session feedback", () => {
     const { files } = bundle.json() as { files: Record<string, string> }
     assert.equal(files["task/instruction.md"], "Fix the flaky test\n")
     assert.equal(files["task/tests/expectations.md"], "It should have fixed the test\n")
-    assert.match(files["task/task.toml"], /commit_session_id = "sess-1"/)
+    assert.match(files["task/task.toml"], /moyai_session_id = "sess-1"/)
     assert.match(files["task/tests/test.sh"], /reward\.txt/)
     assert.match(files["task/task.toml"], /LITELLM_PROXY_API_BASE/)
     assert.match(files["task/task.toml"], /LITELLM_PROXY_API_KEY/)
@@ -116,7 +116,7 @@ describe("session feedback", () => {
     app.setErrorHandler((err: unknown, _req, reply) =>
       reply.status(err instanceof ZodError ? 400 : 500).send({ error: err instanceof Error ? err.message : String(err) }))
     registerSessionRoutes(
-      app, loadConfig({ COMMIT_AUTH_MODE: "dev" }), store,
+      app, loadConfig({ MOYAI_AUTH_MODE: "dev" }), store,
       {} as SessionOrchestrator, {} as SkillsHub, (async () => null) as unknown as Authenticator,
     )
     t.after(() => app.close())

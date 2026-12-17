@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { SessionEvent, SlackThreadPage } from "@commit/shared"
+import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { slackHistory } from "../src/components/slackHistory"
 
@@ -16,8 +16,8 @@ const page: SlackThreadPage = {
     { ts: "11", senderId: "B1", author: "CI", bot: true, text: "failed" },
     { ts: "10", senderId: "U3", author: "Jo", text: "corrected", edited: true },
     { ts: "14", senderId: "U4", author: "You", text: "during" },
-    { ts: "16", senderId: "U1", author: "Commit", bot: true, text: "answer" },
-    { ts: "17", senderId: "U1", author: "Commit", bot: true, text: "answer" },
+    { ts: "16", senderId: "U1", author: "Moyai", bot: true, text: "answer" },
+    { ts: "17", senderId: "U1", author: "Moyai", bot: true, text: "answer" },
   ],
 }
 
@@ -44,7 +44,7 @@ test("merge historical and live Slack messages by timestamp while keeping web tu
   const merged = slackTimeline(events, page)
   assert.deepEqual(merged.map(e => e.payload.text).filter(Boolean), ["corrected", "failed", "check", "during", "answer", "answer", "web"])
   const authors = merged.map(e => (e.payload.slack as { author: string } | undefined)?.author).filter(Boolean)
-  assert.deepEqual(authors, ["Jo", "CI", "You", "U4", "Commit"])
+  assert.deepEqual(authors, ["Jo", "CI", "You", "U4", "Moyai"])
   for (const { payload } of merged) {
     if (payload.slack) assert.equal((payload.slack as { threadTs?: string }).threadTs, page.threadTs)
   }

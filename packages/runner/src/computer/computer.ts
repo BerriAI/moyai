@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { ComputerAction, ComputerState } from "@commit/shared"
+import type { ComputerAction, ComputerState } from "@moyai/shared"
 import type { WebSocket } from "ws"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { Capture } from "./capture.js"

@@ -1,12 +1,12 @@
 import React from "react"
 import { Slack } from "lucide-react"
-import type { SlackProfileLinkPreview } from "@commit/shared"
+import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, CommitBrand } from "../brand"
+import { Initials, MoyaiBrand } from "../brand"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
-const storageKey = "commit-slack-profile-link"
+const storageKey = "moyai-slack-profile-link"
 
 export function readSlackProfileLink() {
   const token = new URLSearchParams(location.hash.slice(1)).get("slack_profile_link")
@@ -85,7 +85,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
 
   return <main className="center">
     <section className="login slack-confirm">
-      <CommitBrand />
+      <MoyaiBrand />
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
         ? <p role="status">{linked === "resuming"

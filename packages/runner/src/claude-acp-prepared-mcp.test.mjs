@@ -68,17 +68,17 @@ test("exact extension tears down if a retained route changes", async t => {
   const f = fixture(t, { before: [], after: connected => connected })
   const exact = mcpServers => f.attach({ sessionId: "native", mcpServers, exact: true })
   assert.deepEqual(await exact(f.servers), { attached: true, servers: ["slack", "slack_files"] })
-  const commit = relay("commit")
-  const configs = { ...f.configs, commit }
+  const moyai = relay("moyai")
+  const configs = { ...f.configs, moyai }
   f.convert.mock.mockImplementation(async () => ({ configs, unserved: [] }))
-  f.set.mock.mockImplementation(async () => ({ added: ["commit"], removed: [], errors: {} }))
+  f.set.mock.mockImplementation(async () => ({ added: ["moyai"], removed: [], errors: {} }))
   f.session.query.mcpServerStatus.mock.mockImplementationOnce(async () =>
     Object.entries(f.configs).map(([name, config]) => ({ name, config, status: "connected" })))
   f.session.query.mcpServerStatus.mock.mockImplementation(async () =>
     Object.entries(configs).map(([name, config]) => ({
       name, config: name === "slack" ? { ...config, url: "wrong" } : config, status: "connected",
     })))
-  await assert.rejects(exact([...f.servers, commit]), { message: "Could not attach the authorized MCP servers" })
+  await assert.rejects(exact([...f.servers, moyai]), { message: "Could not attach the authorized MCP servers" })
   assert.equal(f.set.mock.callCount(), 2)
   assert.equal(f.sessions.native, undefined)
 })

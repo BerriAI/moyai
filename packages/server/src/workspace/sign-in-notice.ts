@@ -9,7 +9,7 @@ const day = (ms?: number) => (ms ? new Date(ms).toISOString().slice(0, 10) : und
  */
 export function signInNotice(channelName: string, publicUrl: string, status?: GrantStatus): string {
   const linked = `Your ${channelName} profile is still linked.`
-  const ask = `Sign in to Commit at ${publicUrl} with the same account, then try again.`
+  const ask = `Sign in to Moyai at ${publicUrl} with the same account, then try again.`
   if (!status || status.active) return `${linked} ${ask}`
   const since = day(status.signedInAt)
   const ended = day(status.parkedAt)

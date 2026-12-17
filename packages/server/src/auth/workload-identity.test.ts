@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createPublicKey, verify, type JsonWebKey } from "node:crypto"
 import { describe, it } from "node:test"
-import type { Session } from "@commit/shared"
+import type { Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -15,9 +15,9 @@ const SECRET = "workload-identity-test-secret-0123456789"
 
 function testConfig(env: Record<string, string> = {}) {
   return loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false",
-    COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
-    COMMIT_WORKLOAD_IDENTITY: "true", ...env,
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
+    MOYAI_WORKLOAD_IDENTITY: "true", ...env,
   })
 }
 
@@ -60,7 +60,7 @@ async function verifyAgainstJwks(identity: WorkloadIdentity, token: string) {
 describe("workload identity issuer", () => {
   it("is disabled by default", async () => {
     const identity = createWorkloadIdentity(loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
     }), new MemoryStore())
     assert.equal(await identity.enabled(), false)
     assert.equal((await identity.view()).requirement, null)
@@ -68,16 +68,16 @@ describe("workload identity issuer", () => {
 
   it("rejects the default session secret and non-https issuers when the environment opts in", () => {
     assert.throws(() => createWorkloadIdentity(loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_WORKLOAD_IDENTITY: "true",
-    }), new MemoryStore()), /COMMIT_SESSION_SECRET/)
-    assert.throws(() => createWorkloadIdentity(testConfig({ COMMIT_PUBLIC_URL: "http://commit.example.test" }), new MemoryStore()),
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_WORKLOAD_IDENTITY: "true",
+    }), new MemoryStore()), /MOYAI_SESSION_SECRET/)
+    assert.throws(() => createWorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://moyai.example.test" }), new MemoryStore()),
       /https/)
-    assert.ok(createWorkloadIdentity(testConfig({ COMMIT_PUBLIC_URL: "http://localhost:8787" }), new MemoryStore()))
+    assert.ok(createWorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://localhost:8787" }), new MemoryStore()))
   })
 
   it("surfaces unmet requirements instead of enabling, and refuses to enable over them", async () => {
     const identity = createWorkloadIdentity(loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_PUBLIC_URL: "http://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "http://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
     }), new MemoryStore())
     assert.match(identity.requirement ?? "", /https/)
     assert.equal(await identity.enabled(), false)
@@ -91,7 +91,7 @@ describe("workload identity issuer", () => {
     await new WorkloadIdentity(testConfig(), store).save({ enabled: true, targets: [] })
     // The deployment later loses its https public URL.
     const lapsed = new WorkloadIdentity(loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_PUBLIC_URL: "http://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "http://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
     }), store)
     assert.equal(await lapsed.enabled(), false, "no tokens while the requirement is unmet")
     assert.equal((await lapsed.view()).enabled, true, "the view reports the admin's saved intent")
@@ -121,7 +121,7 @@ describe("workload identity issuer", () => {
     await identity.issueTurnToken(capability, "aud")
 
     // Env-off deployments can enable purely through settings (replicas see it within the cache window).
-    const envOff = new WorkloadIdentity(testConfig({ COMMIT_WORKLOAD_IDENTITY: "false" }), store)
+    const envOff = new WorkloadIdentity(testConfig({ MOYAI_WORKLOAD_IDENTITY: "false" }), store)
     assert.equal(await envOff.enabled(), true)
   })
 
@@ -160,7 +160,7 @@ describe("workload identity issuer", () => {
   it("resolves the owner's current directory team for target announcements", async () => {
     const store = new MemoryStore()
     const directory = new WorkloadIdentity(
-      testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), store)
+      testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), store)
     await store.createUser({
       id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: "team-a", passwordHash: null,
       disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
@@ -212,9 +212,9 @@ describe("workload identity issuer", () => {
       { id: "t2", name: "Vault CI", provider: "vault", audience: "vault.example.test", subjectKeys: ["user_id", "team_id"] },
     ])!
     assert.match(prompt, /## Cloud access/)
-    assert.match(prompt, /commit-oidc aws-credential-process --role-arn arn:aws:iam::123456789012:role\/prod --region us-east-1/)
+    assert.match(prompt, /moyai-oidc aws-credential-process --role-arn arn:aws:iam::123456789012:role\/prod --region us-east-1/)
     assert.match(prompt, /Staging account only\./)
-    assert.match(prompt, /commit-oidc token --audience 'vault.example.test' --subject-keys 'user_id team_id'/)
+    assert.match(prompt, /moyai-oidc token --audience 'vault.example.test' --subject-keys 'user_id team_id'/)
   })
 
   it("keeps announced commands and markdown intact for hostile target values", () => {
@@ -223,7 +223,7 @@ describe("workload identity issuer", () => {
       notes: "line one\nline `two`",
     }])!
     // The audience is one shell word even though it contains shell syntax.
-    assert.match(prompt, /commit-oidc token --audience 'https:\/\/api\.example\/token\?service=deploy&env=staging'/)
+    assert.match(prompt, /moyai-oidc token --audience 'https:\/\/api\.example\/token\?service=deploy&env=staging'/)
     // Admin text cannot close the code span or add prompt lines.
     assert.match(prompt, /- sneaky name: /)
     assert.match(prompt, /line one line two/)
@@ -236,7 +236,7 @@ describe("workload identity issuer", () => {
     const { token, expiresAt } = await identity.mint(binding, "sts.amazonaws.com", ["user_id"])
     const { header, claims } = await verifyAgainstJwks(identity, token)
     assert.equal(header.alg, "RS256")
-    assert.equal(claims.iss, "https://commit.example.test")
+    assert.equal(claims.iss, "https://moyai.example.test")
     assert.equal(claims.aud, "sts.amazonaws.com")
     assert.equal(claims.sub, "user_id:alex")
     assert.equal(claims.session_id, "sess-1")
@@ -317,7 +317,7 @@ describe("workload identity issuer", () => {
 
   it("follows the directory's current team and disabled state when issuing tokens", async () => {
     const store = new MemoryStore()
-    const config = testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
     const identity = new WorkloadIdentity(config, store)
     await activeTurnFixture(store)
     await store.createUser({
@@ -340,7 +340,7 @@ describe("workload identity issuer", () => {
   it("never claims an email the identity provider did not vouch for", async () => {
     const store = new MemoryStore()
     // Accounts mode: SSO rows carry the provider's email_verified state.
-    const identity = new WorkloadIdentity(testConfig({ COMMIT_AUTH_MODE: "accounts" }), store)
+    const identity = new WorkloadIdentity(testConfig({ MOYAI_AUTH_MODE: "accounts" }), store)
     await activeTurnFixture(store)
     // An SSO member whose provider reported email_verified: false.
     await store.createUser({
@@ -363,23 +363,23 @@ describe("workload identity issuer", () => {
     const row = {
       email: "alex@example.test", emailVerified: undefined, passwordHash: null,
     }
-    const accounts = new WorkloadIdentity(testConfig({ COMMIT_AUTH_MODE: "accounts" }), new MemoryStore())
+    const accounts = new WorkloadIdentity(testConfig({ MOYAI_AUTH_MODE: "accounts" }), new MemoryStore())
     // A pre-upgrade SSO row (no stored state) stays untrusted until the next sign-in…
     assert.equal(accounts.emailClaim(row), undefined)
     // …but a password account's email was assigned by an admin.
     assert.equal(accounts.emailClaim({ ...row, passwordHash: "hash" }), "alex@example.test")
     // The access proxy and the gateway's user records assert emails themselves.
     const proxy = new WorkloadIdentity(
-      testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), new MemoryStore())
+      testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), new MemoryStore())
     assert.equal(proxy.emailClaim(row), "alex@example.test")
     const litellm = new WorkloadIdentity(
-      testConfig({ COMMIT_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test" }), new MemoryStore())
+      testConfig({ MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test" }), new MemoryStore())
     assert.equal(litellm.emailClaim(row), "alex@example.test")
   })
 
   it("claims the stable directory id when the session is keyed by a sign-in grant", async () => {
     const store = new MemoryStore()
-    const config = testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
     const identity = new WorkloadIdentity(config, store)
     await activeTurnFixture(store, { userId: "grant-alex" })
     await store.createUser({
@@ -396,7 +396,7 @@ describe("workload identity issuer", () => {
     // Proxy mode: /api routes otherwise require the identity proxy, so this also
     // proves the token endpoint authenticates by capability, not browser session.
     const { app, store, close } = await createServer({
-      config: testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }),
+      config: testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }),
       sandboxes: new WarmEndpointPoolProvider([]),
     })
     t.after(close)
@@ -404,8 +404,8 @@ describe("workload identity issuer", () => {
     const discovery = await app.inject({ method: "GET", url: "/.well-known/openid-configuration" })
     assert.equal(discovery.statusCode, 200)
     const metadata = JSON.parse(discovery.body)
-    assert.equal(metadata.issuer, "https://commit.example.test")
-    assert.equal(metadata.jwks_uri, "https://commit.example.test/.well-known/jwks.json")
+    assert.equal(metadata.issuer, "https://moyai.example.test")
+    assert.equal(metadata.jwks_uri, "https://moyai.example.test/.well-known/jwks.json")
     assert.deepEqual(metadata.id_token_signing_alg_values_supported, ["RS256"])
 
     const jwks = await app.inject({ method: "GET", url: "/.well-known/jwks.json" })
@@ -423,7 +423,7 @@ describe("workload identity issuer", () => {
       id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: null, passwordHash: null,
       disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
     })
-    const config = testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
     const identity = new WorkloadIdentity(config, store)
     const { capability } = identity.turnGrant(binding)
 
@@ -452,8 +452,8 @@ describe("workload identity issuer", () => {
   it("keeps the issuer endpoints off when the feature is disabled", async t => {
     const { app, close } = await createServer({
       config: loadConfig({
-        COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false",
-        COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
+        MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
       }),
       sandboxes: new WarmEndpointPoolProvider([]),
     })
@@ -470,8 +470,8 @@ describe("workload identity issuer", () => {
     // Dev mode: every request acts as the deployment admin.
     const { app, close } = await createServer({
       config: loadConfig({
-        COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false",
-        COMMIT_PUBLIC_URL: "https://commit.example.test", COMMIT_SESSION_SECRET: SECRET,
+        MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
       }),
       sandboxes: new WarmEndpointPoolProvider([]),
     })
@@ -482,8 +482,8 @@ describe("workload identity issuer", () => {
     const initial = JSON.parse(view.body)
     assert.equal(initial.enabled, false)
     assert.equal(initial.requirement, null)
-    assert.equal(initial.issuer, "https://commit.example.test")
-    assert.equal(initial.jwksUrl, "https://commit.example.test/.well-known/jwks.json")
+    assert.equal(initial.issuer, "https://moyai.example.test")
+    assert.equal(initial.jwksUrl, "https://moyai.example.test/.well-known/jwks.json")
 
     // The issuer endpoints follow the saved setting without a restart.
     assert.equal((await app.inject({ method: "GET", url: "/.well-known/jwks.json" })).statusCode, 404)
@@ -521,7 +521,7 @@ describe("workload identity issuer", () => {
   it("keeps the settings API away from unauthenticated callers", async t => {
     // Proxy mode: no identity headers means no user at all.
     const { app, close } = await createServer({
-      config: testConfig({ COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }),
+      config: testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }),
       sandboxes: new WarmEndpointPoolProvider([]),
     })
     t.after(close)

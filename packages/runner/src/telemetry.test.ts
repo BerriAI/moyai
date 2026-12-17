@@ -10,7 +10,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 
-describe("@commit/runner OTel trace propagation", () => {
+describe("@moyai/runner OTel trace propagation", () => {
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({
     spanProcessors: [new SimpleSpanProcessor(exporter)],
@@ -30,7 +30,7 @@ describe("@commit/runner OTel trace propagation", () => {
   })
 
   it("propagates W3C traceparent and tracestate from HTTP /turns through runner spans to LiteLLM", async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-runner-otel-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-"))
     const receivedHeaders: Array<Record<string, string | string[] | undefined>> = []
 
     const fakeGateway = createServer((req, res) => {
@@ -57,7 +57,7 @@ describe("@commit/runner OTel trace propagation", () => {
         headers: {
           "content-type": "application/json",
           traceparent: incomingTraceparent,
-          tracestate: "commit=runner-test",
+          tracestate: "moyai=runner-test",
         },
         body: JSON.stringify({
           sessionId: "sess-otel-1",
@@ -80,12 +80,12 @@ describe("@commit/runner OTel trace propagation", () => {
           gatewayBaseUrl: `http://127.0.0.1:${gatewayPort}`,
           gatewayApiKey: "test-local-key",
           attribution: {
-            "x-commit-user-id": "user-1",
-            "x-commit-session-id": "sess-otel-1",
-            "x-commit-run-id": "run-otel-1",
-            "x-commit-harness-id": "direct-test",
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-1",
+            "x-moyai-run-id": "run-otel-1",
+            "x-moyai-harness-id": "direct-test",
             traceparent: incomingTraceparent,
-            tracestate: "commit=runner-test",
+            tracestate: "moyai=runner-test",
           },
         }),
       })
@@ -95,12 +95,12 @@ describe("@commit/runner OTel trace propagation", () => {
 
       const spans = exporter.getFinishedSpans()
       const httpSpan = spans.find((s) => s.name === "POST /turns")
-      const turnSpan = spans.find((s) => s.name === "commit.runner.turn")
-      const gwSpan = spans.find((s) => s.name === "commit.runner.gateway_direct")
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      const gwSpan = spans.find((s) => s.name === "moyai.runner.gateway_direct")
 
       assert.ok(httpSpan, "expected POST /turns span")
-      assert.ok(turnSpan, "expected commit.runner.turn span")
-      assert.ok(gwSpan, "expected commit.runner.gateway_direct span")
+      assert.ok(turnSpan, "expected moyai.runner.turn span")
+      assert.ok(gwSpan, "expected moyai.runner.gateway_direct span")
 
       assert.equal(httpSpan.spanContext().traceId, incomingTraceId)
       assert.equal(httpSpan.parentSpanId, incomingParentId)
@@ -115,7 +115,7 @@ describe("@commit/runner OTel trace propagation", () => {
         upstreamTraceparent,
         `00-${incomingTraceId}-${gwSpan.spanContext().spanId}-01`,
       )
-      assert.equal(receivedHeaders[0].tracestate, "commit=runner-test")
+      assert.equal(receivedHeaders[0].tracestate, "moyai=runner-test")
     } finally {
       await runner.close()
       await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
@@ -124,7 +124,7 @@ describe("@commit/runner OTel trace propagation", () => {
   })
 
   it("falls back to attribution.traceparent when HTTP traceparent header is absent", async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-runner-otel-fallback-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-fallback-"))
     const receivedHeaders: Array<Record<string, string | string[] | undefined>> = []
 
     const fakeGateway = createServer((req, res) => {
@@ -170,10 +170,10 @@ describe("@commit/runner OTel trace propagation", () => {
           gatewayBaseUrl: `http://127.0.0.1:${gatewayPort}`,
           gatewayApiKey: "test-local-key",
           attribution: {
-            "x-commit-user-id": "user-1",
-            "x-commit-session-id": "sess-otel-2",
-            "x-commit-run-id": "run-otel-2",
-            "x-commit-harness-id": "direct-test",
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-2",
+            "x-moyai-run-id": "run-otel-2",
+            "x-moyai-harness-id": "direct-test",
             traceparent: fallbackTraceparent,
           },
         }),
@@ -183,8 +183,8 @@ describe("@commit/runner OTel trace propagation", () => {
 
       const spans = exporter.getFinishedSpans()
       const httpSpan = spans.find((s) => s.name === "POST /turns")
-      const turnSpan = spans.find((s) => s.name === "commit.runner.turn")
-      const gwSpan = spans.find((s) => s.name === "commit.runner.gateway_direct")
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      const gwSpan = spans.find((s) => s.name === "moyai.runner.gateway_direct")
       assert.ok(httpSpan, "expected POST /turns span")
       assert.ok(turnSpan)
       assert.ok(gwSpan)
@@ -202,7 +202,7 @@ describe("@commit/runner OTel trace propagation", () => {
   })
 
   it("emits a terminal error event and finishes cleanly when restore fails", async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-runner-otel-err-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-otel-err-"))
     const runner = createRunnerApp({ workspaceDir })
     const runnerUrl = await runner.listen({ host: "127.0.0.1", port: 0 })
 
@@ -238,10 +238,10 @@ describe("@commit/runner OTel trace propagation", () => {
           gatewayBaseUrl: "http://127.0.0.1:4000",
           gatewayApiKey: "test-local-key",
           attribution: {
-            "x-commit-user-id": "user-1",
-            "x-commit-session-id": "sess-otel-err",
-            "x-commit-run-id": "run-otel-err",
-            "x-commit-harness-id": "direct-test",
+            "x-moyai-user-id": "user-1",
+            "x-moyai-session-id": "sess-otel-err",
+            "x-moyai-run-id": "run-otel-err",
+            "x-moyai-harness-id": "direct-test",
           },
         }),
       })
@@ -250,10 +250,10 @@ describe("@commit/runner OTel trace propagation", () => {
       assert.match(body, /"type":"error"/)
 
       const spans = exporter.getFinishedSpans()
-      const restoreSpan = spans.find((s) => s.name === "commit.runner.restore")
-      const turnSpan = spans.find((s) => s.name === "commit.runner.turn")
-      assert.ok(restoreSpan, "expected commit.runner.restore span")
-      assert.ok(turnSpan, "expected commit.runner.turn span")
+      const restoreSpan = spans.find((s) => s.name === "moyai.runner.restore")
+      const turnSpan = spans.find((s) => s.name === "moyai.runner.turn")
+      assert.ok(restoreSpan, "expected moyai.runner.restore span")
+      assert.ok(turnSpan, "expected moyai.runner.turn span")
       assert.equal(restoreSpan.spanContext().traceId, errTraceId)
       assert.equal(turnSpan.spanContext().traceId, errTraceId)
     } finally {
@@ -263,7 +263,7 @@ describe("@commit/runner OTel trace propagation", () => {
   })
 
   it("redacts session lookup and scoped GitHub tokens from runner HTTP turn errors and spans", async t => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-runner-scoped-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-runner-scoped-"))
     const tokens = Array.from({ length: 3 }, () => randomBytes(24).toString("base64url"))
     const gateway = createServer((_req, res) => {
       res.writeHead(500)
@@ -283,17 +283,17 @@ describe("@commit/runner OTel trace propagation", () => {
       payload: {
         sessionId: "sess-scoped", runId: "run-scoped", writerEpoch: 1, prompt: "test", history: [],
         harness: { id: "direct-test", slug: "direct-test", name: "Direct Test", version: "1.0.0",
-          adapterType: "native", command: "commit-missing-test-command", args: [], nativeStatePaths: [], capabilities: {} },
+          adapterType: "native", command: "moyai-missing-test-command", args: [], nativeStatePaths: [], capabilities: {} },
         modelId: "gpt-4o", gatewayBaseUrl: `http://127.0.0.1:${address.port}`, gatewayApiKey: "test-local-key",
-        attribution: { "x-commit-user-id": "user-1", "x-commit-session-id": "sess-scoped",
-          "x-commit-run-id": "run-scoped", "x-commit-harness-id": "direct-test" },
-        sessionLookup: { url: "https://commit.example.test/api/internal/session-lookup/run-scoped", token: tokens[2] },
-        env: { COMMIT_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": tokens[0], "approved/second": tokens[1] }) },
+        attribution: { "x-moyai-user-id": "user-1", "x-moyai-session-id": "sess-scoped",
+          "x-moyai-run-id": "run-scoped", "x-moyai-harness-id": "direct-test" },
+        sessionLookup: { url: "https://moyai.example.test/api/internal/session-lookup/run-scoped", token: tokens[2] },
+        env: { MOYAI_GITHUB_REPO_TOKENS: JSON.stringify({ "approved/first": tokens[0], "approved/second": tokens[1] }) },
       },
     })
     assert.equal(response.statusCode, 200)
     for (const token of tokens) assert.ok(!response.body.includes(token))
-    const span = exporter.getFinishedSpans().find(item => item.name === "commit.runner.gateway_direct")
+    const span = exporter.getFinishedSpans().find(item => item.name === "moyai.runner.gateway_direct")
     assert.ok(span)
     assert.match(span.status.message ?? "", /\[REDACTED\] and \[REDACTED\] and \[REDACTED\]/)
     for (const token of tokens) assert.ok(!JSON.stringify(span.events).includes(token))
@@ -306,7 +306,7 @@ describe("@commit/runner OTel trace propagation", () => {
     await assert.rejects(
       () =>
         withRedactedSecrets([fakeGatewaySecret, fakeGhSecret], () =>
-          withRunnerSpan("commit.runner.acp.prompt", { "commit.session_id": "sess-redact" }, async () => {
+          withRunnerSpan("moyai.runner.acp.prompt", { "moyai.session_id": "sess-redact" }, async () => {
             throw new Error(`ACP exited: stderr leaked ${fakeGhSecret} and ${fakeGatewaySecret}`)
           }),
         ),
@@ -314,8 +314,8 @@ describe("@commit/runner OTel trace propagation", () => {
     )
 
     const spans = exporter.getFinishedSpans()
-    const errSpan = spans.find((s) => s.name === "commit.runner.acp.prompt")
-    assert.ok(errSpan, "expected commit.runner.acp.prompt span")
+    const errSpan = spans.find((s) => s.name === "moyai.runner.acp.prompt")
+    assert.ok(errSpan, "expected moyai.runner.acp.prompt span")
     assert.ok(!String(errSpan.status.message ?? "").includes(fakeGhSecret))
     assert.ok(!String(errSpan.status.message ?? "").includes(fakeGatewaySecret))
     assert.ok(String(errSpan.status.message ?? "").includes("[REDACTED]"))

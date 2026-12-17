@@ -2,7 +2,7 @@ import { describe, it } from "node:test"
 import { randomUUID } from "node:crypto"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
-import { botAvatarPresets, type RunnerTurnRequest } from "@commit/shared"
+import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
@@ -11,18 +11,18 @@ import { taskFollowupPrefix } from "../runtime/tasks.js"
 
 function fixture() {
   return createServer({
-    config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
 }
 
 describe("bot customization and delegation", () => {
   for (const mode of ["memory", "postgres"]) it(`protects bot dependencies during deletion in ${mode}`, {
-    skip: mode === "postgres" && !process.env.COMMIT_TEST_DATABASE_URL,
+    skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
   }, async t => {
-    const store = mode === "postgres" ? new PostgresStore(process.env.COMMIT_TEST_DATABASE_URL!) : new MemoryStore()
+    const store = mode === "postgres" ? new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!) : new MemoryStore()
     const { app, close } = await createServer({
-      store, config: loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "dev", COMMIT_TEMPORAL_ENABLED: "false" }),
+      store, config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
       sandboxes: new WarmEndpointPoolProvider([]),
     })
     t.after(close)
@@ -47,14 +47,14 @@ describe("bot customization and delegation", () => {
     assert.equal((await app.inject({ method: "POST", url: "/api/automations", payload })).statusCode, 400)
   })
 
-  it("defaults new bots to the Commit rock and accepts legacy icons", async t => {
+  it("defaults new bots to the Moyai rock and accepts legacy icons", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "  Reviewer  ", description: "Review code", systemPrompt: "Find concrete bugs." } })
     assert.equal(created.statusCode, 201)
     const original = created.json().bot
     assert.equal(original.name, "Reviewer")
-    assert.equal(original.avatarIcon, "commit")
+    assert.equal(original.avatarIcon, "moyai")
     assert.equal(original.avatarColor, "original")
 
     const patched = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload: { name: "Code reviewer", avatarIcon: "shield", avatarColor: "teal", harnessId: "codex", maxChildSessions: 3 } })
@@ -122,10 +122,10 @@ describe("bot customization and delegation", () => {
 
   it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
     const secret = "test-proxy-secret-32-characters-long"
-    const config = loadConfig({ COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_AUTH_MODE: "proxy", COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_TEMPORAL_ENABLED: "false" })
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
     const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
     t.after(close)
-    const headers = (name: string) => ({ "x-commit-auth-secret": secret, "x-commit-user-email": `${name}@example.org` })
+    const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
     const created = await app.inject({ method: "POST", url: "/api/bots", headers: headers("alex"), payload: { name: "Reviewer" } })
     const path = `/api/bots/${created.json().bot.id}`
     const open = async (name: string) => (await app.inject({ method: "POST", url: `${path}/chat`, headers: headers(name) })).json().session
@@ -154,9 +154,9 @@ describe("bot customization and delegation", () => {
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
     const endpoint = { url: "https://memory.example.org/mcp/reviewer/", token: "test-memory-token" }
     const config = loadConfig({
-      COMMIT_CHECKPOINT_STORAGE: "local",
-      COMMIT_TEMPORAL_ENABLED: "false",
-      COMMIT_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
     })
     const { app, store, orchestrator, close } = await createServer({ config })
     t.after(close)

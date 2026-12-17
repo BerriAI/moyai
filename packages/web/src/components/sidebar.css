@@ -10,12 +10,12 @@
 .sidebar-rail nav > * { flex-shrink: 0; }
 .sidebar-rail footer { margin-top: auto; }
 .sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
-.rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .commit-brand {
+.rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
   display: inline-flex; justify-content: center; align-items: center; gap: 10px;
   width: 38px; height: 38px; border-radius: 10px;
 }
 .rail-button span, .mobile-menu { display: none; }
-.rail-button:hover, .account-menu:hover, .sidebar-rail .commit-brand:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
 .rail-button[aria-current] { color: var(--ui-accent); background: var(--ui-selection); }
 .rail-tooltip { z-index: 1020; color: var(--ui-primary-foreground); background: var(--ui-primary); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 500; }
 .account-menu .initials { background: var(--ui-selection); color: var(--ui-foreground); }
@@ -108,7 +108,7 @@
   .mobile-sidebar :is(.sidebar-rail, .recent-sessions) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
   .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
-  .mobile-sidebar .sidebar-brand-row .commit-brand { width: auto; }
+  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
   .mobile-sidebar .sidebar-rail nav { gap: 0; overflow: visible; }
   .mobile-sidebar .sidebar-rail footer { display: grid; grid-template-columns: 1fr auto; gap: 0; margin-bottom: 8px; }
   .mobile-sidebar .sidebar-rail footer .rail-button { grid-column: 1; }
@@ -118,8 +118,8 @@
   .mobile-sidebar .account-menu { flex-shrink: 0; width: 44px; height: 44px; }
   .mobile-sidebar .session-list { overflow: visible; }
   .mobile-menu { display: flex; flex: none; align-items: center; gap: 8px; padding: 8px 12px; }
-  .mobile-menu .commit-brand { font-size: 18px; }
-  .mobile-menu .commit-brand img { width: 20px; height: 20px; }
+  .mobile-menu .moyai-brand { font-size: 18px; }
+  .mobile-menu .moyai-brand img { width: 20px; height: 20px; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link { min-height: 44px; }

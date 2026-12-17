@@ -1,6 +1,6 @@
 import React from "react"
 import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webhook } from "lucide-react"
-import type { Automation, GatewayMcpServer, IntegrationProvider } from "@commit/shared"
+import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
 import { ConnectorIcon } from "./Mention"
@@ -100,7 +100,7 @@ export function IntegrationsPanel({
   const enabledAutomations = matchingAutomations.filter((item) => item.enabled)
   const selectedStatus = !triggersLoading && !triggersError ? triggerStatus?.triggers.find((item) => item.provider === selectedTrigger) : undefined
   const endpoint = selectedStatus?.endpoint || ""
-  const webhookExample = `curl --request POST '${endpoint.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer <COMMIT_WEBHOOK_SECRET>' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"event":"deployment.completed","project":"my-project"}'`
+  const webhookExample = `curl --request POST '${endpoint.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer <MOYAI_WEBHOOK_SECRET>' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"event":"deployment.completed","project":"my-project"}'`
 
   const connectors = category === "connectors"
   const refreshing = connectors ? toolsLoading : triggersLoading
@@ -209,8 +209,8 @@ export function IntegrationsPanel({
             <summary>Deployment setup</summary>
             <p>Allow the public HTTPS hook through your access proxy. Set
               {selectedTrigger === "slack" ? <> <code>SLACK_SIGNING_SECRET</code> to your Slack signing secret</>
-                : <> <code>COMMIT_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Commit.</p>
-            <p><code>COMMIT_PUBLIC_URL</code> sets the request address.</p>
+                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Commit.</p>
+            <p><code>MOYAI_PUBLIC_URL</code> sets the request address.</p>
             {selectedTrigger === "slack" && <a className="integration-doc-link" href={SLACK_SIGNATURE_DOCS} target="_blank" rel="noreferrer">
               Verify requests <ExternalLink size={13} /></a>}
           </details>

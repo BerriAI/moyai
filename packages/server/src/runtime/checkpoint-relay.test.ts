@@ -10,18 +10,18 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { createCheckpointStorage } from "./storage.js"
 
-const databaseUrl = process.env.COMMIT_TEST_DATABASE_URL
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 it("serves a checkpoint uploaded through one server replica from another replica", { skip: !databaseUrl }, async t => {
   // Fresh schema so the test never touches data owned by other tests or deployments.
-  const schema = `commit_ckpt_${randomUUID().replaceAll("-", "")}`
+  const schema = `moyai_ckpt_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl, max: 1 })
   await admin.query(`CREATE SCHEMA "${schema}"`)
   const scoped = new URL(databaseUrl!)
   scoped.searchParams.set("options", `-c search_path=${schema}`)
 
-  const dirA = await mkdtemp(join(tmpdir(), "commit-ckpt-a-"))
-  const dirB = await mkdtemp(join(tmpdir(), "commit-ckpt-b-"))
+  const dirA = await mkdtemp(join(tmpdir(), "moyai-ckpt-a-"))
+  const dirB = await mkdtemp(join(tmpdir(), "moyai-ckpt-b-"))
   const replicas: Array<{ close(): Promise<void> }> = []
   t.after(async () => {
     for (const replica of replicas) await replica.close().catch(() => {})
@@ -35,14 +35,14 @@ it("serves a checkpoint uploaded through one server replica from another replica
   const signingSecret = randomBytes(32).toString("hex")
   const configFor = (localCheckpointDir: string) => loadConfig({
     DATABASE_URL: scoped.toString(),
-    COMMIT_AUTH_MODE: "proxy",
-    COMMIT_AUTH_PROXY_SECRET: signingSecret,
-    COMMIT_PUBLIC_URL: "http://commit.test",
-    COMMIT_INTERNAL_URL: "http://commit.test",
-    COMMIT_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: signingSecret,
+    MOYAI_PUBLIC_URL: "http://moyai.test",
+    MOYAI_INTERNAL_URL: "http://moyai.test",
+    MOYAI_TEMPORAL_ENABLED: "false",
     OPENSANDBOX_DOMAIN: "opensandbox.invalid",
-    COMMIT_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    COMMIT_LOCAL_CHECKPOINT_DIR: localCheckpointDir,
+    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
+    MOYAI_LOCAL_CHECKPOINT_DIR: localCheckpointDir,
   })
   const configA = configFor(dirA)
   assert.equal(configA.s3Bucket, undefined)
@@ -60,7 +60,7 @@ it("serves a checkpoint uploaded through one server replica from another replica
   }
   const uploadUrl = await storage.getUploadUrl(key)
   const downloadUrl = await storage.getDownloadUrl(key)
-  assert.match(uploadUrl, /^http:\/\/commit\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
+  assert.match(uploadUrl, /^http:\/\/moyai\.test\/api\/internal\/checkpoints\/.+\?expires=\d+&signature=[a-f0-9]{64}$/)
 
   const archive = gzipSync(Buffer.from(`workspace snapshot ${randomUUID()}`.repeat(64)))
   const put = await serverA.app.inject({

@@ -123,7 +123,7 @@ export function initRunnerTelemetry(options: RunnerTelemetryOptions = {}): void 
   let base = endpoint.trim()
   while (base.endsWith("/")) base = base.slice(0, -1)
   if (!base) return
-  const serviceName = options.serviceName ?? process.env.OTEL_SERVICE_NAME ?? "commit-runner"
+  const serviceName = options.serviceName ?? process.env.OTEL_SERVICE_NAME ?? "moyai-runner"
   sdk = new NodeSDK({
     resource: new Resource({
       [ATTR_SERVICE_NAME]: serviceName,
@@ -142,7 +142,7 @@ export async function shutdownRunnerTelemetry(): Promise<void> {
 }
 
 export function getRunnerTracer(): Tracer {
-  return trace.getTracer("commit-runner", "2.0.0")
+  return trace.getTracer("moyai-runner", "2.0.0")
 }
 
 export function extractRunnerTraceContext(

@@ -1,6 +1,6 @@
 export type UserRole = "admin" | "member"
 
-export interface CommitUser {
+export interface MoyaiUser {
   id: string
   email: string
   name: string
@@ -16,7 +16,7 @@ export interface TeamView {
   id: string | null
   /** Admin-set display name. The raw team id stays the identifier; the alias is display only. */
   alias: string | null
-  members: CommitUser[]
+  members: MoyaiUser[]
 }
 
 export interface TeamSummary {

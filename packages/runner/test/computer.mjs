@@ -87,7 +87,7 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
   const computer = registerComputer(app)
   const base = await app.listen({ port: 0, host: "localhost" })
   const computerKey = randomUUID()
-  const headers = { "x-commit-computer": computerKey }
+  const headers = { "x-moyai-computer": computerKey }
   async function startTurn() {
     const local = computer.begin({ computerKey, writerEpoch: 1 }, new AbortController().signal)
     const client = new Client({ name: "smoke", version: "1" })

@@ -17,7 +17,7 @@ it("joins text phases with one paragraph break without altering the outer format
   assert.equal(joinTextSegments(["\nRunning tests.\r\n", "", "\n", "\n\nRenamed the file.\n"]), "\nRunning tests.\n\nRenamed the file.\n")
 })
 
-describe("@commit/shared schemas", () => {
+describe("@moyai/shared schemas", () => {
   it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
     assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "custom"])
@@ -63,10 +63,10 @@ describe("@commit/shared schemas", () => {
       gatewayBaseUrl: "http://litellm-gateway.litellm.svc.cluster.local:4000/v1",
       gatewayApiKey: "<API_KEY>",
       attribution: {
-        "x-commit-user-id": "user-1",
-        "x-commit-session-id": "sess-1",
-        "x-commit-run-id": "run-1",
-        "x-commit-harness-id": "claude-code",
+        "x-moyai-user-id": "user-1",
+        "x-moyai-session-id": "sess-1",
+        "x-moyai-run-id": "run-1",
+        "x-moyai-harness-id": "claude-code",
       },
     })
     assert.equal(req.writerEpoch, 1)

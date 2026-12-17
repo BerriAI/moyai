@@ -9,8 +9,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import websocket from "@fastify/websocket"
 import Fastify from "fastify"
 import { WebSocket } from "ws"
-import { createRunnerApp } from "@commit/runner"
-import { DEFAULT_BLUEPRINTS } from "@commit/shared"
+import { createRunnerApp } from "@moyai/runner"
+import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { createServer } from "../index.js"
 import { loadConfig } from "../config.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
@@ -19,7 +19,7 @@ import { runnerBindKeys } from "../runtime/runner-bind.fixture.js"
 it("isolates concurrent desktops, rejects pool exhaustion and releases only the owner", async t => {
   const { privateKey, publicKey } = runnerBindKeys()
   const endpoints = await Promise.all([1, 2].map(async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), "commit-warm-"))
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-warm-"))
     const runner = createRunnerApp({ workspaceDir, computer: true, bindPublicKey: publicKey })
     t.after(async () => {
       await runner.close()
@@ -28,7 +28,7 @@ it("isolates concurrent desktops, rejects pool exhaustion and releases only the 
     return runner.listen({ host: "localhost", port: 0 })
   }))
   const pool = new WarmEndpointPoolProvider(endpoints, "portable", undefined, loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local", COMMIT_RUNNER_BIND_PRIVATE_KEY: privateKey,
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
   }))
   const allocate = (id: string) => pool.allocate(id, DEFAULT_BLUEPRINTS[0])
   const [a, b] = await Promise.all([allocate("first"), allocate("second")])
@@ -52,7 +52,7 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
   await runner.register(websocket)
   let key: string | undefined
   runner.addHook("preHandler", async (req, reply) => {
-    if (!key || req.headers["x-commit-computer"] !== key) return reply.status(403).send()
+    if (!key || req.headers["x-moyai-computer"] !== key) return reply.status(403).send()
   })
   runner.get("/computer", async () => ({ running: true }))
   runner.post("/computer", async () => ({ running: true }))
@@ -66,24 +66,24 @@ it("authorizes the owner and origin on HTTP, media and live streams and fences s
   })
   runner.get("/computer/stream", { websocket: true }, socket => { socket.send("live") })
   const endpoint = await runner.listen({ host: "localhost", port: 0 })
-  const origin = "https://commit.example.test"
+  const origin = "https://moyai.example.test"
   const secret = randomUUID()
   t.after(() => runner.close())
   const config = loadConfig({
-    COMMIT_CHECKPOINT_STORAGE: "local",
-    COMMIT_TEMPORAL_ENABLED: "false", COMMIT_AUTH_MODE: "proxy",
-    COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: origin,
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin,
   })
   const server = await createServer({ config })
   const { app, store, orchestrator } = server
   t.after(() => server.close())
-  const owner = { origin, "x-commit-auth-secret": secret, "x-commit-user-email": "owner@example.test" }
-  const other = { ...owner, "x-commit-user-email": "other@example.test" }
+  const owner = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
+  const other = { ...owner, "x-moyai-user-email": "other@example.test" }
   const created = await app.inject({ method: "POST", url: "/api/sessions", headers: owner, payload: { title: "Test" } })
   const id = created.json().session.id
   const session = await store.updateSession(id, { sandboxId: "test", sandboxEndpoint: endpoint, writerEpoch: 1 })
   const target = await orchestrator.computerTarget(session!)
-  key = target?.headers["x-commit-computer"]
+  key = target?.headers["x-moyai-computer"]
   const path = `/api/sessions/${id}/computer`
   const media = path + "/media/" + randomUUID()
   const address = await app.listen({ port: 0, host: "localhost" })
@@ -137,16 +137,16 @@ it("finishes server shutdown with an open computer WebSocket", async t => {
   const endpoint = await runner.listen({ host: "localhost", port: 0 })
   t.after(() => runner.close())
 
-  const origin = "https://commit.example.test"
+  const origin = "https://moyai.example.test"
   const secret = randomUUID()
   const config = loadConfig({
-    COMMIT_TEMPORAL_ENABLED: "false", COMMIT_AUTH_MODE: "proxy",
-    COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: origin, COMMIT_HTTP_DRAIN_SECONDS: "1",
-    COMMIT_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_HTTP_DRAIN_SECONDS: "1",
+    MOYAI_CHECKPOINT_STORAGE: "local",
   })
   const server = await createServer({ config })
   t.after(() => server.close())
-  const headers = { origin, "x-commit-auth-secret": secret, "x-commit-user-email": "owner@example.test" }
+  const headers = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
   const created = await server.app.inject({ method: "POST", url: "/api/sessions", headers, payload: { title: "Test" } })
   assert.equal(created.statusCode, 201)
   const id = created.json().session.id
@@ -170,16 +170,16 @@ it("finishes server shutdown with an open computer WebSocket", async t => {
 })
 
 it("finishes server shutdown while a computer WebSocket upgrade is in flight", async t => {
-  const origin = "https://commit.example.test"
+  const origin = "https://moyai.example.test"
   const secret = randomUUID()
   const config = loadConfig({
-    COMMIT_TEMPORAL_ENABLED: "false", COMMIT_AUTH_MODE: "proxy",
-    COMMIT_AUTH_PROXY_SECRET: secret, COMMIT_PUBLIC_URL: origin, COMMIT_HTTP_DRAIN_SECONDS: "1",
-    COMMIT_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_HTTP_DRAIN_SECONDS: "1",
+    MOYAI_CHECKPOINT_STORAGE: "local",
   })
   const server = await createServer({ config })
   t.after(() => server.close())
-  const headers = { origin, "x-commit-auth-secret": secret, "x-commit-user-email": "owner@example.test" }
+  const headers = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
   let entered!: () => void
   const upgradeEntered = new Promise<void>(resolve => { entered = resolve })
   let resume!: () => void

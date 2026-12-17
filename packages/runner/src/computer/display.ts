@@ -31,7 +31,7 @@ export class Display {
   }
 
   static async start() {
-    const display = new Display(await mkdtemp(join(tmpdir(), "commit-desktop-")))
+    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")))
     try {
       const { env } = display
       const auth = spawn("xauth", ["-q"], { env, stdio: ["pipe", "ignore", "ignore"] })
@@ -107,7 +107,7 @@ export class Display {
 
   async native(name: string, args: Record<string, unknown>) {
     if (!this.ocu) {
-      const client = new Client({ name: "commit", version: "1" })
+      const client = new Client({ name: "moyai", version: "1" })
       await client.connect(new StdioClientTransport({ command: "ocu", args: ["mcp"], env: this.env, cwd: this.dir, stderr: "ignore" }))
       client.onclose = () => { if (this.ocu === client) this.ocu = undefined }
       this.ocu = client

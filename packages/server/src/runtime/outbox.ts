@@ -42,7 +42,7 @@ export function startOutbox(
     pending = drain().catch(() => {
       dirty = true
       retryAt = Date.now() + 500
-      console.warn("Commit will retry pending session commands")
+      console.warn("Moyai will retry pending session commands")
     }).finally(() => {
       pending = undefined
       if (dirty) wake()
@@ -87,7 +87,7 @@ export function startTurnReconciliation(
   }
   function poll() {
     if (!pending) pending = reconcile().catch(() => {
-      console.warn("Commit will retry reconciliation of pending session turns")
+      console.warn("Moyai will retry reconciliation of pending session turns")
     }).finally(() => { pending = undefined })
   }
   const timer = setInterval(poll, 5000)

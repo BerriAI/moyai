@@ -1,5 +1,5 @@
 import { CircleAlert, CirclePause, LoaderCircle, TriangleAlert } from "lucide-react"
-import type { Session } from "@commit/shared"
+import type { Session } from "@moyai/shared"
 
 export type DisplaySessionStatus = Session["status"] | "queued"
 

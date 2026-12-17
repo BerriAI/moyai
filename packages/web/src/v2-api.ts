@@ -30,7 +30,7 @@ import type {
   SlackStatus,
   AuthOptions,
   FeedbackStatus,
-  CommitUser,
+  MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
   WorkloadIdentitySettingsInput,
@@ -41,9 +41,9 @@ import type {
   Mention,
   SkillDetail,
   SkillPage,
-} from "@commit/shared"
+} from "@moyai/shared"
 
-export type { GitHubRepository, GitHubStatus } from "@commit/shared"
+export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 
 export interface ModelItem {
   id: string
@@ -105,7 +105,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
-  if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("commit-session-ended"))
+  if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
     throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
@@ -114,30 +114,30 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 function slackChanged<T>(result: T) {
-  window.dispatchEvent(new Event("commit-slack-changed"))
+  window.dispatchEvent(new Event("moyai-slack-changed"))
   return result
 }
 
 export const api = {
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
-    req<{ user: CommitUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
-  claimAdmin: () => req<{ user: CommitUser }>("/api/auth/setup", { method: "POST" }),
+    req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
+  claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
   passwordSignIn: (email: string, password: string) =>
-    req<{ user: CommitUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+    req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   team: () => req<TeamView>("/api/settings/team"),
-  updateProfile: (name: string) => req<{ user: CommitUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
+  updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
-  listUsers: () => req<{ users: CommitUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
+  listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
   listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
   saveTeamAlias: (teamId: string, alias: string | null) =>
     req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
       { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
-    req<{ user: CommitUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
+    req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
-    req<{ user: CommitUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+    req<{ user: MoyaiUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   deleteUser: (id: string) => req<{ ok: true }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
   ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>

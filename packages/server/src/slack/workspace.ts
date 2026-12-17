@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient } from "@slack/web-api"
-import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@commit/shared"
+import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { ManagedApps } from "./managed.js"
@@ -408,7 +408,7 @@ export class SlackWorkspace {
 
   private decode(raw: string | null) {
     const settings = this.box.open<SlackSettings>(settingsKey, raw)
-    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check COMMIT_SESSION_SECRET.", 503)
+    if (raw && !settings) throw new WorkspaceError("Could not decrypt Slack settings. Check MOYAI_SESSION_SECRET.", 503)
     return settings
   }
 
@@ -788,7 +788,7 @@ export class SlackWorkspace {
       : admission && message.text.trim() ? "Send your command again in Slack." : "Then mention me with a task."
     try {
       await this.deliverEphemeral(botToken, target,
-        `[Link your Slack profile to Commit](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
+        `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
     } catch (error) {
       const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
       console.warn(rejected ? "Slack link notice rejected" : "Slack link notice delivery uncertain")
@@ -874,7 +874,7 @@ export class SlackWorkspace {
 
   private async pickerOwner(installation: string, target: Pick<SlackClick, "userId" | "channel" | "threadTs">) {
     const sender = await this.messages.profile(installation, target.userId)
-    if (!sender) return "Link your Slack profile to Commit first, then mention me in this thread."
+    if (!sender) return "Link your Slack profile to Moyai first, then mention me in this thread."
     const session = await this.messages.conversationSession(
       installation, target.userId, sender.account.userId, `${target.channel}:${target.threadTs}`)
     if (!session || session.teamId !== sender.account.teamId) {
@@ -957,7 +957,7 @@ export class SlackWorkspace {
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
     // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
-    const greeting = managedBotId ? `<@${botUserId}>` : "@Commit"
+    const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : isMention && rawText.trim() ? greeting : "")
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)

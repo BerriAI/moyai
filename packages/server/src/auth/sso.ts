@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto"
 import { z } from "zod"
-import type { SsoSettingsView } from "@commit/shared"
+import type { SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
@@ -70,11 +70,11 @@ export class SsoConfiguration {
   private cached?: { login: OidcLogin | null; revision: string | null; gatewayRevision?: string; until: number }
 
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly gateway?: GatewaySettings) {
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "commit-settings-v1", SETTING_KEY, 32))
+    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-settings-v1", SETTING_KEY, 32))
   }
 
   get callbackUrl(): string {
-    return `${signInEndpoint(this.config.publicUrl, "COMMIT_PUBLIC_URL")}/auth/oidc/callback`
+    return `${signInEndpoint(this.config.publicUrl, "MOYAI_PUBLIC_URL")}/auth/oidc/callback`
   }
 
   /** The active client. Replicas pick up saved changes within a few seconds. */
@@ -137,7 +137,7 @@ export class SsoConfiguration {
     try {
       await this.build(settings).check()
     } catch {
-      throw new AccountError("Commit could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
+      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
     }
     await this.store.withDirectoryLock(async store => {
       if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)

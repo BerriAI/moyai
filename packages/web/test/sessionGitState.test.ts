@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import type { SessionGitRepository } from "@commit/shared"
+import type { SessionGitRepository } from "@moyai/shared"
 import { api } from "../src/v2-api"
 import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, pullRequestBranchGuard, updateGitStatus, upstreamSummary } from "../src/components/sessionGitState"
 

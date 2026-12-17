@@ -1,4 +1,4 @@
-import type { SessionEvent } from "@commit/shared"
+import type { SessionEvent } from "@moyai/shared"
 
 // A runner emits each complete message, then a transcript for the web UI.
 // Older runners only expose their message boundaries on completion.

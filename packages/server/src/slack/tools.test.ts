@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
-import { BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@commit/shared"
+import { BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -23,9 +23,9 @@ import { registerSlackTools } from "./tools.js"
 import { SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
-  COMMIT_CHECKPOINT_STORAGE: "local",
-  COMMIT_TEMPORAL_ENABLED: "false", COMMIT_SESSION_SECRET: "unit-test-only-secret-32-characters-long",
-  COMMIT_PUBLIC_URL: "https://commit.example",
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long",
+  MOYAI_PUBLIC_URL: "https://moyai.example",
 })
 const actor = { userId: "owner", teamId: "team" }
 const appCredentials = { clientId: "example-id", clientSecret: "example-secret", signingSecret: "example-signature" }
@@ -80,7 +80,7 @@ async function fixture(
   )
   const workspace = new SlackWorkspace(
     store, config, sessions, undefined,
-    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Commit" }),
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "example-bot" }), undefined,
     async (_token, _target, text) => { notices.push(text); return "1800.100" },
     async () => {}, async () => {},
@@ -447,7 +447,7 @@ test("a cleanup tool after a distinct final answer still delivers the answer onc
   assert.deepEqual(notices, segments)
 })
 
-test("a turn ending on a tool keeps the joined transcript in Commit", async t => {
+test("a turn ending on a tool keeps the joined transcript in Moyai", async t => {
   const { controls, start, complete, workspace, notices } = await fixture(t)
   controls.stream = [
     { type: "message", text: "Checking." },
@@ -1062,7 +1062,7 @@ test("Slack avatar downloads verify every host and raster content and never send
   const image = await avatar()
   assert.equal(image.statusCode, 200)
   assert.deepEqual(image.rawPayload, png)
-  assert.equal(image.headers["x-commit-extension"], ".png")
+  assert.equal(image.headers["x-moyai-extension"], ".png")
   assert.equal(image.headers["cache-control"], "private, no-store")
   assert.deepEqual(calls, [
     ["https://avatars.slack-edge.com/example-512.png", false],
@@ -1122,8 +1122,8 @@ test("Slack upload failures before publication are reported and safe to retry", 
     return app.inject({
       method: "POST", url: "/api/internal/slack/upload", payload,
       headers: {
-        authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.commit.slack-file",
-        "content-length": String(payload.length), "x-commit-upload-length": String(metadata.length),
+        authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
       },
     })
   }
@@ -1147,7 +1147,7 @@ test("Slack upload failures before publication are reported and safe to retry", 
 
   const transfer = await upload(1)
   assert.equal(transfer.statusCode, 504)
-  assert.equal(transfer.headers["x-commit-slack-upload-error"], "transfer_timeout")
+  assert.equal(transfer.headers["x-moyai-slack-upload-error"], "transfer_timeout")
   assert.equal(transfer.body, "")
   assert.equal(files.posts.length, 0)
   timedOut = false
@@ -1158,7 +1158,7 @@ test("Slack upload failures before publication are reported and safe to retry", 
   failRecheck = true
   const recheck = await upload(2)
   assert.equal(recheck.statusCode, 502)
-  assert.equal(recheck.headers["x-commit-slack-upload-error"], "permission_check_failed")
+  assert.equal(recheck.headers["x-moyai-slack-upload-error"], "permission_check_failed")
   assert.equal(recheck.body, "")
   assert.equal(files.posts.length, 1)
   failRecheck = false
@@ -1181,8 +1181,8 @@ test("Slack uploads wait for the thread share without publishing again", async t
   const response = await app.inject({
     method: "POST", url: "/api/internal/slack/upload", payload,
     headers: {
-      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.commit.slack-file",
-      "content-length": String(payload.length), "x-commit-upload-length": String(metadata.length),
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
     },
   })
 
@@ -1226,8 +1226,8 @@ test("Slack uploads cancel a stalled share check at the verification deadline", 
   const response = await app.inject({
     method: "POST", url: "/api/internal/slack/upload", payload,
     headers: {
-      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.commit.slack-file",
-      "content-length": String(payload.length), "x-commit-upload-length": String(metadata.length),
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
     },
   })
 
@@ -1258,8 +1258,8 @@ test("signed file-only mentions and thread history expose references and support
     const payload = Readable.from([meta.subarray(0, -1), Buffer.concat([meta.subarray(-1), bytes])])
     return app.inject({
       method: "POST", url: "/api/internal/slack/upload", payload,
-      headers: { ...headers, "content-type": "application/vnd.commit.slack-file",
-        "content-length": String(meta.length + bytes.length), "x-commit-upload-length": String(length ?? meta.length) },
+      headers: { ...headers, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(meta.length + bytes.length), "x-moyai-upload-length": String(length ?? meta.length) },
     })
   }
   const transferred: string[] = []
@@ -1295,7 +1295,7 @@ test("signed file-only mentions and thread history expose references and support
   files.thread = "1700.123"
   const image = await download()
   assert.equal(image.rawPayload.toString(), "plot")
-  assert.equal(image.headers["x-commit-extension"], ".png")
+  assert.equal(image.headers["x-moyai-extension"], ".png")
   assert.equal(image.headers["cache-control"], "private, no-store")
   assert.equal(files.posts.length, 0)
   controls.missingScope = true
@@ -1410,7 +1410,7 @@ test("the runner can resolve 'above' without a keyword, including after a live f
   assert.match(prompt, /channel C1, threadTs 1700\.123, message ts 1700\.123/)
   assert.match(prompt, /read_channel_history with no arguments/)
   assert.match(prompt, /search_messages/)
-  assert.match(prompt, /bare @Commit .* is a greeting/)
+  assert.match(prompt, /bare @Moyai .* is a greeting/)
   assert.deepEqual(controls.reads, [])
   controls.history = [
     { ts: "1700.124", text: "later" }, { ts: "1700.123", text: "current" },
@@ -1420,7 +1420,7 @@ test("the runner can resolve 'above' without a keyword, including after a live f
   const read = (id: number) => call(id, "read_channel_history", {})
   assert.ok((await call(1, "read_channel_history", { channel: "C5" })).isError)
   const page = JSON.parse((await read(2)).content[0].text)
-  assert.deepEqual(page.messages, [{ ts: "1700.122", threadTs: "1700.122", author: "U2", senderId: "U2", text: "@Commit" }])
+  assert.deepEqual(page.messages, [{ ts: "1700.122", threadTs: "1700.122", author: "U2", senderId: "U2", text: "@Moyai" }])
   assert.equal(controls.historyArgs[0].latest, "1700.123")
   assert.equal(controls.historyArgs[0].inclusive, false)
   const more = () => call(5, "read_channel_history", { cursor: page.nextCursor })
@@ -1727,7 +1727,7 @@ test("web turns require explicit, shared channels even with a Slack-like session
   const { start, call, controls, sends, complete, app } = await fixture(t)
   const turn = await start(false)
   assert.equal(turn.replyServer, undefined)
-  assert.match(turn.prompt, /private Commit chat/)
+  assert.match(turn.prompt, /private Moyai chat/)
   assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
   const listed = await app.inject({
     method: "POST", url: "/api/internal/slack",
