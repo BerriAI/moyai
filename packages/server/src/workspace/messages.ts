@@ -170,6 +170,12 @@ interface LinkedAccount {
   /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`, which the directory also matches by recorded sign-in IDs. */
   directoryId?: string
 }
+export interface ProfileLink {
+  nonce: string
+  expiresAt: number
+  latest?: { ts: string; messageId?: string }
+}
+
 interface SenderLink {
   linkId?: string
   code?: string
@@ -180,7 +186,7 @@ interface SenderLink {
   /** Unset counts as allowed: organization steering is on unless the owner turns it off. */
   allowOrganization?: boolean
   policyId?: string
-  profileLink?: { nonce: string; expiresAt: number }
+  profileLink?: ProfileLink
 }
 
 // Carry over the steering choice only for the same Slack sender and Moyai
@@ -421,19 +427,31 @@ export class WorkspaceMessages {
     return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
   }
 
-  async issueProfileLink(installation: string, sender: string, expiresAt: number) {
+  async issueProfileLink(
+    installation: string, sender: string, expiresAt: number,
+    offer?: {
+      ts: string
+      messageId?: string
+      reserve(tx: Store, link: ProfileLink): Promise<boolean>
+    },
+  ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const key = `${this.channel.id}:sender:${installation}:${sender}`
-    let pending: NonNullable<SenderLink["profileLink"]> | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
+    let pending: Pick<ProfileLink, "nonce" | "expiresAt"> | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
       if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
-      if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
-        pending = current.profileLink
-        return raw
+      const link = current?.profileLink && current.profileLink.expiresAt > Date.now()
+        ? current.profileLink : { nonce: randomBytes(24).toString("base64url"), expiresAt }
+      // Commands also advance the timestamp so a slower, older task can't replace them.
+      if (offer) {
+        if (link.latest && Number(link.latest.ts) >= Number(offer.ts)) return raw
+        if (!await offer.reserve(tx, link)) return raw
       }
-      pending = { nonce: randomBytes(24).toString("base64url"), expiresAt }
-      return this.box.seal(key, { ...current, profileLink: pending })
+      pending = { nonce: link.nonce, expiresAt: link.expiresAt }
+      if (!offer && link === current?.profileLink) return raw
+      const latest = offer && { ts: offer.ts, messageId: offer.messageId }
+      return this.box.seal(key, { ...current, profileLink: { ...pending, latest } })
     })
     return pending
   }
@@ -442,6 +460,7 @@ export class WorkspaceMessages {
     installation: string, sender: string, nonce: string,
     user?: Pick<AuthUser, "id" | "teamId">,
     allowTools = false,
+    resume?: (tx: Store, messageId: string, linkId: string) => Promise<(() => void) | undefined>,
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
@@ -450,21 +469,27 @@ export class WorkspaceMessages {
       if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
         throw invalidProfileLink()
       }
-      return previous
+      return { previous, messageId: pending.latest?.messageId }
     }
     if (!user) {
       check(await this.store.getGatewayGrant(key))
       return
     }
     const account = await this.resolveAccount(user)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const previous = check(raw)
+    const linkId = randomUUID()
+    let dispatch: (() => void) | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const { previous, messageId } = check(raw)
+      if (messageId) dispatch = await resume?.(tx, messageId, linkId)
       const enabled = Boolean(this.login && allowTools)
       return this.box.seal(key, {
-        account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled,
+        account, linkId, allowTools: enabled, allowChannelTools: enabled,
         allowOrganization: steeringPreference(previous, account),
       })
     })
+    // The link and the recoverable ticket must be visible before dispatch reads either.
+    dispatch?.()
+    return Boolean(dispatch)
   }
 
   private seenKey(installation: string) {
@@ -833,7 +858,7 @@ export class WorkspaceMessages {
       const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
-      if (error instanceof WatchError) return
+      if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
         if (context.followUpOnly) return
         return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction

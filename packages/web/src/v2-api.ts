@@ -310,7 +310,9 @@ export const api = {
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>
-    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token, allowTools }) }).then(slackChanged),
+    req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
+      method: "POST", body: JSON.stringify({ token, allowTools }),
+    }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
