@@ -250,6 +250,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const user: AuthUser = {
       id: `litellm-${digest(JSON.stringify([this.issuer, token.user_id, teamId]))}`,
       email: token.user_email ?? "", name: (token.user_alias?.trim() || token.user_email || token.user_id).slice(0, 160),
+      // The gateway's user records are admin-managed; their emails are assigned, not self-chosen.
+      emailVerified: Boolean(token.user_email),
       teamId, role: token.user_role === "proxy_admin" ? "admin" : "member",
       subject: `litellm-${digest(JSON.stringify([this.issuer, token.user_id]))}`,
     }

@@ -62,9 +62,11 @@ export interface DirectoryUser {
   grantIds: string[]
   createdAt: string
   lastSignInAt: string | null
+  /** The identity provider vouched for `email`, or an admin assigned it. Unverified emails stay out of workload identity tokens. */
+  emailVerified?: boolean
 }
 
-export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt">>
+export type UserPatch = Partial<Pick<DirectoryUser, "email" | "name" | "role" | "teamId" | "passwordHash" | "disabled" | "lastSignInAt" | "emailVerified">>
   & { revokeSessions?: boolean; addGrantId?: string }
 
 export interface StoredSetting {
@@ -301,6 +303,8 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
+  initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
@@ -1943,6 +1947,13 @@ export class PostgresStore implements Store {
     await this.db.insert(appSettingsTable).values({ key, value })
       .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
   }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    await this.db.insert(appSettingsTable).values({ key, value }).onConflictDoNothing()
+    const stored = await this.getSetting(key)
+    if (!stored) throw new Error(`Setting ${key} could not be initialized.`)
+    return stored
+  }
 }
 
 export class MemoryStore implements Store {
@@ -2698,6 +2709,13 @@ export class MemoryStore implements Store {
     if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     else this.settings.delete(key)
   }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    if (!this.settings.has(key)) {
+      this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
+    }
+    return (await this.getSetting(key))!
+  }
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
@@ -2765,6 +2783,7 @@ function mapUser(r: typeof usersTable.$inferSelect): DirectoryUser {
     ...r,
     createdAt: toIso(r.createdAt),
     lastSignInAt: r.lastSignInAt ? toIso(r.lastSignInAt) : null,
+    emailVerified: r.emailVerified ?? undefined,
   }
 }
 

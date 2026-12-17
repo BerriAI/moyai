@@ -29,6 +29,8 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  WorkloadIdentitySettingsInput,
+  WorkloadIdentitySettingsView,
   TeamSummary,
   TeamView,
   UserRole,
@@ -137,6 +139,9 @@ export const api = {
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
+  workloadIdentity: () => req<WorkloadIdentitySettingsView>("/api/admin/workload-identity"),
+  saveWorkloadIdentity: (body: WorkloadIdentitySettingsInput) =>
+    req<WorkloadIdentitySettingsView>("/api/admin/workload-identity", { method: "PUT", body: JSON.stringify(body) }),
   gatewaySettings: () => req<GatewaySettingsView>("/api/admin/integrations/gateway"),
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
