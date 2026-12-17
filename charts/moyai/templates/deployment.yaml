@@ -186,6 +186,8 @@ spec:
               value: {{ .Values.opensandbox.domain | quote }}
             - name: OPENSANDBOX_PROTOCOL
               value: {{ .Values.opensandbox.protocol | quote }}
+            - name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID
+              value: {{ .Values.opensandbox.requireRunnerSandboxId | quote }}
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}

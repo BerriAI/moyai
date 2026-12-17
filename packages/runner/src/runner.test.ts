@@ -67,6 +67,28 @@ describe("@moyai/runner", () => {
     }
   })
 
+  it("allows a headerless server during a staged rollout without accepting a wrong sandbox ID", async t => {
+    const sandboxId = randomUUID()
+    const previousId = process.env.OPENSANDBOX_ID
+    const previousFence = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+    process.env.OPENSANDBOX_ID = sandboxId
+    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "false"
+    t.after(() => {
+      if (previousId === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = previousId
+      if (previousFence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previousFence
+    })
+    const app = createRunnerApp()
+    t.after(() => app.close())
+
+    assert.equal((await app.inject("/activity")).statusCode, 200)
+    for (const [target, status] of [[randomUUID(), 409], [sandboxId, 200]] as const) {
+      const response = await app.inject({ url: "/activity", headers: { [RUNNER_SANDBOX_ID_HEADER]: target } })
+      assert.equal(response.statusCode, status)
+    }
+  })
+
   it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
     const responses: Record<string, [number, string]> = {
       "/relay": [404, '{"error":"Checkpoint not found"}'],

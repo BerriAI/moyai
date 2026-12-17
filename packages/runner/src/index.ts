@@ -161,7 +161,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.addHook("onRequest", async request => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
-    if (!requireSandboxId || route === "/health" || target === sandboxId) return
+    if (!sandboxId || route === "/health" || target === sandboxId) return
+    if (target === undefined && !requireSandboxId) return
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
     throw new StaleWriterError("Request is addressed to another sandbox")

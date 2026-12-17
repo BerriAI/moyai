@@ -478,7 +478,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
         MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
-        MOYAI_RUNNER_REQUIRE_SANDBOX_ID: "true",
+        MOYAI_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
         ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
       },
     }
