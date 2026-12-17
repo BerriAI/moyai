@@ -789,12 +789,12 @@ export class SlackWorkspace {
   }
 
   private async offerProfileLink(installation: string, workspaceId: string, target: SlackTarget,
-    { request, managedToken }: { request?: SlackRequest; managedToken?: string },
+    { request, receipt, managedToken }: { request?: SlackRequest; receipt?: string; managedToken?: string },
   ) {
     const botToken = managedToken ?? await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
     const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
-    if (!pending) return
+    if (!pending) return "linked" as const
     const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
@@ -802,27 +802,24 @@ export class SlackWorkspace {
     if (!request) {
       await this.deliverEphemeral(botToken, target,
         `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
-      return
+      return "notified" as const
     }
-    // Park plain prompts only. A command run long after it was typed would
-    // change a session or record feedback the sender no longer expects.
-    const park = !request.command && !this.commands.isPotentialChatSwitch(request.message.text) && Boolean(request.message.text.trim())
-    const followUp = park ? "I’ll pick up this request once you’re linked." : "Then send your request again."
+    const followUp = receipt ? "I’ll pick up this request once you’re linked." : "Then send your request again."
     try {
       await this.deliverEphemeral(botToken, target,
         `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${followUp} This link expires shortly.`)
     } catch (error) {
       console.warn("Slack link notice delivery failed",
         { channel: request.channel, ts: request.ts, error: slackErrorCode(error) })
+      if (receipt) return "failed" as const
       throw error
     }
     console.info("Slack link notice delivered", { channel: request.channel, ts: request.ts })
-    // The notice promises to pick the request up, so park it only once the
-    // notice is out. Completing the link starts it through the normal flow.
-    if (park) {
-      await this.inbox.park(request, tx => this.pendingMentions.save(request, tx))
+    if (receipt) {
+      await this.inbox.park(request, receipt, tx => this.pendingMentions.save(request, tx))
       await this.resumePendingMentions(installation, target.senderId)
     }
+    return "notified" as const
   }
 
   private async resumePendingMentions(installation: string, senderId: string) {
@@ -1060,7 +1057,7 @@ export class SlackWorkspace {
         },
         isCurrentInstallation: async () => (await this.current())?.installation === installation
           && (!admission || await admission.current()),
-        offerProfileLink: () => this.offerProfileLink(installation, workspaceId, target, { managedToken: token }),
+        offerProfileLink: async () => { await this.offerProfileLink(installation, workspaceId, target, { managedToken: token }) },
       }, false)
       if (result) await this.deliverEphemeral(token, target, typeof result === "string" ? result : result.text)
       return
@@ -1071,6 +1068,11 @@ export class SlackWorkspace {
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
       : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
+    const offer = (receipt?: string) => this.offerProfileLink(settings.installation, settings.workspaceId!, {
+      ...target, threadTs: threadTs !== ts ? threadTs : undefined,
+    }, { request, receipt })
+    const parkable = isMention && !direct && !request.command && Boolean(message.text.trim())
+      && !this.commands.isPotentialChatSwitch(message.text)
     // Account links, approval requests and failure notices belong only to the requester.
     const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, target, response)
     const context: WorkspaceContext = {
@@ -1118,11 +1120,8 @@ export class SlackWorkspace {
           }
         }
         : undefined,
-      offerProfileLink: isMention && !direct
-        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
-          ...target, threadTs: threadTs !== ts ? threadTs : undefined,
-        }, { request })
-        : undefined,
+      pendingProfileLink: admission?.resumed ? "resuming" : parkable ? offer : undefined,
+      offerProfileLink: isMention && !direct && !parkable ? async () => { await offer() } : undefined,
     }
     try {
       const response = await this.messages.handle(settings.installation, context, direct)

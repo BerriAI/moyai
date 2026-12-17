@@ -33,6 +33,7 @@ interface Ticket {
 }
 export interface Admission {
   linkId: string | null
+  resumed: boolean
   current(tx?: Pick<Store, "updateGatewayGrant">): Promise<boolean>
   admitted(): Promise<void>
 }
@@ -64,10 +65,13 @@ export class SlackInbox {
     if (received) this.process(key, ticket)
   }
 
-  async park(request: SlackRequest, save: (tx: Store) => Promise<void>) {
+  async park(request: SlackRequest, receipt: string, save: (tx: Store) => Promise<void>) {
     const key = prefix + request.installation + ":" + request.message.id
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (!await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) await save(tx)
+      if (this.signal.aborted || await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))
+        || await tx.hasWebhookDelivery(receipt)) return raw
+      await save(tx)
+      await tx.recordWebhookDelivery(receipt, "slack")
       return raw
     })
   }
@@ -153,7 +157,7 @@ export class SlackInbox {
     }
     const dispatch = async () => {
       if ((managedBotId || ticket.expiresAt !== undefined) && !await current()) return
-      await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.expiresAt !== undefined, current, admitted })
     }
     void dispatch()
       .then(() => this.signal.aborted ? undefined : admitted())

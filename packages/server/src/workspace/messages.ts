@@ -153,6 +153,7 @@ export interface WorkspaceContext {
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<void>
+  pendingProfileLink?: "resuming" | ((receipt: string) => Promise<"linked" | "notified" | "failed">)
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
   notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
@@ -572,7 +573,8 @@ export class WorkspaceMessages {
   async handle(installation: string, context: WorkspaceContext, direct: boolean): Promise<string | WorkspaceReply | undefined> {
     const { message, sender, signal } = context
     if (signal.aborted || !sender.id) return
-    const dedupe = () => this.store.recordWebhookDelivery(`${installation}:${message.id}`, this.channel.id)
+    const receipt = `${installation}:${message.id}`
+    const dedupe = () => this.store.recordWebhookDelivery(receipt, this.channel.id)
     const key = `${this.channel.id}:sender:${installation}:${sender.id}`
     const prompt = message.text.trim()
     if (direct && prompt.toLowerCase() === "unlink") {
@@ -645,11 +647,24 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      // A replaced link must never inherit queued input.
+      const pendingLink = context.pendingProfileLink
+      // Only mentions captured without a link, or parked for linking, can follow a new link.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
-      const author = await this.activeProfile(sender.id, link)
+      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)
+        && pendingLink !== "resuming" && !(pendingLink && context.linkId === null)) return
+      let author = await this.activeProfile(sender.id, link)
+      if (typeof pendingLink === "function" && (!author || context.linkId == null)
+        && await this.store.hasWebhookDelivery(receipt)) return
+      if (!author && typeof pendingLink === "function" && !(link?.account && await this.hasProfileBinding(installation, sender.id))) {
+        if (signal.aborted || await context.isCurrentInstallation?.() === false) return
+        const outcome = await pendingLink(receipt)
+        if (outcome === "notified") return
+        if (outcome === "failed") return await dedupe() ? instruction : undefined
+        author = await this.profile(installation, sender.id)
+        if (!author) throw new Error("Slack sender profile changed before admission")
+      }
       if (!author) {
+        if (pendingLink === "resuming") throw new Error("Slack sender profile changed before admission")
         if (context.followUpOnly || !await dedupe()) return
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
         if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return

@@ -1084,6 +1084,131 @@ test("an unlinked mention asking to use a catalog model is not parked", async t 
   assert.equal(starts.length, 0)
 })
 
+test("a parked mention survives a restart immediately after delivering the link notice", async t => {
+  let stopped = false
+  const { workspace, store, starts, ephemerals, advance, makeWorkspace } = pendingMentionWorkspace(t, {
+    async notice() {
+      stopped = true
+      await workspace.close()
+    },
+  })
+  await workspace.saveApp(null, appCreds)
+  await installOAuth(workspace)
+  const settings = (await workspace.current())!
+  const pendingKey = `slack:pending-mention:${settings.installation}:U2`
+  const update = store.updateGatewayGrant.bind(store)
+  const writes = t.mock.method(store, "updateGatewayGrant", (key: string, fn: Parameters<typeof update>[1]) => {
+    if (key === pendingKey && stopped) throw new Error("Process stopped")
+    return update(key, fn)
+  })
+  await workspace.handleEvent(slackEvent("resume after restart", "channel", "U2"), settings)
+  await nextTick()
+  assert.ok(stopped)
+  writes.mock.restore()
+
+  const replica = makeWorkspace()
+  t.after(() => replica.close())
+  const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+  advance(61_000)
+  await replica.recover()
+  await nextTick()
+  assert.ok(await store.getGatewayGrant(pendingKey))
+  await replica.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+  await replica.recover()
+  await nextTick()
+  assert.deepEqual(starts.map(start => start.prompt), ["resume after restart"])
+})
+
+test("a failed link notice does not resume a mention even if the sender links during delivery", async t => {
+  const { workspace, store, starts, ephemerals } = pendingMentionWorkspace(t, {
+    async notice(text) {
+      const token = text.match(/slack_profile_link=([^>)]+)/)?.[1]
+      if (!token) return
+      await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+      await workspace.recover()
+      await nextTick()
+      throw new Error("Slack rejected the notice")
+    },
+  })
+  t.after(() => workspace.close())
+  await workspace.saveApp(null, appCreds)
+  await installOAuth(workspace)
+  const settings = (await workspace.current())!
+  const event = slackEvent("do not resume", "channel", "U2")
+  await workspace.handleEvent(event, settings)
+  await nextTick()
+  await workspace.handleEvent(event, settings)
+  await workspace.recover()
+  await nextTick()
+  assert.equal(await store.getGatewayGrant(`slack:pending-mention:${settings.installation}:U2`), null)
+  assert.equal(starts.length, 0)
+  assert.equal(ephemerals.filter(({ text }) => text.includes("slack_profile_link=")).length, 1)
+  assert.match(ephemerals.at(-1)!.text, /direct message/)
+})
+
+for (const when of ["after receipt", "before issuing a notice", "after claiming a parked mention"] as const) {
+  test(`a plain mention follows the current sender profile when linking ${when}`, async t => {
+    const { workspace, starts, ephemerals, store } = pendingMentionWorkspace(t)
+    t.after(() => workspace.close())
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const settings = (await workspace.current())!
+    const { installation } = settings
+    const mention = slackEvent("start for the current link", "channel", "U2")
+    if (when === "after claiming a parked mention") {
+      await workspace.handleEvent(mention, settings)
+      await nextTick()
+      const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+      const senderKey = `slack:sender:${installation}:U2`
+      const pendingKey = `slack:pending-mention:${installation}:U2`
+      const get = store.getGatewayGrant.bind(store)
+      const read = t.mock.method(store, "getGatewayGrant", async (key: string) => {
+        if (key === senderKey && !await get(pendingKey)) {
+          read.mock.restore()
+          const code = await workspace.messages.handle(installation, {
+            message: { id: "relink", text: "link", metadata: {} }, sender: { id: "U2" },
+            conversation: { id: "D1" }, signal: new AbortController().signal,
+          }, true)
+          assert.ok(typeof code === "string")
+          await workspace.messages.link(installation, code.split("`")[1],
+            { id: "replacement", subject: "replacement", teamId: "team-default" }, false)
+        }
+        return get(key)
+      })
+      await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+    } else {
+      const issue = workspace.messages.issueProfileLink.bind(workspace.messages)
+      const { nonce } = (await issue(installation, "U2", Date.now() + 60_000))!
+      const link = () => workspace.messages.confirmProfileLink(installation, "U2", nonce,
+        { id: "replacement", teamId: "team-default" })
+      if (when === "after receipt") {
+        const senderKey = `slack:sender:${installation}:U2`
+        const inboxKey = `slack:incoming:${installation}:${mention.event.channel}:${mention.event.ts}`
+        const get = store.getGatewayGrant.bind(store)
+        const read = t.mock.method(store, "getGatewayGrant", async (key: string) => {
+          if (key === senderKey && await get(inboxKey)) {
+            read.mock.restore()
+            await link()
+          }
+          return get(key)
+        })
+      } else {
+        t.mock.method(workspace.messages, "issueProfileLink", async (...args: Parameters<typeof issue>) => {
+          await link()
+          return issue(...args)
+        })
+      }
+      await workspace.handleEvent(mention, settings)
+    }
+    await nextTick()
+    await workspace.handleEvent(mention, settings)
+    await workspace.recover()
+    await nextTick()
+    assert.deepEqual(starts.map(({ userId, prompt }) => [userId, prompt]), [["replacement", "start for the current link"]])
+    assert.equal(ephemerals.length, Number(when === "after claiming a parked mention"))
+  })
+}
+
 test("signed mentions survive logout, restart, expiry and refresh without another Slack link", async t => {
   const { workspace, store, send, starts, delivered, makeWorkspace } = await setup()
   const { installation } = (await workspace.current())!
