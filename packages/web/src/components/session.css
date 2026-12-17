@@ -244,7 +244,8 @@
   .session-heading { flex-basis: 100%; }
   .header-controls {
     flex: 1 1 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
-    margin-inline: -16px; padding-inline: 16px;
+    /* The vertical padding keeps focus outlines inside the scroll strip's clip area. */
+    margin: -4px -16px; padding: 4px 16px;
   }
   .header-controls::-webkit-scrollbar { display: none; }
   .header-controls > * { flex: none; }
@@ -254,8 +255,12 @@
   .session-git-summary[data-dirty]::after {
     content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-warning);
   }
-  /* Fixed with auto insets keeps the static position while escaping the scroll strip's clipping. */
-  .changed-files ul { position: fixed; inset: auto; max-width: calc(100vw - 32px); }
+  @media (forced-colors: active) {
+    .session-git-summary[data-dirty]::after { width: 0; height: 0; border: 3px solid CanvasText; }
+  }
+  /* Fixed keeps the static vertical position while escaping the scroll strip's clipping;
+     pinning the right edge to the viewport keeps long file paths on-screen wherever the trigger sits. */
+  .changed-files ul { position: fixed; inset: auto 16px auto auto; max-width: calc(100vw - 32px); }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
