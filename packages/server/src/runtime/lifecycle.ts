@@ -45,6 +45,7 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
+import type { WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -353,6 +354,7 @@ export class SessionOrchestrator {
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     private readonly workspaceTools?: WorkspaceTools,
+    private readonly workloadIdentity?: WorkloadIdentity,
   ) {
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -1669,6 +1671,16 @@ export class SessionOrchestrator {
       : undefined
     secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
     if (gitHubRefresh) secrets.push(gitHubRefresh.capability)
+    let workloadIdentity
+    if (this.workloadIdentity && session.sandboxId) {
+      const owner = await this.store.getUser(session.userId).catch(() => null)
+      const grant = this.workloadIdentity.turnGrant({
+        sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
+        userEmail: owner?.email || undefined, teamId: actor.teamId ?? session.teamId ?? undefined,
+      })
+      workloadIdentity = { ...grant, url: new URL("/api/internal/workload-identity/token", this.config.internalUrl).toString() }
+      secrets.push(grant.capability)
+    }
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
@@ -1682,6 +1694,7 @@ export class SessionOrchestrator {
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gitHubRefresh,
+      workloadIdentity,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
