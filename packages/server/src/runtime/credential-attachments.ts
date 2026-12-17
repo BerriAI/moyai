@@ -102,11 +102,17 @@ export class SessionCredentials {
     return targets
   }
 
-  /** Called as any other turn starts in the session: someone else's message, a scheduled wake, a task result. */
+  /**
+   * Called as any other turn starts in the session: someone else's message, a scheduled wake, a task result.
+   * The sandbox itself is emptied every time, whatever the saved state says, since an update can reach it without being saved.
+   */
   async withhold(session: Session) {
-    const state = await this.read(session.id)
-    // The sandbox is emptied again every time, since an earlier update may have reached it without being saved.
-    if (state.attached.length || !state.withheld) await this.change(session, latest => { latest.withheld = true }, true)
+    const key = prefix + session.id
+    await this.store.updateGatewayGrant(key, async data => {
+      const state = this.box.open<Attachments>(key, data) ?? { attached: [], declined: [] }
+      if (session.sandboxId) await this.sandboxes.syncCredentials?.(session.sandboxId, "", [])
+      return state.withheld ? data : this.box.seal(key, { ...state, withheld: true })
+    })
   }
 
   /** The agent asks for a service. An attached or single saved match is ready at once. Otherwise the owner decides. */
@@ -183,8 +189,12 @@ export class SessionCredentials {
 
   /** A deleted session keeps nothing. LiteLLM also expires a session-only value after 24 hours without use. */
   async clear(session: Session) {
-    const { attached } = await this.read(session.id)
-    await this.store.updateGatewayGrant(prefix + session.id, async () => null)
+    const key = prefix + session.id
+    let attached: Attachment[] = []
+    await this.store.updateGatewayGrant(key, async data => {
+      attached = this.box.open<Attachments>(key, data)?.attached ?? []
+      return null
+    })
     await this.discard(session, attached)
   }
 }

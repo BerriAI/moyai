@@ -81,25 +81,32 @@ test("a failed sandbox update changes nothing, so the owner can try again and no
 })
 
 test("a turn that is not the owner's own empties the sandbox until the owner's next turn", async () => {
-  const { credentials, grants, synced, outage, save } = gateway()
+  const { credentials, synced, outage, save } = gateway()
   const paths = () => synced.at(-1)?.rules.map(rule => rule.path)
-  await save("models")
+  outage.sandbox = true
+  await assert.rejects(credentials.attach(session, { id: await save("models") }), /sandbox unavailable/)
+  assert.deepEqual([paths(), (await credentials.read(session.id)).attached], [["/v1/models"], []])
+  outage.sandbox = false
+  await credentials.withhold(session)
+  assert.deepEqual(paths(), [])
+  await credentials.begin(session, "run-1")
   await credentials.request(session, "run-1", ask("models"))
   await credentials.withhold(session)
-  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
+  assert.deepEqual(paths(), [])
+  const emptied = synced.length
   await credentials.attach(session, { name: "Orders", target: "orders", value: "value", temporary: false, resource: "42" })
-  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
+  assert.equal(synced.length, emptied)
   outage.sandbox = true
   await assert.rejects(credentials.begin(session, "run-2"), /sandbox unavailable/)
   assert.deepEqual(paths(), ["/v1/models", "/orders/42"])
   outage.sandbox = false
   await credentials.withhold(session)
-  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
+  assert.deepEqual(paths(), [])
   await credentials.begin(session, "run-3")
   assert.deepEqual(paths(), ["/v1/models", "/orders/42"])
   const idle = gateway()
   await idle.credentials.withhold(session)
-  assert.deepEqual([idle.synced, idle.grants.size], [[], 0])
+  assert.deepEqual([idle.synced.map(item => item.rules), idle.grants.size], [[[]], 0])
 })
 
 test("changes made in the same step all reach the sandbox and LiteLLM, whichever of them is saved first", async () => {

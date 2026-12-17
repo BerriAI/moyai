@@ -93,6 +93,10 @@ export function SessionCredentials({ session, running }: { session: string; runn
     setPending(data.request)
     setAttachedCount(data.attached.length)
   }
+  // The agent can ask, or its question can end, while the panel is open.
+  React.useEffect(() => {
+    if (open && view && pending?.id !== view.request?.id) void refresh().catch(e => setError(message(e)))
+  }, [open, pending?.id])
   async function perform(action: () => Promise<unknown>, close = false) {
     setBusy(true)
     setError("")
@@ -116,7 +120,7 @@ export function SessionCredentials({ session, running }: { session: string; runn
   const requested = view?.targets.find(item => item.id === request?.target)
   const saved = view?.items.filter(item => !item.expires && !view.attached.includes(item.id) &&
     (request ? item.target === request.target : !attached.some(current => current.target === item.target))) ?? []
-  const showForm = request ? !saved.length : adding || (!saved.length && !attached.length)
+  const showForm = adding || (!saved.length && (!!request || !attached.length))
   const title = request && saved.length ? "Choose a credential" : request || showForm ? "Attach credential" : "Session credentials"
   return <div className="credential-entry">
     {pending ? <div className="credential-request" role="status">
@@ -148,8 +152,8 @@ export function SessionCredentials({ session, running }: { session: string; runn
         </section>}
         {showForm && <CredentialForm key={request?.id} view={view} busy={busy}
           attach={data => void perform(() => api.attachCredential(session, data), true)} />}
-        {!request && !showForm && <Button variant="outline" disabled={busy} onClick={() => setAdding(true)}>
-          <Plus size={15} />Add credential
+        {!showForm && <Button variant="outline" disabled={busy} onClick={() => setAdding(true)}>
+          <Plus size={15} />{request ? "Enter another credential" : "Add credential"}
         </Button>}
         {saved.length > 0 && <section className="credential-list">
           {!request && <h3>Saved credentials</h3>}

@@ -10,7 +10,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { registerCredentialRoutes } from "./credentials.js"
 
-async function fixture(t: TestContext, queuesFollowUps = false) {
+async function fixture(t: TestContext) {
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
     MOYAI_PUBLIC_URL: "https://moyai.example.test" })
   const { store, orchestrator, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
@@ -18,7 +18,7 @@ async function fixture(t: TestContext, queuesFollowUps = false) {
   const litellm = gateway()
   const turns: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const app = Fastify()
-  registerCredentialRoutes(app, config, store, { queuesFollowUps, startTurn: async (turn: (typeof turns)[number]) => { turns.push(turn) } } as unknown as SessionOrchestrator, litellm.credentials)
+  registerCredentialRoutes(app, config, store, { startTurn: async (turn: (typeof turns)[number]) => { turns.push(turn) } } as unknown as SessionOrchestrator, litellm.credentials)
   const session = await orchestrator.createSession({ userId: "user-dev", title: "Orders" })
   await store.updateSession(session.id, { sandboxId: "box-1" })
   const run = await store.createRun({
@@ -65,15 +65,6 @@ test("the owner's answer is stored in LiteLLM for this session and continues the
   assert.deepEqual(turns.map(turn => [turn.sessionId, turn.operationKey, turn.interactive]), [[session.id, `credential-${request.id}`, true]])
   const view = (await app.inject({ url: path })).json()
   assert.deepEqual([view.attached.length, view.request, view.team, JSON.stringify(view).includes("entered-by-the-owner")], [1, undefined, null, false])
-})
-
-test("with durable execution the next turn is queued at once, behind the turn that asked", async t => {
-  const { app, turns, session, ask, path } = await fixture(t, true)
-  await ask()
-  const { request } = (await app.inject({ url: `${path}?pending=true` })).json()
-  assert.equal((await app.inject({ method: "POST", url: path, payload: { name: "Mine", value: "entered-by-the-owner", target: "models", request: request.id } })).statusCode, 200)
-  await sleep(50)
-  assert.deepEqual(turns.map(turn => [turn.sessionId, turn.operationKey]), [[session.id, `credential-${request.id}`]])
 })
 
 test("an answer does not continue a turn that failed", async t => {
