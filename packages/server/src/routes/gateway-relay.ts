@@ -406,10 +406,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             return reply.send()
           }
-          const mime = response.headers.get("content-type")?.split(";")[0]
-          const type = mime === "text/event-stream" || (script && mime === "text/plain") ? mime : "application/json"
+          const contentType = response.headers.get("content-type") || "application/json"
+          const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = Readable.fromWeb(response.body)
-          const stream = path === "/v1/messages" && type === "text/event-stream"
+          const stream = path === "/v1/messages" && isEventStream
             ? observeAnthropicSse(source, relaySpan)
             : source
           stream.once("end", () => {
@@ -419,14 +419,21 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           stream.once("error", (err) => endSpan(err))
           stream.once("close", () => endSpan())
           if (reply.raw.headersSent) {
-            if (type !== "text/event-stream") {
+            if (!isEventStream) {
               stream.destroy()
               return streamError("Expected a model stream after sign-in.")
             }
             await pipeline(stream, reply.raw)
             return reply
           }
-          return reply.type(type).header("x-accel-buffering", "no").send(stream)
+          if (script) {
+            // Preserve provider formats and parameters without allowing active content on the app origin.
+            reply.type(contentType).header("x-content-type-options", "nosniff")
+              .header("content-security-policy", "default-src 'none'; sandbox")
+          } else {
+            reply.type(isEventStream ? "text/event-stream" : "application/json")
+          }
+          return reply.header("x-accel-buffering", "no").send(stream)
         } catch (err) {
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
           endSpan(err)
