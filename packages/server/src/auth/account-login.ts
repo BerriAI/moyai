@@ -156,12 +156,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string, allowed?: () => Promise<boolean>): Promise<Response> {
     if (await this.passwordAccount(userId, revision)) {
       throw new AccountError("Sign in with single sign-on to use your LiteLLM account.", 403)
     }
     const login = await this.login()
     await this.assertActive((await login.account(userId, revision)).user)
+    if (allowed && !await allowed()) throw new AccountError("Access revoked.", 403)
     return login.request(userId, path, init, revision)
   }
 

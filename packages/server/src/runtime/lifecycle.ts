@@ -1651,7 +1651,7 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const memory = access.gatewayMcpToken && !taskOrigin &&
+    const memory = access.personalMemory && !taskOrigin &&
       !(source && typeof source === "object" && "ownerId" in source) ? knowledgeInstructions : undefined
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)

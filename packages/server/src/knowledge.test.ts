@@ -60,3 +60,24 @@ it("recognizes wrapped memory calls and revokes access as soon as steering joins
   await store.updateGatewayGrant("slack:turn:run:participant:123", async () => "joined")
   assert.equal(await canUseMemory(store, chat.id, "run"), false)
 })
+
+it("uses the run's delegated revision without the service account session and withholds late results", async () => {
+  const body = {
+    id: 7, method: "tools/call",
+    params: { name: "litellm_search_memory", arguments: { litellm_tool_target: "litellm_memory" } },
+  }
+  const access = { userId: "owner", revision: "current" }
+  let permitted = true
+  const knowledge = new Knowledge({ exchange: async (user, path, init, revision) => {
+    assert.equal(user, access.userId)
+    assert.equal(revision, access.revision)
+    assert.equal(path, "/mcp-rest/tools/call")
+    assert.equal(new Headers(init?.headers).has("mcp-session-id"), false)
+    permitted = false
+    return result({ entries: [] })
+  } })
+  await assert.rejects(knowledge.relay(access, body, async () => permitted), /no longer access/)
+  const rpc = await knowledge.relay(access, body, async () => true)
+  assert.equal(rpc.id, 7)
+  assert.deepEqual(JSON.parse(rpc.result.content[0].text), { entries: [] })
+})

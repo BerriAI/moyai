@@ -1,4 +1,4 @@
-import { canUseMemory, targetsMemory } from "../knowledge.js"
+import { canUseMemory, Knowledge, targetsMemory } from "../knowledge.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -148,9 +148,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           return reply.code(403).send({ error: "This run is no longer active." })
         }
 
-        const memory = mcp && !closing && targetsMemory(request.body)
-        if (memory && (!login.exchange || !await canUseMemory(store, session.id, run.id))) {
-          return reply.code(403).send({ error: "This turn cannot access the owner’s memory." })
+        if (mcp && !closing && targetsMemory(request.body)) {
+          reply.header("cache-control", "private, no-store")
+          const knowledge = new Knowledge(login.exchange ? { exchange: login.exchange.bind(login) } : undefined)
+          return knowledge.relay(access, request.body, async () => {
+            const [live, owner] = await Promise.all([store.getRun(run.id), store.getSession(session.id)])
+            return !reply.raw.destroyed && expires > Date.now() && live?.status === "running" &&
+              owner?.userId === access.userId && live.writerEpoch === owner.writerEpoch &&
+              live.sandboxId === owner.sandboxId && canUseMemory(store, session.id, run.id)
+          })
         }
 
         if (path === skillsPath) {
@@ -317,8 +323,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             abort.signal.throwIfAborted()
             const body = closing ? undefined : JSON.stringify(mcp ? request.body
               : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
-            const sendRequest = memory ? login.exchange!.bind(login) : login.request.bind(login)
-            return sendRequest(access.userId, path, {
+            return login.request(access.userId, path, {
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
             }, revision)
