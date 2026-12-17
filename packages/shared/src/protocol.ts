@@ -2,6 +2,7 @@ import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { KNOWLEDGE_LIMITS, KnowledgeEntrySchema } from "./knowledge.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -233,6 +234,8 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
+  // Snapshot of the harness's memory files after a completed turn, for Settings → Knowledge.
+  z.object({ type: z.literal("knowledge"), entries: z.array(KnowledgeEntrySchema).max(KNOWLEDGE_LIMITS.entries) }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),

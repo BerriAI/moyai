@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Blocks, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Blocks, BookOpen, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, Trash2, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -17,7 +17,7 @@ import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "knowledge" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -52,8 +52,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["github", "GitHub", Github],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    { label: "Account", items: admin ? [["profile", "Profile", UserRound], ["knowledge", "Knowledge", BookOpen]] : [
+      ["profile", "Profile", UserRound], ["knowledge", "Knowledge", BookOpen], ["slack", "Slack", Slack], ["github", "GitHub", Github],
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -72,6 +72,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <div className="management-panel" key={active}>
       <div className="panel-content settings-content">
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "knowledge" && <KnowledgeSettings />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
@@ -192,6 +193,57 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>
   </ManagementDialog>
+}
+
+function KnowledgeSettings() {
+  const { data, setData, error } = useLoad(api.knowledge)
+  const [search, setSearch] = React.useState("")
+  const [actionError, setActionError] = React.useState("")
+  const rows = data?.knowledge ?? []
+  const query = search.trim().toLowerCase()
+  const shown = rows.filter(entry => `${entry.name} ${entry.description} ${entry.type ?? ""} ${entry.content}`.toLowerCase().includes(query))
+
+  async function remove(name: string) {
+    setActionError("")
+    try {
+      await api.deleteKnowledge(name)
+      setData(current => current && { knowledge: current.knowledge.filter(entry => entry.name !== name) })
+    } catch (err) { setActionError(errorMessage(err)) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Knowledge"
+      description="What your coding agents remember from your sessions, updated after each turn. Removing an entry here doesn’t stop an agent from saving it again later." />
+    {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
+    {data && !rows.length && <EmptyState icon={BookOpen} title="Nothing remembered yet"
+      description="When an agent saves something to its memory during one of your sessions, it shows up here once the turn finishes." />}
+    {rows.length > 0 && <div className="management-toolbar">
+      <SearchField value={search} onChange={setSearch} placeholder="Search remembered entries" />
+      <span className="management-count">{shown.length} {shown.length === 1 ? "entry" : "entries"}</span>
+    </div>}
+    {rows.length > 0 && !shown.length && <p className="management-muted">No matching entries.</p>}
+    {shown.length > 0 && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Entry</th><th>Remembered</th><th>Type</th><th>Updated</th><th><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{shown.map(entry => <tr key={entry.name}>
+          <td><div className="settings-person"><span>
+            <strong>{entry.name}</strong>
+            {entry.description && <small>{entry.description}</small>}
+          </span></div></td>
+          <td className="settings-knowledge-cell" title={entry.content}>
+            <span className="settings-knowledge-content">{entry.content}</span>
+          </td>
+          <td>{entry.type ? <span className="settings-tag">{entry.type}</span> : <span className="settings-muted-cell">—</span>}</td>
+          <td className="settings-muted-cell">{reportedAt(entry.updatedAt)}</td>
+          <td className="settings-actions-cell">
+            <Button variant="ghost" size="icon" aria-label={`Remove ${entry.name}`} onClick={() => void remove(entry.name)}>
+              <Trash2 size={16} />
+            </Button>
+          </td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+  </section>
 }
 
 function TeamSettings() {

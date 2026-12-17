@@ -52,6 +52,7 @@ import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskReque
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { writeKnowledge } from "../knowledge.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
@@ -2038,6 +2039,11 @@ export class SessionOrchestrator {
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: event.message })
                 await finish("failed", event.message)
                 return
+              }
+              if (event.type === "knowledge") {
+                // The user's knowledge, not part of the transcript. Replays merge idempotently.
+                await writeKnowledge(this.store, session.userId, sessionId, event.entries)
+                continue
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)

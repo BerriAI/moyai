@@ -31,6 +31,7 @@ import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
+import { collectKnowledge } from "./knowledge.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
@@ -789,6 +790,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             bridge.runTurn(turn, workspaceDir, controller.signal, local ? computerEvents(emit) : emit, secret => secrets.push(secret))
               .catch(error => { throw redactRunnerError(error) }),
           )
+          if (terminal?.type === "complete") {
+            const entries = await collectKnowledge().catch(() => [])
+            if (entries.length > 0) emit({ type: "knowledge", entries })
+          }
         },
       ),
     )

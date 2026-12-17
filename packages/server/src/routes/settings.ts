@@ -12,6 +12,7 @@ import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, S
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
+import { readKnowledge, removeKnowledge } from "../knowledge.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -70,6 +71,16 @@ export function registerSettingsRoutes(
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
+
+    routes.get("/api/settings/knowledge", async request => ({
+      knowledge: await readKnowledge(store, getRequestUser(request, config)!.id),
+    }))
+
+    routes.delete<{ Params: { name: string } }>("/api/settings/knowledge/:name", async (request, reply) => {
+      const removed = await removeKnowledge(store, getRequestUser(request, config)!.id, request.params.name)
+      if (!removed) return reply.code(404).send({ error: "No remembered entry with that name." })
+      return { ok: true }
+    })
 
     routes.get("/api/admin/teams", async () => {
       const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])

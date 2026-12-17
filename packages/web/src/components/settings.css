@@ -38,6 +38,11 @@
 .settings-actions-cell { text-align: right; }
 .settings-allowed { color: var(--ui-success); }
 .settings-feedback-cell { max-width: 340px; }
+.settings-knowledge-cell { max-width: 420px; }
+.settings-knowledge-content {
+  white-space: normal; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
 /* The clamp lives on an inner span: a table cell cannot change display. */
 .settings-feedback-expectations {
   white-space: normal; overflow: hidden;

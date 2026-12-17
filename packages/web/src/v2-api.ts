@@ -25,6 +25,7 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  StoredKnowledgeEntry,
   TeamSummary,
   TeamView,
   UserRole,
@@ -119,6 +120,9 @@ export const api = {
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
+  knowledge: () => req<{ knowledge: StoredKnowledgeEntry[] }>("/api/settings/knowledge"),
+  deleteKnowledge: (name: string) =>
+    req<{ ok: true }>(`/api/settings/knowledge/${encodeURIComponent(name)}`, { method: "DELETE" }),
   listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
   listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
   saveTeamAlias: (teamId: string, alias: string | null) =>
