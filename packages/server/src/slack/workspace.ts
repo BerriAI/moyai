@@ -12,7 +12,7 @@ import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadC
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -74,13 +74,6 @@ interface SlackProfileLink {
   slackUserId: string
   nonce: string
   expiresAt: number
-}
-
-/** The mention that triggered a profile-link offer, resumed once the link is confirmed. */
-interface PendingSlackMention {
-  nonce: string
-  expiresAt: number
-  request: SlackRequest
 }
 
 export interface SlackOAuthExchangeParams {
@@ -435,10 +428,12 @@ export class SlackWorkspace {
   async observeEvent(payload: Record<string, unknown>, settings: SlackSettings) {
     if (settings.workspaceId && payload.team_id === settings.workspaceId
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
-      const { channel, subtype, previous_message: previous, message } = payload.event
-      const changed = subtype === "message_deleted" ? previous : subtype === "message_changed" ? message : null
-      if (typeof channel === "string" && isRecord(changed) && typeof changed.ts === "string") {
-        await this.inbox.cancel(settings.installation, channel, changed.ts)
+      const { channel, subtype, previous_message: previous, message, deleted_ts: deletedTs } = payload.event
+      if (typeof channel === "string" && (subtype === "message_changed" || subtype === "message_deleted")) {
+        const changed = subtype === "message_changed" ? message : previous
+        const ts = subtype === "message_deleted" && typeof deletedTs === "string" ? deletedTs
+          : isRecord(changed) ? changed.ts : undefined
+        if (typeof ts === "string") await this.inbox.cancel(settings.installation, channel, ts)
       }
       await this.threads.record(settings.installation, payload.event, payload.event_id)
     }
@@ -755,64 +750,43 @@ export class SlackWorkspace {
     return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
   }
 
-  private pendingMentionKey(installation: string, slackUserId: string) {
-    return `slack:pending-mention:${installation}:${slackUserId}`
-  }
-
-  private async offerProfileLink(installation: string, workspaceId: string, target: SlackTarget, request?: SlackRequest) {
+  private async offerProfileLink(workspaceId: string, request: SlackRequest, admission?: Admission) {
+    const { installation, channel, userId, threadTs, ts, message } = request
     const botToken = await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
-    const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
+    const resume = !!admission && this.commands.canResume(request)
+    const pending = await this.messages.issueProfileLink(installation, userId, Date.now() + profileLinkTtlMs, admission && {
+      ts, messageId: resume ? message.id : undefined,
+      reserve: (tx, link) => admission.reserve(tx, link, resume),
+    })
     if (!pending) return
-    // Keep a plain task mention so a successful link can resume it without
-    // the sender repeating the message. Commands stay re-send only: replaying
-    // them later could act on a thread whose state has moved on. The nonce
-    // ties the stored message to this link offer, and confirmation consumes
-    // it exactly once.
-    if (request && !request.command && request.message.text.trim()) {
-      const key = this.pendingMentionKey(installation, target.senderId)
-      const stored: PendingSlackMention = { nonce: pending.nonce, expiresAt: pending.expiresAt, request }
-      await this.store.updateGatewayGrant(key, async () => this.box.seal(key, stored))
-    }
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: target.senderId }
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
+    const target = { channel, senderId: userId, threadTs: threadTs !== ts ? threadTs : undefined }
+    const next = resume ? "I’ll pick up your latest request."
+      : admission && message.text.trim() ? "Send your command again in Slack." : "Then mention me with a task."
     await this.deliverEphemeral(botToken, target,
-      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link — I’ll pick up your message from there. This link expires shortly.`)
+      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
   }
 
-  private async replayPendingMention(data: SlackProfileLink) {
-    const key = this.pendingMentionKey(data.installation, data.slackUserId)
-    let request: SlackRequest | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
-      const pending = this.box.open<PendingSlackMention>(key, raw)
-      if (pending && pending.nonce === data.nonce && pending.expiresAt > Date.now()) request = pending.request
-      return null
-    })
-    if (!request) return
-    const settings = await this.current()
-    if (!settings?.botToken || settings.installation !== data.installation
-      || settings.workspaceId !== data.workspaceId) return
-    await this.dispatch(request, settings)
-  }
-
-  async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">, allowTools = false): Promise<SlackProfileLinkPreview> {
+  async confirmProfileLink(
+    token: string, user?: Pick<AuthUser, "id" | "teamId">, allowTools = false,
+  ): Promise<SlackProfileLinkPreview & { resuming?: boolean }> {
     const [payload, signature, extra] = token.split(".")
     if (!payload || !signature || extra !== undefined || !equalSecret(signature, this.profileLinkSignature(payload))) throw invalidProfileLink()
     const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as SlackProfileLink
     const settings = await this.current()
     if (!settings?.botToken || data.installation !== settings.installation
       || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
-    await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user, allowTools)
-    // Resume the mention that prompted this link so the sender does not have
-    // to repeat it. Replay failures must not fail the confirmation itself.
-    if (user) void this.replayPendingMention(data).catch(() => console.warn("Slack pending mention replay failed"))
+    const resuming = await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user, allowTools,
+      (tx, messageId, linkId) => this.inbox.resume(tx, data.installation, messageId, data.nonce, linkId))
     const base: SlackProfileLinkPreview = {
       slackUserId: data.slackUserId,
       workspace: settings.workspace || data.workspaceId,
     }
-    if (user) return base
+    if (user) return { ...base, resuming }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
     if (!botToken) return base
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
@@ -972,9 +946,12 @@ export class SlackWorkspace {
       linkId: admission?.linkId,
       admitted: admission?.admitted,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
-      onQueued: (tx, runId, cursor, ownerId, linkId) => this.notices.watch(tx, runId, {
-        installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor, nativeReply: true,
-      }),
+      onQueued: async (tx, runId, cursor, ownerId, linkId) => {
+        if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
+        await this.notices.watch(tx, runId, {
+          installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor, nativeReply: true,
+        })
+      },
       notifyTurn: async (runId, notice) => {
         if (notice === "started") {
           activity?.start()
@@ -1009,11 +986,7 @@ export class SlackWorkspace {
           }
         }
         : undefined,
-      offerProfileLink: isMention && !direct
-        ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
-          ...target, threadTs: threadTs !== ts ? threadTs : undefined,
-        }, request)
-        : undefined,
+      offerProfileLink: isMention && !direct ? () => this.offerProfileLink(settings.workspaceId!, request, admission) : undefined,
     }
     try {
       const response = await this.messages.handle(settings.installation, context, direct)

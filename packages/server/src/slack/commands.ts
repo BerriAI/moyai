@@ -196,6 +196,14 @@ export class SlackSessionCommands {
       || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
+  canResume({ command, message }: SlackRequest) {
+    const text = message.text.trim()
+    if (!text || command || text.startsWith("/") || this.isChatCommand(text)) return false
+    // A single name like "use gpt-5" can resolve to a model only after sign-in.
+    const chat = chatSwitch(text)
+    return !chat || !!chat.model || /\s/.test(chat.target)
+  }
+
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return

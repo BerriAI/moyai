@@ -218,8 +218,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     })
     routes.post("/api/integrations/slack/profile-link", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       const { token, allowTools } = readProfileLink(request.body)
-      await slack.confirmProfileLink(token, getRequestUser(request, config)!, allowTools)
-      return { ok: true }
+      const { resuming } = await slack.confirmProfileLink(token, getRequestUser(request, config)!, allowTools)
+      return { ok: true, resuming }
     })
   })
 }
