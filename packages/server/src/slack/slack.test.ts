@@ -642,6 +642,12 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
     return { run, deduplicated: false }
   }
+  // A confirmed link resumes the pending mention asynchronously.
+  const waitForStarts = async (count: number) => {
+    const deadline = Date.now() + 5_000
+    while (starts.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(starts.length, count)
+  }
   const workspace = new SlackWorkspace(
     store, devConfig, {
       createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
@@ -699,7 +705,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       assert.ok(body && !Object.hasOwn(body, "thread_ts"))
     }
     const text = String(body?.text)
-    assert.match(text, /confirm the link, then mention me again/)
+    assert.match(text, /confirm the link — I’ll pick up your message from there/)
     assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
     const url = new URL(text.match(/^<([^|]+)\|/)![1])
     assert.equal(url.origin, devConfig.publicUrl)
@@ -747,10 +753,11 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const used = await post(app, preview, token)
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)
-    await workspace.handleEvent(slackEvent("mention again", "channel"))
-    assert.equal(starts.length, 1)
+    // The confirmed link resumes the pending mention without a re-send.
+    await waitForStarts(1)
     assert.equal(starts[0].userId, "user-dev")
     assert.equal(starts[0].interactive, false)
+    assert.match(starts[0].prompt, /first prompt/)
 
     active = false
     await offer("U2", "1700.300", "1700.300")
@@ -761,9 +768,12 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const replacement = await offer("U2", "1700.400", "1700.400")
     assert.equal(starts.length, 1)
     assert.equal((await post(app, redeem, replacement)).statusCode, 200)
-    await signedEvent(app, slackEvent("hi", "channel", "U2", { ts: "1700.410" }))
-    assert.equal(starts.length, 2)
+    await waitForStarts(2)
     assert.equal(starts[1].loginRevision, revision)
+    assert.match(starts[1].prompt, /first prompt/)
+    await signedEvent(app, slackEvent("hi", "channel", "U2", { ts: "1700.410" }))
+    assert.equal(starts.length, 3)
+    assert.equal(starts[2].loginRevision, revision)
 
     const preferences = await app.inject({ method: "PATCH", url: "/api/integrations/slack/preferences",
       payload: { allowOrganization: false } })

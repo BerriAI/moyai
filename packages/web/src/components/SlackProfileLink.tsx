@@ -88,7 +88,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       <MoyaiBrand />
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
-        ? <p role="status">Mention the bot again in Slack to start a session.</p>
+        ? <p role="status">Moyai is picking up your Slack message — check the thread for its reply.</p>
         : profile
           ? <>
             <SlackIdentity profile={profile} />
