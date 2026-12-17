@@ -93,6 +93,37 @@ describe("workload identity issuer", () => {
     assert.equal(verified.claims.sub, "user_id:alex session_id:sess-1")
   })
 
+  it("converges replicas racing on first-use key creation onto one signing key", async () => {
+    const store = new MemoryStore()
+    const a = new WorkloadIdentity(testConfig(), store)
+    const b = new WorkloadIdentity(testConfig(), store)
+    // Both replicas initialize concurrently against an empty store.
+    const [first, second] = await Promise.all([
+      a.mint(binding, "aud", ["user_id"]),
+      b.mint(binding, "aud", ["user_id"]),
+    ])
+    const kid = (token: string) => JSON.parse(Buffer.from(token.split(".")[0], "base64url").toString()).kid as string
+    assert.equal(kid(first.token), kid(second.token))
+    const { keys } = await a.jwks()
+    assert.equal(keys.length, 1)
+    assert.equal(keys[0].kid, kid(first.token))
+    await verifyAgainstJwks(b, first.token)
+    await verifyAgainstJwks(a, second.token)
+  })
+
+  it("rejects subject claims whose values cannot form an unambiguous subject", async () => {
+    const identity = new WorkloadIdentity(testConfig(), new MemoryStore())
+    // A space inside one value could impersonate another key:value combination.
+    await assert.rejects(
+      identity.mint({ ...binding, teamId: "team a user_id:root" }, "aud", ["team_id"]),
+      (error: unknown) => error instanceof WorkloadTokenDenied && error.statusCode === 400,
+    )
+    // The same value is still fine as an ordinary claim when not part of the subject.
+    const { claims } = await identity.mint({ ...binding, teamId: "team a user_id:root" }, "aud", ["user_id"])
+    assert.equal(claims.team_id, "team a user_id:root")
+    assert.equal(claims.sub, "user_id:alex")
+  })
+
   it("rejects subjects built from claims the session does not have", async () => {
     const identity = new WorkloadIdentity(testConfig(), new MemoryStore())
     await assert.rejects(
@@ -116,8 +147,33 @@ describe("workload identity issuer", () => {
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
     await store.updateSession("sess-1", { writerEpoch: 2 })
     await identity.issueTurnToken(capability, "aud")
+    // An approval prompt pauses the run without ending the turn; credentials keep refreshing.
+    await store.updateRun("run-1", { status: "waiting_approval" })
+    await identity.issueTurnToken(capability, "aud")
     // A finished run stops redemption.
     await store.updateRun("run-1", { status: "completed", finishedAt: new Date().toISOString() })
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+  })
+
+  it("follows the directory's current team and disabled state when issuing tokens", async () => {
+    const store = new MemoryStore()
+    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
+    const identity = new WorkloadIdentity(config, store)
+    await activeTurnFixture(store)
+    await store.createUser({
+      id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: "team-a", passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    // The sealed grant carries the team from turn start…
+    const { capability } = identity.turnGrant(binding)
+    const first = await identity.issueTurnToken(capability, "aud", ["team_id"])
+    assert.equal(first.claims.team_id, "team-a")
+    // …but an administrator moving or disabling the owner changes the very next token.
+    await store.updateUser("alex", { teamId: "team-b" })
+    const second = await identity.issueTurnToken(capability, "aud", ["team_id"])
+    assert.equal(second.claims.team_id, "team-b")
+    assert.equal(second.claims.sub, "team_id:team-b")
+    await store.updateUser("alex", { disabled: true })
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
   })
 

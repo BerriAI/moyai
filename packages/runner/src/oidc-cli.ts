@@ -96,8 +96,10 @@ export async function fetchIdentityToken(
 
 export function stsEndpoint(region?: string, override?: string): string {
   if (override) return override
-  if (region && !/^[a-z0-9-]{1,32}$/.test(region)) throw new CliError(`Invalid AWS region: ${region}`)
-  return region ? `https://sts.${region}.amazonaws.com/` : "https://sts.amazonaws.com/"
+  if (!region) return "https://sts.amazonaws.com/"
+  if (!/^[a-z0-9-]{1,32}$/.test(region)) throw new CliError(`Invalid AWS region: ${region}`)
+  const suffix = region.startsWith("cn-") ? "amazonaws.com.cn" : "amazonaws.com"
+  return `https://sts.${region}.${suffix}/`
 }
 
 export function buildStsBody(options: {
@@ -130,8 +132,29 @@ interface StsCredentials {
   Expiration: number | string
 }
 
-export function parseStsCredentials(body: unknown): StsCredentials {
-  const credentials = (body as {
+/** STS is an XML query API; JSON is only parsed for deployments whose endpoint honors the Accept header. */
+export function parseStsCredentials(body: string): StsCredentials {
+  const text = body.trimStart()
+  if (text.startsWith("<")) {
+    const element = (name: string) => new RegExp(`<${name}>([^<]+)</${name}>`).exec(text)?.[1]
+    const credentials = {
+      AccessKeyId: element("AccessKeyId"),
+      SecretAccessKey: element("SecretAccessKey"),
+      SessionToken: element("SessionToken"),
+      Expiration: element("Expiration"),
+    }
+    if (!credentials.AccessKeyId || !credentials.SecretAccessKey || !credentials.SessionToken || !credentials.Expiration) {
+      throw new CliError("AWS STS returned an unexpected response.")
+    }
+    return credentials as StsCredentials
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new CliError("AWS STS returned an unexpected response.")
+  }
+  const credentials = (parsed as {
     AssumeRoleWithWebIdentityResponse?: { AssumeRoleWithWebIdentityResult?: { Credentials?: StsCredentials } }
   })?.AssumeRoleWithWebIdentityResponse?.AssumeRoleWithWebIdentityResult?.Credentials
   if (!credentials || typeof credentials.AccessKeyId !== "string" || typeof credentials.SecretAccessKey !== "string"
@@ -171,13 +194,13 @@ export async function assumeRoleWithWebIdentity(
   } catch {
     throw new CliError("AWS STS could not be reached.")
   }
+  const text = await response.text().catch(() => "")
   if (!response.ok) {
-    const text = await response.text().catch(() => "")
     const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1]
       ?? /"Code"\s*:\s*"([^"]+)"/.exec(text)?.[1]
     throw new CliError(`AWS STS rejected the request (${code ?? `status ${response.status}`}). Check the role's trust policy for this Moyai deployment's OIDC provider.`)
   }
-  return parseStsCredentials(await response.json().catch(() => null))
+  return parseStsCredentials(text)
 }
 
 export async function run(argv: readonly string[], fetcher: typeof fetch = fetch, env = process.env): Promise<string> {

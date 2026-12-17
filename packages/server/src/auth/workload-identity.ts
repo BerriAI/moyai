@@ -9,7 +9,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
-import { isActiveDirectoryUser } from "./accounts.js"
+import { findDirectoryUser } from "./accounts.js"
 
 /** Matches the short-lived tokens cloud providers expect from workload identity federation. */
 export const WORKLOAD_TOKEN_TTL_SECONDS = 300
@@ -143,13 +143,22 @@ export class WorkloadIdentity {
     if (!grant || grant.expires <= this.now()) throw new WorkloadTokenDenied("Workload identity token request denied")
     const run = await this.store.getRun(grant.runId)
     const session = run && await this.store.getSession(run.sessionId)
-    const active = run?.status === "running" && !run.finishedAt && run.sessionId === grant.sessionId &&
+    // An approval prompt pauses the run without ending the turn; processes in the sandbox still refresh credentials.
+    const active = run && ["running", "waiting_approval"].includes(run.status) && !run.finishedAt &&
+      run.sessionId === grant.sessionId &&
       run.writerEpoch === grant.writerEpoch && run.sandboxId === grant.sandboxId &&
       session?.writerEpoch === grant.writerEpoch && session.sandboxId === grant.sandboxId &&
-      session.userId === grant.userId &&
-      (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, grant.userId))
+      session.userId === grant.userId
     if (!active) throw new WorkloadTokenDenied("Workload identity token request denied")
-    return this.mint(grant, audience, subjectKeys ?? DEFAULT_WORKLOAD_SUBJECT_KEYS)
+    let binding: WorkloadTurnBinding = grant
+    if (usesDirectory(this.config)) {
+      // Claims follow the directory's current state, so removing someone's team
+      // or disabling them takes effect on the next token, not the next session.
+      const owner = await findDirectoryUser(this.store, grant.userId)
+      if (!owner || owner.disabled) throw new WorkloadTokenDenied("Workload identity token request denied")
+      binding = { ...grant, userEmail: owner.email || undefined, teamId: owner.teamId ?? undefined }
+    }
+    return this.mint(binding, audience, subjectKeys ?? DEFAULT_WORKLOAD_SUBJECT_KEYS)
   }
 
   async mint(
@@ -166,6 +175,11 @@ export class WorkloadIdentity {
     const subject = subjectKeys.map(key => {
       const value = identity[key]
       if (!value) throw new WorkloadTokenDenied(`This session has no "${key}" identity claim for the token subject.`, 400)
+      // Pairs are space-joined, so a value with whitespace (or other non-printable
+      // characters) could impersonate a different claim combination in trust policies.
+      if (!/^[\x21-\x7e]+$/.test(value)) {
+        throw new WorkloadTokenDenied(`The "${key}" identity claim contains characters that cannot form a token subject.`, 400)
+      }
       return `${key}:${value}`
     }).join(" ")
     const [{ kid, privateKey }] = await this.signingKeys()
@@ -198,38 +212,35 @@ export class WorkloadIdentity {
   }
 
   private async loadKeys(): Promise<SigningKey[]> {
-    let stored = await this.readStored()
-    if (!stored) {
+    let setting = await this.store.getSetting(SETTING_KEY)
+    if (!setting) {
       const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
       const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
-      await this.store.putSetting(SETTING_KEY, {
+      // Insert-if-missing: when replicas race on first use, every one of them
+      // signs with the single stored winner, never its own losing candidate.
+      setting = await this.store.initSetting(SETTING_KEY, {
         keys: [{
           kid: keyId(privateKey),
           key: this.box.seal("signing-key", { pem }),
           createdAt: new Date(this.now()).toISOString(),
         }],
       })
-      // Re-read so concurrent replicas converge on whichever key was stored last.
-      stored = await this.readStored()
-      if (!stored) throw new Error("Workload identity signing key could not be saved.")
     }
-    this.cached = { keys: stored, until: this.now() + KEY_CACHE_MS }
-    return stored
+    const keys = this.parseStored(setting.value)
+    this.cached = { keys, until: this.now() + KEY_CACHE_MS }
+    return keys
   }
 
-  private async readStored(): Promise<SigningKey[] | null> {
-    const setting = await this.store.getSetting(SETTING_KEY)
-    if (!setting) return null
-    const parsed = StoredKeys.safeParse(setting.value)
+  private parseStored(value: Record<string, unknown>): SigningKey[] {
+    const parsed = StoredKeys.safeParse(value)
     if (!parsed.success) throw new Error("Stored workload identity signing keys are invalid. Remove the workload_identity_signing setting to generate new keys.")
-    const keys = parsed.data.keys.map(({ kid, key }) => {
+    return parsed.data.keys.map(({ kid, key }) => {
       const opened = this.box.open<{ pem: string }>("signing-key", key)
       if (!opened) {
         throw new Error("Workload identity signing keys could not be decrypted. They are sealed with MOYAI_SESSION_SECRET; restore the secret or remove the workload_identity_signing setting to generate new keys.")
       }
       return { kid, privateKey: createPrivateKey(opened.pem) }
     })
-    return keys
   }
 }
 

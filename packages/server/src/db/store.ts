@@ -296,6 +296,8 @@ export interface Store {
 
   getSetting(key: string): Promise<StoredSetting | null>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
+  /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
+  initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 }
@@ -1890,6 +1892,13 @@ export class PostgresStore implements Store {
     await this.db.insert(appSettingsTable).values({ key, value })
       .onConflictDoUpdate({ target: appSettingsTable.key, set: { value, updatedAt: new Date() } })
   }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    await this.db.insert(appSettingsTable).values({ key, value }).onConflictDoNothing()
+    const stored = await this.getSetting(key)
+    if (!stored) throw new Error(`Setting ${key} could not be initialized.`)
+    return stored
+  }
 }
 
 export class MemoryStore implements Store {
@@ -2607,6 +2616,13 @@ export class MemoryStore implements Store {
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
     if (value) this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     else this.settings.delete(key)
+  }
+
+  async initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting> {
+    if (!this.settings.has(key)) {
+      this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
+    }
+    return (await this.getSetting(key))!
   }
 }
 

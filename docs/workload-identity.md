@@ -68,6 +68,7 @@ After that, `aws sts get-caller-identity` works with no stored credentials: ever
 ## Security notes
 
 - Tokens live for 5 minutes and are audience-bound: a token minted for `sts.amazonaws.com` is useless anywhere else.
-- Minting requires the turn's sealed capability, which stops working when the run finishes, the session's writer changes, or (in directory deployments) the owner is disabled.
+- Minting requires the turn's sealed capability, which stops working when the run finishes or the session's writer changes. In directory deployments the claims follow the directory's current state: disabling the owner stops minting immediately, and moving them to another team changes the very next token's `team_id`.
+- Subject values must be printable ASCII without spaces; a claim value that could impersonate another `key:value` pair is rejected rather than signed.
 - Anything running in the sandbox during a turn — including code the agent executes — can mint tokens for this session's identity. Treat the trust policy's subject and the role's permissions as the security boundary, and scope them to the least access the sessions need.
 - The deployment signing key is generated server-side, encrypted at rest with `MOYAI_SESSION_SECRET`, and never enters a sandbox. Deleting the `workload_identity_signing` row from `app_settings` rotates it (existing unexpired tokens become invalid).

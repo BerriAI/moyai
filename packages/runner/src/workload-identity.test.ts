@@ -79,20 +79,41 @@ describe("moyai-oidc CLI", () => {
     assert.throws(() => buildStsBody({ roleArn: "arn:aws:iam::123456789012:role/x", token: "jwt", sessionName: "moyai", durationSeconds: 60 }), CliError)
     assert.equal(stsEndpoint(undefined, undefined), "https://sts.amazonaws.com/")
     assert.equal(stsEndpoint("eu-west-1", undefined), "https://sts.eu-west-1.amazonaws.com/")
+    assert.equal(stsEndpoint("cn-north-1", undefined), "https://sts.cn-north-1.amazonaws.com.cn/")
     assert.throws(() => stsEndpoint("Bad_Region!", undefined), CliError)
   })
 
-  it("formats credential_process output with an ISO expiration", () => {
-    const output = JSON.parse(credentialProcessOutput(parseStsCredentials({
+  it("parses the XML responses AWS STS actually returns", () => {
+    const xml = `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+      <AssumeRoleWithWebIdentityResult>
+        <Credentials>
+          <SessionToken>xml-session-token</SessionToken>
+          <SecretAccessKey>xml-secret</SecretAccessKey>
+          <Expiration>2026-12-17T07:00:00Z</Expiration>
+          <AccessKeyId>ASIAXML</AccessKeyId>
+        </Credentials>
+      </AssumeRoleWithWebIdentityResult>
+    </AssumeRoleWithWebIdentityResponse>`
+    const output = JSON.parse(credentialProcessOutput(parseStsCredentials(xml)))
+    assert.deepEqual(output, {
+      Version: 1, AccessKeyId: "ASIAXML", SecretAccessKey: "xml-secret", SessionToken: "xml-session-token",
+      Expiration: "2026-12-17T07:00:00Z",
+    })
+    assert.throws(() => parseStsCredentials("<AssumeRoleWithWebIdentityResponse/>"), CliError)
+    assert.throws(() => parseStsCredentials("not json or xml"), CliError)
+  })
+
+  it("formats credential_process output with an ISO expiration from JSON responses", () => {
+    const output = JSON.parse(credentialProcessOutput(parseStsCredentials(JSON.stringify({
       AssumeRoleWithWebIdentityResponse: { AssumeRoleWithWebIdentityResult: { Credentials: {
         AccessKeyId: "AKIA", SecretAccessKey: "secret", SessionToken: "session", Expiration: 1700000000,
       } } },
-    })))
+    }))))
     assert.deepEqual(output, {
       Version: 1, AccessKeyId: "AKIA", SecretAccessKey: "secret", SessionToken: "session",
       Expiration: new Date(1700000000 * 1000).toISOString(),
     })
-    assert.throws(() => parseStsCredentials({}), CliError)
+    assert.throws(() => parseStsCredentials("{}"), CliError)
   })
 
   it("exchanges the grant for a token and then for AWS credentials end to end", async t => {
@@ -118,11 +139,12 @@ describe("moyai-oidc CLI", () => {
           res.writeHead(200, { "content-type": "application/json" })
             .end(JSON.stringify({ token: `jwt-for-${parsed.audience}`, expiresAt: Date.now() + 300_000 }))
         } else if (req.url === "/sts") {
-          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-            AssumeRoleWithWebIdentityResponse: { AssumeRoleWithWebIdentityResult: { Credentials: {
-              AccessKeyId: "AKIATEST", SecretAccessKey: "secret", SessionToken: "token", Expiration: 1700000000,
-            } } },
-          }))
+          // Real STS replies with the query API's XML envelope.
+          res.writeHead(200, { "content-type": "text/xml" }).end(
+            `<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>` +
+            `<AccessKeyId>AKIATEST</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>` +
+            `<SessionToken>token</SessionToken><Expiration>2026-12-17T07:00:00Z</Expiration>` +
+            `</Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`)
         } else {
           res.writeHead(404).end()
         }

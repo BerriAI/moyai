@@ -17,7 +17,15 @@ const TokenRequestSchema = z.object({
  * endpoint authenticates its own sealed per-turn capability.
  */
 export function registerWorkloadIdentityRoutes(app: FastifyInstance, identity: WorkloadIdentity | undefined): void {
-  if (!identity) return
+  if (!identity) {
+    // Explicit 404s: without them the static web fallback would serve the UI's
+    // index.html on these extensionless paths and confuse provider discovery.
+    for (const path of ["/.well-known/openid-configuration", "/.well-known/jwks.json"]) {
+      app.get(path, async (_request, reply) =>
+        reply.code(404).send({ error: "Workload identity is not enabled on this deployment." }))
+    }
+    return
+  }
 
   app.get("/.well-known/openid-configuration", async (_request, reply) => {
     reply.header("cache-control", "public, max-age=300")
