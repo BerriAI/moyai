@@ -13,7 +13,7 @@ export interface AuthUser {
   teamId: string | null
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
-  /** Whether the identity provider vouches for `email`, from the ID token's `email_verified` claim. */
+  /** Whether the identity provider vouches for `email`: the ID token's `email_verified` claim is not `false`. */
   emailVerified?: boolean
 }
 
@@ -98,10 +98,14 @@ export function registerProxyApiAuthentication(
     if (path.startsWith("/api/internal/checkpoints/")) return
     // Slack relays check the current run grant, including during input staging.
     if (request.method === "POST" && [
-      "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/upload", "/api/internal/slack/attachments",
+      "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/avatar",
+      "/api/internal/slack/upload", "/api/internal/slack/attachments",
     ].includes(path)) return
-    // The delegation MCP server authenticates a single active bot turn.
+    // These MCP handlers authenticate their own run-scoped tokens.
+    if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
+    if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
+    if (request.method === "POST" && path === "/api/internal/github/credential") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
     if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return

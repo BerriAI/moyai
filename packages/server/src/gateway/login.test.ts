@@ -299,7 +299,7 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(login.identify(cookie), SignInRequired)
   })
 
-  it("keeps team sessions separate and ends runner access at logout", async (t) => {
+  it("isolates teams and keeps active runs through browser logout until explicit revocation", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { app, store } = server
@@ -362,7 +362,15 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(policyFields, { reasoning: { effort: "medium" }, max_output_tokens: 2048 })
     assert.equal((await relay(session.modelId, { reasoning: { effort: "low" }, max_output_tokens: 1024 })).statusCode, 200)
     assert.deepEqual(policyFields, { reasoning: { effort: "low" }, max_output_tokens: 1024 })
-    await login.logout(first)
+    const logout = await app.inject({ method: "POST", url: "/api/auth/logout", cookies: { [login.sessionCookie]: first } })
+    assert.equal(logout.statusCode, 200)
+    assert.equal(revocations, 0)
+    assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 401)
+    await assert.rejects(login.account(user.id), SignInRequired)
+    assert.equal((await gateway.runnerAccess(user.id, run.id, "trace")).teamId, "engineering")
+    assert.equal((await relay(session.modelId)).statusCode, 200)
+    await login.revokeGrant(first)
+    await assert.rejects(gateway.runnerAccess(user.id, run.id, "trace"), SignInRequired)
     assert.equal(revocations, 1)
     assert.equal((await relay(session.modelId)).statusCode, 401)
     assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 401)
@@ -525,6 +533,8 @@ describe("delegated LiteLLM sign-in", () => {
     let missingInfo = false
     let noImage = false
     let listOnly = false
+    const gptImage = "openai/gpt-image-2.6-flare"
+    let listGptImage = false
     let editKey = "example/legacy"
     let refused = false
     let invalid = false
@@ -547,6 +557,7 @@ describe("delegated LiteLLM sign-in", () => {
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
+        { model_name: gptImage, model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
       ] })
       if (url === issuer + "/v1/models") {
         infoDeadline?.abort()
@@ -555,6 +566,14 @@ describe("delegated LiteLLM sign-in", () => {
           { id: "chat" }, { id: "blocked" },
           { id: "high/1024-x-1536/art", mode: "image_generation" },
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+          ...(listGptImage ? [
+            { id: "other/gpt-image-2", mode: "image_generation" },
+            { id: "openai/gpt-image-2-preview", mode: "image_generation" },
+            { id: "gpt-image-2", mode: "chat" },
+            { id: "gpt-image-1-mini", mode: "image_generation", blocked: true },
+            { id: "gpt-image-2.5-flare", mode: "image_generation", supported_endpoints: ["/images/generations"] },
+            { id: gptImage, mode: "image_generation" },
+          ] : []),
         ] })
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
@@ -725,9 +744,35 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(malformed.headers["x-moyai-image-error"], "catalog")
     assert.doesNotMatch(malformed.body, /private details/)
     assert.equal(calls.length, 12, "catalog failures never start generation")
-    await login.logout(cookie)
-    assert.equal((await relay()).statusCode, 401)
+    catalogFailure = undefined
+    hosted = false
+    noImage = false
+    listGptImage = true
+    assert.equal((await relay(reference)).statusCode, 403, "an explicit generation-only deployment cannot edit")
+    listOnly = true
+    assert.equal((await relay({ ...reference, image_model: "art" })).statusCode, 403)
+    assert.equal((await relay({ ...reference, image_model: "gpt-image-1" })).statusCode, 403)
     assert.equal(calls.length, 12)
+    const listEdit = await relay(reference)
+    assert.equal(listEdit.statusCode, 200)
+    assert.equal(calls.length, 13)
+    assert.equal(calls.at(-1)?.path, "/v1/images/edits")
+    const listForm = calls.at(-1)!.body
+    assert.ok(listForm instanceof FormData)
+    assert.equal(listForm.get("model"), gptImage)
+    assert.equal(listForm.has("response_format"), false)
+    assert.equal(listForm.has("drop_params"), false)
+    const original = listForm.get("image")
+    assert.ok(original instanceof File)
+    assert.equal(Buffer.from(await original.arrayBuffer()).toString("base64"), png)
+    refused = true
+    const refusedEdit = await relay({ ...reference, image_model: gptImage })
+    assert.equal(refusedEdit.statusCode, 403)
+    assert.equal(refusedEdit.headers["x-moyai-image-error"], "denied")
+    assert.equal(calls.length, 14, "no retry after an upstream refusal")
+    await login.revokeGrant(cookie)
+    assert.equal((await relay()).statusCode, 401)
+    assert.equal(calls.length, 14)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
@@ -817,7 +862,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay("tools/list", handle)).statusCode, 403)
     assert.equal((await relay("DELETE")).statusCode, 404)
     assert.equal((await relay("DELETE", handle)).statusCode, 204)
-    await login.logout(cookie)
+    await login.revokeGrant(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
   })
@@ -1120,7 +1165,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     for (const path of ["/v1/responses", "/mcp"]) assert.equal((await relay(key, path)).statusCode, 401)
     version = "2"
     assert.equal((await relay(key)).statusCode, 409)
-    await login.logout(cookie)
+    await login.revokeGrant(cookie)
     assert.equal((await relay(key)).statusCode, 401)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(key)).statusCode, 403)

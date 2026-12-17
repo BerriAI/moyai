@@ -1,16 +1,23 @@
 import { extname } from "node:path"
 import { Readable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { definitelyRejected, digestOf } from "./delivery.js"
+import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
 const denied = () => new WorkspaceError("File unavailable in this conversation.", 403)
+
+class SlackUploadError extends UnpublishedDeliveryError {
+  constructor(readonly reason: "transfer_timeout" | "transfer_failed" | "permission_check_failed") {
+    super("Slack file was not shared.", reason === "transfer_timeout" ? 504 : 502)
+  }
+}
 
 const fileOrigin = "https://files.slack.com"
 const downloadOrigins = new Set([
@@ -47,6 +54,7 @@ async function fetchDownload(url: URL, token: string, signal: AbortSignal) {
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
+  if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
 }
 
@@ -124,6 +132,69 @@ async function serveFile(
   }
 }
 
+const avatarOrigins = new Set([
+  "https://avatars.slack-edge.com", "https://a.slack-edge.com", "https://secure.gravatar.com",
+])
+const avatarLimit = 16 * 1024 * 1024
+
+// Profile pictures live on public CDN hosts. Validate the users.info URL and
+// every redirect against that allowlist, and never send bot credentials.
+async function fetchAvatar(url: URL, signal: AbortSignal) {
+  for (let redirects = 0; ; redirects++) {
+    if (url.protocol !== "https:" || !avatarOrigins.has(url.origin) || url.username || url.password) throw denied()
+    const response = await fetch(url, { redirect: "manual", signal })
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response
+    await response.body?.cancel()
+    const location = response.headers.get("location")
+    if (!location || redirects >= 20 || !URL.canParse(location, url.href)) throw denied()
+    url = new URL(location, url)
+  }
+}
+
+async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyReply) {
+  const request = SlackAvatar.safeParse(input)
+  if (!request.success) return reply.code(400).send()
+  // Linked web chats can look up a profile without a channel. Keep the
+  // membership check for turns that do have a Slack conversation.
+  const authorize = () => access.origin ? access.resolve({}, "read") : access.clients()
+  const { bot } = await authorize()
+  const result = await bot.users.info({ user: request.data.user }).catch(error => {
+    if (error instanceof WebAPIPlatformError && error.data.error === "user_not_found") {
+      throw new WorkspaceError("Unknown Slack user.", 404)
+    }
+    throw error
+  })
+  const user = result.ok ? result.user : undefined
+  if (!user || user.id !== request.data.user) throw denied()
+  const profile = user.profile
+  const source = profile?.image_original ?? profile?.image_1024 ?? profile?.image_512 ?? profile?.image_192
+  if (typeof source !== "string" || !URL.canParse(source)) throw denied()
+  const disconnected = cancellation(reply)
+  const signal = AbortSignal.any([disconnected, AbortSignal.timeout(15_000)])
+  const response = await fetchAvatar(new URL(source), signal)
+  if (!response.ok || !response.body ||
+      (response.headers.has("content-length") && Number(response.headers.get("content-length")) > avatarLimit)) {
+    await response.body?.cancel()
+    throw denied()
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of Readable.fromWeb(response.body, { signal })) {
+    size += (chunk as Buffer).length
+    if (size > avatarLimit) throw denied()
+    chunks.push(chunk as Buffer)
+  }
+  signal.throwIfAborted()
+  const image = Buffer.concat(chunks)
+  const type = imageType(image)
+  if (!type) throw denied()
+  await authorize()
+  disconnected.throwIfAborted()
+  return reply.type(type).header("content-disposition", "inline")
+    .header("x-moyai-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
+    .header("content-length", image.length).send(image)
+}
+
 // Preview raster formats only. Never let Slack names or MIME hints select
 // active content on the application's origin.
 function imageType(head: Buffer) {
@@ -167,6 +238,29 @@ export function filePublisher(bot: WebClient, signal: AbortSignal) {
   })
 }
 
+async function confirmFileShare(bot: WebClient, fileId: string, channel: string, threadTs: string | undefined, signal: AbortSignal) {
+  const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+  const client = filePublisher(bot, deadline)
+  for (const wait of [0, 250, 500, 1_000]) {
+    if (wait) await delay(wait, undefined, { signal: deadline }).catch(() => { throw unconfirmed() })
+    const result = await client.files.info({ file: fileId }).catch(error => {
+      if (error instanceof WebAPIPlatformError) {
+        if (error.data.error === "missing_scope") throw error
+        if (error.data.error === "file_not_found") return undefined
+      }
+      throw unconfirmed()
+    })
+    const file = result?.file
+    const shares = file?.shares
+    const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
+    if (result?.ok && file?.id === fileId && matches.some(share =>
+      share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
+    )) return
+  }
+  throw unconfirmed()
+}
+
 async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
@@ -188,13 +282,25 @@ async function upload(
       body: stream.iterator(),
     } as const
     span?.setAttribute("moyai.slack.upload_stage", "transfer")
-    const response = await fetch(url, init)
-    await response.body?.cancel()
-    if (!response.ok) throw new Error("Upload failed.")
+    let response: Response
+    try {
+      response = await fetch(url, init)
+      await response.body?.cancel()
+    } catch (error) {
+      const cause = error instanceof TypeError ? error.cause : undefined
+      const timedOut = cause instanceof Error && "code" in cause && cause.code === "UND_ERR_CONNECT_TIMEOUT"
+      throw new SlackUploadError(timedOut ? "transfer_timeout" : "transfer_failed")
+    }
+    if (!response.ok) throw new SlackUploadError("transfer_failed")
 
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.
-    const current = await access.resolve({ channel, threadTs })
+    span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
+    const current = await access.resolve({ channel, threadTs }).catch(error => {
+      if (definitelyRejected(error)) throw error
+      throw new SlackUploadError("permission_check_failed")
+    })
+    await access.checkThread(current)
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
@@ -218,18 +324,8 @@ async function upload(
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.
   span?.setAttribute("moyai.slack.upload_stage", "verify")
-  const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
-  if (!receipt.fileId) throw unconfirmed()
-  const result = await bot.files.info({ file: receipt.fileId }).catch(error => {
-    if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") throw error
-    throw unconfirmed()
-  })
-  const file = result.file
-  const shares = file?.shares
-  const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
-  if (!result.ok || file?.id !== receipt.fileId || !matches.some(share =>
-    share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
-  )) throw unconfirmed()
+  if (!receipt.fileId) throw new WorkspaceError("Slack file share unconfirmed.", 409)
+  await confirmFileShare(bot, receipt.fileId, channel, threadTs, signal)
   span?.setAttribute("moyai.slack.upload_stage", "confirmed")
   return receipt
 }
@@ -252,6 +348,14 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
         const access = await tools.access(request.headers.authorization)
         if (!access) throw denied()
         return await download(access, request.body, reply)
+      } catch (error) { return fail(reply, error) }
+    })
+    routes.post("/api/internal/slack/avatar", async (request, reply) => {
+      reply.header("cache-control", "private, no-store")
+      try {
+        const access = await tools.access(request.headers.authorization)
+        if (!access) throw denied()
+        return await avatar(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
     routes.post("/api/internal/slack/upload", async (request, reply) => {

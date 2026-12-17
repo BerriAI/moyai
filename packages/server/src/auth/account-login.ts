@@ -1,10 +1,11 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
+import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
+import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
-import { AccountError, directoryId } from "./accounts.js"
+import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -62,6 +63,10 @@ export class AccountLogin implements DelegatedGatewayLogin {
     await (await this.provider.current())?.logout(cookie)
   }
 
+  async revokeGrant(cookie: string) {
+    await (await this.provider.current())?.revokeGrant(cookie)
+  }
+
   seal(purpose: string, value: object): string {
     const iv = randomBytes(12)
     const cipher = createCipheriv("aes-256-gcm", this.key, iv)
@@ -84,11 +89,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
-    account: (userId, revision, scope) => this.account(userId, revision, "sender", scope),
-    hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, "sender", scope),
+    account: (userId, revision, scope) => this.account(userId, revision, scope, "sender"),
+    hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, scope, "sender"),
   }
 
-  async account(userId: string, expectedRevision?: string, scope: "account" | "sender" = "account", providerScope?: "sender") {
+  async account(userId: string, expectedRevision?: string, providerScope?: AccountScope, scope: "account" | "sender" = "account") {
     const local = await this.passwordAccount(userId, expectedRevision, scope)
     if (local) return local
     const account = await (await this.login()).account(userId, expectedRevision, providerScope)
@@ -96,7 +101,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return account
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string, scope: "request" | "sender" = "request", providerScope?: "sender"): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, providerScope?: "sender" | "binding", scope: "request" | "sender" = "request"): Promise<boolean> {
     try {
       if (await this.passwordAccount(userId, expectedRevision, scope)) return true
     } catch (error) {
@@ -107,11 +112,23 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision, providerScope))
   }
 
+  async resolveRunRevision(userId: string, runRevision: string) {
+    const login = await this.login()
+    if (!login.resolveRunRevision) throw new SignInRequired()
+    return login.resolveRunRevision(userId, runRevision)
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
       const connection = await this.gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      if (isDirectProvider(connection.url)) {
+        const headers = new Headers(init.headers)
+        headers.delete("x-litellm-tags")
+        if (headers.get("user-agent") === "Moyai") headers.delete("user-agent")
+        init = { ...init, headers }
+      }
       if (connection.method === "service-account") {
         if (!password) {
           const login = await this.login()
@@ -149,7 +166,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   private async assertActive(identity: AuthUser) {
-    if ((await this.store.getUser(directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
+    if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
 
   private async passwordAccount(userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request") {

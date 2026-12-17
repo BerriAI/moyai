@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -7,7 +9,13 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { turnMcpServers } from "./acp-bridge.js"
-import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
+import {
+  BACKGROUND_WAIT_INSTRUCTIONS,
+  CODEX_BACKGROUND_WAIT_EXAMPLE,
+  CODEX_BACKGROUND_WAIT_INSTRUCTIONS,
+  backgroundWaitInstructions,
+  registerBackgroundWait,
+} from "./background-wait.js"
 
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-"))
@@ -35,7 +43,13 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + server.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["wait_for_task"])
+  const tools = (await client.listTools()).tools
+  assert.deepEqual(tools.map(tool => tool.name), ["wait_for_task"])
+  // MCP clients route tool approvals by these hints; Codex's default Auto mode
+  // treats a tool with no read-only hint as needing approval, which stalls the
+  // wait this tool exists to make unattended. The hint must stay truthful: the
+  // tool only reads bounded, workspace-validated files.
+  assert.deepEqual(tools[0].annotations, { readOnlyHint: true })
   const call = (args: Record<string, unknown>) => client.callTool({ name: "wait_for_task", arguments: args })
   const payload = (result: unknown) =>
     JSON.parse((result as { content: Array<{ text: string }> }).content[0].text) as Record<string, unknown>
@@ -113,4 +127,63 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   const next = wait.begin(new AbortController().signal)!
   assert.notEqual(next.token, server.token)
   assert.equal((await probe(server.token)).statusCode, 403)
+})
+
+it("keeps the Codex launch recipe alive until the status file is written, generic recipe elsewhere", async t => {
+  for (const command of ["claude-code-acp", "claude-agent-acp", "hermes", "custom-adapter"]) {
+    assert.equal(backgroundWaitInstructions(command), BACKGROUND_WAIT_INSTRUCTIONS)
+  }
+  const codex = backgroundWaitInstructions("codex-acp")
+  assert.equal(codex, CODEX_BACKGROUND_WAIT_INSTRUCTIONS)
+  assert.match(codex, /wait_for_task/)
+  assert.match(codex, /sleep/i)
+  assert.ok(codex.includes(CODEX_BACKGROUND_WAIT_EXAMPLE))
+  // Jobs detached with a bare '&' or under setsid were observed not to
+  // survive the launching exec shell on Codex, so the Codex recipe must not
+  // point at the generic detached background mode.
+  assert.match(codex, /setsid/)
+  assert.ok(!codex.includes("shell's background mode"))
+  // A healthy quiet job writes nothing until it exits, a yielding exec call
+  // is not a terminated one, and a job whose status write was lost may still
+  // have run: no fail-fast on a missing status file alone, no blind re-waits,
+  // and no automatic rerun of a command whose outcome was never verified.
+  assert.match(codex, /not a failure by itself/)
+  assert.match(codex, /yielded with the wrapper still running has not ended/)
+  assert.match(codex, /confirmed to have exited/)
+  assert.match(codex, /never automatically rerun a command whose outcome you have not verified/)
+  execFileSync("bash", ["-n", "-c", CODEX_BACKGROUND_WAIT_EXAMPLE])
+
+  // The documented wrapper, run exactly as written with a short deterministic
+  // job, confirms the launch before the job ends, holds the launching shell
+  // until the job exits, and leaves the status file wait_for_task resolves on.
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-codex-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace)
+  t.after(async () => {
+    wait.end()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const server = wait.begin(new AbortController().signal)!
+  const client = new Client({ name: "example", version: "1" })
+  t.after(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const command = CODEX_BACKGROUND_WAIT_EXAMPLE.replace("(cmd)", "(printf start; sleep 0.5; printf done)")
+  assert.notEqual(command, CODEX_BACKGROUND_WAIT_EXAMPLE)
+  const launch = spawn("bash", ["-c", command], { cwd: workspace })
+  const confirmed = new Promise<boolean>(resolve => launch.stdout.once("data", chunk =>
+    resolve(String(chunk).includes("bg-started") && !existsSync(join(workspace, "task.status")))))
+  const exited = new Promise<number | null>(resolve => launch.once("exit", resolve))
+  const result = await client.callTool({ name: "wait_for_task", arguments: {
+    status_file: "task.status", log_file: "task.log", timeout_seconds: 30,
+  } })
+  const payload = JSON.parse((result as { content: Array<{ text: string }> }).content[0].text) as Record<string, unknown>
+  assert.equal(await confirmed, true)
+  assert.equal(await exited, 0)
+  assert.equal(payload.outcome, "exited")
+  assert.equal(payload.exitCode, 0)
+  assert.equal(payload.logTail, "startdone")
 })

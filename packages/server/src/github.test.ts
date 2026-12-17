@@ -465,15 +465,15 @@ describe("self-service GitHub access", () => {
 
 function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongOrg?: boolean; count?: number;
   installationId?: number; rejectCatalog?: number; rejectPage2?: number; clock?: number;
-  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}) {
+  pageGate?: Promise<void>; pageStarts?: number[]; missingIdentity?: boolean } = {}, store?: MemoryStore, appConfig = config) {
   const calls: Array<{ url: string; authorization: string; body?: string }> = []
   let tokens = 0
-  const github = new GitHubAccess(config, async (input, init) => {
+  const github = new GitHubAccess(appConfig, async (input, init) => {
     const url = String(input)
     const authorization = new Headers(init?.headers).get("authorization") ?? ""
     calls.push({ url, authorization, body: init?.body as string | undefined })
     assert.equal(init?.redirect, "error")
-    if (url.endsWith("/orgs/Example/installation")) {
+    if (url.endsWith("/orgs/Example/installation") || url.endsWith("/repos/example/repo-1/installation")) {
       if (options.missing) return json({}, 404)
       return json({ ...installation, id: options.installationId ?? 17, ...(options.suspended ? { suspended_at: "2026-12-13T00:00:00Z" } : {}), ...(options.wrongOrg ? { account: { login: "Unrelated", type: "Organization" } } : {}) })
     }
@@ -496,11 +496,129 @@ function githubFixture(options: { missing?: boolean; suspended?: boolean; wrongO
       ? new Response(null, { status: 404 })
       : json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
     throw new Error(`Unexpected GitHub path ${url}`)
-  }, () => options.clock ?? now)
+  }, () => options.clock ?? now, store)
   return { github, calls }
 }
 
+describe("GitHub App turn credential refresh", () => {
+  for (const authMode of ["proxy", "litellm", "dev"] as const) it(`refreshes an active ${authMode} turn across replicas and rejects revoked access`, async t => {
+    const store = new MemoryStore()
+    const options = { count: 1, suspended: false }
+    const secretKey = authMode === "proxy" ? "authProxySecret" : "sessionSecret"
+    const authConfig = { ...config, authMode, [secretKey]: randomBytes(32).toString("base64url") }
+    const { github } = githubFixture(options, store, authConfig)
+    const { github: replica, calls } = githubFixture(options, store, authConfig)
+    const { github: otherDeployment, calls: otherCalls } = githubFixture(options, store, {
+      ...authConfig, [secretKey]: randomBytes(32).toString("base64url"),
+    })
+    const app = Fastify()
+    t.after(() => app.close())
+    registerGitHubRoutes(app, authConfig, replica)
+    const sandboxes = {
+      async allocate() { return { sandboxId: "bound-sandbox", endpoint: "http://fixture-runner", fromWarmPool: true, profile: "portable" as const } },
+      async release() {}, async close() {},
+      async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null } },
+      status() { return { provider: "warm-endpoints" as const, profile: "portable" as const, warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
+    }
+    const storage = { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }
+    const orchestrator = new SessionOrchestrator(authConfig, store, sandboxes, storage, new LiteLLMGateway(config), github)
+    const userId = authMode === "litellm" ? "test-team-grant" : authMode === "dev" ? "user-dev" : "user-test"
+    const user = authMode === "dev" ? undefined : await store.createUser({
+      id: "user-test", email: "user@example.com", name: "Test User", role: "member", teamId: null,
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: authMode === "litellm" ? [userId] : [],
+      createdAt: new Date(now).toISOString(), lastSignInAt: null,
+    })
+    const session = await orchestrator.createSession({ userId })
+    let report!: () => void
+    let reject!: (reason: unknown) => void
+    const exercised = new Promise<void>((resolve, fail) => { report = resolve; reject = fail })
+    let result: {
+      active: number; denied: number; foreignDenied: boolean; minted: number; scope: unknown
+      directory?: { disabled: number; deleted: number; minted: number }
+    } | undefined
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      if (!String(_url).startsWith("http://fixture-runner/")) return json({ data: [] })
+      try {
+        const body = JSON.parse(String(init.body))
+        const foreignDenied = await otherDeployment.refreshTurnCredential(body.gitHubRefresh?.capability, "example/repo-1") === null
+        const refresh = () => app.inject({ method: "POST", url: "/api/internal/github/credential",
+          payload: { capability: body.gitHubRefresh?.capability ?? "<CAPABILITY>", repository: "example/repo-1" } })
+        const active = await refresh()
+        const count = calls.filter(call => call.url.endsWith("/access_tokens")).length
+        options.suspended = true
+        const denied = await refresh()
+        const revocation = { active: active.statusCode, denied: denied.statusCode, foreignDenied,
+          minted: calls.filter(call => call.url.endsWith("/access_tokens")).length - count,
+          scope: JSON.parse(calls.findLast(call => call.url.endsWith("/access_tokens"))?.body ?? "null") }
+        options.suspended = false
+        result = revocation
+        if (user) {
+          const beforeDirectoryDenials = calls.length
+          await store.updateUser(user.id, { disabled: true })
+          const disabled = await refresh()
+          assert.equal(await store.deleteUser(user.id), true)
+          const deleted = await refresh()
+          result.directory = { disabled: disabled.statusCode, deleted: deleted.statusCode,
+            minted: calls.slice(beforeDirectoryDenials).filter(call => call.url.endsWith("/access_tokens")).length }
+        }
+      } catch (error) {
+        reject(error)
+      } finally {
+        report()
+      }
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    await orchestrator.startTurn({ sessionId: session.id, userId, prompt: "Work here" })
+    await exercised
+    assert.equal(result?.denied, 403, "a revoked grant must deny refresh")
+    assert.equal(result.active, 200, "an active grant must allow refresh")
+    assert.equal(result.minted, 0)
+    assert.deepEqual(result.scope, { repository_ids: [1], permissions: { contents: "write", pull_requests: "write" } })
+    assert.equal(result.foreignDenied, true, "a replica with a different deployment secret must reject the capability")
+    assert.equal(otherCalls.length, 0)
+    if (user) {
+      assert.equal(result.directory?.disabled, 403, "a disabled user must not be able to refresh")
+      assert.equal(result.directory?.deleted, 403, "a deleted user must not be able to refresh")
+      assert.equal(result.directory?.minted, 0)
+    }
+  })
+})
+
 describe("organization GitHub App access", () => {
+  it("distinguishes headerless secondary limits from denied access during PR lookups", async () => {
+    for (const [message, statusCode] of [
+      ["You have exceeded a secondary rate limit. Please wait before retrying.", 429],
+      ["Resource not accessible by integration", 403],
+    ] as const) {
+      const github = new GitHubAccess(config, async () => json({ message }, 403), () => now)
+      await assert.rejects(github.sessionPullRequestDetails("alice", "example/repo-1", 19), { statusCode })
+    }
+  })
+
+  it("posts the exact review command and finds only matching comments from the configured actor", async () => {
+    const bodies: string[] = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/installation")) return json(installation)
+      if (url.pathname.endsWith("/access_tokens")) {
+        return json({ token: "fixture-installation", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      assert.equal(url.pathname, "/repos/Example/repo-1/issues/19/comments")
+      if (init?.method === "POST") {
+        bodies.push(JSON.parse(String(init.body)).body)
+        return json({}, 201)
+      }
+      return json([
+        { id: 7, body: "@greptileai", user: { login: "moyai-test[bot]" } },
+        { id: 8, body: "bugbot run", user: { login: "moyai-test[bot]" } },
+        { id: 9, body: "@greptileai", user: { login: "other-user" } },
+      ])
+    }, () => now)
+    await github.commentOnSessionPullRequest("member", "Example/repo-1", 19, "@greptileai")
+    assert.deepEqual(bodies, ["@greptileai"])
+    assert.equal(await github.latestSessionPullRequestTrigger("member", "Example/repo-1", 19, "@greptileai"), 7)
+  })
+
   it("prefers a linked legacy OAuth client over the legacy installation", async () => {
     const origin = "https://moyai.example.com"
     const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -709,10 +827,10 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /Questions and reviews are read-only/)
     assert.match(promptPrefix, /session owner asks.*open or update a PR by default/)
     assert.match(promptPrefix, /teammate.*cannot authorize publishing/)
-    assert.match(promptPrefix, /Update its open PR or use gh pr create/)
+    assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
-    assert.match(promptPrefix, /git credential fill with the catalog HTTPS clone URL/)
+    assert.match(promptPrefix, /Do not use gh pr create.*credential helpers/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
 
@@ -725,9 +843,12 @@ describe("organization GitHub App access", () => {
     const fallback = await githubFixture({ missingIdentity: true }).github.workspaceContext()
     assert.equal(fallback.env.MOYAI_GIT_COMMITTER, undefined)
     assert.match(fallback.promptPrefix, /Keep any configured Git author identity\. If none is configured, use Moyai <moyai@users\.noreply\.github\.com>/)
+    const coAuthorInstruction = ' End commit messages with "Co-Authored-By: moyai-test[bot] <424242+moyai-test[bot]@users.noreply.github.com>".'
+    assert.ok(granted.promptPrefix.includes(coAuthorInstruction))
+    assert.doesNotMatch(fallback.promptPrefix, /Co-Authored-By:/)
     const fallbackLines = fallback.promptPrefix.split("\n")
     const identityLine = fallbackLines.findIndex(line => line.startsWith("Keep any configured Git author identity."))
-    const grantedLines = granted.promptPrefix.split("\n")
+    const grantedLines = granted.promptPrefix.replace(coAuthorInstruction, "").split("\n")
     assert.deepEqual(grantedLines.filter((_, index) => index !== identityLine),
       fallbackLines.filter((_, index) => index !== identityLine))
   })
@@ -1241,5 +1362,11 @@ describe("organization GitHub App access", () => {
     assert.ok(persisted.includes("[REDACTED]"))
     assert.ok(!persisted.includes("Answer like a teammate"))
     assert.equal((await store.listRuns(session.id))[0]?.prompt, "Review checkout behavior")
+  })
+
+  it("tells authorized turns how to refresh a pull request after its scope changes", async () => {
+    const { promptPrefix } = await githubFixture().github.workspaceContext()
+    assert.match(promptPrefix, /open_pull_request with updateDescription: true.*preserving any PR template sections/)
+    assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
   })
 })

@@ -371,7 +371,7 @@ export function initializeSessionChoice(
 }
 
 export async function applySubmittedRun(
-  send: () => Promise<Run>,
+  send: () => Promise<Run | undefined>,
   issued: { current: number },
   applied: { current: number },
   isCurrent: () => boolean,
@@ -381,12 +381,18 @@ export async function applySubmittedRun(
   const revision = ++issued.current
   const run = await send()
   if (!isCurrent()) return
-  if (issued.current !== revision) {
+  if (!run || issued.current !== revision) {
     // A snapshot taken during the send may predate the run or omit it because it finished.
     await refresh()
     return
   }
   applySessionRevision(++issued.current, applied, () => addRun(run))
+}
+
+export function interruptibleRunId(runs: readonly Run[], sessionId: string | null | undefined) {
+  if (!sessionId) return
+  return runs.find(run => run.sessionId === sessionId && !run.finishedAt &&
+    (run.status === "running" || run.status === "waiting_approval"))?.id
 }
 
 export function coalesceSessionRefresh(refresh: () => Promise<void>, isClosed: () => boolean) {

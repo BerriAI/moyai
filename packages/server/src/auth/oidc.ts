@@ -6,10 +6,14 @@ import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
 import {
-  SESSION_SECONDS, SignInRequired,
-  type DelegatedGatewayLogin, type LoginRef,
+  SESSION_SECONDS, SignInRequired, RenewalUnavailable, matchesGrant, endBrowserSession,
+  type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
+
+// A rejected refresh or an unusable bearer needs a fresh interactive login.
+// Failed signature, issuer, subject or team checks invalidate the whole grant.
+class ReauthenticationRequired extends SignInRequired {}
 
 const FLOW_SECONDS = 600
 const CLOCK_SKEW_SECONDS = 60
@@ -69,16 +73,21 @@ interface OidcTokenState {
   renewAt: number
 }
 
-interface OidcGrant {
-  user: AuthUser
+interface OidcGrant extends GrantIdentity {
   sub: string
   accessSub?: string | null
   accessIss?: string | null
   accessHasTeamClaim?: boolean
-  revision: string
-  senderRevision?: string
-  expires: number
+  runRevision?: string
+  awaitingSignIn?: boolean
   tokens: OidcTokenState | null
+}
+
+// Retain the identity binding when the provider needs interactive sign-in.
+function needsSignIn(grant: OidcGrant): boolean {
+  const { tokens } = grant
+  const now = Date.now()
+  return grant.awaitingSignIn === true || Boolean(tokens && !tokens.refreshToken && tokens.renewAt <= now)
 }
 
 interface VerifiedIdToken {
@@ -391,7 +400,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
         : null
     const teamId = extractTeamClaim(claims, this.teamClaim)
 
-    return { sub: (claims.sub as string).trim(), email, emailVerified: claims.email_verified === true, name, teamId, exp: claims.exp as number }
+    // The admin-configured organization IdP vouches for emails in its signed ID token unless it
+    // marks one unverified. Many providers (for example Microsoft Entra ID) omit the claim entirely;
+    // any value other than boolean true or an absent claim counts as unverified.
+    const emailVerified = email !== null && (claims.email_verified === undefined || claims.email_verified === true)
+    return { sub: (claims.sub as string).trim(), email, emailVerified, name, teamId, exp: claims.exp as number }
   }
 
   private buildTokenState(
@@ -411,6 +424,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       }
     }
     if (!bearerToken) {
+      if (existingTokens) throw new ReauthenticationRequired()
       throw new SignInRequired("OIDC provider did not return a JWT for LiteLLM authentication.")
     }
     const jwtExpSec = readJwtExp(bearerToken)
@@ -421,6 +435,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
         : fallbackIdTokenExpSec !== null
           ? fallbackIdTokenExpSec * 1000
           : now + 300_000
+    // JWT verification allows clock skew, but never send an already expired
+    // bearer to the gateway or repeatedly renew it in a tight loop.
+    if (expiresAtMs <= now) throw new ReauthenticationRequired("OIDC token expired.")
     const refreshToken = tokenRes.refresh_token ?? existingTokens?.refreshToken ?? null
     return {
       bearerToken,
@@ -480,6 +497,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       if (response.status === 400 || response.status === 401) {
         const parsed = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null))
         if (parsed.success && (parsed.data.error === "invalid_grant" || parsed.data.error === "invalid_token")) {
+          if (params.grant_type === "refresh_token") throw new ReauthenticationRequired()
           throw new SignInRequired("Sign in with your organization identity provider again.")
         }
         if (parsed.success && parsed.data.error === "invalid_client" && i + 1 < methods.length) {
@@ -575,8 +593,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     let previous: OidcGrant | null = null
     await this.store.updateGatewayGrant(user.id, async (current) => {
       previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
-      if (previous?.user.subject && previous.user.subject === user.subject && previous.expires > Date.now()) {
+      if (previous?.user.subject && previous.user.subject === user.subject
+          && previous.user.id === user.id && previous.user.teamId === user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
+        grant.runRevision = previous.runRevision ?? previous.revision
       }
       return this.seal(`oidc-grant:${user.id}`, grant)
     })
@@ -587,11 +607,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
   }
 
-  private async grant(userId: string, revision?: string, scope?: "sender"): Promise<OidcGrant> {
+  private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
     const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current?.user.subject || current.expires <= Date.now() ||
-      (revision && (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) !== revision)) {
+    if (!current || !matchesGrant(current, userId, revision, scope) || needsSignIn(current)) {
       throw new SignInRequired("Sign in with your organization identity provider again.")
     }
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current
@@ -599,14 +618,14 @@ export class OidcLogin implements DelegatedGatewayLogin {
     let refreshed: OidcGrant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<OidcGrant>(purpose, encrypted)
-      if (!saved || !saved.tokens || saved.revision !== current.revision || saved.expires <= Date.now()) {
+      if (!saved || !saved.tokens || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope)) {
         return encrypted
       }
       if (saved.tokens.renewAt > Date.now()) {
         refreshed = saved
         return encrypted
       }
-      if (!saved.tokens.refreshToken) return null
+      if (!saved.tokens.refreshToken) return encrypted
       try {
         const metadata = await this.discovery()
         const tokenRes = await this.requestIdpToken(metadata, {
@@ -646,8 +665,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
         refreshed = { ...saved, tokens: nextTokens }
         return this.seal(purpose, refreshed)
       } catch (error) {
+        if (error instanceof ReauthenticationRequired) {
+          // Retain only the identity binding for reauthentication. Neither the
+          // browser nor the runner may use the rejected credentials again.
+          return this.seal(purpose, { ...saved, tokens: null, awaitingSignIn: true })
+        }
         if (error instanceof SignInRequired) return null
-        throw new Error("OIDC token renewal is temporarily unavailable.")
+        throw new RenewalUnavailable()
       }
     })
     if (!refreshed) throw new SignInRequired("Sign in with your organization identity provider again.")
@@ -657,18 +681,27 @@ export class OidcLogin implements DelegatedGatewayLogin {
   async identify(cookie?: string): Promise<AuthUser> {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) throw new SignInRequired("Sign in with your organization identity provider again.")
-    return (await this.grant(ref.userId, ref.revision)).user
+    return (await this.grant(ref.userId, ref.revision, "browser")).user
   }
 
-  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender"): Promise<boolean> {
+  async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean> {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
-    return Boolean(current?.user.subject && current.expires > Date.now() &&
-      (!expectedRevision || (scope === "sender" ? current.senderRevision ?? current.revision : current.revision) === expectedRevision))
+    return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
+      (scope === "binding" || !needsSignIn(current)))
   }
 
-  async account(userId: string, expectedRevision?: string, scope?: "sender") {
-    const { user, revision, senderRevision } = await this.grant(userId, expectedRevision, scope)
-    return { user, revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
+  async account(userId: string, expectedRevision?: string, scope?: AccountScope) {
+    const { user, revision, senderRevision, runRevision } = await this.grant(userId, expectedRevision, scope)
+    return { user, revision, runRevision: runRevision ?? revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
+  }
+
+  async resolveRunRevision(userId: string, runRevision: string) {
+    const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!current?.user.subject || current.user.id !== userId ||
+        (current.runRevision ?? current.revision) !== runRevision) {
+      throw new SignInRequired("This run’s sign-in is no longer active.")
+    }
+    return needsSignIn(current) ? null : current.revision
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
@@ -714,11 +747,15 @@ export class OidcLogin implements DelegatedGatewayLogin {
         return
       }
     } catch {
-      // Best-effort revocation on logout.
+      // Best-effort revocation of superseded or rejected grants.
     }
   }
 
-  async logout(cookie?: string) {
+  logout(cookie?: string) {
+    return endBrowserSession(this.store, this, "oidc-grant", cookie)
+  }
+
+  async revokeGrant(cookie: string) {
     const ref = this.open<LoginRef>("session", cookie)
     if (!ref) return
     let removed: OidcGrant | null = null

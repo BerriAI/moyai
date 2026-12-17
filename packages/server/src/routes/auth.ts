@@ -6,7 +6,9 @@ import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
+import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
 export const Email = z.string().trim().toLowerCase().email().max(254)
@@ -21,9 +23,10 @@ export interface AuthRouteOptions {
   sso?: SsoConfiguration
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
+  store?: Pick<Store, "getSetting">
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -42,13 +45,17 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const account = await accounts?.me(user)
     const gateway = await gatewaySettings?.current()
+    // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
+    const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
       user,
-      signIn: account?.signIn ?? null,
+      directoryId: account?.id ?? null,
+      teamAlias: store ? await teamAlias(store, user.teamId) : null,
+      signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
       skillsEnabled: gatewaySettings
-        ? Boolean(gateway && (account?.signIn === "sso" || supportsPasswordSkills(gateway)))
+        ? Boolean(gateway && (signIn === "sso" || supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
@@ -133,7 +140,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       try {
         await accounts?.recordSignIn(await login.identify(session))
       } catch (error) {
-        await login.logout(session)
+        await login.revokeGrant(session)
         return reply.redirect(error instanceof AccountError && error.statusCode === 403 ? "/?signin=disabled" : "/?signin=failed", 303)
       }
       await login.logout(request.cookies[login.sessionCookie])

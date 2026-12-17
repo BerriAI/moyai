@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  BlueprintSchema,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   CreateSessionInputSchema,
@@ -17,9 +18,9 @@ it("joins text phases with one paragraph break without altering the outer format
 })
 
 describe("@moyai/shared schemas", () => {
-  it("provides certified default harnesses for Claude Code, Codex, Hermes, and Custom", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
-    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "custom"])
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "custom"])
     for (const h of DEFAULT_HARNESSES) {
       assert.equal(h.capabilities.acpVersion, "1")
     }
@@ -28,6 +29,21 @@ describe("@moyai/shared schemas", () => {
   it("provides portable default and fast-sandbox optional blueprints", () => {
     assert.equal(DEFAULT_BLUEPRINTS[0]?.runtimeProfile, "portable")
     assert.equal(DEFAULT_BLUEPRINTS[1]?.runtimeProfile, "fast-sandbox")
+  })
+
+  it("allocates the portable-default sandbox a 500m CPU request, 1 CPU limit and 4Gi memory", () => {
+    const portable = DEFAULT_BLUEPRINTS.find((b) => b.id === "portable-default")
+    assert.equal(portable?.cpuLimit, "1")
+    assert.equal(portable?.cpuRequest, "500m")
+    assert.equal(portable?.memoryLimit, "4Gi")
+    const kvm = DEFAULT_BLUEPRINTS.find((b) => b.id === "fast-sandbox-kvm")
+    assert.equal(kvm?.cpuRequest, undefined)
+  })
+
+  it("accepts an optional cpuRequest on blueprints", () => {
+    const base = { id: "bp", name: "Blueprint", imageRef: "img:v1" }
+    assert.equal(BlueprintSchema.parse(base).cpuRequest, undefined)
+    assert.equal(BlueprintSchema.parse({ ...base, cpuRequest: "250m" }).cpuRequest, "250m")
   })
 
   it("validates session creation defaults", () => {
@@ -66,5 +82,9 @@ describe("@moyai/shared schemas", () => {
     }
     assert.equal(preferredHarness("gpt-6.2-sol"), "codex")
     assert.equal(preferredHarness("claude-opus-4-6"), "claude-code")
+    assert.equal(preferredHarness("gemini-3-pro"), "antigravity")
+    assert.equal(preferredHarness("google/gemini-2.5-flash"), "antigravity")
+    assert.equal(preferredHarness("antigravity-default"), "antigravity")
+    assert.equal(preferredHarness("auto_router/gemini"), "claude-code")
   })
 })

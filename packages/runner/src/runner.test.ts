@@ -2,26 +2,93 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
-import { chmod, mkdir, mkdtemp, writeFile, readFile, rename, rm, access, symlink } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
-  DEFAULT_HARNESSES, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  DEFAULT_HARNESSES, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
-import { createRunnerApp } from "./index.js"
+import { CheckpointObjectMissing, checkpointOrigins, checkpointUploadDispatcher, clearWorkspace, createWorkspaceBundle, downloadBundle, extractWorkspaceBundle, uploadBundle } from "./workspace.js"
+import { createRunnerApp, type ComputerHandle } from "./index.js"
 
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("rejects workspace requests addressed to a different OpenSandbox before handling them", async t => {
+    const sandboxId = randomUUID()
+    const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }
+    process.env.OPENSANDBOX_ID = sandboxId
+    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "true"
+    const app = createRunnerApp({ computer: true })
+    t.after(async () => {
+      await app.close()
+      if (previous.sandboxId === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = previous.sandboxId
+      if (previous.fence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previous.fence
+    })
+    for (const target of [undefined, randomUUID()]) {
+      const result = await app.inject({
+        method: "GET", url: "/activity",
+        headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},
+      })
+      assert.equal(result.statusCode, 409)
+      assert.equal(result.json().code, "STALE_WRITER")
+    }
+    for (const target of [undefined, randomUUID()]) {
+      const result = await app.inject({
+        method: "POST", url: "/checkpoint",
+        headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},
+        payload: { sessionId: "another-session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint" },
+      })
+      assert.equal(result.statusCode, 409)
+      assert.equal(result.json().code, "STALE_WRITER")
+    }
+    const result = await app.inject({
+      method: "GET", url: "/activity", headers: { [RUNNER_SANDBOX_ID_HEADER]: sandboxId },
+    })
+    assert.equal(result.statusCode, 200)
+    assert.equal(result.json().sessionId, null)
+    assert.equal(result.json().sandboxId, sandboxId)
+    for (const url of ["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"]) {
+      const local = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "::1" })
+      assert.equal(local.statusCode, 403, url)
+      const remote = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "192.0.2.1" })
+      assert.equal(remote.statusCode, 409, url)
+      assert.equal(remote.json().code, "STALE_WRITER", url)
+    }
+  })
+
+  it("allows a headerless server during a staged rollout without accepting a wrong sandbox ID", async t => {
+    const sandboxId = randomUUID()
+    const previousId = process.env.OPENSANDBOX_ID
+    const previousFence = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+    process.env.OPENSANDBOX_ID = sandboxId
+    process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = "false"
+    t.after(() => {
+      if (previousId === undefined) delete process.env.OPENSANDBOX_ID
+      else process.env.OPENSANDBOX_ID = previousId
+      if (previousFence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
+      else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previousFence
+    })
+    const app = createRunnerApp()
+    t.after(() => app.close())
+
+    assert.equal((await app.inject("/activity")).statusCode, 200)
+    for (const [target, status] of [[randomUUID(), 409], [sandboxId, 200]] as const) {
+      const response = await app.inject({ url: "/activity", headers: { [RUNNER_SANDBOX_ID_HEADER]: target } })
+      assert.equal(response.statusCode, status)
+    }
+  })
+
   it("distinguishes a missing checkpoint object from other HTTP download failures", async t => {
     const responses: Record<string, [number, string]> = {
       "/relay": [404, '{"error":"Checkpoint not found"}'],
@@ -366,6 +433,244 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  // GNU tar exits with status 1 and warns "file changed as we read it" when a file is
+  // modified while being archived; the archive is then not a faithful snapshot. The stub
+  // writes garbage to the requested archive on failing create attempts so any code path
+  // that consumes a failed attempt's output breaks extraction, and it localizes the
+  // warning unless the invocation pinned LC_ALL=C.
+  const changedWhileReadTar = (failedAttempts: number | "every", exitCode = 1) => [
+    "#!/bin/sh",
+    'bin=$(dirname "$0")',
+    'if [ "$1" = -czf ]; then',
+    '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+    '  echo "$count" > "$bin/attempts"',
+    failedAttempts === "every" ? '  if true; then' : `  if [ "$count" -le ${failedAttempts} ]; then`,
+    '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+    '    if [ "${LC_ALL:-}" = C ]; then',
+    '      echo "tar: ./qa-archive-probe/volatile: file changed as we read it" >&2',
+    "    else",
+    '      echo "tar: ./qa-archive-probe/volatile: Datei hat sich beim Lesen geändert." >&2',
+    "    fi",
+    `    exit ${exitCode}`,
+    "  fi",
+    "fi",
+    'PATH=${PATH#*:} exec tar "$@"',
+  ].join("\n")
+
+  async function withStubTar<T>(
+    t: { after: (fn: () => void | Promise<void>) => void },
+    script: string,
+    run: () => Promise<T>,
+  ): Promise<{ result: T; attempts: number }> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-tar-stub-"))
+    await writeFile(join(bin, "tar"), script, { mode: 0o700 })
+    const path = process.env.PATH
+    process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      await rm(bin, { recursive: true, force: true })
+    })
+    const result = await run()
+    return { result, attempts: Number((await readFile(join(bin, "attempts"), "utf8")).trim()) }
+  }
+
+  it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, "qa-archive-probe"), { recursive: true })
+    await writeFile(join(src, "qa-archive-probe", "volatile"), "settled contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar(2), () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, "qa-archive-probe", "volatile"), "utf8"), "settled contents")
+  })
+
+  it("fails the checkpoint after bounded retries when a file keeps changing while archived", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-keeps-changing-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 3)
+  })
+
+  it("keeps the tar error when another attempt is unlikely to fit the archive deadline", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-no-retry-time-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    let now = 1_000
+    t.mock.method(performance, "now", () => {
+      const current = now
+      now += 500
+      return current
+    })
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every"), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("still archives on the first attempt when the retry budget is exhausted", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    await writeFile(join(src, "example"), "checkpoint contents")
+    t.mock.method(performance, "now", () => 2_000)
+    const { attempts } = await withStubTar(t, changedWhileReadTar(0), () =>
+      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 1_000))
+    assert.equal(attempts, 1)
+    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+  })
+
+  it("retries successfully when the archive deadline allows another attempt", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-retry-with-budget-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(src)
+    await writeFile(join(src, "example"), "checkpoint contents")
+    t.mock.method(performance, "now", () => 1_000)
+    const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
+      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 2_000))
+    assert.equal(attempts, 2)
+    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+  })
+
+  it("skips a retry when backoff runs past the archive deadline", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-overdue-backoff-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    let now = 1_000
+    t.mock.method(performance, "now", () => now)
+    const realSetTimeout = setTimeout
+    const backoff = t.mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) =>
+      realSetTimeout(() => {
+        now += 1_001
+        callback()
+      }, delay))
+    const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
+        { code: 1, message: /file changed as we read it/ },
+      ))
+    assert.equal(backoff.mock.callCount(), 1)
+    assert.equal(attempts, 1)
+  })
+
+  // The three stderr lines of the original production failure (Tempo trace
+  // aa06f16768f2974c1aa005b0fcdac91d): benign socket-ignored warnings for Hermes's
+  // gateway sockets, then the .hermes directory changing while tar dumps its contents.
+  // Reproduced verbatim against real GNU tar 1.34 (sockets alone exit 0; the directory
+  // change raises exit status to 1).
+  const hermesTraceStderr = [
+    "tar: ./.hermes/gateway.sock: socket ignored",
+    "tar: ./.hermes/state/gateway.loop-tick.243.sock: socket ignored",
+    "tar: ./.hermes: file changed as we read it",
+  ]
+
+  it("retries when benign socket warnings accompany a directory changed-while-read warning", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-hermes-dir-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    const restored = join(root, "restored")
+    await mkdir(join(src, ".hermes", "state"), { recursive: true })
+    await writeFile(join(src, ".hermes", "state", "session.json"), "{}")
+    const mixedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  if [ "$count" -le 2 ]; then',
+      '    echo "unfaithful snapshot, not a gzip archive" > "$2"',
+      ...hermesTraceStderr.map(line => `    echo "${line}" >&2`),
+      "    exit 1",
+      "  fi",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, mixedTar, () => bundleAndExtract(src, restored))
+    assert.equal(attempts, 3)
+    assert.equal(await readFile(join(restored, ".hermes", "state", "session.json"), "utf8"), "{}")
+  })
+
+  it("does not retry exit status 1 without the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-status-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const unrelatedTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      ...hermesTraceStderr.slice(0, 2).map(line => `  echo "${line}" >&2`),
+      "  exit 1",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, unrelatedTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 1, message: /socket ignored/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry exit status 2 with the changed-while-read diagnostic", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-diagnostic-only-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const { attempts } = await withStubTar(t, changedWhileReadTar("every", 2), () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /file changed as we read it/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
+  it("does not retry checkpoint archive failures other than changed-while-read", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-fatal-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const src = join(root, "source")
+    await mkdir(src)
+    await writeFile(join(src, "volatile"), "contents")
+    const fatalTar = [
+      "#!/bin/sh",
+      'bin=$(dirname "$0")',
+      'if [ "$1" = -czf ]; then',
+      '  count=$(($(cat "$bin/attempts" 2>/dev/null || echo 0) + 1))',
+      '  echo "$count" > "$bin/attempts"',
+      '  echo "tar: ./volatile: Cannot open: Permission denied" >&2',
+      "  exit 2",
+      "fi",
+      'PATH=${PATH#*:} exec tar "$@"',
+    ].join("\n")
+    const { attempts } = await withStubTar(t, fatalTar, () =>
+      assert.rejects(
+        createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive")),
+        { code: 2, message: /Cannot open/ },
+      ))
+    assert.equal(attempts, 1)
+  })
+
   it("finds tracked files behind a symlinked Git marker", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-git-marker-link-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -658,6 +963,184 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   })
 
+  // Reports the workspace contents it can see, so the turn's own output proves whether
+  // the restored checkpoint or stale content reached the model.
+  const reportingAdapter = `#!${process.execPath}
+const fs = require("node:fs")
+const { join } = require("node:path")
+const { createInterface } = require("node:readline")
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+let cwd
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } })
+  else if (method === "session/new") { cwd = params.cwd; send({ id, result: { sessionId: "native-restore" } }) }
+  else if (method === "session/set_model") send({ id, result: {} })
+  else if (method === "session/prompt") {
+    const names = fs.readdirSync(cwd).sort().join(",")
+    const marker = fs.existsSync(join(cwd, "restored.txt")) ? fs.readFileSync(join(cwd, "restored.txt"), "utf8") : "missing"
+    send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saw " + names + " with " + marker },
+    } } })
+    send({ id, result: { stopReason: "end_turn" } })
+  } else send({ id, error: { code: -32601, message: "Unexpected ACP method " + method } })
+})
+`
+
+  type Cleanup = { after: (fn: () => void | Promise<void>) => void }
+
+  async function installReportingAdapter(t: Cleanup): Promise<void> {
+    const bin = await mkdtemp(join(tmpdir(), "moyai-restore-bin-"))
+    const originalPath = process.env.PATH
+    process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
+    t.after(async () => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+      await rm(bin, { recursive: true, force: true })
+    })
+    await writeFile(join(bin, "moyai-custom-acp"), reportingAdapter, { mode: 0o700 })
+  }
+
+  async function checkpointBundleUrl(t: Cleanup, dir: string): Promise<string> {
+    const source = await mkdtemp(join(tmpdir(), "moyai-restore-src-"))
+    t.after(() => rm(source, { recursive: true, force: true }))
+    await writeFile(join(source, "restored.txt"), "checkpoint-content")
+    const bundlePath = join(dir, "checkpoint.tar.gz")
+    await createWorkspaceBundle(source, [], async bundle => { await copyFile(bundle.path, bundlePath) })
+    return pathToFileURL(bundlePath).href
+  }
+
+  const restoreTurnPayload = (runId: string, restoreUrl: string) => ({
+    sessionId: "session", runId, writerEpoch: 1, prompt: "report workspace", modelId: "model",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "custom")!,
+    gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    restoreUrl,
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
+      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  })
+
+  const lateWriteEnotempty = (dir: string) => Object.assign(
+    new Error(`ENOTEMPTY: directory not empty, rmdir '${dir}'`),
+    { code: "ENOTEMPTY", syscall: "rmdir", path: dir },
+  )
+
+  it("retries restore cleanup when a late write makes recursive rm fail with ENOTEMPTY", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let attempts = 0
+    // Replays the production race: a concurrent writer adds an entry after rm has
+    // removed the directory's only enumerated child and before the final rmdir.
+    const raceOnce: typeof rm = async (path, options) => {
+      if (++attempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    await clearWorkspace(workspaceDir, raceOnce)
+    assert.equal(attempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), [])
+  })
+
+  it("preserves the restore cleanup failure when retries are exhausted or the error is permanent", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-cleanup-fail-"))
+    t.after(() => rm(workspaceDir, { recursive: true, force: true }))
+    await mkdir(join(workspaceDir, ".hermes"))
+    const failure = (code: string) => Object.assign(new Error(`${code}: cleanup failed`), { code })
+    let transientAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { transientAttempts += 1; throw failure("ENOTEMPTY") }),
+      { code: "ENOTEMPTY" },
+    )
+    assert.equal(transientAttempts, 3)
+    let permanentAttempts = 0
+    await assert.rejects(
+      clearWorkspace(workspaceDir, async () => { permanentAttempts += 1; throw failure("EACCES") }),
+      { code: "EACCES" },
+    )
+    assert.equal(permanentAttempts, 1)
+  })
+
+  it("completes restore cleanup after a transient failure and hands the restored checkpoint to the turn", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    // Stale workspace from the previous harness, including the directory whose
+    // deletion fails transiently.
+    await writeFile(join(workspaceDir, "stale.txt"), "stale")
+    const hermes = join(workspaceDir, ".hermes")
+    await mkdir(hermes)
+    await writeFile(join(hermes, "session.json"), "{}")
+    let hermesAttempts = 0
+    const raceOnce: typeof rm = async (path, options) => {
+      if (String(path) === hermes && ++hermesAttempts === 1) {
+        await rm(join(hermes, "session.json"))
+        await writeFile(join(hermes, "late-write.json"), "{}")
+        throw lateWriteEnotempty(hermes)
+      }
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: raceOnce })
+    t.after(() => app.close())
+    const turn = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("restore-run", restoreUrl) })
+    assert.equal(turn.statusCode, 200)
+    const events = turn.body.trim().split("\n").map(line => JSON.parse(line) as RunnerStreamEvent)
+    assert.equal(events.at(-1)?.type, "complete", turn.body)
+    assert.match(turn.body, /saw restored\.txt with checkpoint-content/)
+    assert.doesNotMatch(turn.body, /stale\.txt|late-write/)
+    assert.equal(hermesAttempts, 2)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(checkpoint.statusCode, 200, checkpoint.body)
+  })
+
+  it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-restore-stuck-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    await mkdir(join(workspaceDir, ".hermes"))
+    let failing = true
+    const rmEntry: typeof rm = async (path, options) => {
+      if (failing) throw lateWriteEnotempty(String(path))
+      return rm(path, options)
+    }
+    const app = createRunnerApp({ workspaceDir, removeWorkspaceEntry: rmEntry })
+    t.after(() => app.close())
+    const stuck = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("stuck-run", restoreUrl) })
+    assert.equal(stuck.statusCode, 200)
+    assert.match(stuck.body, /"type":"error"/)
+    assert.match(stuck.body, /ENOTEMPTY/)
+    assert.equal((await app.inject("/activity")).json().needsRestore, true)
+    const rejected = await app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
+    } })
+    assert.equal(rejected.statusCode, 409)
+    assert.match(rejected.body, /restore did not complete/)
+    failing = false
+    const recovered = await app.inject({ method: "POST", url: "/turns", payload: restoreTurnPayload("recovered-run", restoreUrl) })
+    assert.equal(recovered.statusCode, 200)
+    assert.match(recovered.body, /"type":"complete"/, new Error(recovered.body))
+    assert.equal((await app.inject("/activity")).json().needsRestore, undefined)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+  })
+
   it("acknowledges an interrupt only after the turn releases the workspace", async t => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-release-"))
     const binDir = await mkdtemp(join(tmpdir(), "moyai-interrupt-bin-"))
@@ -830,5 +1313,184 @@ setInterval(() => {}, 1000)
     assert.equal(body.activity.canRelease, true)
     assert.equal((await app.inject("/activity")).json().sandboxId, "sandbox-test")
     await app.close()
+  })
+
+  it("allows browser and agent pushes during a turn and rejects stale callers", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+
+    const sessionId = "sess-push-guard"
+    const runId = "run-push-guard"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // Start a turn that never finishes (gateway accepts but never responds).
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway  // turn is in-flight → canRelease is false
+
+    const stale = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, writerEpoch: 2 } })
+    assert.equal(stale.statusCode, 409)
+    assert.match(stale.json().error, /workspace.*changed/i)
+
+    // The empty workspace should reach checkout validation for both callers.
+    for (const payload of [push, { ...push, runId }]) {
+      const response = await app.inject({ method: "POST", url: "/git/push", payload })
+      assert.equal(response.statusCode, 409)
+      assert.match(response.json().error, /checkout changed/i)
+    }
+
+    // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+
+    // Must reject: controller is aborted (interrupted), even though the activeRuns
+    // entry has not yet been removed by async cleanup.
+    const afterInterrupt = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterInterrupt.statusCode, 409)
+    assert.match(afterInterrupt.json().error, /no longer active|workspace has changed/i)
+
+    // Wait for async cleanup to complete.
+    await turnPromise
+
+    // Entry is now gone — same-active-run path is still denied.
+    const afterFinish = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(afterFinish.statusCode, 409)
+    assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
+  })
+
+  it("rejects concurrent /git/push calls regardless of admission mode", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-concurrent-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+
+    const sessionId = "sess-conc"
+    const runId = "run-conc"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // Start a turn so both same-active-run pushes can pass the isRunActive check.
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Two concurrent same-active-run pushes: one must be rejected with "already in progress".
+    const [first, second] = await Promise.all([
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+      app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } }),
+    ])
+    const errors = [first.json().error as string, second.json().error as string]
+    assert.ok(
+      errors.some(e => /in progress/i.test(e)),
+      `Expected one "in progress" rejection; got: ${JSON.stringify(errors)}`,
+    )
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
+  })
+
+  it("same-active-run push: passive desktop viewer passes guard; human control blocks with retryable error", async t => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-desktop-"))
+    let runStarted!: () => void
+    const turnReachedGateway = new Promise<void>(r => { runStarted = r })
+    const gateway = createServer(req => { runStarted(); req.resume() })
+    await new Promise<void>(r => gateway.listen(0, "127.0.0.1", r))
+    t.after(async () => {
+      gateway.closeAllConnections()
+      await new Promise<void>(r => gateway.close(() => r()))
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    const { port } = gateway.address() as { port: number }
+
+    const sessionId = "sess-desktop-push"
+    const runId = "run-desktop-push"
+    const writerEpoch = 1
+    const push = {
+      sessionId, writerEpoch,
+      path: ".", repository: "example/project", branch: "feature/agent",
+      commit: "a".repeat(40), token: "tok",
+    }
+
+    // GREEN: computer is busy (passive viewer watching) but no human control.
+    // Before the fix this would throw StaleWriterError; now it passes the guard.
+    let humanControl = false
+    const stubComputer: ComputerHandle = {
+      get busy() { return true },
+      get hasHumanControl() { return humanControl },
+      readCapture(_path: string) { return undefined },
+      async reset() {},
+      begin(_req, _signal: AbortSignal) { return undefined },
+      async end() {},
+    }
+    const app = createRunnerApp({ workspaceDir, _computer: stubComputer })
+    t.after(() => app.close())
+
+    const turnPromise = app.inject({
+      method: "POST", url: "/turns",
+      payload: {
+        sessionId, runId, writerEpoch, prompt: "test", modelId: "model",
+        harness: { ...DEFAULT_HARNESSES[0], command: "moyai-test-nonexistent-adapter" },
+        gatewayBaseUrl: `http://127.0.0.1:${port}/v1`, gatewayApiKey: "",
+        attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": sessionId, "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+      },
+    })
+    await turnReachedGateway
+
+    // Viewer watching: busy=true, hasHumanControl=false → guard allows, fails at git level (not 409 guard).
+    const passGuard = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(passGuard.statusCode, 409)
+    assert.match(passGuard.json().error, /checkout changed/i,
+      "should fail at git level, not at the desktop-busy guard")
+
+    // RED: human takes control → guard blocks with accurate retryable message.
+    humanControl = true
+    const blocked = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
+    assert.equal(blocked.statusCode, 409)
+    assert.match(blocked.json().error, /person is using the desktop/i)
+
+    await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
+    await turnPromise
   })
 })

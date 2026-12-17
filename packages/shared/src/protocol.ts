@@ -31,6 +31,8 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-tags": z.string().optional(),
+  "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
   tracestate: z.string().optional(),
 })
@@ -48,7 +50,7 @@ export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.stri
 export const imageFailureReasons = {
   catalog: "LiteLLM could not list the available image models. No image request was sent.",
   catalog_timeout: "The LiteLLM model lookup timed out. No image request was sent.",
-  no_model: "No authorized model advertises the requested image operation. Check the model catalog and access.",
+  no_model: "Moyai couldn’t find a model that supports this image operation in the available catalog. No image request was sent.",
   no_image: "The Responses endpoint returned no image generation result. Check the model’s image tool support.",
   invalid_image: "LiteLLM returned an unreadable image. Expected inline PNG, JPEG or WebP data.",
   invalid_reference: "Use a PNG, JPEG or WebP reference image.",
@@ -99,6 +101,7 @@ export const RunnerTurnRequestSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
@@ -109,7 +112,10 @@ export const RunnerTurnRequestSchema = z.object({
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
+  sessionLookup: McpEndpointSchema.optional(),
+  orchestration: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
+  acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),
@@ -131,6 +137,7 @@ export function workspacePreparationPayload(
   return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
 }
 
+export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
@@ -151,6 +158,7 @@ export const RunnerCheckpointRequestSchema = z.object({
   writerEpoch: z.number().int().min(1),
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
+  archiveBudgetMs: z.number().int().nonnegative().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
 
@@ -220,6 +228,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
   z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
   z.object({ type: z.literal("message"), text: z.string() }),
+  z.object({ type: z.literal("peer_direction"), operationKey: z.string().min(1), text: z.string().min(1) }),
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),

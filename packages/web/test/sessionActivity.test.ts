@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
-import type { ToolStep } from "../src/components/sessionTimeline"
+import { createSessionTimeline, selectLiveActivity, type ToolStep } from "../src/components/sessionTimeline"
 
 const command: ToolStep = { id: "a", name: "Run command", state: "pending", details: { command: "npm test", output: "Running specs" } }
 const read: ToolStep = { id: "b", name: "Read", state: "done", details: { path: "src/app.ts" } }
@@ -17,6 +17,27 @@ test("one click reveals the command and its live output only once", () => {
   assert.equal(html.match(/role="status"/g)?.length, 1)
   assert.match(html, /Running <code>npm test/)
   assert.doesNotMatch(html, /Thinking|Working|live-tool-preview/)
+})
+
+test("compaction suppresses the live activity spinner without removing prior tools", () => {
+  const base = { sessionId: "session", runId: "run", createdAt: "2026-01-01T00:00:00Z" }
+  const { items, compactions } = createSessionTimeline([
+    { ...base, id: "read", seq: 1, kind: "tool_call", payload: { callId: "read", name: "Read" } },
+    { ...base, id: "compact", seq: 2, kind: "tool_call", payload: { callId: "compact", name: "Compact conversation" } },
+    { ...base, id: "thought", seq: 3, kind: "thought_delta", payload: { text: "Checking specs." } },
+  ]).snapshot()
+  const activity = items.at(-1)
+  assert.ok(activity?.kind === "activity")
+  const startedAt = compactions.get(base.runId)?.startedAt
+  assert.ok(startedAt)
+  const render = (compactionStartedAt?: string) => renderToStaticMarkup(createElement(SessionActivity, {
+    tools: activity.tools, omitted: activity.omitted, running: true, thinking: activity.thinking,
+    active: selectLiveActivity(activity, true, false, compactionStartedAt) === activity,
+  }))
+  assert.match(render(), /spinning/)
+  const compacting = render(startedAt)
+  assert.doesNotMatch(compacting, /spinning/)
+  assert.match(compacting, /Read/)
 })
 
 test("compact groups expose named files, failed commands, reasoning and plans on demand", () => {

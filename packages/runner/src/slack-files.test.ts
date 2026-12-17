@@ -60,11 +60,18 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
   const calls: unknown[] = []
   let status = 200
+  let uploadError: string | undefined
   api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
   api.post("/download", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     calls.push(request.body)
     return reply.header("x-moyai-extension", ".png").type("application/octet-stream").send(bytes)
+  })
+  api.post("/avatar", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer example-turn")
+    calls.push(request.body)
+    if (status === 404) return reply.code(404).send("private details")
+    return reply.header("x-moyai-extension", ".jpg").type("image/jpeg").send(bytes)
   })
   api.post("/upload", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
@@ -75,6 +82,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     assert.equal(request.headers["content-length"], String(length + bytes.length))
     assert.deepEqual(body.subarray(length), bytes)
     calls.push(meta)
+    if (uploadError) reply.header("x-moyai-slack-upload-error", uploadError)
     if (status !== 200) return reply.code(status).send("private details")
     return { channel: "C1", fileId: "F2" }
   })
@@ -93,7 +101,8 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const client = new Client({ name: "example", version: "1" })
   t.after(() => client.close())
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["download_file", "send_file"])
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name),
+    ["download_file", "download_profile_picture", "send_file"])
   const call = (name: string, args: object) => client.callTool({ name, arguments: { ...args } })
   const download = await call("download_file", { fileId: "F1" })
   assert.equal(download.isError, false)
@@ -102,13 +111,25 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.ok(path.endsWith(".png"))
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], { fileId: "F1" })
+  const picture = await call("download_profile_picture", { user: "U2" })
+  assert.equal(picture.isError, false)
+  const avatarPath = (picture.content as { text: string }[])[0].text.slice("Saved ".length)
+  assert.deepEqual(await readFile(avatarPath), bytes)
+  assert.ok(avatarPath.endsWith(".jpg"))
+  assert.deepEqual(calls.at(-1), { user: "U2" })
+  status = 404
+  const missing = await call("download_profile_picture", { user: "U404A" })
+  assert.equal(missing.isError, true)
+  assert.match(JSON.stringify(missing), /No Slack user/)
+  assert.doesNotMatch(JSON.stringify(missing), /private details/)
+  status = 200
   const send = () => call("send_file", { path, text: "Report", channel: "C1", threadTs: "1700.123" })
   const result = await send()
   assert.equal(result.isError, false)
   assert.match(JSON.stringify(result), /F2/)
-  assert.equal(typeof (calls[1] as { requestId: number }).requestId, "number")
-  assert.deepEqual(calls[1], { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
-    requestId: (calls[1] as { requestId: number }).requestId })
+  assert.equal(typeof (calls.at(-1) as { requestId: number }).requestId, "number")
+  assert.deepEqual(calls.at(-1), { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
+    requestId: (calls.at(-1) as { requestId: number }).requestId })
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
   status = 424
@@ -116,6 +137,18 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(denied.isError, true)
   assert.match(JSON.stringify(denied), /files:write/)
   assert.doesNotMatch(JSON.stringify(denied), /private details/)
+  status = 504
+  uploadError = "transfer_timeout"
+  const timedOut = await send()
+  assert.equal(timedOut.isError, true)
+  assert.match(JSON.stringify(timedOut), /Slack’s file upload server timed out\. No file was shared\./)
+  assert.doesNotMatch(JSON.stringify(timedOut), /private details/)
+  status = 502
+  uploadError = "permission_check_failed"
+  const recheck = await send()
+  assert.equal(recheck.isError, true)
+  assert.match(JSON.stringify(recheck), /Could not recheck Slack channel permissions\. No file was shared\./)
+  uploadError = undefined
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })
   assert.equal(invalid.isError, true)

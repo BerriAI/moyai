@@ -1,11 +1,28 @@
 import { execFileSync } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
+const socketKey = "MOYAI_GITHUB_CREDENTIAL_SOCKET"
+
+interface InstallationCredential {
+  token: string
+  expiresAt: number
+}
+
+interface GitHubCredentialRefresh {
+  expiresAt: number
+  repositories?: readonly string[]
+  refresh: (repository: string) => Promise<InstallationCredential | null>
+  now?: () => number
+}
+
+const usable = (credential: InstallationCredential, now: number) =>
+  Boolean(credential.token) && !/[\r\n]/.test(credential.token) && credential.expiresAt > now + 30_000
 const identityKey = "MOYAI_GIT_COMMITTER"
 const workspaceGitConfig = ".moyai-gitconfig"
 
@@ -45,6 +62,7 @@ export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T
   delete env.GH_TOKEN
   delete env[scopedTokensKey]
   delete env[scopedFileKey]
+  delete env[socketKey]
   delete env[identityKey]
   return env
 }
@@ -242,6 +260,9 @@ export class GitHubCredentialLease {
   private readonly dir = mkdtempSync(join(tmpdir(), "moyai-github-"))
   private readonly file = join(this.dir, "credentials.json")
   private readonly hosts = join(this.dir, "hosts.yml")
+  private readonly socket = join(this.dir, "git.sock")
+  private server?: Server
+  private readonly config = join(this.dir, "config.yml")
   private readonly defaults: SessionGitDefaults
 
   constructor(workspaceRoot: string) {
@@ -251,21 +272,41 @@ export class GitHubCredentialLease {
   environment(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     const env = withoutGitHubCredentials(baseEnv)
     env[scopedFileKey] = this.file
+    env[socketKey] = this.socket
     env.GH_CONFIG_DIR = this.dir
     this.defaults.environment(env)
     configureCredentialHelper(env, `!f() { if [ "$1" = get ]; then node -e '
       const input = require("node:fs").readFileSync(0, "utf8");
       const path = input.match(/^path=(.*)$/m)?.[1]?.replace(/[.]git$/i, "").toLowerCase();
       const file = process.env.MOYAI_GITHUB_CREDENTIAL_FILE;
-      let lease;
-      try { lease = JSON.parse(require("node:fs").readFileSync(file, "utf8")); } catch { process.exit(0); }
-      const token = lease.token || (path && Object.hasOwn(lease.repositories, path) && lease.repositories[path]);
-      if (typeof token === "string" && token) process.stdout.write("username=x-access-token\\npassword=" + token + "\\n");
+      const fs = require("node:fs");
+      const socketPath = process.env.MOYAI_GITHUB_CREDENTIAL_SOCKET;
+      const output = token => {
+        if (typeof token === "string" && token && !/[\\r\\n]/.test(token)) {
+          process.stdout.write("username=x-access-token\\npassword=" + token + "\\n");
+        }
+      };
+      if (fs.existsSync(socketPath)) {
+        if (!path) process.exit(0);
+        const req = require("node:http").get({ socketPath, path: "/" + encodeURIComponent(path) }, res => {
+          if (res.statusCode !== 200) { res.resume(); return; }
+          let token = "";
+          res.setEncoding("utf8");
+          res.on("data", value => { token += value; });
+          res.on("end", () => output(token));
+        });
+        req.setTimeout(35000, () => req.destroy());
+        req.on("error", () => {});
+      } else {
+        let lease;
+        try { lease = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(0); }
+        output(lease.token || (path && Object.hasOwn(lease.repositories, path) && lease.repositories[path]));
+      }
     '; fi; }; f`, true)
     return env
   }
 
-  begin(turnEnv: Record<string, string>): void {
+  begin(turnEnv: Record<string, string>, refresh?: GitHubCredentialRefresh): void | Promise<void> {
     this.end()
     const scoped = turnEnv[scopedTokensKey]
     const token = scoped ? "" : turnEnv.GITHUB_TOKEN || turnEnv.GH_TOKEN || ""
@@ -273,23 +314,71 @@ export class GitHubCredentialLease {
     if (scoped && tokens.length === 0) throw new Error("Invalid GitHub installation credentials")
     if ([token, ...tokens].some(value => /[\r\n]/.test(value))) throw new Error("Invalid GitHub installation credential")
     const repositories = scoped ? JSON.parse(scoped) : {}
-    writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: 0o600, flag: "wx" })
     const cli = token || (tokens.length === 1 ? tokens[0] : undefined)
     if (cli) {
-      writeFileSync(this.hosts, JSON.stringify({ "github.com": { user: "x-access-token", oauth_token: cli, git_protocol: "https" } }),
+      const user = "x-access-token"
+      // Mark the config as migrated so gh doesn't try to resolve the installation token as a user.
+      writeFileSync(this.config, "version: 1\n", { mode: 0o600, flag: "wx" })
+      writeFileSync(this.hosts, JSON.stringify({
+        "github.com": { user, oauth_token: cli, git_protocol: "https", users: { [user]: { oauth_token: cli } } },
+      }),
         { mode: 0o600, flag: "wx" })
     }
+    if (refresh) {
+      const now = refresh.now ?? Date.now
+      const initial = scoped ? Object.entries(repositories) as Array<[string, string]>
+        : (refresh.repositories ?? []).map(repo => [repo, token] as const)
+      const credentials = new Map(initial.map(([repo, token]) => [repo, { token, expiresAt: refresh.expiresAt }]))
+      const pending = new Map<string, Promise<InstallationCredential | null>>()
+      const server = createServer(async (req, res) => {
+        try {
+          const repo = decodeURIComponent(req.url?.slice(1) ?? "")
+          const current = credentials.get(repo)
+          if (req.method !== "GET" || this.server !== server || !current) return res.writeHead(403).end()
+          let credential: InstallationCredential | null = current
+          if (!usable(current, now())) {
+            let request = pending.get(repo)
+            if (!request) {
+              request = refresh.refresh(repo).finally(() => pending.delete(repo))
+              pending.set(repo, request)
+            }
+            credential = await request
+          }
+          if (this.server !== server || !credential || !usable(credential, now())) return res.writeHead(403).end()
+          credentials.set(repo, credential)
+          return res.writeHead(200, { "cache-control": "no-store" }).end(credential.token)
+        } catch {
+          return res.writeHead(403).end()
+        }
+      })
+      this.server = server
+      this.defaults.begin(turnEnv)
+      return new Promise<void>((resolve, reject) => {
+        server.once("error", reject)
+        server.listen(this.socket, () => {
+          server.removeListener("error", reject)
+          resolve()
+        })
+      })
+    }
+    writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: 0o600, flag: "wx" })
     // Apply the identity only once the turn's credential grant succeeds.
     this.defaults.begin(turnEnv)
   }
 
   end(): void {
+    const server = this.server
+    this.server = undefined
+    server?.close()
+    server?.closeAllConnections()
     rmSync(this.file, { force: true })
     rmSync(this.hosts, { force: true })
+    rmSync(this.config, { force: true })
     this.defaults.end()
   }
 
   close(): void {
+    this.end()
     rmSync(this.dir, { recursive: true, force: true })
     this.defaults.close()
   }

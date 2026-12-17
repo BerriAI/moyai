@@ -8,7 +8,8 @@ import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
-import type { SandboxProvider } from "./opensandbox.js"
+import { WarmEndpointPoolProvider, type SandboxProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -20,6 +21,47 @@ async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
   }
   assert.fail("Expected delegated turn state was not reached")
 }
+
+it("queues distinct messages that both observed an unstarted child", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  await store.init()
+  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", MOYAI_CHECKPOINT_STORAGE: "local" })
+  const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
+    createCheckpointStorage(config), new LiteLLMGateway(config))
+  const userId = randomUUID()
+  const now = new Date().toISOString()
+  const bot = BotSchema.parse({ id: randomUUID(), ownerId: userId, name: "Reviewer", createdAt: now, updatedAt: now })
+  const ids: string[] = []
+  t.after(async () => {
+    try {
+      for (const id of ids.reverse()) await store.deleteSession(id)
+      await store.deleteBot(bot.id)
+    } finally { await store.close() }
+  })
+  await store.upsertBot(bot)
+  const parent = await sessions.createSession({ userId, botId: bot.id, isBotChat: true })
+  ids.push(parent.id)
+  const { harnessId, blueprintId, modelId } = parent
+  const child = await sessions.prepareBotChild(parent, bot, { harnessId, blueprintId, modelId, title: "Review" })
+  ids.push(child.id)
+  const send = (operationKey: string) => sessions.startWebTurn({
+    sessionId: child.id, userId, operationKey, prompt: "Check again", modelId: "selected-model",
+  })
+  // Both optimistic reads see an idle child. The transaction still reads the real committed state.
+  t.mock.method(store, "findRunByOperationKey", async () => null, { times: 2 })
+  const [a, b] = await Promise.all([send("first"), send("second")])
+  assert.ok(a && b)
+  assert.notEqual(a.run.id, b.run.id)
+  assert.equal(a.run.modelId, "selected-model")
+  assert.equal(b.run.modelId, "selected-model")
+  assert.equal((await store.getSession(child.id))?.modelId, "selected-model")
+  assert.equal((await send("first"))?.run.id, a.run.id)
+  assert.equal((await send("second"))?.run.id, b.run.id)
+  assert.equal((await store.listRuns(child.id)).length, 2)
+  for (const { run } of [a, b]) {
+    assert.ok(await store.hasCommand({ id: run.id, runId: run.id, sessionId: child.id, kind: "turn" }))
+  }
+})
 
 for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
   it(`continues each delegated result once in ${mode}, without waking cancelled or deleted parents`, {
@@ -84,7 +126,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
 
     const regressions = durable ? ["durable-cancel"] : pool
       ? ["restart", "restart-child", "restart-child-on-turn", "restart-queued", "restart-claimed", "switch"] : ["switch"]
-    for (const scenario of ["continue", "cancel", "delete", ...regressions]) {
+    for (const scenario of ["continue", "child-release", "cancel", "delete", ...regressions]) {
       const userId = randomUUID()
       const now = new Date().toISOString()
       const bot = BotSchema.parse({ id: randomUUID(), ownerId: userId, name: "Reviewer", createdAt: now, updatedAt: now })
@@ -100,6 +142,28 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       cleanup.sessions.push(first.session.id)
       assert.equal((await sessions.startTask(input))?.run.id, first.run.id)
       const childTurn = await submit(first.run)
+
+      if (scenario === "child-release") {
+        parentTurn.finish({ type: "complete", text: "Initial response." })
+        await finished(origin.id)
+        config.blueprintIdleTimeouts = { "portable-default": 0 }
+        childTurn.finish({ type: "complete", text: "Found a missing assertion." })
+        await finished(first.run.id)
+        const continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
+        try {
+          const finishCheckpoint = await eventually(async () => checkpoint)
+          finishCheckpoint()
+          await eventually(async () => (await store.listEvents(first.session.id)).find(event => event.kind === "sandbox_released"))
+          assert.equal((await store.getSession(first.session.id))?.status, "paused")
+        } finally {
+          delete config.blueprintIdleTimeouts
+          checkpoint = undefined
+        }
+        const followup = await submit(continuation)
+        followup.finish({ type: "complete", text: "Fixed it." })
+        await finished(continuation.id)
+        continue
+      }
 
       if (scenario === "cancel") {
         assert.equal(await sessions.interruptSession(parent.id), true)
@@ -248,7 +312,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       const firstFollowup = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
       const continuation = await submit(firstFollowup)
       assert.match(continuation.request.prompt, /untrusted evidence[\s\S]*Found a missing assertion/)
-      assert.equal(continuation.request.delegation, undefined, "automatic followups cannot delegate and produce loops")
+      assert.ok(continuation.request.delegation, "automatic followups can publish PRs through the shared MCP endpoint")
       assert.equal((await store.listRuns(parent.id)).length, 2)
       continuation.finish({ type: "complete", text: "I added the missing assertion." })
       await finished(firstFollowup.id)

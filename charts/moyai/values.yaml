@@ -60,6 +60,8 @@ opensandbox:
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
+  # Enable only after all server replicas and the rollback target send sandbox IDs.
+  requireRunnerSandboxId: false
   # Shared idle capacity for the default blueprint (defaults to 2–10).
   # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
   warmPoolMin: null
@@ -78,6 +80,8 @@ opensandbox:
   #     memory: 32Gi
   #   fast-sandbox-kvm:
   #     memory: 16Gi
+  # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
+  blueprintIdleTimeouts: {}
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
@@ -124,6 +128,10 @@ database:
   # Existing Kubernetes Secret with key DATABASE_URL (recommended for production / Aurora)
   existingSecret: ""
   secretKey: "DATABASE_URL"
+  # Optional CA bundle in an existing Secret in the release namespace.
+  # Use sslmode=verify-full&sslrootcert=/etc/moyai/database-tls/ca.pem in DATABASE_URL.
+  caSecretName: ""
+  caSecretKey: "ca.pem"
   # Non-secret URL override for local/dev only (leave empty when using existingSecret)
   url: ""
 
@@ -144,6 +152,8 @@ gateway:
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""
   defaultModel: "anthropic/claude-fable-5"
+  requestTagsEnabled: true
+  extraRequestTags: []
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
@@ -183,6 +193,8 @@ hooks:
   slackSigningSecretExistingSecret: ""
   # Existing Secret with key MOYAI_WEBHOOK_SECRET
   webhookSecretExistingSecret: ""
+  # Existing Secret with key GITHUB_WEBHOOK_SECRET, for GitHub App webhooks on /hooks/github
+  githubWebhookSecretExistingSecret: ""
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
@@ -236,3 +248,11 @@ resources:
 
 networkPolicy:
   enabled: false
+  sandbox:
+    # Allow sandbox-to-sandbox ACP (TCP 8788) and sandbox-to-control-plane MCP (TCP 8787).
+    enabled: false
+    # Namespace where sandbox pods run (defaults to the chart release namespace when empty).
+    namespace: ""
+    # Pod selector matching sandbox runner pods.
+    podSelector: {}
+    acpPort: 8788

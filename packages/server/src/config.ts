@@ -3,10 +3,18 @@ import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
-const CpuLimit = z.union([z.number(), z.string()])
+const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
+const CpuQuantity = z.union([z.number(), z.string()])
   .transform(String)
-  .pipe(z.string().regex(/^\d+(?:m|\.\d{1,3})?$/, "Use CPU cores or millicores, e.g. 4 or 500m"))
+  .pipe(z.string().regex(cpuQuantityPattern, "Use CPU cores or millicores, e.g. 4 or 500m"))
   .refine(value => parseFloat(value) > 0, "CPU must be positive")
+
+function cpuMillicores(quantity: string): bigint | undefined {
+  const match = cpuQuantityPattern.exec(quantity)
+  if (!match) return undefined
+  const [, whole, fraction = "", millicores] = match
+  return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
+}
 
 const MemoryLimit = z.string()
   .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
@@ -14,11 +22,29 @@ const MemoryLimit = z.string()
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuLimit.optional(), memory: MemoryLimit.optional() }).strict(),
-)
+  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
+).superRefine((overrides, ctx) => {
+  for (const blueprint of DEFAULT_BLUEPRINTS) {
+    const override = overrides[blueprint.id]
+    if (override?.cpuRequest === undefined) continue
+    const request = cpuMillicores(override.cpuRequest)
+    const limit = cpuMillicores(override.cpu ?? blueprint.cpuLimit)
+    if (request !== undefined && limit !== undefined && request > limit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [blueprint.id, "cpuRequest"],
+        message: "CPU request must not exceed the CPU limit",
+      })
+    }
+  }
+})
 const BlueprintPrepareCommandsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   PrepareCommands,
+)
+const BlueprintIdleTimeoutsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  z.number().int().nonnegative(),
 )
 
 // QA test services forwarded to sandbox turns of explicitly configured QA bots
@@ -104,12 +130,17 @@ const ConfigSchema = z.object({
   runnerBindPrivateKey: z.string().optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
+  openSandboxRequireRunnerSandboxId: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
   openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
   openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
   openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  // queue keeps a durable caller's overflowing turn parked as queued until a
+  // compatible ready warm sandbox appears; create falls back to one per turn.
+  openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
+  blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
@@ -125,6 +156,8 @@ const ConfigSchema = z.object({
   litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
+  gatewayRequestTagsEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("anthropic/claude-fable-5"),
 
@@ -135,6 +168,7 @@ const ConfigSchema = z.object({
   githubAppPrivateKey: z.string().optional(),
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
+  githubWebhookSecret: z.string().min(1).optional(),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -245,13 +279,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
+    openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
     openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
       || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
+    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
+    blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
     sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
@@ -263,6 +300,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
+    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
+    gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     defaultModel: env.MOYAI_DEFAULT_MODEL,
     githubOrganization: env.GITHUB_ORGANIZATION,
@@ -271,6 +310,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
+    githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }

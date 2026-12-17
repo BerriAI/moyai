@@ -12,7 +12,26 @@ RUN curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/t
     uv sync --directory /opt/hermes-src --python 3.14 --locked --no-dev --extra acp && \
     mv /opt/hermes/bin/hermes /opt/hermes/bin/hermes-cli && \
     rm /tmp/hermes.tar.gz
+COPY packages/runner/hermes-acp-plugin-recovery.patch /tmp/hermes-acp-plugin-recovery.patch
+RUN git -C /opt/hermes-src apply /tmp/hermes-acp-plugin-recovery.patch && rm /tmp/hermes-acp-plugin-recovery.patch
 COPY --chmod=0755 packages/runner/hermes-launcher.py /opt/hermes/bin/hermes
+RUN curl -fsSL --retry 3 --max-time 30 https://models.dev/api.json -o /opt/hermes-src/models-dev-registry.json && \
+    /opt/hermes/bin/python -c 'import json; data = json.load(open("/opt/hermes-src/models-dev-registry.json")); assert isinstance(data, dict) and data and all(isinstance(entry.get("models"), dict) for entry in data.values())'
+RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_modules)/' \
+    /opt/hermes/lib /opt/hermes-src
+RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
+    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
+
+FROM node AS antigravity
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+# Google Antigravity CLI, pinned to the release the official install.sh manifest
+# (antigravity-cli-auto-updater .../manifests/linux_amd64.json) serves. The tarball
+# ships a single `antigravity` binary; the installer names it `agy` on PATH.
+RUN curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/linux-x64/cli_linux_x64.tar.gz -o /tmp/antigravity.tar.gz && \
+    echo 'f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545  /tmp/antigravity.tar.gz' | sha512sum -c - && \
+    tar -xz -C /tmp -f /tmp/antigravity.tar.gz antigravity && \
+    install -m 0755 /tmp/antigravity /usr/local/bin/agy && \
+    rm /tmp/antigravity.tar.gz /tmp/antigravity
 
 FROM node AS prod-deps
 WORKDIR /app
@@ -39,11 +58,15 @@ RUN npm run build
 
 FROM node AS sandbox-tools
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
+# codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
+# sandbox_workspace_write configuration; the runner relies on that to enable
+# workspace-write network access inside the OpenSandbox boundary (acp-bridge
+# sets CODEX_CONFIG). 2.16.0 ignored it in favor of a hardcoded denial.
 RUN --mount=type=cache,target=/root/.npm \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
     npm install -g --no-audit --no-fund \
       @agentclientprotocol/claude-agent-acp@0.118.0 \
-      @agentclientprotocol/codex-acp@2.16.0 \
+      @agentclientprotocol/codex-acp@2.16.1 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
       open-computer-use@1.1.7 && \
@@ -59,6 +82,7 @@ FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
+COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 ENV PATH="/opt/hermes/bin:${PATH}"
 # Sandbox agents get pip only by bootstrapping a repo-local venv: the default
 # python3 ships without pip, and ensurepip installs it from the wheel bundled

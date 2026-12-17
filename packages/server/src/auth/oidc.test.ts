@@ -180,22 +180,27 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(warn.mock.callCount(), 1)
   })
 
-  it("keeps Slack linked across same-account OIDC sign-in but not logout or expiry", async t => {
+  for (const exchange of [false, true]) it(`keeps Slack linked across OIDC sign-in, browser logout and expiry (exchange=${exchange})`, async t => {
     const key = makeKeyPair("ES256", "slack-test")
     let now = Date.now()
     let nonce: string | null = null
+    let renewable = false
+    let refreshes = 0
     t.mock.method(Date, "now", () => now)
-    t.mock.method(globalThis, "fetch", async (url: string) => {
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
       if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
       assert.equal(url, `${idpIssuer}/oauth2/token`)
+      if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") refreshes++
       const iat = Math.floor(now / 1000)
-      return Response.json({ id_token: signJwt(key, {
+      return Response.json({ ...(renewable && { refresh_token: "example-refresh" }), id_token: signJwt(key, {
         iss: idpIssuer, sub: "slack-user", aud: clientId, nonce, iat, exp: iat + 3600, teams: ["team-a"],
       }) })
     })
     const store = new MemoryStore()
-    const oidc = new OidcLogin({ ...oidcWithGatewayConfig, litellmApiUrl: undefined, teamClaim: "teams" }, store)
+    const oidc = new OidcLogin({
+      ...oidcWithGatewayConfig, litellmApiUrl: exchange ? gatewayUrl : undefined, teamClaim: "teams",
+    }, store)
     const login = new AccountLogin(accountsConfig, store, {
       startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
     })
@@ -220,6 +225,15 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     }, login.senderLogin)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, revision)
 
+    // An expired, non-refreshable bearer must fail closed. Looking it up before
+    // signing in again must not destroy the independent Slack link.
+    if (exchange) {
+      now += 3601_000
+      await assert.rejects(oidc.identify(original), SignInRequired)
+      assert.equal(await messages.profile("test", "U1"), undefined)
+      assert.equal(await messages.isLinked("test", user.id), true)
+      assert.equal(await messages.issueProfileLink("test", "U1", now + 60_000), undefined)
+    }
     const replacement = await signIn()
     const latest = await login.account(user.id)
     assert.notEqual(latest.revision, revision)
@@ -227,19 +241,28 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(oidc.identify(original), SignInRequired)
     assert.equal(await login.hasActiveGrant(user.id, revision), false)
 
-    await oidc.logout(replacement)
-    assert.equal(await messages.profile("test", "U1"), undefined)
-    await signIn()
-    assert.equal(await messages.profile("test", "U1"), undefined, "sign-in after logout must not revive a link")
-
-    const relinked = await login.account(user.id)
-    await store.updateGatewayGrant(keyName, async () => box.seal(keyName, {
-      linkId: "relinked", account: { userId: user.id, teamId: user.teamId, revision: relinked.revision },
-    }))
+    await login.logout(replacement)
+    await assert.rejects(oidc.identify(replacement), SignInRequired)
+    await assert.rejects(login.account(user.id), SignInRequired)
+    assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
+    const next = await signIn()
+    await login.logout(replacement)
+    assert.equal((await oidc.identify(next)).id, user.id)
     now += 8 * 86400 * 1000
-    assert.equal(await messages.profile("test", "U1"), undefined)
+    await assert.rejects(oidc.identify(next), SignInRequired)
+    assert.equal(await messages.isLinked("test", user.id), true)
+    assert.equal((await messages.profile("test", "U1"))?.linkId, exchange ? undefined : "link")
+    renewable = exchange
+    const fresh = await signIn()
+    now += 90 * 86400 * 1000
+    await assert.rejects(oidc.identify(fresh), SignInRequired)
+    assert.equal(refreshes, 0)
+    assert.equal((await messages.profile("test", "U1"))?.linkId, "link")
+    assert.equal(refreshes, exchange ? 1 : 0)
+    await assert.rejects(oidc.identify(fresh), SignInRequired)
+    await login.revokeGrant(fresh)
     await signIn()
-    assert.equal(await messages.profile("test", "U1"), undefined, "sign-in after expiry must not revive a link")
+    assert.equal(await messages.isLinked("test", user.id), false, "explicit revocation breaks continuity")
   })
 
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
@@ -429,7 +452,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
-  it("wires OIDC start, callback, session isolation, relay, and logout revocation in createServer()", async (t) => {
+  it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
     const key = makeKeyPair("RS256", "rsa-e2e")
     const revokedTokens: string[] = []
     let nextNonce = ""
@@ -553,14 +576,14 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       })
       assert.equal(forbidden.statusCode, 404)
 
-      // Logout revokes Alice's refresh token at the IdP and invalidates her Moyai session immediately.
+      // Logout invalidates Alice’s browser session without revoking her delegated grant.
       const logout = await server.app.inject({
         method: "POST",
         url: "/api/auth/logout",
         cookies: { [sessionCookie1.name]: sessionCookie1.value },
       })
       assert.equal(logout.statusCode, 200)
-      assert.deepEqual(revokedTokens, ["refresh-alice-sub"])
+      assert.deepEqual(revokedTokens, [])
 
       const afterLogout = await server.app.inject({
         method: "GET",
@@ -929,7 +952,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
     // Logout on a fresh OidcLogin instance (e.g. after restart) also falls back to client_secret_post.
     const restartedLogin = new OidcLogin(oidcWithGatewayConfig, store)
-    await restartedLogin.logout(session)
+    await restartedLogin.revokeGrant(session)
     assert.deepEqual(revokedTokens, ["post-refresh-2"])
   })
 
@@ -1056,4 +1079,132 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
     assert.equal(await store.getGatewayGrant(user.id), null)
   })
+})
+
+describe("OIDC recovery during a running turn", () => {
+  for (const mode of [
+    "silent", "expired", "rejected", "opaque", "outage", "new-login",
+    "logout", "revoked", "interrupted", "different-team", "upstream-401",
+  ] as const) {
+    it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
+      const key = makeKeyPair("ES256", "example-run")
+      let now = Date.now()
+      let nonce = ""
+      let refreshes = 0
+      let requests = 0
+      let currentToken = ""
+      let team = "example-team"
+      const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
+      t.mock.method(Date, "now", () => now)
+      t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+        if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+        if (url === `${idpIssuer}/oauth2/token`) {
+          if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+            refreshes++
+            if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
+            // Both the optional metadata lookup and model authorization attempt renewal.
+            if (mode === "outage" && refreshes <= 2) return new Response(null, { status: 503 })
+          }
+          currentToken = signJwt(key, baseClaims(nonce, Math.floor(now / 1000), { groups: [team] }))
+          return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
+        }
+        if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
+        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        requests++
+        assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
+        if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
+        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+      })
+      const server = await serverWithSso(accountsConfig)
+      t.after(() => server.close())
+      const { store, app } = server
+      const oidc = (await new SsoConfiguration(accountsConfig, store).login())!
+      const login = new AccountLogin(accountsConfig, store, {
+        startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: async () => oidc,
+      })
+      const gateway = new LiteLLMGateway(accountsConfig, login)
+      const signIn = async (previous?: string) => {
+        const start = await app.inject({ method: "POST", url: oidc.startPath })
+        const params = new URL(start.json().url).searchParams
+        nonce = params.get("nonce")!
+        const flow = start.cookies.find(c => c.name.endsWith("moyai_oidc_login"))!
+        const callback = await app.inject({
+          method: "GET", url: oidc.callbackPath, query: { code: "example-code", state: params.get("state")! },
+          cookies: { [flow.name]: flow.value, ...(previous && { [oidc.sessionCookie]: previous }) },
+        })
+        assert.equal(callback.headers.location, "/")
+        return callback.cookies.find(c => c.name === oidc.sessionCookie)!.value
+      }
+      const cookie = await signIn()
+      const user = await oidc.identify(cookie)
+      const session = await server.orchestrator.createSession({ userId: user.id })
+      const run = await store.createRun({
+        id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+      })
+      const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      const post = () => app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { "x-api-key": access.gatewayApiKey },
+        payload: { model: session.modelId, stream: true, messages: [] },
+      })
+      if (mode === "new-login") await signIn(cookie)
+      else if (mode !== "upstream-401") now += 601_000
+      let pause!: () => void
+      const waiting = new Promise<void>(resolve => { pause = resolve })
+      const append = store.appendEvent.bind(store)
+      t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+        const event = await append(...args)
+        if (event.payload.code === "auth_required") pause()
+        return event
+      })
+      const result = post().then(response => response)
+      if (["expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+        await waiting
+        assert.equal(requests, 0)
+        await assert.rejects(oidc.identify(cookie), SignInRequired)
+        if (mode === "logout") await oidc.logout(cookie)
+        if (mode === "revoked") await oidc.revokeGrant(cookie)
+        if (mode === "interrupted") await store.updateRun(run.id, { status: "interrupted" })
+        if (mode === "different-team") {
+          team = "other-team"
+          const other = await signIn(cookie)
+          assert.notEqual((await oidc.identify(other)).id, user.id)
+          // Switching browsers or teams cannot resume or destroy the paused grant.
+          const grant = login.open<{ runRevision: string }>("run", access.gatewayApiKey)!
+          assert.equal(await oidc.resolveRunRevision(user.id, grant.runRevision), null)
+          assert.equal(requests, 0)
+          team = "example-team"
+          await signIn(other)
+        } else await signIn(cookie)
+      }
+      const response = await result
+      if (mode === "upstream-401") {
+        assert.equal(response.statusCode, 401)
+        assert.equal(requests, 1)
+        return
+      }
+      if (mode === "revoked" || mode === "interrupted") {
+        assert.equal(requests, 0)
+        assert.match(response.body, /event: error/)
+        return
+      }
+      assert.equal(response.statusCode, 200)
+      assert.match(response.body, /data: done/)
+      assert.equal(requests, 1)
+      if (mode !== "new-login" && mode !== "silent") {
+        const events = await store.listEvents(session.id)
+        assert.deepEqual(events.map(event => event.payload.code).filter(Boolean),
+          [mode === "outage" ? "auth_retry" : "auth_required", "auth_resumed"])
+        assert.match(response.body, /^: waiting for sign-in/)
+      }
+      assert.equal(refreshes, mode === "outage" ? 3 : renewable ? 1 : 0)
+      if (mode !== "outage" && mode !== "silent") await assert.rejects(oidc.identify(cookie), SignInRequired)
+      assert.equal((await post()).statusCode, 200)
+      assert.equal(requests, 2)
+    })
+  }
 })

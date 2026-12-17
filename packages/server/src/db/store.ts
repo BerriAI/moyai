@@ -2,28 +2,35 @@ import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
   Automation,
   Bot,
   Connection,
+  FeedbackStatus,
   UserRole,
   Run,
   Session,
   SessionEvent,
   SessionEventKind,
+  SessionFeedback,
+  SessionFeedbackSummary,
 } from "@moyai/shared"
 import {
   approvalsTable,
   automationsTable,
+  sessionFeedbackTable,
   BOOTSTRAP_STATEMENTS,
   botsTable,
   connectionsTable,
   runsTable,
   sessionEventsTable,
+  sessionPullRequestsTable,
   sessionsTable,
   usersTable,
   appSettingsTable,
@@ -31,11 +38,11 @@ import {
 } from "./schema.js"
 
 // A pre-execution claim from an older server has no execution trace yet.
-const unstartedTaskFollowup = sql`starts_with(r.operation_key, ${taskFollowupPrefix}) AND
+const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPrefix}) OR starts_with(r.operation_key, ${wakePrefix})) AND
   (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
-type GrantUpdate = (encrypted: string | null, sessions: Pick<Store, "getSession" | "createSession" | "appendEvent" | "recordWebhookDelivery" | "updateGatewayGrant">) => Promise<string | null>
+type GrantUpdate = (encrypted: string | null, store: Store) => Promise<string | null>
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
@@ -64,6 +71,29 @@ export interface StoredSetting {
   updatedAt: string
 }
 
+/** A pull request a session opened, tracked until Greptile and Bugbot are clean on its head commit. */
+export interface SessionPullRequest {
+  repository: string
+  prNumber: number
+  sessionId: string
+  branch: string
+  headSha: string
+  greptileCleanSha: string | null
+  bugbotCleanSha: string | null
+  greptileTriggeredSha: string | null
+  bugbotTriggeredSha: string | null
+  /** A wake the owning session could not take while busy, delivered once its turn finishes. */
+  pendingPrompt: string | null
+  pendingOperationKey: string | null
+  status: "open" | "clean" | "closed"
+  updatedAt: string
+}
+
+export type PullRequestReviewer = "greptile" | "bugbot"
+
+export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
+type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status">
+
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
   constructor(key: string) {
@@ -80,6 +110,38 @@ const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) =>
 const DUPLICATE_EMAIL = "A password account with this email already exists."
 
 type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
+
+interface ConversationMessage {
+  seq: number
+  role: "user" | "assistant"
+  text: string
+  at: string
+}
+
+export interface SessionTextMatch {
+  session: Session
+  /** The most recent matching conversation message, or null when only the title matched. */
+  match: string | null
+}
+
+type PreviewOptions = { userAuthored?: boolean }
+type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
+
+// Project only the authored event text. Run prompts can include private thread context.
+function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
+  if (kind !== "user_message" || !options?.userAuthored || typeof payload.text !== "string") return
+  const source = payload.source as { kind?: string; ts?: string } | undefined
+  const slack = source?.kind === "slack"
+  const text = (slack ? slackVisibleText(payload.text) : payload.text).replace(/\s+/g, " ").trim()
+  // Leave the full message in the transcript. Avoid cutting a surrogate pair.
+  return { text: text.slice(0, 96).replace(/[\uD800-\uDBFF]$/, ""), slackTs: slack ? source.ts : undefined }
+}
+
+const sessionSearchKinds = ["user_message", "assistant_message"] as const satisfies readonly SessionEventKind[]
+
+function likePattern(query: string): string {
+  return "%" + query.replace(/[\\%_]/g, c => "\\" + c) + "%"
+}
 
 // Compare the decision and sandbox binding again under the lock. A delayed
 // response must never reopen a finished run or affect a replacement sandbox.
@@ -109,10 +171,19 @@ export interface Store {
   init(): Promise<void>
   close(): Promise<void>
 
+  // Mutations are serialized with the owning session, including queue admission.
+  sessionWakes(query: WakeQuery): Promise<SessionWake[]>
+  saveWake(wake: SessionWake): Promise<void>
+  removeWake(sessionId: string, id: string): Promise<void>
+
   // Sessions
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
-  listSessions(userId?: string): Promise<Session[]>
+  listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
+  /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
+  searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Newest first, excluding non-conversation events. */
+  conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   deleteSession(id: string): Promise<boolean>
   incrementWriterEpoch(id: string): Promise<number>
@@ -136,12 +207,15 @@ export interface Store {
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
+  clearSlackPreview(sessionId: string, ts: string): Promise<void>
+
   // Persisted monotonic session events (for disconnect/reconnect cursors)
   appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
   /** Optional cross-process push notification when a session appends an event. */
@@ -152,9 +226,9 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  latestUserMessage(sessionId: string, runId: string): Promise<{ text: string; source?: unknown } | undefined>
+  latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -164,10 +238,17 @@ export interface Store {
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
 
+  // Session feedback (/flag reports; rows outlive their session)
+  recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback>
+  listSessionFeedback(): Promise<SessionFeedbackSummary[]>
+  getSessionFeedback(id: string): Promise<SessionFeedback | null>
+  updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null>
+
   // Bots
   upsertBot(bot: Bot): Promise<Bot>
   listBots(): Promise<Bot[]>
   getBot(id: string): Promise<Bot | null>
+  botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
 
   // Automations
@@ -182,6 +263,23 @@ export interface Store {
   deleteConnection(id: string): Promise<boolean>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
   hasWebhookDelivery(deliveryId: string): Promise<boolean>
+  /** Release a claimed delivery whose processing failed, so the sender's retry is accepted. */
+  deleteWebhookDelivery(deliveryId: string): Promise<void>
+
+  // Pull requests opened by sessions, keyed by (lowercased repository, prNumber)
+  upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
+  getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
+  updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
+  /** Atomically credit a reviewer's clean verdict for headSha; marks the loop clean when both match. */
+  markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null>
+  compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean>
+  /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
+  listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
+  /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
+  listPendingPullRequestTriggers(): Promise<SessionPullRequest[]>
+  /** Clear a delivered wake only while it is still the queued one, so a newer wake is never erased. */
+  clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void>
 
   // User directory. Changes that would leave no active admin throw DirectoryConflict.
   // createFirstAdmin promotes an existing row with the same id, and returns null once an admin exists.
@@ -526,7 +624,7 @@ export class PostgresStore implements Store {
   async abandonedQueuedTaskFollowups() {
     const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
-      .where(sql`runs.finished_at IS NULL AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+      .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
     return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
@@ -884,6 +982,28 @@ export class PostgresStore implements Store {
     })
   }
 
+  async sessionWakes(query: WakeQuery) {
+    const where = "sessionId" in query ? sql`session_id = ${query.sessionId}`
+      : "pullRequest" in query ? sql`pull_request = ${query.pullRequest}`
+      : "ciRepository" in query ? sql`split_part(pull_request, '#', 1) = ${query.ciRepository} AND payload->'watch'->>'event' = 'ci_completed'`
+      : sql`due_at <= ${query.due}`
+    const { rows } = await this.db.execute<{ payload: SessionWake }>(
+      sql`SELECT payload FROM session_wakeups WHERE ${where} ORDER BY due_at, id`)
+    return rows.map(row => row.payload)
+  }
+
+  async saveWake(wake: SessionWake) {
+    const pr = wake.watch ? `${wake.watch.repository}#${wake.watch.prNumber}` : null
+    await this.db.execute(sql`INSERT INTO session_wakeups(id, session_id, due_at, pull_request, payload)
+      VALUES (${wake.id}, ${wake.sessionId}, ${wake.dueAt}, ${pr}, ${JSON.stringify(wake)}::jsonb)
+      ON CONFLICT (id) DO UPDATE SET due_at = excluded.due_at, payload = excluded.payload
+      WHERE session_wakeups.session_id = excluded.session_id`)
+  }
+
+  async removeWake(sessionId: string, id: string) {
+    await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
+  }
+
   async createSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
@@ -911,7 +1031,17 @@ export class PostgresStore implements Store {
     return row ? mapSession(row) : null
   }
 
-  async listSessions(userId?: string): Promise<Session[]> {
+  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
+    if (userId && options?.sidebar) {
+      const rows = await this.db.select({
+        ...getTableColumns(sessionsTable),
+        lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
+      }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
+        .orderBy(desc(sessionsTable.updatedAt))
+      return rows.map(({ lastUserMessage, ...row }) => ({
+        ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+      }))
+    }
     const rows = userId
       ? await this.db
           .select()
@@ -920,6 +1050,40 @@ export class PostgresStore implements Store {
           .orderBy(desc(sessionsTable.updatedAt))
       : await this.db.select().from(sessionsTable).orderBy(desc(sessionsTable.updatedAt))
     return rows.map(mapSession)
+  }
+
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const result = await this.db.execute(sql`
+      SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
+             left(payload->>'text', ${maxChars}) AS text, created_at
+      FROM session_events
+      WHERE session_id = ${sessionId}
+        ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
+        AND kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string'
+      ORDER BY seq DESC LIMIT ${limit}`)
+    return result.rows.map(row => ({
+      seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+    }))
+  }
+
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const pattern = likePattern(query)
+    // Drizzle drops column qualifiers in single-table projections. Keep the
+    // outer sessions.id explicit so it never resolves to session_events.id.
+    const match = sql<string | null>`(
+      SELECT payload->>'text' FROM session_events
+      WHERE session_id = sessions.id
+        AND jsonb_typeof(payload->'text') = 'string'
+        AND kind IN ('user_message', 'assistant_message')
+        AND payload->>'text' ILIKE ${pattern}
+      ORDER BY seq DESC LIMIT 1)`
+    const rows = await this.db
+      .select({ ...getTableColumns(sessionsTable), match })
+      .from(sessionsTable)
+      .where(and(eq(sessionsTable.userId, userId), sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`))
+      .orderBy(desc(sessionsTable.updatedAt))
+      .limit(limit)
+    return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
 
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
@@ -1007,6 +1171,14 @@ export class PostgresStore implements Store {
     if (row) return { run: mapRun(row.run), source: row.source }
   }
 
+  async nextQueuedTurn(sessionId: string): Promise<string | undefined> {
+    const result = await this.db.execute<{ run_id: string }>(sql`
+      SELECT c.run_id FROM session_commands c JOIN runs r ON r.id = c.run_id
+      WHERE c.session_id = ${sessionId} AND c.kind = 'turn' AND r.status = 'queued' AND r.finished_at IS NULL
+      ORDER BY c.seq LIMIT 1`)
+    return result.rows[0]?.run_id
+  }
+
   async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
     const prompt = authored ? sql<string>`COALESCE((
       SELECT payload->>'text' FROM session_events WHERE session_id = runs.session_id
@@ -1040,27 +1212,40 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
+  async clearSlackPreview(sessionId: string, ts: string) {
+    await this.db.execute(sql`
+      UPDATE sessions SET last_user_message = jsonb_build_object('at', last_user_message->'at', 'text', '')
+      WHERE id = ${sessionId} AND last_user_message->>'slackTs' = ${ts}
+      RETURNING pg_notify(${USER_SESSIONS_CHANNEL}, user_id)`)
+  }
+
   async appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent> {
     const id = `evt-${randomUUID()}`
+    const message = sidebarMessage(kind, payload, options)
+    const preview = message
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-          last_active_at = now(), updated_at = now() WHERE id = ${sessionId}
-        RETURNING latest_event_seq
+          last_active_at = now(), updated_at = now() ${preview} WHERE id = ${sessionId}
+        RETURNING latest_event_seq, user_id
       ),
       inserted AS (
         INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
         SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
         RETURNING seq, created_at
       )
-      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}) FROM inserted`)
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId})
+        ${message ? sql`, pg_notify(${USER_SESSIONS_CHANNEL}, (SELECT user_id FROM next))` : sql``}
+      FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
     return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
@@ -1130,9 +1315,9 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
-        payload->'taskOrigin' AS "taskOrigin" FROM session_events
+        payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -1159,8 +1344,8 @@ export class PostgresStore implements Store {
   }
 
   async latestUserMessage(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ text: string; source?: unknown }>(sql`
-      SELECT payload->>'text' AS text, payload->'source' AS source FROM session_events
+    const result = await this.db.execute<{ seq: number; text: string; source?: unknown }>(sql`
+      SELECT seq, payload->>'text' AS text, payload->'source' AS source FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq DESC LIMIT 1
     `)
@@ -1266,6 +1451,35 @@ export class PostgresStore implements Store {
       .where(and(eq(approvalsTable.runId, runId), eq(approvalsTable.status, "pending")))
   }
 
+  async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
+    const [inserted] = await this.db.insert(sessionFeedbackTable)
+      .values({ ...feedback, createdAt: new Date(feedback.createdAt) })
+      .onConflictDoNothing({ target: sessionFeedbackTable.id })
+      .returning({ id: sessionFeedbackTable.id })
+    if (inserted) return feedback
+    const existing = await this.getSessionFeedback(feedback.id)
+    if (!existing) throw new Error("Feedback record disappeared after insert")
+    return existing
+  }
+
+  async listSessionFeedback(): Promise<SessionFeedbackSummary[]> {
+    const { trajectory: _trajectory, ...columns } = getTableColumns(sessionFeedbackTable)
+    const rows = await this.db.select(columns).from(sessionFeedbackTable).orderBy(desc(sessionFeedbackTable.createdAt))
+    return rows.map(row => mapFeedback(row))
+  }
+
+  async getSessionFeedback(id: string): Promise<SessionFeedback | null> {
+    const [row] = await this.db.select().from(sessionFeedbackTable).where(eq(sessionFeedbackTable.id, id))
+    return row ? { ...mapFeedback(row), trajectory: row.trajectory } : null
+  }
+
+  async updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null> {
+    const [row] = await this.db.update(sessionFeedbackTable).set({ status: patch.status })
+      .where(eq(sessionFeedbackTable.id, id))
+      .returning()
+    return row ? mapFeedback(row) : null
+  }
+
   async changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null> {
     return this.db.transaction(async (tx) => {
       const [row] = await tx.select().from(sessionsTable)
@@ -1322,6 +1536,13 @@ export class PostgresStore implements Store {
   async getBot(id: string): Promise<Bot | null> {
     const [r] = await this.db.select().from(botsTable).where(eq(botsTable.id, id))
     return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
+  }
+
+  async botInUse(id: string): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT
+      EXISTS (SELECT 1 FROM sessions WHERE bot_id = ${id} AND (is_bot_chat OR task_key IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM automations WHERE bot_id = ${id}) AS used`)
+    return result.rows[0].used === true
   }
 
   async deleteBot(id: string): Promise<boolean> {
@@ -1446,6 +1667,115 @@ export class PostgresStore implements Store {
     const [row] = await this.db.select().from(webhookDeliveriesTable)
       .where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
     return !!row
+  }
+
+  async deleteWebhookDelivery(deliveryId: string): Promise<void> {
+    await this.db.delete(webhookDeliveriesTable).where(eq(webhookDeliveriesTable.deliveryId, deliveryId))
+  }
+
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+    // Claims and verdicts can land between the caller's read and this write. When the head
+    // commit is unchanged, keep the stored values rather than the caller's stale pre-read.
+    const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
+    const keep = (column: ReturnType<typeof sql.raw>) =>
+      sql`CASE WHEN ${sameHead} THEN session_pull_requests.${column} ELSE excluded.${column} END`
+    const [row] = await this.db
+      .insert(sessionPullRequestsTable)
+      .values({ ...pr, repository: pr.repository.toLowerCase() })
+      .onConflictDoUpdate({
+        target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
+        set: {
+          sessionId: pr.sessionId,
+          branch: pr.branch,
+          headSha: pr.headSha,
+          greptileCleanSha: keep(sql.raw("greptile_clean_sha")),
+          bugbotCleanSha: keep(sql.raw("bugbot_clean_sha")),
+          greptileTriggeredSha: keep(sql.raw("greptile_triggered_sha")),
+          bugbotTriggeredSha: keep(sql.raw("bugbot_triggered_sha")),
+          pendingPrompt: keep(sql.raw("pending_prompt")),
+          pendingOperationKey: keep(sql.raw("pending_operation_key")),
+          status: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.status} ELSE excluded.status END`,
+          updatedAt: new Date(),
+        },
+      })
+      .returning()
+    return mapSessionPullRequest(row)
+  }
+
+  async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
+    const [row] = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber)))
+    return row ? mapSessionPullRequest(row) : null
+  }
+
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
+    const [row] = await this.db.update(sessionPullRequestsTable)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber),
+        expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
+        expected && eq(sessionPullRequestsTable.status, expected.status)))
+      .returning()
+    return row ? mapSessionPullRequest(row) : null
+  }
+
+  async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
+    // One statement, so concurrent Greptile and Bugbot verdicts both see the other's column.
+    const other = reviewer === "greptile" ? sql.raw("bugbot_clean_sha") : sql.raw("greptile_clean_sha")
+    const verdict = reviewer === "greptile" ? sql.raw("greptile_clean_sha") : sql.raw("bugbot_clean_sha")
+    const result = await this.db.execute(sql`UPDATE session_pull_requests
+      SET ${verdict} = ${headSha},
+          status = CASE WHEN status = 'open' AND ${other} = ${headSha} THEN 'clean' ELSE status END,
+          updated_at = now()
+      WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber} AND head_sha = ${headSha}
+        AND ${verdict} IS DISTINCT FROM ${headSha}
+      RETURNING repository, pr_number AS "prNumber", session_id AS "sessionId", branch, head_sha AS "headSha",
+        greptile_clean_sha AS "greptileCleanSha", bugbot_clean_sha AS "bugbotCleanSha",
+        greptile_triggered_sha AS "greptileTriggeredSha", bugbot_triggered_sha AS "bugbotTriggeredSha",
+        pending_prompt AS "pendingPrompt", pending_operation_key AS "pendingOperationKey",
+        status, updated_at AS "updatedAt"`)
+    const row = result.rows[0] as (Omit<SessionPullRequest, "updatedAt"> & { updatedAt: Date }) | undefined
+    return row ? { ...row, status: row.status as SessionPullRequest["status"], updatedAt: toIso(row.updatedAt) } : null
+  }
+
+  private static triggeredColumn(reviewer: PullRequestReviewer) {
+    return sql.raw(reviewer === "greptile" ? "greptile_triggered_sha" : "bugbot_triggered_sha")
+  }
+
+  async compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean> {
+    const column = PostgresStore.triggeredColumn(reviewer)
+    const result = await this.db.execute(sql`UPDATE session_pull_requests
+      SET ${column} = ${next}, updated_at = now()
+      WHERE repository = ${repository.toLowerCase()} AND pr_number = ${prNumber}
+        AND head_sha = ${headSha} AND ${column} IS NOT DISTINCT FROM ${expected}
+        AND (status = 'open' OR ${next === null || next === headSha})
+      RETURNING pr_number`)
+    return result.rows.length > 0
+  }
+
+  async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
+    const rows = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), ne(sessionPullRequestsTable.status, "closed")))
+    return rows.map(mapSessionPullRequest)
+  }
+
+  async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
+    const rows = await this.db.select().from(sessionPullRequestsTable)
+      .where(and(
+        eq(sessionPullRequestsTable.status, "open"),
+        sql`(${sessionPullRequestsTable.greptileTriggeredSha} IS DISTINCT FROM ${sessionPullRequestsTable.headSha} OR ${sessionPullRequestsTable.bugbotTriggeredSha} IS DISTINCT FROM ${sessionPullRequestsTable.headSha})`,
+      ))
+    return rows.map(mapSessionPullRequest)
+  }
+
+  async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
+    await this.db.update(sessionPullRequestsTable)
+      .set({ pendingPrompt: null, pendingOperationKey: null, updatedAt: new Date() })
+      .where(and(
+        eq(sessionPullRequestsTable.repository, repository.toLowerCase()),
+        eq(sessionPullRequestsTable.prNumber, prNumber),
+        eq(sessionPullRequestsTable.pendingOperationKey, operationKey),
+      ))
   }
 
   async getUser(id: string): Promise<DirectoryUser | null> {
@@ -1619,6 +1949,7 @@ export class MemoryStore implements Store {
   private sessions = new Map<string, Session>()
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
+  private sidebarMessages = new Map<string, SidebarMessage>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
@@ -1669,6 +2000,21 @@ export class MemoryStore implements Store {
     }
   }
 
+  private wakes = new Map<string, SessionWake>()
+
+  async sessionWakes(query: WakeQuery) {
+    return [...this.wakes.values()].filter(w => "sessionId" in query ? w.sessionId === query.sessionId
+      : "ciRepository" in query ? w.watch?.event === "ci_completed" && w.watch.repository === query.ciRepository
+      : "pullRequest" in query ? w.watch && `${w.watch.repository}#${w.watch.prNumber}` === query.pullRequest
+      : w.dueAt && w.dueAt <= query.due).map(w => structuredClone(w))
+  }
+
+  async saveWake(wake: SessionWake) { this.wakes.set(wake.id, structuredClone(wake)) }
+
+  async removeWake(sessionId: string, id: string) {
+    if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
+  }
+
   async createSession(s: Session): Promise<Session> {
     if (s.isBotChat) {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
@@ -1687,10 +2033,40 @@ export class MemoryStore implements Store {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
   }
-  async listSessions(userId?: string): Promise<Session[]> {
-    return [...this.sessions.values()]
+  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
+    const sessions = [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    if (!userId || !options?.sidebar) return sessions
+    return sessions.map(session => {
+      const message = this.sidebarMessages.get(session.id)
+      return message ? { ...session, lastUserMessage: { at: message.at, text: message.text } } : session
+    })
+  }
+  async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
+    const events = this.events.get(sessionId) ?? []
+    const page: ConversationMessage[] = []
+    for (let i = events.length - 1; i >= 0 && page.length < limit; i--) {
+      const { seq, kind, payload, createdAt } = events[i]
+      if (beforeSeq !== undefined && seq >= beforeSeq) continue
+      if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
+      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+    }
+    return page
+  }
+
+  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+    const needle = query.toLowerCase()
+    const results: SessionTextMatch[] = []
+    for (const session of await this.listSessions(userId)) {
+      if (results.length >= limit) break
+      const match = (this.events.get(session.id) ?? []).findLast(e =>
+        (sessionSearchKinds as readonly string[]).includes(e.kind) &&
+        typeof e.payload.text === "string" && e.payload.text.toLowerCase().includes(needle))
+      if (match) results.push({ session: { ...session }, match: String(match.payload.text) })
+      else if (session.title.toLowerCase().includes(needle)) results.push({ session: { ...session }, match: null })
+    }
+    return results
   }
   async updateSession(id: string, patch: Partial<Session>): Promise<Session | null> {
     const existing = this.sessions.get(id)
@@ -1702,6 +2078,8 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
+    for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
     this.attachments.delete(id)
@@ -1776,11 +2154,20 @@ export class MemoryStore implements Store {
     return { ...next }
   }
 
+  async clearSlackPreview(sessionId: string, ts: string) {
+    const session = this.sessions.get(sessionId)
+    const previous = this.sidebarMessages.get(sessionId)
+    if (!session || previous?.slackTs !== ts) return
+    this.sidebarMessages.set(sessionId, { at: previous.at, text: "" })
+    this.notifyUserSessions(session.userId)
+  }
+
   async appendEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: PreviewOptions,
   ): Promise<SessionEvent> {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error(`Session ${sessionId} not found`)
@@ -1799,6 +2186,11 @@ export class MemoryStore implements Store {
     const list = this.events.get(sessionId) ?? []
     list.push(evt)
     this.events.set(sessionId, list)
+    const message = sidebarMessage(kind, payload, options)
+    if (message) {
+      this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
+      this.notifyUserSessions(session.userId)
+    }
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
@@ -1840,7 +2232,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -1857,7 +2249,7 @@ export class MemoryStore implements Store {
 
   async latestUserMessage(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.findLast(e => e.runId === runId && e.kind === "user_message")
-    if (typeof event?.payload.text === "string") return { text: event.payload.text, source: event.payload.source }
+    if (typeof event?.payload.text === "string") return { seq: event.seq, text: event.payload.text, source: event.payload.source }
   }
 
   async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
@@ -1937,6 +2329,33 @@ export class MemoryStore implements Store {
         return a
       })
   }
+  private feedback = new Map<string, SessionFeedback>()
+
+  async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
+    const existing = this.feedback.get(feedback.id)
+    if (existing) return { ...existing }
+    this.feedback.set(feedback.id, { ...feedback })
+    return { ...feedback }
+  }
+
+  async listSessionFeedback(): Promise<SessionFeedbackSummary[]> {
+    return [...this.feedback.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(summarizeFeedback)
+  }
+
+  async getSessionFeedback(id: string): Promise<SessionFeedback | null> {
+    const found = this.feedback.get(id)
+    return found ? { ...found } : null
+  }
+
+  async updateSessionFeedback(id: string, patch: { status: FeedbackStatus }): Promise<SessionFeedbackSummary | null> {
+    const found = this.feedback.get(id)
+    if (!found) return null
+    found.status = patch.status
+    return summarizeFeedback(found)
+  }
+
   async expirePendingApprovals(runId: string): Promise<void> {
     for (const a of this.approvals.values()) {
       if (a.runId === runId && a.status === "pending") {
@@ -1968,6 +2387,11 @@ export class MemoryStore implements Store {
   }
   async getBot(id: string): Promise<Bot | null> {
     return this.bots.get(id) ?? null
+  }
+  async botInUse(id: string): Promise<boolean> {
+    for (const s of this.sessions.values()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
+    for (const a of this.automations.values()) if (a.botId === id) return true
+    return false
   }
   async deleteBot(id: string): Promise<boolean> {
     return this.bots.delete(id)
@@ -2007,6 +2431,84 @@ export class MemoryStore implements Store {
   }
   async hasWebhookDelivery(deliveryId: string) {
     return this.webhooks.has(deliveryId)
+  }
+  async deleteWebhookDelivery(deliveryId: string): Promise<void> {
+    this.webhooks.delete(deliveryId)
+  }
+
+  private pullRequests = new Map<string, SessionPullRequest>()
+
+  async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
+    const repository = pr.repository.toLowerCase()
+    const existing = this.pullRequests.get(`${repository}#${pr.prNumber}`)
+    // Keep claims and verdicts that landed since the caller's read while the head is unchanged.
+    const current = existing?.headSha === pr.headSha ? existing : undefined
+    const saved: SessionPullRequest = {
+      ...pr,
+      repository,
+      greptileCleanSha: current ? current.greptileCleanSha : pr.greptileCleanSha,
+      bugbotCleanSha: current ? current.bugbotCleanSha : pr.bugbotCleanSha,
+      greptileTriggeredSha: current ? current.greptileTriggeredSha : pr.greptileTriggeredSha,
+      bugbotTriggeredSha: current ? current.bugbotTriggeredSha : pr.bugbotTriggeredSha,
+      pendingPrompt: current ? current.pendingPrompt : pr.pendingPrompt,
+      pendingOperationKey: current ? current.pendingOperationKey : pr.pendingOperationKey,
+      status: current?.status ?? pr.status,
+      updatedAt: new Date().toISOString(),
+    }
+    this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
+    return { ...saved }
+  }
+  async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
+    const pr = this.pullRequests.get(`${repository.toLowerCase()}#${prNumber}`)
+    return pr ? { ...pr } : null
+  }
+  async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status))) return null
+    const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    this.pullRequests.set(key, next)
+    return { ...next }
+  }
+  async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    const field = reviewer === "greptile" ? "greptileCleanSha" : "bugbotCleanSha"
+    if (!existing || existing.headSha !== headSha || existing[field] === headSha) return null
+    const next: SessionPullRequest = {
+      ...existing,
+      [field]: headSha,
+      updatedAt: new Date().toISOString(),
+    }
+    if (next.status === "open" && next.greptileCleanSha === headSha && next.bugbotCleanSha === headSha) next.status = "clean"
+    this.pullRequests.set(key, next)
+    return { ...next }
+  }
+  async compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
+    expected: string | null, next: string | null): Promise<boolean> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const field = reviewer === "greptile" ? "greptileTriggeredSha" : "bugbotTriggeredSha"
+    const existing = this.pullRequests.get(key)
+    if (!existing || existing.headSha !== headSha || existing[field] !== expected ||
+        (existing.status !== "open" && next !== null && next !== headSha)) return false
+    this.pullRequests.set(key, { ...existing, [field]: next, updatedAt: new Date().toISOString() })
+    return true
+  }
+  async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
+    return [...this.pullRequests.values()]
+      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .map(pr => ({ ...pr }))
+  }
+  async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
+    return [...this.pullRequests.values()]
+      .filter(pr => pr.status === "open" && (pr.greptileTriggeredSha !== pr.headSha || pr.bugbotTriggeredSha !== pr.headSha))
+      .map(pr => ({ ...pr }))
+  }
+  async clearPendingPullRequestWake(repository: string, prNumber: number, operationKey: string): Promise<void> {
+    const key = `${repository.toLowerCase()}#${prNumber}`
+    const existing = this.pullRequests.get(key)
+    if (!existing || existing.pendingOperationKey !== operationKey) return
+    this.pullRequests.set(key, { ...existing, pendingPrompt: null, pendingOperationKey: null, updatedAt: new Date().toISOString() })
   }
 
   private users = new Map<string, DirectoryUser>()
@@ -2094,8 +2596,12 @@ export class MemoryStore implements Store {
     return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
   }
 
-  async withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
-    return fn(this)
+  private directoryUpdates: Promise<void> = Promise.resolve()
+
+  withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = this.directoryUpdates.then(() => fn(this))
+    this.directoryUpdates = result.then(() => {}, () => {})
+    return result
   }
 
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
@@ -2124,6 +2630,18 @@ function mapRun(r: typeof runsTable.$inferSelect): Run {
   }
 }
 
+function mapFeedback(
+  r: Omit<typeof sessionFeedbackTable.$inferSelect, "trajectory"> & { trajectory?: Record<string, unknown> },
+): SessionFeedbackSummary {
+  const { trajectory: _trajectory, surface, status, createdAt, ...rest } = r
+  return {
+    ...rest,
+    surface: surface as SessionFeedbackSummary["surface"],
+    status: status as SessionFeedbackSummary["status"],
+    createdAt: toIso(createdAt),
+  }
+}
+
 function mapApproval(r: typeof approvalsTable.$inferSelect): Approval {
   return {
     ...r,
@@ -2140,6 +2658,14 @@ function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
     createdAt: toIso(r.createdAt),
+    updatedAt: toIso(r.updatedAt),
+  }
+}
+
+function mapSessionPullRequest(r: typeof sessionPullRequestsTable.$inferSelect): SessionPullRequest {
+  return {
+    ...r,
+    status: r.status as SessionPullRequest["status"],
     updatedAt: toIso(r.updatedAt),
   }
 }

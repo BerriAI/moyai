@@ -99,6 +99,15 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- with .Values.database.caSecretName }}
+      volumes:
+        - name: database-tls
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: {{ $.Values.database.caSecretKey | quote }}
+                path: ca.pem
+      {{- end }}
       containers:
         - name: moyai
           image: {{ include "moyai.image" . | quote }}
@@ -108,6 +117,12 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          {{- if .Values.database.caSecretName }}
+          volumeMounts:
+            - name: database-tls
+              mountPath: /etc/moyai/database-tls
+              readOnly: true
+          {{- end }}
           ports:
             - name: http
               containerPort: 8787
@@ -162,6 +177,10 @@ spec:
             {{- end }}
             - name: MOYAI_DEFAULT_MODEL
               value: {{ .Values.gateway.defaultModel | quote }}
+            - name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED
+              value: {{ dig "requestTagsEnabled" true .Values.gateway | quote }}
+            - name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS
+              value: {{ join "," .Values.gateway.extraRequestTags | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}
             - name: OTEL_SERVICE_NAME
@@ -171,6 +190,8 @@ spec:
               value: {{ .Values.opensandbox.domain | quote }}
             - name: OPENSANDBOX_PROTOCOL
               value: {{ .Values.opensandbox.protocol | quote }}
+            - name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID
+              value: {{ .Values.opensandbox.requireRunnerSandboxId | quote }}
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}
@@ -202,6 +223,10 @@ spec:
             {{- end }}
             {{- with .Values.opensandbox.blueprintPrepareCommands }}
             - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
+            {{- with .Values.opensandbox.blueprintIdleTimeouts }}
+            - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
               value: {{ . | mustToJson | quote }}
             {{- end }}
             {{- if .Values.opensandbox.staticEndpoints }}
@@ -308,6 +333,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
+            {{- end }}
+            {{- if .Values.hooks.githubWebhookSecretExistingSecret }}
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hooks.githubWebhookSecretExistingSecret | quote }}
+                  key: GITHUB_WEBHOOK_SECRET
             {{- end }}
             - name: MOYAI_CHECKPOINT_STORAGE
               value: {{ $backend | quote }}

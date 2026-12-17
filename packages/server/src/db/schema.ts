@@ -1,4 +1,4 @@
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex } from "drizzle-orm/pg-core"
+import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { Bot, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
@@ -64,6 +64,20 @@ export const sessionEventsTable = pgTable(
   (t) => [uniqueIndex("session_events_seq_idx").on(t.sessionId, t.seq)],
 )
 
+// No FK to sessions: a feedback record must outlive the session it reports on.
+export const sessionFeedbackTable = pgTable("session_feedback", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull(),
+  sessionTitle: text("session_title").notNull(),
+  reporter: text("reporter").notNull(),
+  surface: text("surface").notNull(),
+  expectations: text("expectations").notNull(),
+  snapshotSeq: integer("snapshot_seq").notNull(),
+  trajectory: jsonb("trajectory").notNull().$type<Record<string, unknown>>(),
+  status: text("status").notNull().default("new"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const approvalsTable = pgTable("approvals", {
   id: text("id").primaryKey(),
   sessionId: text("session_id").notNull(),
@@ -123,6 +137,26 @@ export const connectionsTable = pgTable("connections", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
+
+export const sessionPullRequestsTable = pgTable(
+  "session_pull_requests",
+  {
+    repository: text("repository").notNull(),
+    prNumber: integer("pr_number").notNull(),
+    sessionId: text("session_id").notNull(),
+    branch: text("branch").notNull(),
+    headSha: text("head_sha").notNull(),
+    greptileCleanSha: text("greptile_clean_sha"),
+    bugbotCleanSha: text("bugbot_clean_sha"),
+    greptileTriggeredSha: text("greptile_triggered_sha"),
+    bugbotTriggeredSha: text("bugbot_triggered_sha"),
+    pendingPrompt: text("pending_prompt"),
+    pendingOperationKey: text("pending_operation_key"),
+    status: text("status").notNull().default("open"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.repository, t.prNumber] })],
+)
 
 export const webhookDeliveriesTable = pgTable("webhook_deliveries", {
   deliveryId: text("delivery_id").primaryKey(),
@@ -198,6 +232,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   last_seen_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (pool, compatibility)
 )`,
+`ALTER TABLE sandbox_warm_generations ADD COLUMN IF NOT EXISTS activated_at TIMESTAMPTZ`,
 `CREATE TABLE IF NOT EXISTS sandbox_warm_cleanup (
   pool TEXT NOT NULL,
   owner TEXT NOT NULL,
@@ -235,6 +270,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
@@ -243,6 +279,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS session_wakeups (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  due_at TIMESTAMPTZ,
+  pull_request TEXT,
+  payload JSONB NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_due ON session_wakeups(due_at) WHERE due_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_session ON session_wakeups(session_id)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_pr ON session_wakeups(pull_request) WHERE pull_request IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_ci ON session_wakeups(split_part(pull_request, '#', 1)) WHERE payload->'watch'->>'event' = 'ci_completed'`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
@@ -333,6 +380,19 @@ CREATE TABLE IF NOT EXISTS session_commands (
   PRIMARY KEY (subject, bucket)
 )`,
 `CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start)`,
+`CREATE TABLE IF NOT EXISTS session_feedback (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  session_title TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  surface TEXT NOT NULL,
+  expectations TEXT NOT NULL,
+  snapshot_seq INTEGER NOT NULL,
+  trajectory JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS session_feedback_created ON session_feedback (created_at DESC)`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -422,4 +482,21 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   provider TEXT NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS session_pull_requests (
+  repository TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  greptile_clean_sha TEXT,
+  bugbot_clean_sha TEXT,
+  greptile_triggered_sha TEXT,
+  bugbot_triggered_sha TEXT,
+  pending_prompt TEXT,
+  pending_operation_key TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (repository, pr_number)
+)`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
 ]

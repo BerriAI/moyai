@@ -4,7 +4,7 @@ import type { SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
-import { createSessionTimeline, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
@@ -720,4 +720,79 @@ test("invisible assistant whitespace never replaces the live indicator", () => {
   timeline.append(event("assistant_delta", { text: "Done." }))
   const answer = timeline.snapshot().items.at(-1)
   assert.ok(answer?.kind === "message" && answer.text === " Done.")
+})
+
+test("Compact conversation tool_call sets compactionStartedAt and is hidden from activity items", () => {
+  const timeline = createSessionTimeline()
+  timeline.append(event("tool_call", { callId: "read-1", name: "Read" }))
+  timeline.append(event("tool_call", { callId: "compact-1", name: "Compact conversation" }))
+  const snap = timeline.snapshot()
+  assert.ok(snap.compactions.get("run")?.startedAt !== undefined, "compaction start should be set")
+  const activities = snap.items.filter(i => i.kind === "activity")
+  assert.ok(activities.length === 1 && activities[0].kind === "activity")
+  const toolNames = activities[0].tools.map(t => t.name)
+  assert.ok(!toolNames.includes("Compact conversation"), "compaction must not appear as a tool step")
+  assert.ok(toolNames.includes("Read"), "other tools must still appear")
+})
+
+test("compactionStartedAt is cleared when the matching tool_result arrives", () => {
+  const timeline = createSessionTimeline()
+  timeline.append(event("tool_call", { callId: "compact-1", name: "Compact conversation" }))
+  assert.ok(timeline.snapshot().compactions.has("run"))
+  timeline.append(event("tool_result", { callId: "compact-1", isError: false }))
+  assert.equal(timeline.snapshot().compactions.has("run"), false)
+})
+
+test("run terminal events clear an in-flight compaction regardless of matching tool_result", () => {
+  for (const terminal of [
+    event("assistant_message", { text: "Done" }),
+    event("error", { message: "Failed" }),
+    event("status", { status: "interrupted", message: "Stopped" }),
+  ]) {
+    const timeline = createSessionTimeline()
+    timeline.append(event("tool_call", { callId: "compact-1", name: "Compact conversation" }))
+    assert.ok(timeline.snapshot().compactions.has("run"))
+    timeline.append(terminal)
+    assert.equal(timeline.snapshot().compactions.has("run"), false,
+      `compactionStartedAt should clear on ${terminal.kind} ${JSON.stringify(terminal.payload)}`)
+  }
+})
+
+test("reloading with in-flight compaction events restores compactionStartedAt", () => {
+  const startAt = "2026-01-01T00:00:00.000Z"
+  const callEvent = { ...event("tool_call", { callId: "compact-1", name: "Compact conversation" }), createdAt: startAt }
+  // No tool_result — compaction is still in flight
+  const snap = createSessionTimeline([callEvent]).snapshot()
+  assert.equal(snap.compactions.get("run")?.startedAt, startAt, "in-flight compaction must survive a full replay")
+  // Followed by a result — compaction is finished
+  const snap2 = createSessionTimeline([
+    callEvent,
+    event("tool_result", { callId: "compact-1", isError: false }),
+  ]).snapshot()
+  assert.equal(snap2.compactions.has("run"), false)
+})
+
+test("compaction only clears for the originating run, and repeated progress preserves its start", () => {
+  const started = event("tool_call", { callId: "same", name: "Compact conversation" })
+  const timeline = createSessionTimeline([started])
+  timeline.append({ ...started, createdAt: "2026-01-01T00:00:01Z" })
+  timeline.append(event("tool_result", { callId: "same" }, "other"))
+  timeline.append(event("error", { message: "Other run failed" }, "other"))
+  assert.equal(timeline.snapshot().compactions.get("run")?.startedAt, started.createdAt)
+  timeline.append(event("status", { status: "idle" }))
+  assert.equal(timeline.snapshot().compactions.has("run"), false)
+})
+
+test("recalls the newest prompt the user sent from this UI", () => {
+  const timeline = createSessionTimeline()
+  assert.equal(lastUserPrompt(timeline.snapshot()), undefined)
+  timeline.append(event("user_message", { text: "First prompt" }, "first"))
+  timeline.append(event("assistant_message", { text: "Done." }, "first"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "First prompt")
+  timeline.append(event("user_message", { text: "Second prompt" }, "second"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
+  // Relayed and automatic messages are not what the user typed here.
+  timeline.append(event("user_message", { text: "From Slack", slack: { channel: "C1" } }, "third"))
+  timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
+  assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
 })

@@ -38,6 +38,8 @@ export const BlueprintSchema = z.object({
   imageRef: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   cpuLimit: z.string().default("2"),
+  // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
+  cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
@@ -113,6 +115,27 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     description: "Hermes coding harness via native ACP v1 stdio mode",
   },
   {
+    id: "antigravity",
+    slug: "antigravity",
+    name: "Antigravity",
+    version: "1.5.32",
+    adapterType: "acp",
+    command: "agy",
+    args: ["acp"],
+    nativeStatePaths: [".antigravity"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
+  },
+  {
     id: "custom",
     slug: "custom",
     name: "Custom ACP Harness",
@@ -142,7 +165,8 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     description: "Warm Pod pool on any standard Kubernetes cluster with S3 workspace checkpoints",
     imageRef: "moyai-sandbox:v2",
     runtimeProfile: "portable",
-    cpuLimit: "500m",
+    cpuLimit: "1",
+    cpuRequest: "500m",
     memoryLimit: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
@@ -182,5 +206,7 @@ export function looksLikeAutoRouterModel(modelId: string) {
 
 export function preferredHarness(modelId: string) {
   if (looksLikeAutoRouterModel(modelId)) return "claude-code"
-  return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
+  if (/claude|fable|opus|sonnet/i.test(modelId)) return "claude-code"
+  if (/gemini|antigravity/i.test(modelId)) return "antigravity"
+  return "codex"
 }

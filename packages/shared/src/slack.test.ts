@@ -1,9 +1,13 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { reviewSlackManifest, slackCredentialFormState, slackMessageUrl, slackVisibleText } from "./slack.js"
+import {
+  SLACK_COMMAND_KEYWORDS, SLACK_COMMANDS_SUMMARY, reviewSlackManifest, slackCredentialFormState,
+  slackMessageUrl, slackVisibleText,
+} from "./slack.js"
 
 const urls = {
   eventsUrl: "https://moyai.example.test/hooks/slack/events",
+  interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
 
@@ -71,6 +75,7 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   const app = { display_information: { name: "Moyai" } }
   const { updated } = reviewSlackManifest(app, urls)
   assert.equal(updated.settings.socket_mode_enabled, false)
+  assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
   assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
@@ -87,4 +92,13 @@ test("Slack permalinks identify the thread only for replies with a known root", 
 test("unfinished Slack markup cannot absorb the next link or channel", () => {
   const text = "<https://example.org/start <https://example.org/next|R&amp;D> <#C1|open <#C2|release>"
   assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
+})
+
+test("Slack command summary documents every supported slash command keyword", () => {
+  for (const keyword of SLACK_COMMAND_KEYWORDS) {
+    assert.ok(SLACK_COMMANDS_SUMMARY.includes(`/${keyword}`), `missing /${keyword} in SLACK_COMMANDS_SUMMARY`)
+  }
+  assert.match(SLACK_COMMANDS_SUMMARY, /@Moyai/)
+  assert.match(SLACK_COMMANDS_SUMMARY, /plain English/)
+  assert.match(SLACK_COMMANDS_SUMMARY, /`link` or `unlink`/)
 })

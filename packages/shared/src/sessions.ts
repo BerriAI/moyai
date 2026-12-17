@@ -37,6 +37,8 @@ export const SessionSchema = z.object({
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  // Computed on authenticated session detail responses. Never accepted as input.
+  botPersonalTools: z.boolean().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
@@ -53,6 +55,8 @@ export const SessionSchema = z.object({
   // published before this was recorded, or one inherited from another harness.
   checkpointNativeSessionId: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
+  // Included only in the owner's session list, including live snapshots.
+  lastUserMessage: z.object({ at: z.string(), text: z.string() }).optional(),
   lastActiveAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),

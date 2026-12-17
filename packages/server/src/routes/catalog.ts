@@ -8,6 +8,7 @@ import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { readDisabledHarnesses } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -17,10 +18,14 @@ export function registerCatalogRoutes(
   config: AppConfig,
   store: Store,
 ): void {
-  app.get("/api/harnesses", async () => ({
-    harnesses: orchestrator.listHarnesses(),
-    defaults: await resolveSessionDefaults(store, config),
-  }))
+  app.get("/api/harnesses", async () => {
+    const disabled = await readDisabledHarnesses(store)
+    return {
+      harnesses: await orchestrator.listEnabledHarnesses(disabled),
+      defaults: await resolveSessionDefaults(store, config, disabled),
+      queuesFollowUps: orchestrator.queuesFollowUps,
+    }
+  })
 
   app.get("/api/blueprints", async () => ({
     blueprints: orchestrator.listBlueprints(),

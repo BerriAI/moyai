@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
-import { BotSchema } from "@moyai/shared"
+import type { SkillsHub } from "../gateway/skills.js"
+import { BotSchema, Mentions } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -22,6 +23,7 @@ const BotUpdateSchema = BotSchema.pick({
 }).partial().strict()
 
 const DelegationSchema = z.object({
+  mentions: Mentions.optional(),
   prompt: z.string().trim().min(1, "Enter a task for this bot."),
   parentSessionId: z.string().min(1).optional(),
   operationKey: z.string().min(1).max(256).optional(),
@@ -32,6 +34,7 @@ export function registerBotRoutes(
   config: AppConfig,
   store: Store,
   orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  skills: SkillsHub,
 ): void {
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -71,12 +74,13 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const existing = await store.getBot(id)
-    if (!existing || existing.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
-    const parsed = BotUpdateSchema.safeParse(request.body ?? {})
-    if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
-    const bot = BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() })
-    await store.upsertBot(bot)
+    const bot = await store.withTaskLock(id, null, async tx => {
+      const existing = await tx.getBot(id)
+      if (!existing || existing.ownerId !== user.id) return null
+      const patch = BotUpdateSchema.parse(request.body ?? {})
+      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt: new Date().toISOString() }))
+    })
+    if (!bot) return reply.status(404).send({ error: "Bot not found" })
     return { bot }
   })
 
@@ -100,7 +104,9 @@ export function registerBotRoutes(
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
-    const result = await orchestrator.startTask({ ...parsed.data, bot, userId: user.id, teamId: user.teamId })
+    const { mentions, ...task } = parsed.data
+    const selection = await skills.select(user.id, task.prompt, mentions)
+    const result = await orchestrator.startTask({ ...task, ...selection, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
   })
@@ -109,10 +115,17 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if ((await store.getBot(id))?.ownerId !== user.id) {
-      return reply.status(404).send({ error: "Bot not found" })
+    // Use the same bot lock as chat, task and schedule creation. Check all
+    // owners' dependencies without exposing another user's work.
+    const result = await store.withTaskLock(id, null, async tx => {
+      if ((await tx.getBot(id))?.ownerId !== user.id) return "missing"
+      if (await tx.botInUse(id)) return "in-use"
+      return await tx.deleteBot(id) ? "deleted" : "missing"
+    })
+    if (result === "missing") return reply.status(404).send({ error: "Bot not found" })
+    if (result === "in-use") {
+      return reply.status(409).send({ error: "This bot is still used by a chat, task, or automation. Remove those links before deleting it." })
     }
-    const ok = await store.deleteBot(id)
-    return reply.status(ok ? 200 : 404).send({ ok })
+    return { ok: true }
   })
 }

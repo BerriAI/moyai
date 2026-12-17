@@ -4,15 +4,31 @@ import { Client, defaultPayloadConverter, WorkflowNotFoundError } from "@tempora
 import { NativeConnection, Worker } from "@temporalio/worker"
 import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
-import { RunnerDisconnected, type SessionOrchestrator } from "./lifecycle.js"
+import { RunnerDisconnected, WarmCapacityWait, type SessionOrchestrator } from "./lifecycle.js"
 import type { AutomationScheduler } from "../routes/automations.js"
+import { waitForReadyReserve, type SandboxProvider } from "./opensandbox.js"
 import { startScheduleRelay } from "./schedules.js"
 import { startOutbox, startTurnReconciliation } from "./outbox.js"
 import { startWorkflowReconciliation } from "./workflow-reconciliation.js"
 import { sessionCommand, sessionWorkflow } from "./session-workflow.js"
 
-export async function startSessionWorker(config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler) {
+async function disposeUnstartedWorker(worker: Worker) {
+  // Temporal only releases the native worker and workflow isolates through run().
+  const running = worker.run()
+  if (worker.getState() === "RUNNING") worker.shutdown()
+  await running
+}
+
+export async function startSessionWorker(
+  config: AppConfig, store: PostgresStore, sessions: SessionOrchestrator, scheduler: AutomationScheduler,
+  sandboxes: SandboxProvider, signal: AbortSignal,
+) {
+  if (signal.aborted) return
   const connection = await NativeConnection.connect({ address: config.temporalAddress })
+  if (signal.aborted) {
+    await connection.close()
+    return
+  }
   const namespace = config.temporalNamespace
   const taskQueue = config.temporalTaskQueue
   const client = new Client({ connection, namespace })
@@ -45,6 +61,9 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
           if (error instanceof RunnerDisconnected) {
             throw ApplicationFailure.retryable(error.message, "RunnerDisconnected", error.workerId)
           }
+          if (error instanceof WarmCapacityWait) {
+            throw ApplicationFailure.retryable(error.message, "WarmCapacityWait")
+          }
           throw ApplicationFailure.retryable("Session activity interrupted", "SessionActivityInterrupted")
         } finally {
           clearInterval(timer)
@@ -72,11 +91,29 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
         }
       },
     },
+  }).catch(async error => {
+    await connection.close()
+    throw error
   })
-  const running = worker.run()
+  if (signal.aborted) {
+    try {
+      await disposeUnstartedWorker(worker)
+    } finally {
+      await connection.close()
+    }
+    return
+  }
+  // Gate turn consumption on this generation's verified ready reserve so a
+  // new deployment never picks up turns it could only serve by waiting or
+  // creating per turn. Enqueueing (outbox, schedules) starts right away; the
+  // previous generation's workers keep executing until this gate opens.
+  const gate = new AbortController()
+  const gated = waitForReadyReserve(sandboxes, gate.signal)
+  const running = gated.then(ready => (ready && !gate.signal.aborted ? worker.run() : undefined))
   const stopSchedules = startScheduleRelay(client, taskQueue, store)
   // Let the pod supervisor replace a dead poller instead of accepting stranded turns.
   running.catch(() => {
+    if (gate.signal.aborted) return
     console.error("Temporal session worker stopped unexpectedly")
     process.exitCode = 1
     process.kill(process.pid, "SIGTERM")
@@ -123,9 +160,15 @@ export async function startSessionWorker(config: AppConfig, store: PostgresStore
     }
   })
   return async () => {
+    gate.abort()
     const pending = stopOutbox()
-    if (worker.getState() === "RUNNING") worker.shutdown()
-    await Promise.allSettled([pending, running, stopSchedules(), stopReconciliation(), stopTurnReconciliation()])
+    // The run() continuation is attached to the gate first, so after this await
+    // the worker has either started (and reports RUNNING) or never will.
+    await gated.catch(() => {})
+    const state = worker.getState()
+    if (state === "RUNNING") worker.shutdown()
+    const stopping = state === "INITIALIZED" ? disposeUnstartedWorker(worker) : running
+    await Promise.allSettled([pending, stopping, stopSchedules(), stopReconciliation(), stopTurnReconciliation()])
     await connection.close()
   }
 }

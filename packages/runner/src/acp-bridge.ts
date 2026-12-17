@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { access, constants, lstat, readdir } from "node:fs/promises"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { access, constants, lstat, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
@@ -18,10 +20,11 @@ import {
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
-import { BACKGROUND_WAIT_INSTRUCTIONS, BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
+import { backgroundWaitInstructions } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
-import { getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { configuredServer } from "./relay.js"
+import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -113,6 +116,7 @@ export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
+  private streamedDelta = false
 
   append(data: string) {
     if (this.truncated || !data) return
@@ -123,10 +127,20 @@ export class ToolActivityOutput {
     this.truncated = data.length > written || Buffer.byteLength(data) > written
   }
 
+  appendDelta(data: string) {
+    this.streamedDelta = true
+    this.append(data)
+  }
+
   appendSnapshot(data: string, final: boolean) {
     const previous = this.buffer?.toString("utf8", 0, this.length) ?? ""
     const completedLines = previous.slice(0, previous.lastIndexOf("\n") + 1)
-    if (final || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
+    // A producer that distinguishes the keys (it streamed terminal_output_delta
+    // before) sends terminal_output only as a whole-output replacement, which
+    // may not extend the streamed bytes: claude-agent-acp re-sends a foreground
+    // command's result as a snapshot of the trimmed structured stdout. Only a
+    // producer that uses terminal_output alone may mean it as a chunk.
+    if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
     }
@@ -213,6 +227,25 @@ export function normalizePlanEntries(entries: unknown): PlanEntry[] {
 function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" | "terminal_output_delta") {
   const value = update._meta?.[key]
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
+}
+
+function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
+  if (update.status !== "failed") return
+  const meta = update._meta?.claudeCode
+  const response = field(meta, "toolResponse")
+  const kind = textField(meta, "nonExecutionKind")
+  if (!textField(response, "decisionReasonType") && !textField(response, "decisionReason")
+      && kind !== "permission-rule" && kind !== "user-rejected" && !kind?.startsWith("automode-")) return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text === "string" && text.trim()) {
+      return activityText(text, TOOL_ACTIVITY_LIMITS.output)
+    }
+  }
+  const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
+  if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -325,7 +358,7 @@ export function normalizeToolActivity(
     if (execute) {
       if (command?.trim()) details.command = activityText(command, limits.command)
       if (exitCode !== undefined) details.exitCode = exitCode
-      if (delta) terminal?.append(delta)
+      if (delta) terminal?.appendDelta(delta)
       else if (snapshot) terminal?.appendSnapshot(snapshot, final)
       const bufferedInline = contentChunks.join("") || result
       if (inlineOutput && bufferedInline) inlineOutput.appendSnapshot(bufferedInline, final)
@@ -415,6 +448,7 @@ type AcpTurn = RunnerTurnRequest & {
   skillServer?: LocalServer & { instructions: string }
   additionalServers?: Record<string, LocalServer>
 }
+type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
 
 function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
   switch (command) {
@@ -422,6 +456,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
+    case "agy": return { executable: "agy", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -437,13 +472,18 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    // OpenSandbox still constrains egress; the adapter keeps its approval,
+    // reviewer and filesystem policies when applying this workspace-write default.
+    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
+      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
-    OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey,
+    OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // Prewarmed Claude processes can serve a background wait on their first turn.
+    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
+    // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: String(computer ? 900_000 : BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS) } : {}),
+      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
   }
 }
 
@@ -481,7 +521,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -508,6 +548,26 @@ export function turnMcpServers(
     mcpServers.push({
       name: "moyai", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.delegation.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.sessionLookup) {
+    const parsed = assertHttpUrl(req.sessionLookup.url, { allowlist: false })
+    if (!/^\/api\/internal\/session-lookup\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid session lookup MCP path")
+    }
+    mcpServers.push({
+      name: "sessions", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.orchestration) {
+    const parsed = assertHttpUrl(req.orchestration.url, { allowlist: false })
+    if (!/^\/api\/internal\/orchestration\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid orchestration MCP path")
+    }
+    mcpServers.push({
+      name: "orchestration", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.hindsight) {
@@ -543,15 +603,33 @@ function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJ
   if (isDeepStrictEqual(prepared, expected)) return
   const { MCP_TOOL_TIMEOUT: preparedTimeout, ...preparedEnv } = prepared
   const { MCP_TOOL_TIMEOUT: expectedTimeout, ...expectedEnv } = expected
-  return preparedTimeout !== expectedTimeout && isDeepStrictEqual(preparedEnv, expectedEnv)
-    ? "mcp_timeout_mismatch" : "spawn_env_mismatch"
+  if (!isDeepStrictEqual(preparedEnv, expectedEnv)) return "spawn_env_mismatch"
+  if (preparedTimeout === expectedTimeout) return
+  return "mcp_timeout_mismatch"
 }
 
 const PREWARM_MODELS = new Map([
   ["claude-code", "anthropic/claude-fable-5"],
   ["codex", "gpt-5.4"],
-  ["hermes", "gpt-5.4"],
+  ["hermes", "anthropic/claude-fable-5"],
 ])
+
+function hermesRelayProfile(env: NodeJS.ProcessEnv, model: string, gatewayUrl: string) {
+  if (env.HERMES_MANAGED_DIR || existsSync("/etc/hermes")) return
+  const directory = mkdtempSync(join(tmpdir(), "moyai-hermes-route-"))
+  const name = `moyai-${randomUUID()}`
+  const provider = `custom:${name}`
+  try {
+    writeFileSync(join(directory, "config.yaml"), JSON.stringify({
+      providers: { [name]: { base_url: gatewayUrl, api_mode: "chat_completions" } },
+      model: { provider, default: model, base_url: gatewayUrl, api_mode: "chat_completions" },
+    }), { mode: 0o600 })
+    return { directory, gatewayUrl, selection: `${provider}:${model}` }
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
+}
 
 type LiveProcess = {
   command: string
@@ -570,6 +648,7 @@ type LiveProcess = {
   supportsSteering?: boolean
   prewarmModel?: string
   preparedSession?: NewSessionResponse
+  hermesRelayProfile?: ReturnType<typeof hermesRelayProfile>
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -577,6 +656,11 @@ type LiveProcess = {
   earlyAttach?: { key: string; routes: McpServer[]; settled: Promise<boolean> }
   stderrTail: string
   redactStderr?: (text: string) => string
+}
+
+function canUsePrewarm(req: AcpTurn): boolean {
+  return REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+    || req.harness.command === "hermes"
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
@@ -693,11 +777,22 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: NodeJS.Sig
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
   private readonly processes = new Map<string, LiveProcess>()
-  private readonly prepared = new Map<string, { entry: LiveProcess; harness: AcpTurn["harness"]; workspace: string; env: NodeJS.ProcessEnv }>()
+  private readonly prepared = new Map<string, {
+    entry: LiveProcess
+    harness: AcpTurn["harness"]
+    workspace: string
+    workspaceRoot: string
+    env: NodeJS.ProcessEnv
+    ready: Promise<void>
+    restore?: RestoredTurn
+    claim?: AcpTurn
+  }>()
   private readonly fingerprintKey = randomBytes(32)
   private readonly relay = new AcpRelay()
   private readonly maxProcesses: number
   private readonly idleMs: number
+  private readonly relayIdleMs: number
+  private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
   private readonly maxPromptDurationMs: number
@@ -710,13 +805,17 @@ export class AcpBridge {
   constructor(options: {
     maxProcesses?: number
     idleMs?: number
+    preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
     maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
   } = {}) {
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
-    this.idleMs = positiveInteger(options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS, 5 * 60_000)
+    const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
+    this.idleMs = positiveInteger(idleMs, 5 * 60_000)
+    this.relayIdleMs = positiveInteger(idleMs, 15 * 60_000)
+    this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
     const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
@@ -828,7 +927,9 @@ export class AcpBridge {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
-    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed]).then(() => {
+    const profileRemoved = exited.then(() => entry.hermesRelayProfile &&
+      rm(entry.hermesRelayProfile.directory, { recursive: true, force: true }))
+    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
       if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
       for (const [id, prepared] of this.prepared) {
         if (prepared.entry === entry) this.prepared.delete(id)
@@ -854,7 +955,7 @@ export class AcpBridge {
     return init
   }
 
-  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<boolean> {
+  async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
     const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
@@ -862,56 +963,123 @@ export class AcpBridge {
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
     if (this.closed || this.processes.size || this.prepared.size) return false
-    const results = await Promise.allSettled(candidates
+    const preparation = new AbortController()
+    const onAbort = () => preparation.abort(signal.reason)
+    signal.addEventListener("abort", onAbort, { once: true })
+    const preparations = candidates
       .filter((_, index) => available[index])
       .slice(0, this.maxProcesses)
-      .map(harness => this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, signal, relayBase)))
-    return results.some(result => result.status === "fulfilled" && result.value)
+      .map(harness => ({
+        id: harness.id,
+        ready: this.prepare(harness, PREWARM_MODELS.get(harness.id)!, cwd, resolve(workspaceDir), computer, preparation.signal, relayBase, waitFor !== undefined)
+          .catch(() => false),
+      }))
+    // Remove the listener only after all background work settles so that background adapters
+    // (e.g. Hermes on the #1152 early-return path) still receive the route deadline abort.
+    const allReady = Promise.all(preparations.map(({ ready }) => ready))
+      .finally(() => signal.removeEventListener("abort", onAbort))
+    if (waitFor) {
+      const preferred = await Promise.all(preparations.filter(({ id }) => waitFor.includes(id)).map(({ ready }) => ready))
+      if (preferred.some(Boolean)) return true
+    }
+    return (await allReady).some(Boolean)
+  }
+
+  async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
+    if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+      || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
+      || this.closed || this.prepared.size || this.processes.size) return
+    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
+    if (!available || signal.aborted || this.closed) return
+    const relayBase = await this.relay.listen()
+    if (signal.aborted || this.closed || this.prepared.size || this.processes.size) return
+    await this.prepare(req.harness, req.modelId, cwd, resolve(workspaceDir), computer, signal, relayBase, false, req)
+  }
+
+  async discardRestoredResume(runId: string): Promise<void> {
+    await Promise.all([...this.prepared.values()]
+      .filter(prepared => prepared.restore?.runId === runId)
+      .map(({ entry }) => this.dispose(entry)))
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
-    signal: AbortSignal, relayBase: string): Promise<boolean> {
+    signal: AbortSignal, relayBase: string, requireSession: boolean, restore?: RunnerTurnRequest,
+  ): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
-    const entry = this.spawnProcess(harness, cwd, (relay, git) => {
-      env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, {}, model, relay!.gatewayUrl))
-      return git!.environment(env)
-    }, "", undefined, null, relayBase, workspaceRoot)
+    let profile: ReturnType<typeof hermesRelayProfile>
+    let entry: LiveProcess
+    try {
+      entry = this.spawnProcess(harness, cwd, (relay, git) => {
+        const gatewayUrl = relay!.gatewayUrl
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, gatewayUrl))
+        if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
+        const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
+          : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
+        return git ? git.environment(spawnEnv) : spawnEnv
+      }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
+    } catch (error) {
+      if (profile) await rm(profile.directory, { recursive: true, force: true })
+      throw error
+    }
+    entry.hermesRelayProfile = profile
     entry.prewarmModel = model
-    const prepared = { entry, harness, workspace: resolve(cwd), env }
+    let finish!: () => void
+    const ready = new Promise<void>(resolve => { finish = resolve })
+    const prepared: NonNullable<ReturnType<typeof this.prepared.get>> = {
+      entry, harness, workspace: resolve(cwd), workspaceRoot, env, ready, restore: restore && {
+        runId: restore.runId, sessionId: restore.sessionId, writerEpoch: restore.writerEpoch, modelId: restore.modelId,
+      },
+    }
     this.prepared.set(harness.id, prepared)
     const expire = () => {
       if (this.prepared.get(harness.id) === prepared) return this.dispose(entry)
     }
-    const setup = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
+    const setup = AbortSignal.timeout(this.setupTimeoutMs)
     const dispose = () => void expire()
+    const onPrewarmAbort = () => { if (!prepared.claim) dispose() }
+    signal.addEventListener("abort", onPrewarmAbort, { once: true })
     setup.addEventListener("abort", dispose, { once: true })
     try {
-      setup.throwIfAborted()
+      signal.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
-      if (harness.id === "claude-code") {
-        await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
-      }
-      const prepareSession = async () => {
-        // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
-        // the same app-server when the route and headers are unchanged at claim.
-        if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
-          await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+      if (restore) {
+        const capabilities = entry.initialized.agentCapabilities
+        if (!capabilities?.sessionCapabilities?.resume && !capabilities?.loadSession) {
+          await expire()
+          return false
         }
-        return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
-          cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
-        })
+      } else {
+        if (harness.id === "claude-code") {
+          await entry.connection.agent.request("_providers/models", { candidateModels: [model] }).catch(() => {})
+        }
+        const prepareSession = async () => {
+          // An idle relay refuses discovery without a grant. Codex permits a 4xx and keeps
+          // the same app-server when the route and headers are unchanged at claim.
+          if (harness.command === "codex-acp" && entry.initialized?.agentCapabilities?.providers) {
+            await configureCodexProvider(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+          }
+          return entry.connection.agent.request<NewSessionResponse>(methods.agent.session.new, {
+            cwd, mcpServers: [], ...productSystemPromptField(entry.initialized?.agentCapabilities),
+          })
+        }
+        entry.preparedSession = await prepareSession().catch(() => undefined)
       }
-      entry.preparedSession = await prepareSession().catch(() => undefined)
+      if (requireSession && !entry.preparedSession?.sessionId) {
+        await expire()
+        return false
+      }
       setup.throwIfAborted()
       entry.connection.signal.throwIfAborted()
       entry.busy = false
-      entry.idleTimer = setTimeout(dispose, this.idleMs).unref()
+      if (!prepared.claim) entry.idleTimer = setTimeout(dispose, this.preparedIdleMs).unref()
       return true
     } catch {
       await expire()
       return false
     } finally {
       setup.removeEventListener("abort", dispose)
+      signal.removeEventListener("abort", onPrewarmAbort)
+      finish()
     }
   }
 
@@ -920,6 +1088,7 @@ export class AcpBridge {
     fingerprint: string,
     directGatewayKey: string | undefined,
     req: AcpTurn,
+    nativeSessionId: string | null,
     cwd: string,
     workspaceRoot: string,
     environment: (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => NodeJS.ProcessEnv,
@@ -930,6 +1099,7 @@ export class AcpBridge {
     relayBase?: string,
     leaseGit = false,
   ): Promise<LiveProcess> {
+    const waitForPreparation = AbortSignal.any([signal, AbortSignal.timeout(this.setupTimeoutMs)])
     for (;;) {
       signal.throwIfAborted()
       if (this.closed) throw new Error("ACP bridge is closed")
@@ -945,7 +1115,7 @@ export class AcpBridge {
           && Boolean(current.sessionId && current.capabilities?.sessionCapabilities?.resume)
         const invalidation = (current.cwd !== cwd && !canRebindCheckout) || current.fingerprint !== fingerprint ? "config_changed"
           : current.directGatewayKey !== directGatewayKey ? "credential_changed"
-          : current.sessionId !== req.nativeSessionId ? "session_changed"
+          : current.sessionId !== nativeSessionId ? "session_changed"
           : current.connection.signal.aborted || current.child.exitCode !== null || current.child.signalCode !== null
             ? "disconnected" : undefined
         if (invalidation) {
@@ -961,7 +1131,7 @@ export class AcpBridge {
         return current
       }
       const prepared = this.prepared.get(req.harness.id)
-      if (prepared) {
+      if (prepared && (!prepared.claim || prepared.claim === req)) {
         const { entry } = prepared
         const early = entry.earlyAttach
         if (early) {
@@ -969,9 +1139,14 @@ export class AcpBridge {
           signal.throwIfAborted()
           if (this.prepared.get(req.harness.id) !== prepared) continue
         }
+        const restore = prepared.restore
+        const resumeMatches = restore
+          ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
+            && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
+          : !nativeSessionId
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
-          ? "dead" : entry.busy ? "not_ready"
-          : !canClaimPrewarm ? "relay_ineligible" : req.nativeSessionId ? "resume_ineligible"
+          ? "dead"
+          : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
@@ -1004,13 +1179,30 @@ export class AcpBridge {
           }
         }
         if (!rejection) {
+          if (entry.busy) {
+            const abort = () => this.dispose(entry)
+            const abortPreparation = () => void abort()
+            waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
+            try {
+              if (waitForPreparation.aborted) await abort()
+              await prepared.ready
+            } finally {
+              waitForPreparation.removeEventListener("abort", abortPreparation)
+            }
+            signal.throwIfAborted()
+            if (waitForPreparation.aborted) {
+              reportPrewarmRejection("not_ready")
+              throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
+            }
+            continue
+          }
           this.prepared.delete(req.harness.id)
           clearTimeout(entry.idleTimer)
           entry.fingerprint = fingerprint
           entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
           entry.busy = true
           this.processes.set(key, entry)
-          for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
+          for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
           void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
           reportCache("prewarmed")
           return entry
@@ -1020,17 +1212,17 @@ export class AcpBridge {
         continue
       }
       if (this.prepared.size + this.processes.size >= this.maxProcesses) {
-        const oldestIdle = this.prepared.values().next().value?.entry ??
+        const oldestIdle = [...this.prepared.values()].find(({ claim }) => !claim)?.entry ??
           [...this.processes.values()].find(entry => !entry.busy || entry.disposal)
         if (!oldestIdle) throw new Error("ACP process capacity reached")
         await this.dispose(oldestIdle)
         continue
       }
       const entry = this.spawnProcess(req.harness, cwd, environment, fingerprint, directGatewayKey,
-        req.nativeSessionId, relayBase, leaseGit ? workspaceRoot : undefined)
+        nativeSessionId, relayBase, leaseGit ? workspaceRoot : undefined)
       entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
       this.processes.set(key, entry)
-      for (const { entry: unused } of this.prepared.values()) void this.dispose(unused)
+      for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
       reportCache("miss")
       reportPrewarmRejection("absent")
       void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
@@ -1097,7 +1289,29 @@ export class AcpBridge {
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     if (this.closed) throw new Error("ACP bridge is closed")
+    signal.throwIfAborted()
     const workspaceRoot = resolve(workspaceDir)
+    const prepared = this.prepared.get(req.harness.id)
+    if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
+      && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
+      && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
+      && (req.attribution["x-litellm-tags"] || req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
+      prepared.claim = req
+    }
+    try {
+      await this.dispatchTurn(req, workspaceRoot, signal, emit, addSecret)
+    } finally {
+      if (prepared?.claim === req && this.prepared.get(req.harness.id) === prepared) await this.dispose(prepared.entry)
+    }
+  }
+
+  private async dispatchTurn(
+    req: AcpTurn,
+    workspaceRoot: string,
+    signal: AbortSignal,
+    emit: (event: RunnerStreamEvent) => void,
+    addSecret?: (secret: string) => void,
+  ): Promise<void> {
     await Promise.all([...this.processes.values()]
       .filter(entry => !entry.busy && entry.owner?.workspaceRoot === workspaceRoot
         && entry.owner.sessionId === req.sessionId && entry.owner.writerEpoch < req.writerEpoch)
@@ -1107,7 +1321,7 @@ export class AcpBridge {
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command)) {
+      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
       } else {
         await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
@@ -1115,7 +1329,7 @@ export class AcpBridge {
       return
     }
     if (cached && !cached.busy) await this.dispose(cached)
-    await Promise.all([...this.prepared.values()].map(({ entry }) => this.dispose(entry)))
+    await Promise.all([...this.prepared.values()].filter(({ claim }) => !claim || claim === req).map(({ entry }) => this.dispose(entry)))
     emit({
       type: "status",
       code: req.replyServer ? "reply_unavailable" : undefined,
@@ -1168,10 +1382,11 @@ export class AcpBridge {
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
+        const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
-        const prewarmEligible = !turnScoped || (req.harness.command === "hermes" && !hasGitCredentials)
-        const useGatewayRelay = Boolean(req.gatewayModelMetadata) || (moyaiGateway &&
-          (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
+        const prewarmEligible = canUsePrewarm(req)
+        const useGatewayRelay = Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
+          (moyaiGateway && (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1183,7 +1398,7 @@ export class AcpBridge {
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
         const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
-        const leaseGit = !turnScoped && hasGitCredentials
+        const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh)) && hasGitCredentials
 
         let isOpenAiDirect = false
         try {
@@ -1229,7 +1444,7 @@ export class AcpBridge {
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
         for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, { ...req, nativeSessionId }, cwd, workspaceRoot,
+          const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
             environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible, relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
@@ -1259,6 +1474,9 @@ export class AcpBridge {
           }
           let streamingPrompt = false
           let firstTokenRecorded = false
+          let firstThoughtRecorded = false
+          let firstMessageRecorded = false
+          let firstTextRecorded = false
           let sessionId = entry.sessionId
           let cancelTimer: NodeJS.Timeout | undefined
           let promptContext: Context = context.active()
@@ -1339,6 +1557,14 @@ export class AcpBridge {
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
               resetPromptTimeout()
               const { update } = params
+              if (!firstThoughtRecorded && update.sessionUpdate === "agent_thought_chunk") {
+                firstThoughtRecorded = true
+                promptSpan?.addEvent("first_thought")
+              }
+              if (!firstMessageRecorded && update.sessionUpdate === "agent_message_chunk") {
+                firstMessageRecorded = true
+                promptSpan?.addEvent("first_message")
+              }
               if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
                 thoughtStream.output = appendBoundedText(thoughtStream, update.content.text, MAX_RAW_THOUGHT_BYTES)
                 if (!thoughtTimer && !thoughtEmitted.endsWith(TRUNCATED)) {
@@ -1365,6 +1591,10 @@ export class AcpBridge {
                 if (id && messageId && id !== messageId) finishSegment()
                 messageId = id ?? messageId
                 currentSegment += update.content.text
+                if (!firstTextRecorded && update.content.text) {
+                  firstTextRecorded = true
+                  promptSpan?.addEvent("first_text")
+                }
                 emit({ type: "delta", text: update.content.text })
                 return
               }
@@ -1470,7 +1700,10 @@ export class AcpBridge {
                 tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
                 tool.span.end()
               }
-              emit({ type: "tool_result", callId, output: "", details: tool?.details, isError })
+              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
+                ? claudePermissionDenial(update) : undefined
+              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
               const once = params.options.find(option => option.kind === "allow_once")
@@ -1538,11 +1771,34 @@ export class AcpBridge {
               if (entry.earlyAttach) await entry.relay?.end()
               signal.throwIfAborted()
               entry.relay?.begin(useGatewayRelay ? { url: gatewayBase,
-                headers: { Authorization: `Bearer ${req.gatewayApiKey}` },
+                headers: {
+                  ...(taggedDirectGateway && req.attribution),
+                  authorization: `Bearer ${req.gatewayApiKey}`,
+                },
                 codexCatalog: codexGatewayCatalog,
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
-              entry.git?.begin(req.env)
+              const refresh = req.gitHubRefresh
+              const server = refresh && configuredServer()
+              const refreshUrl = server && new URL("/api/internal/github/credential", server)
+              await entry.git?.begin(req.env, refresh && {
+                expiresAt: refresh.expiresAt,
+                repositories: refresh.repositories,
+                refresh: async repository => {
+                  if (!refreshUrl) return null
+                  const response = await fetch(refreshUrl, {
+                    method: "POST", headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ capability: refresh.capability, repository }),
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
+                  })
+                  if (!response.ok || signal.aborted) return null
+                  const { token, expiresAt } = await response.json() as Record<string, unknown>
+                  if (typeof token !== "string" || typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null
+                  addSecret?.(token)
+                  addRedactedSecret(token)
+                  return { token, expiresAt }
+                },
+              })
               if (entry.capabilities || entry.initialized) {
                 // A JSON-RPC method-not-found response also proves the transport is responsive.
                 await agent.request("moyai/health", {}).catch((error: unknown) => {
@@ -1585,6 +1841,7 @@ export class AcpBridge {
                   ...productSystemPromptField(caps),
                 }
                 let options: SessionConfigOption[] | null | undefined
+                let adoptedPreparedSession = false
                 let resumedSession = Boolean(sessionId)
                 const createNewSession = async () => {
                   const created = await withRunnerSpan(
@@ -1647,24 +1904,26 @@ export class AcpBridge {
                 } else if (preparedSession && (!mcpServers.length || attachedMcp)) {
                   sessionId = preparedSession.sessionId
                   options = preparedSession.configOptions
+                  adoptedPreparedSession = true
                 } else {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
                 const model = options?.find(option => option.category === "model")
-                const hermesGatewayModel = req.harness.command === "hermes" && moyaiGateway &&
+                const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
+                const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
                 const modelAlreadySelected =
-                  !useCodexCatalog && !hermesGatewayModel && model?.type === "select" &&
-                  (model.currentValue === req.modelId ||
-                    (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
-                if (modelAlreadySelected) {
-                  // Fresh claude-code sessions already receive ANTHROPIC_MODEL in env; skip redundant set_model probe.
-                } else {
+                  !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
+                    ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
+                      entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
+                    : model.currentValue === req.modelId ||
+                      (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
+                if (!modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
                       if (useCodexCatalog) {
@@ -1677,13 +1936,13 @@ export class AcpBridge {
                         })
                       } else {
                         await agent.request("session/set_model", { sessionId, modelId: hermesGatewayModel ?? req.modelId }).catch(error => {
-                          if (modelChanged || hermesGatewayModel) throw error
+                          if (retryModelSwitch || hermesGatewayModel) throw error
                         })
                       }
                     })
                   } catch (error) {
                     // Retry with the requested model in the child environment if the adapter will not switch.
-                    if (modelChanged && attempt === 0 && !signal.aborted && !this.closed) return false
+                    if (retryModelSwitch && attempt === 0 && !signal.aborted && !this.closed) return false
                     throw error
                   }
                 }
@@ -1729,7 +1988,7 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? BACKGROUND_WAIT_INSTRUCTIONS : null,
+                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
@@ -1853,7 +2112,7 @@ export class AcpBridge {
                   if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
                   entry.earlyAttach = undefined
                   entry.busy = false
-                  entry.idleTimer = setTimeout(expire, this.idleMs).unref()
+                  entry.idleTimer = setTimeout(expire, useGatewayRelay ? this.relayIdleMs : this.idleMs).unref()
                 }
               }
             }

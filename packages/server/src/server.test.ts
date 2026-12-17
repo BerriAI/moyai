@@ -10,12 +10,14 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
+import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
+import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
-import { MemoryStore, PostgresStore } from "./db/store.js"
+import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -33,6 +35,173 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+
+it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => false,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    const response = await server.app.inject({ url: "/readyz" })
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(response.json(), { ready: false })
+  } finally {
+    await server.close()
+  }
+  assert.equal(connect.mock.callCount(), 0)
+})
+
+it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  let workerCreating!: () => void
+  const creating = new Promise<void>(resolve => { workerCreating = resolve })
+  let workerCreated!: () => void
+  const finishCreating = new Promise<void>(resolve => { workerCreated = resolve })
+  t.mock.method(Worker, "create", async () => {
+    workerCreating()
+    await finishCreating
+    return { run: async () => {}, getState: () => "STOPPED" } as Worker
+  })
+  let ready = false
+  const sandboxes: SandboxProvider = {
+    connect: async () => assert.fail("unexpected sandbox connection"),
+    allocate: async () => assert.fail("unexpected allocation"),
+    checkActivity: async () => assert.fail("unexpected activity probe"),
+    release: async () => assert.fail("unexpected release"),
+    status: () => assert.fail("unexpected pool status"),
+    close: async () => {},
+    ready: async () => ready,
+  }
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    ready = true
+    const timeout = new AbortController()
+    try {
+      await Promise.race([
+        creating,
+        delay(2000, undefined, { signal: timeout.signal }).then(() => assert.fail("worker did not start")),
+      ])
+    } finally {
+      timeout.abort()
+    }
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    workerCreated()
+    const response = await server.app.inject("/readyz")
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { ready: true })
+  } finally {
+    workerCreated()
+    await server.close()
+  }
+})
+
+for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
+  it(`closes the server without waiting for ${phase}`, { timeout: 5000 }, async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+    })
+    const store = new PostgresStore("postgresql://localhost/postgres")
+    t.mock.method(store, "init", async () => {})
+    const cleanup: string[] = []
+    t.mock.method(store, "close", async () => { cleanup.push("store") })
+    t.mock.method(store, "subscribeCommands", () => () => {})
+    t.mock.method(store, "pendingCommands", async () => [])
+    t.mock.method(store, "turnRecoveryCandidates", async () => [])
+    t.mock.method(store, "leaseDeliveredTurns", async () => [])
+    t.mock.method(store, "pendingSchedules", async () => [])
+    let entered!: () => void
+    const entering = new Promise<void>(resolve => { entered = resolve })
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    t.after(release)
+    let connectionClosed!: () => void
+    const connectionClosing = new Promise<void>(resolve => { connectionClosed = resolve })
+    const connect = t.mock.method(NativeConnection, "connect", async () => {
+      if (phase === "Temporal connection") {
+        entered()
+        await blocked
+      }
+      return { close: async () => { connectionClosed() } } as NativeConnection
+    })
+    let workerStopped!: () => void
+    const running = new Promise<void>(resolve => { workerStopped = resolve })
+    const shutdown = t.mock.fn(workerStopped)
+    const create = t.mock.method(Worker, "create", async () => {
+      if (phase === "Temporal worker creation") {
+        entered()
+        await blocked
+      }
+      let state = "INITIALIZED"
+      return {
+        run: () => { state = "RUNNING"; return running },
+        getState: () => state,
+        shutdown,
+      } as unknown as Worker
+    })
+    let readinessChecks = 0
+    const sandboxes: SandboxProvider = {
+      allocate: async () => assert.fail("unexpected allocation"),
+      checkActivity: async () => assert.fail("unexpected activity probe"),
+      release: async () => assert.fail("unexpected release"),
+      status: () => assert.fail("unexpected pool status"),
+      close: async () => { cleanup.push("sandboxes") },
+      ready: async () => {
+        readinessChecks++
+        if (phase === "reserve readiness" || (phase === "worker readiness" && readinessChecks === 2)) {
+          entered()
+          await blocked
+        }
+        return true
+      },
+    }
+    const server = await createServer({ config, store, sandboxes })
+    await entering
+    await server.close()
+    assert.deepEqual(cleanup, ["sandboxes", "store"])
+    release()
+    if (phase === "Temporal worker creation" || phase === "worker readiness") {
+      await connectionClosing
+      assert.equal(shutdown.mock.callCount(), 1)
+    } else if (phase === "Temporal connection") {
+      await connectionClosing
+      assert.equal(create.mock.callCount(), 0)
+    } else {
+      await blocked
+      assert.equal(connect.mock.callCount(), 0)
+    }
+  })
+}
 
 describe("built web delivery", () => {
   async function fixture(t: TestContext) {
@@ -195,7 +364,7 @@ describe("built web delivery", () => {
   })
 })
 
-it("distinguishes a workspace finishing a turn from an available workspace with no repositories", async t => {
+it("allows Git status during a turn but rejects a checkpointing workspace", async t => {
   const runner = createHttpServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" })
     res.end(JSON.stringify({ repositories: [], truncated: false }))
@@ -210,17 +379,173 @@ it("distinguishes a workspace finishing a turn from an available workspace with 
   })
   t.after(() => server.close())
   const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
-  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "running" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "checkpointing" })
   const url = `/api/sessions/${session.id}/git`
   const unavailable = await server.app.inject({ url })
   assert.equal(unavailable.statusCode, 409, unavailable.body)
-  await server.store.updateSession(session.id, { status: "idle" })
-  const empty = await server.app.inject({ url })
-  assert.equal(empty.statusCode, 200, empty.body)
-  assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+  for (const status of ["running", "waiting_approval", "idle", "failed"] as const) {
+    await server.store.updateSession(session.id, { status })
+    const empty = await server.app.inject({ url })
+    assert.equal(empty.statusCode, 200, empty.body)
+    assert.deepEqual(empty.json(), { repositories: [], truncated: false })
+  }
 })
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string) {
+it("uses GitHub rather than the workspace catalog for the session Git default branch", async t => {
+  const repo = {
+    path: "repositories/example/project", repository: "example/project", branch: "develop", defaultBranch: "develop",
+    dirty: false, ahead: 0, upstream: "origin/develop",
+    lastCommit: { id: "a".repeat(40), subject: "Update docs", body: "" },
+  }
+  const runner = createHttpServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ repositories: [repo], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const branchLookup = t.mock.method(GitHubAccess.prototype, "sessionPullRequestStatus", async () => ({
+    defaultBranch: "main", openPullRequest: undefined,
+  }))
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const response = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json(), { repositories: [{ ...repo, defaultBranch: "main" }], truncated: false })
+  assert.deepEqual(branchLookup.mock.calls[0]?.arguments, ["user-dev", repo.repository, repo.branch])
+  branchLookup.mock.mockImplementation(async () => { throw new Error("GitHub unavailable") })
+  const unavailable = await server.app.inject({ url: `/api/sessions/${session.id}/git` })
+  assert.equal(unavailable.statusCode, 200, unavailable.body)
+  const { defaultBranch, ...checkout } = repo
+  assert.deepEqual(unavailable.json(), { repositories: [checkout], truncated: false })
+})
+
+it("downloads a session file patch as an attachment for its owner and keeps the runner's size error explicit", async t => {
+  const patch = Buffer.from(`diff --git a/src/notes.txt b/src/notes.txt\n${"+x\n".repeat(4000)}`)
+  assert.ok(patch.byteLength > 8192, `expected a patch above the preview size, got ${patch.byteLength} bytes`)
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname !== "/git/patch") return void res.end(JSON.stringify({ repositories: [], truncated: false }))
+    if (url.searchParams.get("file") === "big.txt") {
+      res.statusCode = 413
+      return void res.end(JSON.stringify({ error: "This file's patch is larger than 1 MiB. Commit and push the branch to review it on GitHub." }))
+    }
+    res.end(JSON.stringify({ patch: patch.toString("base64") }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  // The dev-mode caller is user-dev; a session owned by someone else stays hidden.
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 7 })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(denied.statusCode, 404, denied.body)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 3 })
+  const download = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=src/notes.txt` })
+  assert.equal(download.statusCode, 200, download.body)
+  assert.equal(download.headers["content-disposition"], 'attachment; filename="notes.txt.patch"')
+  assert.equal(download.headers["x-content-type-options"], "nosniff")
+  assert.ok(!String(download.headers["content-type"]).includes("html"), String(download.headers["content-type"]))
+  assert.deepEqual(download.rawPayload, patch)
+  assert.deepEqual(requests, [`/git/patch?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: ".", file: "src/notes.txt" })}`])
+
+  const oversize = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.&file=big.txt` })
+  assert.equal(oversize.statusCode, 413, oversize.body)
+  assert.match((oversize.json() as { error: string }).error, /1 MiB/)
+
+  const invalid = await server.app.inject({ url: `/api/sessions/${session.id}/git/patch?path=.` })
+  assert.equal(invalid.statusCode, 400, invalid.body)
+})
+
+it("proxies workspace browsing and changed files to the runner for the session owner", async t => {
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname === "/git/changes") {
+      return void res.end(JSON.stringify({ files: [{ file: "src/app.ts", status: "modified" }], truncated: false }))
+    }
+    if (url.pathname === "/workspace/list") {
+      return void res.end(JSON.stringify({ entries: [{ name: "src", kind: "dir" }, { name: "README.md", kind: "file", size: 12 }], truncated: false }))
+    }
+    if (url.pathname === "/workspace/file") {
+      if (url.searchParams.get("file") === "missing.txt") {
+        res.statusCode = 404
+        return void res.end(JSON.stringify({ error: "This file does not exist in the workspace." }))
+      }
+      return void res.end(JSON.stringify({ content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false }))
+    }
+    res.end(JSON.stringify({ repositories: [], truncated: false }))
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/workspace/files` })
+  assert.equal(denied.statusCode, 404, denied.body)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "running", writerEpoch: 3 })
+
+  const changes = await server.app.inject({ url: `/api/sessions/${session.id}/git/changes?path=.` })
+  assert.equal(changes.statusCode, 200, changes.body)
+  assert.deepEqual(changes.json(), { files: [{ file: "src/app.ts", status: "modified" }], truncated: false })
+  assert.equal(changes.headers["cache-control"], "private, no-store")
+
+  const listing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/files?dir=repositories` })
+  assert.equal(listing.statusCode, 200, listing.body)
+  assert.deepEqual(listing.json(), { entries: [{ name: "src", kind: "dir" }, { name: "README.md", kind: "file", size: 12 }], truncated: false })
+
+  const file = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=README.md` })
+  assert.equal(file.statusCode, 200, file.body)
+  assert.deepEqual(file.json(), { content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false })
+
+  const missing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=missing.txt` })
+  assert.equal(missing.statusCode, 404, missing.body)
+
+  const binding = new URLSearchParams({ sessionId: session.id, writerEpoch: "3" })
+  assert.deepEqual(requests, [
+    `/git/changes?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: "." })}`,
+    `/workspace/list?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", dir: "repositories" })}`,
+    `/workspace/file?${binding}&file=README.md`,
+    `/workspace/file?${binding}&file=missing.txt`,
+  ])
+
+  await server.store.updateSession(session.id, { status: "checkpointing" })
+  const unavailable = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/files` })
+  assert.equal(unavailable.statusCode, 409, unavailable.body)
+})
+
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
@@ -279,6 +604,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     LITELLM_API_KEY: gatewayApiKey,
     DATABASE_URL: databaseUrl,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
   }) })
   t.after(() => server.close())
 
@@ -474,6 +800,175 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(prompts, ["Use the fake gateway"])
   })
 
+  it("checkpoints and releases a zero-idle-timeout sandbox when its turn finishes", async t => {
+    const { server, checkpointDir } = await harnessSwitchFixture(
+      t, undefined, undefined, undefined, JSON.stringify({ "portable-default": 0 }),
+    )
+    const response = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt: "Do work" } })
+    assert.equal(response.statusCode, 201, response.body)
+    const { session, run } = response.json()
+    let released = false
+    for (let attempt = 0; attempt < 150; attempt++) {
+      released = (await server.store.listEvents(session.id)).some(event => event.kind === "sandbox_released")
+      if (released) break
+      await delay(20)
+    }
+    assert.ok(released, "the turn should release the sandbox without waiting for the periodic reaper")
+    assert.equal((await server.store.getRun(run.id))?.status, "completed")
+    const paused = await server.store.getSession(session.id)
+    assert.equal(paused?.status, "paused")
+    assert.equal(paused.sandboxId, null)
+    assert.ok(paused.latestCheckpointKey)
+    await access(join(checkpointDir, paused.latestCheckpointKey))
+  })
+
+  it("accepts a next prompt during an idle checkpoint and restores the workspace", { timeout: 5000 }, async t => {
+    let checkpointStarted!: () => void
+    const started = new Promise<void>(resolve => { checkpointStarted = resolve })
+    let resumeCheckpoint!: () => void
+    const resume = new Promise<void>(resolve => { resumeCheckpoint = resolve })
+    t.after(resumeCheckpoint)
+    const { server, send, workspaceFor } = await harnessSwitchFixture(
+      t, async () => { checkpointStarted(); await resume }, undefined, undefined, JSON.stringify({ "portable-default": 0 }),
+    )
+    const response = await server.app.inject({
+      method: "POST", url: "/api/sessions", payload: { harnessId: "claude-code", prompt: "Start work" },
+    })
+    assert.equal(response.statusCode, 201, response.body)
+    const sessionId: string = response.json().session.id
+    await started
+    await writeFile(join(await workspaceFor(sessionId), "work.txt"), "Previous work")
+    const store = server.store
+    const getSession = store.getSession.bind(store)
+    let observedCheckpoint!: () => void
+    const observed = new Promise<void>(resolve => { observedCheckpoint = resolve })
+    t.mock.method(store, "getSession", async (id: string) => {
+      const session = await getSession(id)
+      if (session?.id === sessionId && session.status === "checkpointing") observedCheckpoint()
+      return session
+    })
+    const next = server.app.inject({
+      method: "POST", url: `/api/sessions/${sessionId}/messages`, payload: { content: "Continue work" },
+    })
+    // Do not let the upload finish until admission has seen the checkpoint in progress.
+    try {
+      await Promise.race([observed, next])
+    } finally {
+      resumeCheckpoint()
+    }
+    const accepted = await next
+    assert.equal(accepted.statusCode, 202, accepted.body)
+    const { run } = accepted.json()
+    for (let attempt = 0; attempt < 150 && !(await store.getRun(run.id))?.finishedAt; attempt++) await delay(20)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    const events = await store.listEvents(sessionId)
+    assert.ok(events.some(event => event.runId === run.id && event.kind === "sandbox_resumed"))
+  })
+
+  it("renews without reaping a zero-idle-timeout sandbox while a durable turn is queued", async t => {
+    let checkpoints = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { checkpoints++ })
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const [previous] = await server.store.listRuns(sessionId)
+    await server.store.createRun({ ...previous!, id: "queued-run", operationKey: "queued-operation", status: "queued", finishedAt: null })
+    const orchestrator = server.orchestrator as unknown as {
+      durable: Store; config: ReturnType<typeof loadConfig>; sandboxes: SandboxProvider
+    }
+    orchestrator.durable = server.store
+    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const renewals: [string, number][] = []
+    orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(checkpoints, 0)
+    assert.deepEqual(renewals, [[session.sandboxId, 180], [session.sandboxId, 180]])
+    assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
+  })
+
+  it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
+    let started!: () => void
+    let resume!: () => void
+    const checkpointStarted = new Promise<void>(resolve => { started = resolve })
+    const checkpointGate = new Promise<void>(resolve => { resume = resolve })
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      started()
+      await checkpointGate
+    })
+    const sessionId = await createSource("Start work")
+    const [run] = await server.store.listRuns(sessionId)
+    await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
+    await server.store.updateSession(sessionId, { status: "running" })
+    const fetchImpl = globalThis.fetch
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (String(args[0]).endsWith(`/turns/${run!.id}/interrupt`)) return Response.json({ ok: false })
+      return fetchImpl(...args)
+    })
+    const orchestrator = server.orchestrator as unknown as { durable: object; config: ReturnType<typeof loadConfig> }
+    orchestrator.durable = {
+      getCommandTrace: async () => ({}),
+      withSession: server.store.withSession.bind(server.store),
+    }
+    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+
+    const delivery = server.orchestrator.deliverControl({
+      id: `interrupt-${run!.id}`, kind: "interrupt", runId: run!.id, sessionId,
+    })
+    try {
+      assert.equal(await Promise.race([
+        Promise.all([delivery, checkpointStarted]).then(([delivered]) => delivered),
+        delay(2000, false, { ref: false }),
+      ]), true)
+    } finally {
+      resume()
+    }
+    assert.equal((await server.store.getRun(run!.id))?.status, "interrupted")
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+      await delay(20)
+    }
+    assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+    assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+  })
+
+  for (const path of ["interruptSession", "recoverTurn"] as const) {
+    it(`reaps a zero-idle-timeout sandbox when ${path} finishes a queued turn`, async t => {
+      const { server, createSource } = await harnessSwitchFixture(t)
+      const sessionId = await createSource("Start work")
+      const [previous] = await server.store.listRuns(sessionId)
+      const run = await server.store.createRun({
+        ...previous!, id: "queued-stop", operationKey: "queued-stop", status: "queued", finishedAt: null,
+      })
+      await server.store.appendEvent(sessionId, run.id, "user_message", { text: "Queued work" })
+      const orchestrator = server.orchestrator as unknown as { durable: object; config: ReturnType<typeof loadConfig> }
+      orchestrator.durable = {
+        hasCommand: async () => true,
+        withSession: (id: string, fn: (tx: Store, session: Session) => Promise<unknown>) =>
+          server.store.withSession(id, (tx, session) => fn(Object.assign(tx, {
+            claimTurn: async () => ({ submitted: false }),
+            hasDeliveredInterrupt: async () => true,
+          }), session)),
+      }
+      orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+
+      if (path === "interruptSession") {
+        assert.equal(await server.orchestrator.interruptSession(sessionId), true)
+      } else {
+        await server.orchestrator.recoverTurn(
+          { kind: "turn", id: run.id, runId: run.id, sessionId }, new AbortController().signal,
+        )
+      }
+      assert.equal((await server.store.getRun(run.id))?.status, "interrupted")
+      for (let attempt = 0; attempt < 150; attempt++) {
+        if ((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released")) break
+        await delay(20)
+      }
+      assert.equal((await server.store.getSession(sessionId))?.status, "paused")
+      assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+    })
+  }
+
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
     const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start work")
@@ -621,7 +1116,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(await started, "portable-default")
   })
 
-  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+  async function sandboxCreatePayload(t: TestContext, blueprintResources?: object, blueprintId?: string) {
     const requests: Request[] = []
     t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
       const request = new Request(...args)
@@ -637,14 +1132,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
+      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
-    const blueprint = server.orchestrator.getBlueprint()
+    const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
-    const payload = await requests[0].json() as { resourceLimits: unknown }
-    assert.deepEqual(payload.resourceLimits, { cpu: "500m", memory: "4Gi" })
+    return await requests[0].json() as Record<string, unknown>
+  }
+
+  it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
+    const payload = await sandboxCreatePayload(t)
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
+  })
+
+  it("leaves resourceRequests absent for blueprints without a CPU request", async t => {
+    const payload = await sandboxCreatePayload(t, undefined, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.equal("resourceRequests" in payload, false)
+  })
+
+  it("keeps the default portable CPU request under a memory-only override", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { memory: "32Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "32Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "32Gi" })
+  })
+
+  it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -670,9 +1195,47 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
+    assert.equal(portable.cpuRequest, undefined)
     assert.equal(portable.memoryLimit, "32Gi")
     assert.equal(kvm.cpuLimit, "2")
+    assert.equal(kvm.cpuRequest, undefined)
     assert.equal(kvm.memoryLimit, "16Gi")
+  })
+
+  it("applies an explicit cpuRequest override to the blueprint", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
+    })
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const portable = server.orchestrator.getBlueprint("portable-default")
+    assert.equal(portable.cpuLimit, "1")
+    assert.equal(portable.cpuRequest, "250m")
+    assert.equal(portable.memoryLimit, "4Gi")
+  })
+
+  it("parses non-negative integer idle timeouts by blueprint ID", () => {
+    const parse = (timeouts?: Record<string, unknown>) => loadConfig({
+      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+    })
+    assert.equal(parse().blueprintIdleTimeouts, undefined)
+    assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
+      "portable-default": 0, "fast-sandbox-kvm": 42,
+    })
+    for (const invalid of [{ unknown: 0 }, { "portable-default": -1 }, { "portable-default": 1.5 }, { "portable-default": "0" }]) {
+      assert.throws(() => parse(invalid), /blueprintIdleTimeouts/)
+    }
+  })
+
+  it("rejects CPU requests above the blueprint's effective limit", () => {
+    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
+      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+    })
+    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
+    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
+    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
@@ -779,7 +1342,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 4)
+      assert.equal(harnessesRes.json().harnesses.length, 5)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1170,6 +1733,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
+    const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
+    const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
+    assert.equal(row.lastUserMessage.text, splitPrompt)
+    assert.equal(row.title, explicitTitle)
   })
 
   it("reinjects the handoff when the first target turn fails before starting a native session", async t => {
@@ -1840,6 +2407,37 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const opts = (checkpointDispatcher as unknown as Record<symbol, { headersTimeout?: number, bodyTimeout?: number }>)[sym]
     assert.equal(opts.headersTimeout, 0)
     assert.equal(opts.bodyTimeout, 0)
+  })
+
+  it("reserves time for upload before the runner checkpoint request expires", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sourceIds = [
+      await createSource("Start on Claude Code"),
+      await createSource("Another Claude Code session"),
+    ]
+    const orchestrator = server.orchestrator as unknown as { storage: CheckpointStorage }
+    const local = orchestrator.storage
+    const relay: CheckpointStorage = { ...local, checkpointTransferTimeoutMs: CHECKPOINT_TRANSFER_TIMEOUT_MS }
+    const realFetch = globalThis.fetch
+    const archiveBudgets: unknown[] = []
+    const deadlines: number[] = []
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms) })
+    t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input).endsWith("/checkpoint")) {
+        const { archiveBudgetMs } = JSON.parse(String(init?.body)) as { archiveBudgetMs?: number }
+        archiveBudgets.push(archiveBudgetMs)
+      }
+      return realFetch(input, init)
+    })
+
+    await server.orchestrator.checkpointAndRelease(sourceIds[0]!)
+    orchestrator.storage = relay
+    await server.orchestrator.checkpointAndRelease(sourceIds[1]!)
+
+    assert.deepEqual(archiveBudgets, [local, relay].map(storage =>
+      checkpointRunnerBudgetMs(storage) - (storage.checkpointTransferTimeoutMs ?? 0) - CHECKPOINT_UPLOAD_MARGIN_MS))
+    assert.ok(deadlines.includes(checkpointRunnerBudgetMs(relay)), "the request retains the full relay transfer window")
   })
 
   it("resumes only the checkpointed native session after an interrupted turn loses its sandbox", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {

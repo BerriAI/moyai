@@ -17,7 +17,7 @@ import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -30,9 +30,12 @@ import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerDelegation } from "./routes/delegation.js"
+import { registerOrchestration } from "./routes/orchestration.js"
+import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
@@ -42,7 +45,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
-import { registerGitHubRoutes } from "./routes/github.js"
+import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -145,13 +148,36 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
-  const stopWorker = config.temporalEnabled && store instanceof PostgresStore
-    ? await (await import("./runtime/temporal.js")).startSessionWorker(config, store, orchestrator, scheduler)
-    : undefined
+  const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
+  const workerStartup = new AbortController()
+  let stopWorker: (() => Promise<void>) | undefined
+  const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
+  if (config.temporalEnabled && store instanceof PostgresStore) {
+    const { startSessionWorker } = await import("./runtime/temporal.js")
+    const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
+    if (deferWorkerStart) {
+      void (async () => {
+        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        const stop = await start()
+        if (workerStartup.signal.aborted) await stop?.()
+        else stopWorker = stop
+      })().catch(error => {
+        if (workerStartup.signal.aborted) {
+          console.error("Temporal session worker failed to clean up after shutdown", error)
+          return
+        }
+        console.error("Temporal session worker failed to start", error)
+        process.exitCode = 1
+        process.kill(process.pid, "SIGTERM")
+      })
+    } else {
+      stopWorker = await start()
+    }
+  }
 
   const app = Fastify({ logger: false, return503OnClosing: false })
   app.get("/readyz", async (_request, reply) => {
-    const ready = await sandboxes.ready?.().catch(() => false) ?? true
+    const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
   })
   if (config.otelEndpoint) {
@@ -203,14 +229,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings })
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerBotRoutes(app, config, store, orchestrator)
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   registerDelegation(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator)
+  registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack)
@@ -223,6 +252,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
+  app.addHook("onReady", async () => {
+    orchestrator.wakes.start()
+    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+  })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
   const secret = checkpointSecret(config)
@@ -280,9 +315,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   let closing: Promise<void> | undefined
   async function close() {
     drainingHttp = true
+    workerStartup.abort()
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
+    await orchestrator.wakes.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()

@@ -31,6 +31,13 @@ type Link = { clientId: string; login: string; linkId?: string; token: string; e
 
 const appKey = "workspace:github:app"
 const developmentSecret = randomBytes(32).toString("base64url")
+
+export function githubDeploymentSecret(config: AppConfig, store: Store): string {
+  return config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32
+    ? config.sessionSecret
+    : config.authMode === "proxy" ? config.authProxySecret ?? ""
+    : config.authMode === "dev" && store instanceof MemoryStore ? developmentSecret : ""
+}
 const linkKey = (userId: string) => `workspace:github:link:${userId}`
 const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
@@ -56,10 +63,7 @@ export class GitHubConnections {
     private readonly fetcher: typeof fetch,
     private readonly now: () => number,
   ) {
-    this.secret = this.config.sessionSecret !== DEFAULT_SESSION_SECRET && this.config.sessionSecret.length >= 32
-      ? this.config.sessionSecret
-      : this.config.authMode === "proxy" ? this.config.authProxySecret ?? ""
-      : this.config.authMode === "dev" && this.store instanceof MemoryStore ? developmentSecret : ""
+    this.secret = githubDeploymentSecret(config, store)
     this.box = new SecretBox(this.secret, "moyai-github-v1")
   }
 
