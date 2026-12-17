@@ -1,11 +1,12 @@
-import { MAX_UPLOAD_BYTES, GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
 import { execFile } from "node:child_process"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
+import { buffer } from "node:stream/consumers"
+import { finished, pipeline } from "node:stream/promises"
 import { promisify } from "node:util"
 import { configuredServer } from "./relay.js"
 
@@ -94,9 +95,9 @@ export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSi
 
 type Preview = { path: string; mimeType: string; digest: Buffer }
 
-// Use the runner's screen capture encoder on the verified bytes, never a workspace path.
+// Feed the encoder through a pipe so it never opens a workspace path.
 const run = promisify(execFile)
-async function imagePreview(bytes: Buffer, mimeType: string, allowance: number, signal: AbortSignal) {
+async function imagePreview(bytes: Readable, mimeType: string, allowance: number, signal: AbortSignal) {
   const codec = mimeType === "image/jpeg" ? "mjpeg" : mimeType.slice("image/".length)
   const edge = Math.min(2048, Math.floor(Math.sqrt(allowance)))
   const resize = `scale='min(iw,${edge})':'min(ih,${edge})':force_original_aspect_ratio=decrease`
@@ -104,9 +105,12 @@ async function imagePreview(bytes: Buffer, mimeType: string, allowance: number, 
     "-v", "error", "-nostdin", "-protocol_whitelist", "pipe", "-f", "image2pipe", "-c:v", codec,
     "-max_pixels", "50000000", "-i", "pipe:0", "-frames:v", "1", "-vf", resize, "-q:v", "4", "-f", "mjpeg", "pipe:1",
   ], { encoding: "buffer", maxBuffer: allowance, timeout: 5000, signal })
-  // FFmpeg may close stdin after the first frame of an animation.
-  encoding.child.stdin?.on("error", () => {}).end(bytes)
-  return (await encoding).stdout
+  // FFmpeg can close its pipe after the first frame. Finish hashing the whole file.
+  const input = encoding.child.stdin!
+  input.on("error", () => {}).on("close", () => bytes.resume())
+  bytes.pipe(input)
+  const [result] = await Promise.all([encoding, finished(bytes)])
+  return result.stdout
 }
 
 // Choose previews in message order, after all parallel transfers settle.
@@ -123,13 +127,14 @@ async function inlineImages(workspace: string, candidates: Preview[], signal: Ab
     try {
       const { handle, size } = await openAttachment(workspace, candidate.path)
       try {
-        if (!size || size > MAX_UPLOAD_BYTES) continue
-        const bytes = Buffer.alloc(size)
-        const { bytesRead } = await handle.read(bytes)
-        // A running agent can change a workspace path between staging and delivery.
-        if (bytesRead !== size || !createHash("sha256").update(bytes).digest().equals(candidate.digest)) continue
+        if (!size) continue
+        const bytes = handle.createReadStream({ end: size - 1, autoClose: false, signal })
+        const hash = createHash("sha256")
+        bytes.on("data", chunk => hash.update(chunk))
         const resize = 4 * Math.ceil(size / 3) > allowance
-        const preview = resize ? await imagePreview(bytes, candidate.mimeType, allowance, signal) : bytes
+        const preview = resize ? await imagePreview(bytes, candidate.mimeType, allowance, signal) : await buffer(bytes)
+        // A running agent can change a workspace path between staging and delivery.
+        if (!hash.digest().equals(candidate.digest)) continue
         const data = preview.toString("base64")
         if (!data || data.length > remaining) continue
         images.push({ type: "image", mimeType: resize ? "image/jpeg" : candidate.mimeType, data })

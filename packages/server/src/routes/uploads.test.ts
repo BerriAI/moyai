@@ -20,7 +20,9 @@ test("uploads validate file contents and require both session ownership and the 
     method: "POST", url: "/api/uploads", query: { name }, payload,
     headers: { ...owner, "content-type": "application/vnd.moyai.upload" },
   })
-  const bytes = Buffer.from("# Quarterly notes")
+  const boundary = Buffer.alloc(1024 * 1024 - 1, 65)
+  const bytes = Buffer.concat([boundary, Buffer.from("🗿 notes")])
+  assert.equal((await upload("incomplete.md", bytes.subarray(0, boundary.length + 2))).statusCode, 400)
   for (const name of ["../hello.txt", "photo.png", "file.zip", "payload.exe"]) {
     assert.equal((await upload(name, bytes)).statusCode, 400)
   }
@@ -28,7 +30,12 @@ test("uploads validate file contents and require both session ownership and the 
   const first = await upload("notes.md", bytes)
   assert.equal(first.statusCode, 201)
   const { id } = first.json()
-  const removed = (await upload("also.txt", bytes)).json().id
+  const zip = Buffer.alloc(20 * 1024 * 1024 + 1)
+  zip.write("PK\x03\x04")
+  const large = await upload("archive.zip", zip)
+  assert.equal(large.statusCode, 201)
+  assert.equal(large.json().size, zip.length)
+  const removed = large.json().id
   await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
   const session = await orchestrator.createSession({ userId: "owner" })
@@ -45,6 +52,7 @@ test("uploads validate file contents and require both session ownership and the 
   assert.equal((await app.inject({ url: `/api/sessions/${session.id}/uploads/${id}` })).statusCode, 401)
   const file = await download()
   assert.deepEqual(file.rawPayload, bytes)
+  assert.equal(Number(file.headers["content-length"]), bytes.length)
   assert.equal(file.headers["x-content-type-options"], "nosniff")
   assert.match(String(file.headers["content-disposition"]), /^attachment/)
   const read = (token: string) => app.inject({

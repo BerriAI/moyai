@@ -18,25 +18,44 @@ export interface AttachmentStore {
 
 // Validate the declared length before publishing any part of an attachment.
 // Stream in bounded chunks without holding a database connection across I/O.
-async function ingest(source: Source, put: (data: Buffer, seq: number) => Promise<void>) {
-  let total = 0, pending = 0, seq = 0
-  const chunks: Buffer[] = []
-  const flush = async () => {
-    await put(Buffer.concat(chunks, pending), seq++)
-    chunks.length = pending = 0
-  }
-  for await (const piece of await source.read()) {
-    source.signal.throwIfAborted()
+export async function* attachmentChunks(body: Readable, size: number, signal?: AbortSignal) {
+  const chunkSize = 1024 * 1024
+  let total = 0, pending = 0
+  const parts: Buffer[] = []
+  for await (const piece of body) {
+    signal?.throwIfAborted()
     total += piece.length
-    if (total > source.size) throw new Error("Invalid attachment length.")
-    chunks.push(piece)
-    pending += piece.length
-    if (pending >= 1024 * 1024) await flush()
+    if (total > size) throw new Error("Invalid attachment length.")
+    let offset = 0
+    while (offset < piece.length) {
+      const length = Math.min(chunkSize - pending, piece.length - offset)
+      parts.push(piece.subarray(offset, offset + length))
+      pending += length
+      offset += length
+      if (pending === chunkSize) {
+        yield Buffer.concat(parts, pending)
+        parts.length = pending = 0
+      }
+    }
   }
-  if (total !== source.size) throw new Error("Incomplete attachment.")
-  if (pending) await flush()
-  source.signal.throwIfAborted()
+  if (total !== size) throw new Error("Incomplete attachment.")
+  if (pending) yield Buffer.concat(parts, pending)
+  signal?.throwIfAborted()
+}
+
+async function ingest(source: Source, put: (data: Buffer, seq: number) => Promise<void>) {
+  let seq = 0
+  for await (const data of attachmentChunks(await source.read(), source.size, source.signal)) await put(data, seq++)
   return seq
+}
+
+export async function attachmentFile(count: number, chunk: (seq: number) => Promise<Buffer>) {
+  const head = count ? await chunk(0) : Buffer.alloc(0)
+  async function* read() {
+    if (count) yield head
+    for (let i = 1; i < count; i++) yield await chunk(i)
+  }
+  return { head, body: Readable.from(read(), { objectMode: false }) }
 }
 
 export class PostgresAttachments implements AttachmentStore {
@@ -92,12 +111,7 @@ export class PostgresAttachments implements AttachmentStore {
       if (!row) throw new Error("Attachment unavailable.")
       return row.data
     }
-    const head = count ? await chunk(0) : Buffer.alloc(0)
-    async function* read() {
-      if (count) yield head
-      for (let i = 1; i < count; i++) yield await chunk(i)
-    }
-    return { head, body: Readable.from(read(), { objectMode: false }) }
+    return attachmentFile(count, chunk)
   }
 }
 

@@ -35,14 +35,13 @@ function DraftFile({ draft, update, remove, disabled }: {
     request.open("POST", `/api/uploads?name=${encodeURIComponent(file.name)}`)
     request.setRequestHeader("Content-Type", "application/vnd.moyai.upload")
     request.responseType = "json"
-    request.timeout = 120_000
     request.upload.onprogress = event => setProgress(Math.round(100 * event.loaded / file.size))
     request.onload = () => {
       const result = Upload.safeParse(request.response)
       if (request.status === 201 && result.success) update(key, { upload: result.data })
       else update(key, { error: request.response?.error || `Upload failed (${request.status}).` })
     }
-    request.onerror = request.ontimeout = () => update(key, { error: "Upload failed. Check your connection." })
+    request.onerror = () => update(key, { error: "Upload failed. Check your connection." })
     request.send(file)
     return () => request.abort()
   }, [file, key, update, upload, error])

@@ -5,6 +5,7 @@ import { buffer } from "node:stream/consumers"
 import { test } from "node:test"
 import { SessionSchema } from "@moyai/shared"
 import pg from "pg"
+import { attachmentChunks } from "./attachments.js"
 import { MemoryStore, PostgresStore } from "./store.js"
 
 for (const backend of ["memory", "postgres"] as const) {
@@ -101,7 +102,12 @@ for (const backend of ["memory", "postgres"] as const) {
     await store.createSession(session)
     await store.createSession(fork)
     const uploads = ["notes.txt", "guide.md"].map(name => ({ id: randomUUID(), name, size: name.length }))
-    for (const upload of uploads) await store.uploads.save(owner, upload, Buffer.from(upload.name))
+    const failed = { ...uploads[0], size: 1024 * 1024 + 1 }
+    await assert.rejects(store.uploads.save(owner, failed, attachmentChunks(Readable.from([Buffer.alloc(failed.size - 1)]), failed.size)), /Incomplete/)
+    await assert.rejects(store.uploads.originalSession(session, failed.id), /unavailable/)
+    for (const upload of uploads) {
+      await store.uploads.save(owner, upload, attachmentChunks(Readable.from([Buffer.from(upload.name)]), upload.size))
+    }
     const ids = uploads.map(file => file.id).reverse()
     const claim = (batch: string[], actor = session) => store.withSession(session.id, tx => tx.uploads.claim(actor, "run", batch))
     await assert.rejects(claim(ids, { ...session, teamId: null }), /unavailable/)
@@ -113,6 +119,8 @@ for (const backend of ["memory", "postgres"] as const) {
     await store.uploads.copy(session.id, fork.id)
     await store.deleteSession(session.id)
     assert.equal(await store.uploads.read(session.id, ids[0]), undefined)
-    assert.equal((await store.uploads.read(fork.id, ids[0]))?.bytes.toString(), "guide.md")
+    const file = await store.uploads.read(fork.id, ids[0])
+    assert.ok(file)
+    assert.equal((await buffer(file.body)).toString(), "guide.md")
   })
 }
