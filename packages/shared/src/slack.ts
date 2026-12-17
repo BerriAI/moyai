@@ -26,7 +26,7 @@ const manifest = z.object({
       request_url: z.string().optional(), bot_events: strings,
     }).passthrough().default({}),
     interactivity: z.object({
-      is_enabled: z.boolean().optional(), request_url: z.string().optional(),
+      is_enabled: z.boolean().optional(), request_url: z.string().optional(), message_menu_options_url: z.string().optional(),
     }).passthrough().default({}),
   }).passthrough().default({}),
 }).passthrough()
@@ -55,6 +55,9 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     { label: "Interactivity URL", ok: urls.interactiveUrl
       ? settings.interactivity.is_enabled === true && settings.interactivity.request_url === urls.interactiveUrl
       : settings.interactivity.is_enabled === true },
+    { label: "Options Load URL", ok: urls.interactiveUrl
+      ? settings.interactivity.message_menu_options_url === urls.interactiveUrl
+      : Boolean(settings.interactivity.message_menu_options_url) },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
@@ -67,6 +70,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   if (urls.interactiveUrl) {
     settings.interactivity.is_enabled = true
     settings.interactivity.request_url = urls.interactiveUrl
+    settings.interactivity.message_menu_options_url = urls.interactiveUrl
   }
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
   scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
