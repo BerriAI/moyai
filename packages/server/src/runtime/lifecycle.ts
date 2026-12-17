@@ -39,7 +39,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -966,6 +966,10 @@ export class SessionOrchestrator {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
+      }).catch(async error => {
+        // A failed first send must release the new task key so the same upload can be retried.
+        if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
+        throw error
       })
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })

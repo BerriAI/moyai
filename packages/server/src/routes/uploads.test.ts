@@ -65,6 +65,11 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.equal((await upload("a.png", Buffer.from("a"), crowd)).statusCode, 400)
   assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
   assert.equal((await send([left[1], left[24]], "read", crowd)).statusCode, 201)
+  // A bot task refused for one of its files can be sent again under the same key.
+  const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
+  const delegate = (uploadIds: string[]) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { operationKey, prompt: "read", uploadIds }, headers: crowd })
+  assert.equal((await delegate([left[2], left[0]])).statusCode, 409)
+  assert.equal((await delegate([left[2]])).statusCode, 201)
   const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`
   assert.equal((await app.inject({ url, headers: auth("other") })).statusCode, 404)
   assert.equal((await app.inject({ url })).statusCode, 401)
