@@ -1,9 +1,8 @@
 import React from "react"
-import ReactMarkdown from "react-markdown"
-import remarkGfm from "remark-gfm"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
+import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
@@ -32,9 +31,7 @@ function CopyResponse({ text }: { text: string }) {
 const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
   text: string; sessionId: string; media?: ComputerMedia[]
 }) {
-  return <div className="message-content">
-    <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={captureLinks(sessionId, media)}>{text}</ReactMarkdown>
-  </div>
+  return <Markdown text={text} urlTransform={captureLinks(sessionId, media)} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
