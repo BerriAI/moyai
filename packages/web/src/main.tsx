@@ -736,6 +736,13 @@ const chunkReloadDeps: ChunkReloadDeps = {
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
 
+// Opening a Slack link over an existing home tab changes only the fragment.
+// Run the same session check as a new tab, including SSO for expired grants.
+window.addEventListener("hashchange", () => {
+  const hash = new URLSearchParams(location.hash.slice(1))
+  if (hash.has("slack_sign_in") || hash.has("slack_profile_link")) location.reload()
+})
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
     <Root initialSlack={readSlackReturn()} />
