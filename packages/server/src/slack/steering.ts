@@ -7,6 +7,7 @@ import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProf
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
+import type { SlackChannelWatches } from "./watches.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
 type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; policyId?: string }
@@ -69,6 +70,7 @@ export class SlackSteering {
     private readonly threads: SlackThreadEvents,
     private readonly client: (installation: string) => Promise<WebClient>,
     private readonly sessionCommands: SlackSessionCommands,
+    private readonly watches: SlackChannelWatches,
   ) {}
 
   private async read(id: string) {
@@ -208,6 +210,10 @@ export class SlackSteering {
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
+    // Channel-scoped: any linked sender posting here may ask, no thread or session needed.
+    if (command?.action === "watch" || command?.action === "unwatch") {
+      return this.watches.change(request, sender, current)
+    }
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
     const prepared = this.sessionCommands.prepare(request, sender, current)

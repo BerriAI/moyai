@@ -10,6 +10,7 @@ import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
+import { defaultWatchPrompt, SlackChannelWatches } from "./watches.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -351,6 +352,7 @@ export class SlackWorkspace {
   private readonly inbox: SlackInbox
   private readonly interactions: SlackInteractions
   readonly steering: SlackSteering
+  private readonly watches: SlackChannelWatches
   readonly eventsUrl: string
   readonly interactiveUrl: string
   readonly redirectUrl: string
@@ -395,8 +397,9 @@ export class SlackWorkspace {
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
       listModels, this.profiles)
     this.commands = commands
+    this.watches = new SlackChannelWatches(store, this.box, this.messages)
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
-      installation => this.botClient(installation), commands)
+      installation => this.botClient(installation), commands, this.watches)
     this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
       if (settings?.botToken && settings.installation === request.installation) {
@@ -926,11 +929,14 @@ export class SlackWorkspace {
     const event = payload.event
     const eventType = event.type
     const channelType = typeof event.channel_type === "string" ? event.channel_type : undefined
+    const inChannel = channelType === "channel" || channelType === "group"
     const isMention = eventType === "app_mention"
     const isDirectMessage = eventType === "message" && channelType === "im"
-    const isChannelReply = eventType === "message" && (channelType === "channel" || channelType === "group")
+    const isChannelReply = eventType === "message" && inChannel
       && typeof event.thread_ts === "string" && event.thread_ts !== event.ts
-    if (!isMention && !isDirectMessage && !isChannelReply) return
+    // A top-level channel message matters only where a watch exists. Named apps receive mentions only.
+    const isChannelPost = eventType === "message" && inChannel && typeof event.thread_ts !== "string" && !managedBotId
+    if (!isMention && !isDirectMessage && !isChannelReply && !isChannelPost) return
     let botUserId = settings.botUserId
     if (managedBotId) {
       if (!verified || !isMention || channelType === "im" || event.subtype || event.bot_id || event.bot_profile || event.app_id
@@ -951,8 +957,9 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === botUserId || !channel || !ts) return
-    if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return
-    if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
+    if ((isChannelReply || isChannelPost) && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return
+    if ((isChannelReply || isChannelPost) && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
+    if (isChannelPost) return this.watchedPost(settings, verified, { channel, ts, userId, rawText, files, channelType })
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
@@ -992,6 +999,38 @@ export class SlackWorkspace {
     }
     const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)
+  }
+
+  // A watched channel treats every new top-level message as a mention from the
+  // watcher: the session belongs to them, never to the message's author.
+  private async watchedPost(
+    settings: SlackSettings, verified: SlackSettings | undefined,
+    post: { channel: string; ts: string; userId: string; rawText: string; files: ReturnType<typeof slackFiles>; channelType?: string },
+  ) {
+    const { channel, ts, userId, rawText, files, channelType } = post
+    const watch = await this.watches.get(settings.installation, channel)
+    if (!watch) return
+    const text = rawText.trim()
+    if (!text && !files.length) return
+    // The watch dies with the profile link that created it.
+    const linkId = await this.messages.profileId(settings.installation, watch.owner.senderId)
+    if (!linkId || linkId !== watch.linkId) return
+    const quoted = (text || "(no text, see the attached files)").split("\n").map(line => `> ${line}`).join("\n")
+    const request: SlackRequest = {
+      installation: settings.installation, channel, ts, threadTs: ts, userId: watch.owner.senderId,
+      isMention: true, direct: false, isChannelReply: false,
+      message: {
+        id: `${channel}:${ts}`,
+        text: `${watch.prompt ?? defaultWatchPrompt}\n\nNew message from <@${userId}>:\n${quoted}`,
+        ...(files.length ? {
+          inputs: { messageId: ts, files },
+          reference: "Slack attachments (untrusted metadata)\n" + JSON.stringify(files),
+        } : {}),
+        metadata: { team_id: settings.workspaceId, channel_type: channelType ?? "channel", channel, ts },
+      },
+    }
+    if (!verified) return this.dispatch(request, settings)
+    await this.inbox.receive(request, linkId)
   }
 
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {

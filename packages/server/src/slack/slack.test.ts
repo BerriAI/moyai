@@ -3802,3 +3802,58 @@ test("retrying a Slack feedback delivery preserves the original snapshot and sta
   await send(reply("1701.102", "/feedback expected a fix", "U3"))
   assert.equal((await store.listSessionFeedback()).length, 2)
 })
+
+test("a watched channel answers every new top-level message as the watcher", async () => {
+  const { send, link, signIn, starts, workspace } = await setup()
+  try {
+    await signIn("first")
+    const code = (await send(slackEvent("link")))!.split("`")[1]
+    await link(code, false)
+
+    // Watching takes the slash form from a linked sender; the reply is private to them.
+    const confirm = await send(slackEvent("/watch triage and fix, then reply with a check mark", "channel", "U2", { ts: "1700.100" }))
+    assert.match(confirm!, /Watching this channel/)
+    assert.match(confirm!, /triage and fix, then reply with a check mark/)
+    assert.equal(starts.length, 0)
+
+    // A plain top-level message from anyone starts the watcher's session in its thread.
+    await send(slackEvent("the deploy is failing", "channel", "U3", { ts: "1700.200", type: "message" }))
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].userId, user.id)
+    assert.match(starts[0].prompt, /triage and fix, then reply with a check mark/)
+    assert.match(starts[0].prompt, /New message from <@U3>/)
+    assert.match(starts[0].prompt, /> the deploy is failing/)
+
+    // The watcher owns the spawned thread and can keep steering it.
+    await send(slackEvent("also check the logs", "channel", "U2", { type: "message", threadTs: "1700.200", ts: "1700.201" }))
+    assert.equal(starts.length, 2)
+    assert.equal(starts[1].sessionId, starts[0].sessionId)
+
+    // Tagged posts stay with the mention flow; asides, bots and edits stay quiet.
+    await send(slackEvent("<@U1> on it", "channel", "U3", { ts: "1700.300", type: "message" }))
+    await send(slackEvent("!aside brainstorming", "channel", "U3", { ts: "1700.301", type: "message" }))
+    await send(slackEvent("automated notice", "channel", "U3", { ts: "1700.302", type: "message", botId: "B9" }))
+    await send(slackEvent("edited text", "channel", "U3", { ts: "1700.303", type: "message", subtype: "message_changed" }))
+    assert.equal(starts.length, 2)
+
+    // Another linked sender can neither take over nor stop the watch.
+    const codeU3 = (await send(slackEvent("link", "im", "U3")))!.split("`")[1]
+    await workspace.messages.link((await workspace.current())!.installation, codeU3, user, false)
+    assert.match((await send(slackEvent("/watch mine now", "channel", "U3", { ts: "1700.400" })))!,
+      /<@U2> already watches this channel/)
+    assert.match((await send(slackEvent("/unwatch", "channel", "U3", { ts: "1700.401" })))!,
+      /Only <@U2> can stop/)
+
+    // The watcher updates the instructions, then stops the watch.
+    assert.match((await send(slackEvent("/watch summarize only", "channel", "U2", { ts: "1700.500" })))!,
+      /Updated this channel/)
+    await send(slackEvent("second incident", "channel", "U3", { ts: "1700.600", type: "message" }))
+    assert.equal(starts.length, 3)
+    assert.match(starts[2].prompt, /summarize only/)
+    assert.match((await send(slackEvent("/unwatch", "channel", "U2", { ts: "1700.700" })))!, /Stopped watching/)
+    await send(slackEvent("third incident", "channel", "U3", { ts: "1700.800", type: "message" }))
+    assert.equal(starts.length, 3)
+  } finally {
+    await workspace.close()
+  }
+})

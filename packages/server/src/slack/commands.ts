@@ -25,6 +25,8 @@ export const slackCommandHelp = [
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
   "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
+  "• `/watch [instructions]` — answer every new top-level message in this channel: each starts a session for you in its thread, opened with your instructions (prefix a message with `!aside` to skip it)",
+  "• `/unwatch` — stop watching this channel",
   "• `/flag <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
@@ -74,6 +76,15 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!slash) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
+  }
+  if (action === "watch") {
+    // Free text: the remainder becomes the opening instructions for each watched message.
+    if (!slash) return
+    return { action: "watch", prompt: commandText.slice(keyword.length).trim() }
+  }
+  if (action === "unwatch") {
+    if (!slash) return
+    return rest.length ? { action: "help" } : { action: "unwatch" }
   }
   if (!slash) return
   // Slack may wrap a pasted identifier in code formatting.
