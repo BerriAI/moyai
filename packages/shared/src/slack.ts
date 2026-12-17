@@ -164,7 +164,7 @@ export function slackVisibleText(text: string, botUserId?: string) {
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `/` prefix also works, but Slack's own slash commands intercept bare forms like /model and /feedback, so `!` is the documented spelling: " +
+  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding agent as a prompt: " +
   "`!model` (show current agent and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn), " +
   "`!agent` (pick an agent from a dropdown and tap Save to switch; alias `!harness`), " +

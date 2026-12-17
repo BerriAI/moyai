@@ -17,7 +17,7 @@ export type SlackWorkspaceSessions = WorkspaceSessions
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
-  "Commands for this thread (send them bare, like `!model`, or tagged, like `@Moyai !model`; `/` also works, but Slack’s own slash commands can swallow it):",
+  "Commands for this thread (send them bare, like `!model`, or tagged, like `@Moyai !model`):",
   "• `!model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
   "• `!model <model-id>` — use another model from the next turn",
   "• `!agent` — pick an agent from a dropdown and tap Save to switch (alias `!harness`)",
@@ -46,12 +46,11 @@ const profileOps = new Map<string, "save" | "delete">([
 const modelIdMax = 512
 
 /**
- * Parses a thread mention or a bare prefixed reply into a session command.
- * `!` is the documented prefix — Slack's own slash commands intercept bare
- * `/model`, `/flag` and `/profile` — but `/` still works for tagged or
- * surviving forms. Only the keywords above are intercepted, so a prefixed
- * prompt meant for the coding agent still becomes a turn; a malformed known
- * command replies with usage instead of starting one.
+ * Parses a thread mention or a bare `!`-prefixed reply into a session command.
+ * `!` is the prefix because Slack's own slash commands intercept bare /model,
+ * /flag and /profile before they reach the bot. Only the keywords above are
+ * intercepted, so a prefixed prompt meant for the coding agent still becomes
+ * a turn; a malformed known command replies with usage instead of starting one.
  */
 export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
@@ -60,7 +59,7 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
   const commandText = mention ? mention[2].trim() : trimmed
   if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
   const [keyword, ...rest] = commandText.split(/\s+/)
-  const prefixed = keyword.startsWith("!") || keyword.startsWith("/")
+  const prefixed = keyword.startsWith("!")
   // Without the mention, only an explicit prefixed form is a command.
   if (!mention && !prefixed) return
   const action = (prefixed ? keyword.slice(1) : keyword).toLowerCase()
@@ -70,8 +69,7 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     if (target) return { action, target: target[1] }
     return prefixed ? { action: "help" } : undefined
   }
-  // "feedback" stays as a hidden alias; Slack's own /feedback slash command
-  // shadows the bare form, so /flag is the documented spelling.
+  // "feedback" stays as a hidden alias of the documented "flag".
   if (action === "flag" || action === "feedback") {
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!prefixed) return
@@ -221,8 +219,8 @@ export class SlackSessionCommands {
 
   canResume({ command, message }: SlackRequest) {
     const text = message.text.trim()
-    // Top-level /flag is routed as text, but is still a Slack control. Unknown
-    // slash prompts such as /review belong to the agent.
+    // Top-level !flag is routed as text, but is still a Slack control. Slash
+    // and other unmatched prompts such as /review belong to the agent.
     if (!text || command || parseSlackCommand(text) || this.isChatCommand(text)) return false
     // A single name like "use gpt-5" can resolve to a model only after sign-in.
     const chat = chatSwitch(text)

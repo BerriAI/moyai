@@ -1,6 +1,7 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { feedbackCommand } from "@moyai/shared"
+import { composerCommand } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -178,7 +179,8 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
+      if (background && session?.isBotChat && session.botId
+        && feedbackCommand(trimmed, mentions) === undefined && composerCommand(trimmed, mentions) === undefined) {
         await delegate(session.botId, trimmed, session.id, mentions)
       } else {
         await onSubmitPrompt(trimmed, mentions)

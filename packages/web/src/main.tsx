@@ -35,6 +35,7 @@ import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { composerCommand, composerCommandHelp, type ComposerCommand } from "./composerCommands"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -480,18 +481,88 @@ function App({ account, onAccountChange }: {
     transcriptRef.current?.present(project)
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
+  const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
+
+  const resolveCommandModel = (wanted: string) => {
+    if (!models.length) return wanted
+    const match = models.find(m => m.id.toLowerCase() === wanted.toLowerCase())
+      ?? models.find(m => m.id.toLowerCase().split("/").at(-1) === wanted.toLowerCase())
+    if (!match) throw new Error(`Couldn’t find model “${wanted}” in your catalog. Pick one from the Model dropdown.`)
+    return match.id
+  }
+
+  // Executes a !model / !agent / !help composer command instead of starting a turn.
+  const runComposerCommand = async (command: ComposerCommand) => {
+    setFeedbackNotice("")
+    if (command.action === "help") {
+      setFeedbackNotice(composerCommandHelp)
+      return
+    }
+    if (command.action === "slack-only") {
+      setFeedbackNotice(`!${command.keyword} manages Slack threads — send it as a reply in a Slack thread.`)
+      return
+    }
+    const current = activeSessionId
+      ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
+      : `New sessions start with ${harnessName(selectedHarness)} and model ${selectedModel}.`
+    if (command.action === "model") {
+      if (!command.modelId) {
+        setFeedbackNotice(`${current} Pick another from the Model dropdown or send !model <model-id>.`)
+        return
+      }
+      const modelId = resolveCommandModel(command.modelId)
+      setSelectedModel(modelId)
+      setFeedbackNotice(`Using ${modelId} from the next turn.`)
+      return
+    }
+    const available = harnesses.map(h => h.id).join(", ")
+    if (!command.harnessId) {
+      setFeedbackNotice(`${current} Available agents: ${available}.`)
+      return
+    }
+    const wanted = command.harnessId.toLowerCase()
+    const target = harnesses.find(h => [h.id, h.slug, h.name].some(name => name.toLowerCase() === wanted))
+    if (!target) throw new Error(`Unknown agent “${command.harnessId}”. Available agents: ${available}.`)
+    const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
+    if (!activeSessionId) {
+      setSelectedHarness(target.id)
+      if (modelId) setSelectedModel(modelId)
+      setFeedbackNotice(`New sessions start with ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
+      return
+    }
+    if (target.id === selectedHarness) {
+      if (modelId) {
+        setSelectedModel(modelId)
+        setFeedbackNotice(`Already running ${target.name}; using ${modelId} from the next turn.`)
+      } else {
+        setFeedbackNotice(`${current} Pick a different agent to switch: ${available}.`)
+      }
+      return
+    }
+    const res = await api.switchHarness(activeSessionId, target.id, modelId ?? modelFor(target.id))
+    await refreshSessions()
+    navigateSession(res.session.id)
+    setFeedbackNotice(`Switched to ${target.name} with model ${res.session.modelId} in a linked session.`)
+  }
+
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
-    // /flag files a report about this session instead of starting a turn.
+    // !flag files a report about this session instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
-      if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")
-      if (!expectations) throw new Error("Tell us what you expected after /flag.")
+      if (!activeSessionId) throw new Error("Open the session that went wrong, then send !flag there.")
+      if (!expectations) throw new Error("Tell us what you expected after !flag.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
       await api.sendSessionFeedback(activeSessionId, expectations)
       setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      return
+    }
+    // !model, !agent and !help act on this session instead of starting a turn.
+    const command = composerCommand(prompt, mentions)
+    if (command) {
+      await runComposerCommand(command)
       return
     }
     if (!activeSessionId) {
@@ -573,7 +644,10 @@ function App({ account, onAccountChange }: {
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
             {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
-            {feedbackNotice && <div className="action-toast" role="status">{feedbackNotice}<button onClick={() => setFeedbackNotice("")}>Dismiss</button></div>}
+            {feedbackNotice && <div className="action-toast" role="status">
+              <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
+              <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
+            </div>}
             {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
               Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
             </div>}
