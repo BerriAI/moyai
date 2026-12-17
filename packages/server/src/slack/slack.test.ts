@@ -677,10 +677,15 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       },
     },
   })
+  let dmFails = false
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body?: Record<string, unknown>) => {
     if (method === "users.info") return usersInfoHandler(body)
+    if (dmFails && body?.channel === "U2") throw new Error("messages_tab_disabled")
     return { ok: true }
   })
+  const dms = () => calls.mock.calls.map(call => call.arguments)
+    .filter(([method, body]) => method === "chat.postMessage" && body?.channel === "U2").map(([, body]) => body)
+  const warned = t.mock.method(console, "warn", () => {})
   const app = Fastify()
   const unauthenticated = Fastify()
   registerSlackRoutes(app, devConfig, workspace)
@@ -749,6 +754,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
     const usersInfoCountBeforeRedeem = calls.mock.calls.filter(call => call.arguments[0] === "users.info").length
     assert.equal(starts.length, 0)
+    assert.deepEqual(dms(), [])
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
     assert.deepEqual(redemption.find(result => result.statusCode === 200)?.json(), { ok: true, resuming: true })
@@ -757,6 +763,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)
     await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(dms(), [{
+      channel: "U2", text: "✅ You’re successfully connected to Moyai.", unfurl_links: false, unfurl_media: false,
+    }])
+    assert.equal(warned.mock.callCount(), 0)
     assert.equal(starts.length, 1)
     assert.equal(starts[0].userId, "user-dev")
     assert.equal(starts[0].interactive, false)
@@ -770,8 +780,12 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     revision = "password:1:team-default"
     const replacement = await offer("U2", "1700.400", "1700.400")
     assert.equal(starts.length, 1)
+    dmFails = true
     assert.equal((await post(app, redeem, replacement)).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
+    dmFails = false
+    assert.equal(dms().length, 2)
+    assert.deepEqual(warned.mock.calls.map(call => call.arguments), [["Slack link confirmation failed"]])
     assert.equal(starts.length, 2)
     assert.equal(starts[1].loginRevision, revision)
     assert.match(starts[1].prompt, /first prompt/)
@@ -788,9 +802,14 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       conversation: { id: "D1" }, signal: new AbortController().signal,
     }, true)
     assert.ok(typeof code === "string")
+    const wrong = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
+      payload: { code: `U2.${"0".repeat(32)}`, allowTools: false } })
+    assert.equal(wrong.statusCode, 400)
+    assert.equal(dms().length, 2)
     const relink = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
       payload: { code: code.split("`")[1], allowTools: false } })
     assert.deepEqual(relink.json(), { ok: true, allowOrganization: false })
+    assert.equal(dms().length, 3)
 
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
@@ -2493,7 +2512,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   }))
   const notices: Array<{ target: SlackTarget; text: string }> = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
-    async () => assert.fail("Unexpected public delivery"),
+    async (_, target) => assert.equal(target.channel, "U3", "Unexpected public delivery"),
     async (_, target, text) => { notices.push({ target, text }) }, async () => {})
   const app = Fastify()
   registerSlackRoutes(app, config, replica)

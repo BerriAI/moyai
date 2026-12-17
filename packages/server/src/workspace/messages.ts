@@ -248,7 +248,7 @@ export class WorkspaceMessages {
         allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
-    return { allowOrganization: allowOrganization !== false }
+    return { allowOrganization: allowOrganization !== false, sender }
   }
 
   private sender(key: string, raw: string | null) {
