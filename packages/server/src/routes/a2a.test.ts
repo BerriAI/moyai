@@ -109,6 +109,8 @@ describe("a2a routes", () => {
     assert.equal(requests[0].prompt, "Fix the flaky auth test")
     assert.equal(requests[0].userId, "user-dev")
     assert.equal(requests[0].operationKey, "a2a:msg-1")
+    // Gateway-initiated tasks must never run with the owner's personal interactive grants.
+    assert.equal(requests[0].background, true)
   })
 
   it("rejects continuations, empty prompts, unknown methods, and a full bot", async () => {
@@ -162,6 +164,19 @@ describe("a2a routes", () => {
     const failed = (await get(session.id)).json().result
     assert.equal(failed.status.state, "failed")
     assert.equal(failed.status.message.parts[0].text, "Sandbox unavailable")
+
+    // A later follow-up run supersedes the first run's state and answer.
+    const followup = await store.createRun(RunSchema.parse({
+      id: "run-2", sessionId: session.id, operationKey: "followup-1", status: "running",
+      prompt: "Apply the child task result", harnessId: "claude-code", modelId: "anthropic/claude-fable-5",
+      writerEpoch: 0, startedAt: "2026-12-17T01:00:00.000Z",
+    }))
+    assert.equal((await get(session.id)).json().result.status.state, "working")
+    await store.appendEvent(session.id, followup.id, "assistant_message", { text: "Follow-up finished." })
+    await store.updateRun(followup.id, { status: "completed", finishedAt: "2026-12-17T01:05:00.000Z" })
+    const superseded = (await get(session.id)).json().result
+    assert.equal(superseded.status.state, "completed")
+    assert.equal(superseded.status.message.parts[0].text, "Follow-up finished.")
 
     assert.equal((await get("sess-missing")).json().error.code, -32001)
   })

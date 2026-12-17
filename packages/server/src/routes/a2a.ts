@@ -57,8 +57,8 @@ function jsonRpcError(id: string | number | null, code: number, message: string)
 }
 
 async function taskResult(store: Store, session: Session) {
-  const runs = await store.listRuns(session.id)
-  const run = runs.at(-1)
+  // listRuns returns newest first; follow-up turns must supersede the first run's answer.
+  const run = (await store.listRuns(session.id))[0]
   const state: TaskState = run ? RUN_TASK_STATES[run.status] : "submitted"
   let text: string | undefined
   if (run && state === "completed") {
@@ -115,7 +115,8 @@ export function registerA2ARoutes(
   store: Store,
   orchestrator: Pick<SessionOrchestrator, "startTask">,
 ): void {
-  const baseUrl = config.publicUrl.replace(/\/+$/, "")
+  let baseUrl = config.publicUrl
+  while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
 
   app.get<{ Params: { botId: string } }>("/a2a/bots/:botId/.well-known/agent-card.json", async (request, reply) => {
     if (!authorize(config, request, reply)) return reply
@@ -162,8 +163,9 @@ export function registerA2ARoutes(
       const prompt = textPrompt(message.parts)
       if (!prompt) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "message.parts must include a non-empty text part.")
       try {
+        // background keeps gateway-initiated tasks out of the owner's personal tool grants.
         const task = await orchestrator.startTask({
-          userId: bot.ownerId, bot, prompt, userAuthored: true,
+          userId: bot.ownerId, bot, prompt, userAuthored: true, background: true,
           operationKey: `a2a:${message.messageId}`,
         })
         if (!task) return jsonRpcError(id, A2A_AGENT_ERROR, "This bot has reached its background task limit.")
