@@ -178,6 +178,8 @@ const ConfigSchema = z.object({
     signingSecret: z.string().min(1),
   }).optional(),
   webhookSecret: z.string().min(1).optional(),
+  // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aSecret: z.string().min(1).optional(),
 
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
@@ -319,6 +321,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
       : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,

@@ -1,0 +1,184 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import Fastify from "fastify"
+import { BotSchema, RunSchema, SessionSchema, type Session } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import type { TaskRequest } from "../runtime/tasks.js"
+import { registerA2ARoutes } from "./a2a.js"
+
+const timestamp = "2026-12-17T00:00:00.000Z"
+const secretEnv = { MOYAI_AUTH_MODE: "dev", MOYAI_A2A_SECRET: ["demo", "a2a", "secret"].join("-") }
+const bearer = { authorization: `Bearer ${secretEnv.MOYAI_A2A_SECRET}` }
+
+function bot(patch: Partial<Parameters<typeof BotSchema.parse>[0]> = {}) {
+  return BotSchema.parse({
+    id: "bot-1", name: "Fixer", description: "Fixes failing tests.", ownerId: "user-dev",
+    harnessId: "claude-code", blueprintId: "portable-default", modelId: "anthropic/claude-fable-5",
+    systemPrompt: "", maxChildSessions: 5, enabled: true, createdAt: timestamp, updatedAt: timestamp, ...patch,
+  })
+}
+
+function taskSession(patch: Partial<Parameters<typeof SessionSchema.parse>[0]> = {}) {
+  return SessionSchema.parse({
+    id: "sess-1", title: "Fixer: do the thing", userId: "user-dev", botId: "bot-1", taskKey: "key-1",
+    harnessId: "claude-code", blueprintId: "portable-default", modelId: "anthropic/claude-fable-5",
+    lastActiveAt: timestamp, createdAt: timestamp, updatedAt: timestamp, ...patch,
+  })
+}
+
+function app(store: MemoryStore, options: { env?: Record<string, string>; startTask?: SessionOrchestrator["startTask"] } = {}) {
+  const instance = Fastify()
+  const orchestrator = {
+    startTask: options.startTask ?? (async (input: TaskRequest) => {
+      const session = await store.createSession(taskSession({ title: `Fixer: ${input.prompt}` }))
+      return { session, deduplicated: false }
+    }),
+  }
+  registerA2ARoutes(instance, loadConfig(options.env ?? secretEnv), store, orchestrator as Pick<SessionOrchestrator, "startTask">)
+  return instance
+}
+
+function sendMessage(text: string, extra: Record<string, unknown> = {}) {
+  return {
+    jsonrpc: "2.0", id: 1, method: "message/send",
+    params: { message: { messageId: "msg-1", parts: [{ kind: "text", text }], ...extra } },
+  }
+}
+
+describe("a2a routes", () => {
+  it("rejects a missing or wrong bearer and accepts the configured secret", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const server = app(store)
+    const unauthenticated = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", payload: sendMessage("fix it") })
+    assert.equal(unauthenticated.statusCode, 401)
+    const wrong = await server.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: { authorization: "Bearer nope" }, payload: sendMessage("fix it"),
+    })
+    assert.equal(wrong.statusCode, 401)
+    const ok = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: sendMessage("fix it") })
+    assert.equal(ok.statusCode, 200)
+  })
+
+  it("refuses to serve without a secret outside isolated dev deployments", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const server = app(store, { env: { MOYAI_AUTH_MODE: "accounts" } })
+    const response = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", payload: sendMessage("fix it") })
+    assert.equal(response.statusCode, 503)
+  })
+
+  it("serves an agent card for an enabled bot and 404s a disabled one", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    await store.upsertBot(bot({ id: "bot-2", name: "Off", enabled: false }))
+    const server = app(store)
+    const card = await server.inject({ method: "GET", url: "/a2a/bots/bot-1/.well-known/agent-card.json", headers: bearer })
+    assert.equal(card.statusCode, 200)
+    const body = card.json()
+    assert.equal(body.name, "Fixer")
+    assert.ok(body.url.endsWith("/a2a/bots/bot-1"))
+    assert.equal(body.capabilities.streaming, false)
+    const disabled = await server.inject({ method: "GET", url: "/a2a/bots/bot-2/.well-known/agent-card.json", headers: bearer })
+    assert.equal(disabled.statusCode, 404)
+  })
+
+  it("starts a bot task from message/send and returns a submitted task", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const requests: TaskRequest[] = []
+    const server = app(store, {
+      startTask: (async (input: TaskRequest) => {
+        requests.push(input)
+        const session = await store.createSession(taskSession())
+        return { session, deduplicated: false }
+      }) as SessionOrchestrator["startTask"],
+    })
+    const response = await server.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: bearer,
+      payload: sendMessage("Fix the flaky auth test"),
+    })
+    assert.equal(response.statusCode, 200)
+    const body = response.json()
+    assert.equal(body.result.kind, "task")
+    assert.equal(body.result.id, "sess-1")
+    assert.equal(body.result.status.state, "submitted")
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].prompt, "Fix the flaky auth test")
+    assert.equal(requests[0].userId, "user-dev")
+    assert.equal(requests[0].operationKey, "a2a:msg-1")
+  })
+
+  it("rejects continuations, empty prompts, unknown methods, and a full bot", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const busy = app(store, { startTask: (async () => null) as SessionOrchestrator["startTask"] })
+    const continuation = await busy.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: sendMessage("more", { taskId: "sess-1" }),
+    })
+    assert.equal(continuation.json().error.code, -32004)
+    const empty = await busy.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: bearer,
+      payload: { jsonrpc: "2.0", id: 2, method: "message/send", params: { message: { messageId: "m", parts: [{ kind: "data", data: {} }] } } },
+    })
+    assert.equal(empty.json().error.code, -32602)
+    const unknown = await busy.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: bearer,
+      payload: { jsonrpc: "2.0", id: 3, method: "message/stream", params: {} },
+    })
+    assert.equal(unknown.json().error.code, -32601)
+    const full = await busy.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: sendMessage("fix it") })
+    assert.equal(full.json().error.code, -32000)
+  })
+
+  it("reports task status transitions and the final assistant message through tasks/get", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const session = await store.createSession(taskSession())
+    const server = app(store)
+    const get = (id: string) => server.inject({
+      method: "POST", url: "/a2a/bots/bot-1", headers: bearer,
+      payload: { jsonrpc: "2.0", id: 9, method: "tasks/get", params: { id } },
+    })
+
+    assert.equal((await get(session.id)).json().result.status.state, "submitted")
+
+    const run = await store.createRun(RunSchema.parse({
+      id: "run-1", sessionId: session.id, operationKey: session.taskKey, status: "running",
+      prompt: "Fix the flaky auth test", harnessId: "claude-code", modelId: "anthropic/claude-fable-5",
+      writerEpoch: 0, startedAt: timestamp,
+    }))
+    assert.equal((await get(session.id)).json().result.status.state, "working")
+
+    await store.appendEvent(session.id, run.id, "assistant_message", { text: "Fixed. The test passes now." })
+    await store.updateRun(run.id, { status: "completed", finishedAt: timestamp })
+    const completed = (await get(session.id)).json().result
+    assert.equal(completed.status.state, "completed")
+    assert.equal(completed.status.message.parts[0].text, "Fixed. The test passes now.")
+
+    await store.updateRun(run.id, { status: "failed", error: "Sandbox unavailable" })
+    const failed = (await get(session.id)).json().result
+    assert.equal(failed.status.state, "failed")
+    assert.equal(failed.status.message.parts[0].text, "Sandbox unavailable")
+
+    assert.equal((await get("sess-missing")).json().error.code, -32001)
+  })
+
+  it("hides sessions that are not tasks of the addressed bot", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    await store.upsertBot(bot({ id: "bot-2", name: "Other" }))
+    const chat = await store.createSession(taskSession({ id: "sess-chat", taskKey: null }))
+    const foreign = await store.createSession(taskSession({ id: "sess-foreign", botId: "bot-2" }))
+    const server = app(store)
+    for (const id of [chat.id, foreign.id]) {
+      const response = await server.inject({
+        method: "POST", url: "/a2a/bots/bot-1", headers: bearer,
+        payload: { jsonrpc: "2.0", id: 4, method: "tasks/get", params: { id } },
+      })
+      assert.equal(response.json().error.code, -32001)
+    }
+  })
+})
