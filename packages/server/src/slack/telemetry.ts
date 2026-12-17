@@ -11,6 +11,8 @@ export type SlackReason = "not_configured" | "invalid_signature" | "url_verifica
   | "received" | "recovered" | "lease_lost" | "thread_muted" | "dispatch_error" | "recovery_error"
   | "webhook_error" | "managed_app_unavailable" | "not_allowed_to_steer" | "turn_queued"
   | "no_turn" | "link_changed" | "command" | "admission_expired" | "inactive_conversation" | "direction_injected"
+  | "unchanged_message" | "waiting_for_link" | "link_confirmed" | "link_wait_expired" | "link_ticket_unavailable"
+  | "link_ticket_superseded" | "access_revoked"
 
 export interface SlackEventTelemetry {
   eventType?: string

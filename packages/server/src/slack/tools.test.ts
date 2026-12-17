@@ -281,7 +281,7 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
   assert.equal(await send(callback({ ...mention, user: "U3", ts: "1777.124" }, "Ev5")), 200)
   assert.equal(await send(callback({ ...mention, type: "message", user: "U4", ts: "1777.125", thread_ts: mention.ts, text: privateText }, "Ev6")), 200)
   assert.equal(await send(callback({ ...mention, type: "message", subtype: "message_changed",
-    ts: "1777.126", message: { ts: mention.ts } }, "Ev7")), 200)
+    ts: "1777.126", message: { ts: mention.ts, text: "changed" }, previous_message: mention }, "Ev7")), 200)
   t.mock.method(sessions, "startTurn", async () => { throw new TypeError(privateText + appCredentials.signingSecret) })
   assert.equal(await send(callback({ ...mention, ts: "1777.127" }, "Ev8")), 200)
   const decisions = () => exporter.getFinishedSpans().filter(span => span.name === "moyai.slack.inbox.decision")

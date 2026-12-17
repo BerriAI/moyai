@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Store } from "../db/store.js"
 import { getTracer } from "../telemetry.js"
-import type { SecretBox, WorkspaceContext } from "../workspace/messages.js"
+import type { ProfileLink, SecretBox, WorkspaceContext } from "../workspace/messages.js"
 import { slackDecision, type SlackEventTelemetry } from "./telemetry.js"
 
 export type SlackCommand =
@@ -33,11 +33,15 @@ interface Ticket {
   linkId: string | null
   owner: string
   until: number
+  waitingForLink?: boolean
+  resumed?: boolean
   waitingForMention?: boolean
 }
 export interface Admission {
   linkId: string | null
-  current(tx?: Pick<Store, "updateGatewayGrant">): Promise<boolean>
+  resumed?: boolean
+  current(tx?: Store): Promise<boolean>
+  reserve(tx: Store, link: ProfileLink, resume: boolean): Promise<boolean>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -50,6 +54,11 @@ const withdrawn = (installation: string, channel: string, ts: string) =>
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
     eventType: request.isMention ? "app_mention" : "message" }
+}
+
+async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {
+  if (!request.managedBotId) return false
+  return store.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))
 }
 
 // This inbox spans only the gap between acknowledging Slack and committing
@@ -69,7 +78,7 @@ export class SlackInbox {
     let received = false
     let cancelled = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) {
+      if (await managedWithdrawal(tx, request)) {
         cancelled = true
         return raw
       }
@@ -89,9 +98,33 @@ export class SlackInbox {
   async starting(installation: string, channel: string, threadTs: string) {
     const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${channel}:`)
     return pending.some(row => {
-      const request = this.box.open<Ticket>(row.key, row.encrypted)?.request
-      return request?.isMention && request.threadTs === threadTs
+      const ticket = this.box.open<Ticket>(row.key, row.encrypted)
+      return !ticket?.waitingForLink && ticket?.request.isMention && ticket.request.threadTs === threadTs
     })
+  }
+
+  async resume(tx: Store, installation: string, messageId: string, nonce: string, linkId: string) {
+    const key = `${prefix}${installation}:${messageId}`
+    let dispatch: (() => void) | undefined
+    await tx.updateGatewayGrant(key, async (raw, store) => {
+      const held = this.box.open<Ticket>(key, raw)
+      if (!held?.waitingForLink || held.owner !== nonce) {
+        slackDecision(held ? slackRequestEvent(held.request) : { installation }, "ignored", "link_ticket_unavailable")
+        return raw
+      }
+      if (held.until <= Date.now()) {
+        slackDecision(slackRequestEvent(held.request), "cancelled", "link_wait_expired")
+        return null
+      }
+      if (await managedWithdrawal(store, held.request)) {
+        slackDecision(slackRequestEvent(held.request), "cancelled", "withdrawn")
+        return null
+      }
+      const ticket: Ticket = { request: held.request, linkId, resumed: true, owner: randomUUID(), until: Date.now() + leaseMs }
+      dispatch = () => this.process(key, ticket, "link_confirmed")
+      return this.box.seal(key, ticket)
+    })
+    return dispatch
   }
 
   async cancel(installation: string, channel: string, ts: string) {
@@ -122,19 +155,20 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
         matched = true
-        if (muted) return null
+        if (ticket.waitingForLink || muted) return null
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
         ticket.until = Date.now() + leaseMs
         return this.box.seal(key, ticket)
       })
       if (!matched) slackDecision(slackRequestEvent(ticket.request), "lease_contended", "lease_lost")
+      else if (ticket.waitingForLink) slackDecision(slackRequestEvent(ticket.request), "cancelled", "link_wait_expired")
       else if (muted) slackDecision(slackRequestEvent(ticket.request), "cancelled", "thread_muted")
       else this.process(key, ticket, "recovered")
     }
   }
 
-  private process(key: string, ticket: Ticket, reason: "received" | "recovered") {
+  private process(key: string, ticket: Ticket, reason: "received" | "recovered" | "link_confirmed") {
     void getTracer().startActiveSpan("moyai.slack.inbox.dispatch", async span => {
       const event = slackRequestEvent(ticket.request)
       slackDecision(event, "lease_acquired", reason)
@@ -151,10 +185,38 @@ export class SlackInbox {
   private async dispatchTicket(key: string, ticket: Ticket, event: SlackEventTelemetry) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
-    const { installation, channel, ts, managedBotId } = ticket.request
+    const { installation, managedBotId } = ticket.request
+    const reserve: Admission["reserve"] = async (tx, link, resume) => {
+      if (this.signal.aborted || done) return false
+      if (await managedWithdrawal(tx, ticket.request)) {
+        slackDecision(event, "cancelled", "withdrawn")
+        return false
+      }
+      let reserved = false
+      await tx.updateGatewayGrant(key, async raw => {
+        if (!owns(raw)) return raw
+        reserved = true
+        // Transfer ownership so the original handler's cleanup can't remove the held ticket.
+        return resume ? this.box.seal(key, {
+          ...ticket, owner: link.nonce, until: link.expiresAt, waitingForLink: true,
+        }) : null
+      })
+      if (!reserved) slackDecision(event, "lease_contended", "lease_lost")
+      const previous = link.latest?.messageId
+      if (reserved && previous) {
+        const priorKey = `${prefix}${installation}:${previous}`
+        await tx.updateGatewayGrant(priorKey, async raw => {
+          const prior = this.box.open<Ticket>(priorKey, raw)
+          if (prior?.owner !== link.nonce) return raw
+          slackDecision(slackRequestEvent(prior.request), "cancelled", "link_ticket_superseded")
+          return null
+        })
+      }
+      return reserved
+    }
     const current: Admission["current"] = async tx => {
       if (this.signal.aborted || done) return false
-      if (managedBotId && await this.store.hasWebhookDelivery(withdrawn(installation, channel, ts))) {
+      if (await managedWithdrawal(tx ?? this.store, ticket.request)) {
         slackDecision(event, "cancelled", "withdrawn")
         return false
       }
@@ -179,7 +241,9 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
-    if (!managedBotId || await current()) await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+    if (!managedBotId || await current()) {
+      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, admitted })
+    }
     if (!this.signal.aborted) await admitted()
   }
 }
