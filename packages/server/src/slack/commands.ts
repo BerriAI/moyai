@@ -22,7 +22,7 @@ export const slackCommandHelp = [
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
   "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
-  "• `/feedback <what you expected>` — flag this session for admin review",
+  "• `/flag <what you expected>` — flag this session for admin review",
   "• `/help` — show this list",
 ].join("\n")
 
@@ -54,7 +54,9 @@ export function parseSlackCommand(rawText: string, botUserId: string): SlackComm
     if (target) return { action, target: target[1] }
     return slash ? { action: "help" } : undefined
   }
-  if (action === "feedback") {
+  // "feedback" stays as a hidden alias; Slack's own /feedback slash command
+  // shadows the bare form, so /flag is the documented spelling.
+  if (action === "flag" || action === "feedback") {
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!slash) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
@@ -287,7 +289,7 @@ export class SlackSessionCommands {
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
   }
 
-  /** Files a /feedback report for this thread's session. Any linked sender in the thread may report. */
+  /** Files a /flag report for this thread's session. Any linked sender in the thread may report. */
   async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
     if (!trimmed) return FEEDBACK_USAGE

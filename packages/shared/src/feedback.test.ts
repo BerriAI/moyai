@@ -99,9 +99,12 @@ test("partial answers survive snapshots and errors without duplicating final tex
 })
 
 test("the composer recognizes feedback before delegating a background task", () => {
-  assert.equal(feedbackCommand(" /feedback “wrong result” "), "wrong result")
-  assert.equal(feedbackCommand("/feedback"), "")
-  assert.equal(feedbackCommand("/feedback" + " ".repeat(10000) + "first\nsecond"), "first\nsecond")
+  assert.equal(feedbackCommand(" /flag “wrong result” "), "wrong result")
+  assert.equal(feedbackCommand("/flag"), "")
+  assert.equal(feedbackCommand("/flag" + " ".repeat(10000) + "first\nsecond"), "first\nsecond")
+  assert.equal(feedbackCommand("/flagship"), undefined)
+  assert.equal(feedbackCommand("review /flag"), undefined)
+  // /feedback stays as a hidden alias.
+  assert.equal(feedbackCommand("/feedback wrong result"), "wrong result")
   assert.equal(feedbackCommand("/feedback-loop"), undefined)
-  assert.equal(feedbackCommand("review /feedback"), undefined)
 })

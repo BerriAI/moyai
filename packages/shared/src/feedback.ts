@@ -24,7 +24,7 @@ export const SessionFeedbackSchema = z.object({
   reporter: z.string(),
   surface: FeedbackSurfaceSchema,
   expectations: z.string(),
-  /** The session's latest event seq when /feedback ran; the trajectory covers events 1..snapshotSeq. */
+  /** The session's latest event seq when /flag ran; the trajectory covers events 1..snapshotSeq. */
   snapshotSeq: z.number().int().min(0),
   /** ATIF v1.8 trajectory rendered at capture time, immune to later session changes. */
   trajectory: z.record(z.unknown()),
@@ -43,7 +43,8 @@ export function summarizeFeedback({ trajectory: _trajectory, ...summary }: Sessi
 export function feedbackCommand(prompt: string): string | undefined {
   const trimmed = prompt.trim()
   const [command] = trimmed.split(/\s/, 1)
-  return command === "/feedback" ? stripFeedbackQuotes(trimmed.slice(command.length)) : undefined
+  // "/feedback" stays as a hidden alias of the documented "/flag".
+  return command === "/flag" || command === "/feedback" ? stripFeedbackQuotes(trimmed.slice(command.length)) : undefined
 }
 
 export function stripFeedbackQuotes(text: string): string {

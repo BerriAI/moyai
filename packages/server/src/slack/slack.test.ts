@@ -2244,7 +2244,7 @@ test("feedback and allow still work when both people have signed out of the brow
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(reply("1701.100", "/feedback keep the description short", "U3"))
+  await send(reply("1701.100", "/flag keep the description short", "U3"))
   assert.equal(starts.length, 1)
   const [report] = await store.listSessionFeedback()
   assert.equal(report?.reporter, "U3")
