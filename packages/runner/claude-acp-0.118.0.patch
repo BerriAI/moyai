@@ -1,11 +1,62 @@
 --- a/dist/v1/acp-agent.js
 +++ b/dist/v1/acp-agent.js
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,6 @@
  import { agent as acpAgent, methods, RequestError, } from "@agentclientprotocol/sdk/unstable";
 +import { attachPreparedMcp } from "./moyai-prepared-mcp.mjs";
++import { armSteerBackgrounding, backgroundSteerBlockedTask, markSteerPromotedToolCall, steerHoldsTurnOpen, steerPromotedExitUpdate } from "./moyai-steer-background.mjs";
  import { getSessionMessages, listSessions, query, } from "@anthropic-ai/claude-agent-sdk";
  import { GOAL_ACTIONS, GOAL_CONTROL_METHOD, GOAL_EXTENSION_VERSION, goalUpdateFromPrompt, parseGoalRequest, toGoalSnapshot, } from "./goal-extension.js";
-@@ -9508,7 +9509,14 @@
+ import { checklistPlanUpdate, resetPlanUpdates } from "../plans.js";
+@@ -2101,6 +2103,7 @@
+         }
+         (session.sentUserUuids ??= new Set()).add(steeredUuid);
+         session.input.push(userMessage);
++        armSteerBackgrounding(session, turnInFlight, params, this.logger);
+         const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
+         await this.publishGoalFromPrompt(sessionId, firstText, steeredUuid);
+         return { outcome: "injected" };
+@@ -2839,6 +2842,11 @@
+          *  single gate of the hold, so no turn of such a client is ever held
+          *  open. */
+         const turnAwaitingSubagents = (turn) => {
++            // A host-opted steer promotion is the one shell that may hold the
++            // turn: in the foreground it would have blocked exactly as long.
++            if (!this.endsTurnsWithLiveSubagents() && steerHoldsTurnOpen(session, turn)) {
++                return true;
++            }
+             if (this.endsTurnsWithLiveSubagents() || !turn.spawnedTaskIds?.size) {
+                 return false;
+             }
+@@ -4113,6 +4121,7 @@
+                                     this.logger.log(`Ignoring task_started for task ${message.task_id} from earlier run ${message.run_id}`);
+                                     break;
+                                 }
++                                backgroundSteerBlockedTask(session, message, this.logger);
+                                 // For subagent tasks `task_id` is the subagent's agent id (the
+                                 // SDK keys its task registry by agent id) and `tool_use_id` is
+                                 // the Agent/Task tool_use that spawned it — recorded so the
+@@ -4195,6 +4204,11 @@
+                                     droppedStreams.delete(message.tool_use_id);
+                                     serverToolCalls.forget(message.tool_use_id);
+                                 }
++                                {
++                                    const steerPromotedExit = await steerPromotedExitUpdate(session, params.sessionId, message);
++                                    if (steerPromotedExit)
++                                        await sendUpdate(steerPromotedExit);
++                                }
+                                 await endBackgroundTask(message.task_id);
+                                 if (message.status === "stopped") {
+                                     await closeStoppedSubagentToolCalls(message.tool_use_id);
+@@ -5578,7 +5592,7 @@
+                             // filtered out of `content` above; blocks that do pass through
+                             // (e.g. a subagent image) carry the stamped parentToolUseId
+                             // meta and are excluded there.
+-                            await sendUpdate(withRunningTerminal(withStreamedTerminal(backgroundedBashToolCall(notification, backgroundedToolCalls, asyncTasks.enabled), streamedTerminals), runningTerminal));
++                            await sendUpdate(markSteerPromotedToolCall(session, withRunningTerminal(withStreamedTerminal(backgroundedBashToolCall(notification, backgroundedToolCalls, asyncTasks.enabled), streamedTerminals), runningTerminal)));
+                         }
+                         break;
+                     }
+@@ -9508,7 +9522,14 @@
          onAgent(agent);
      })
          .onNotification(methods.agent.mcp.message, mcp.handleNotification)

@@ -46,7 +46,7 @@ COPY packages ./packages
 RUN npm run build
 
 FROM node AS sandbox-tools
-COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
+COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs packages/runner/src/claude-acp-steer-background.mjs /opt/moyai/
 # codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
 # sandbox_workspace_write configuration; the runner relies on that to enable
 # workspace-write network access inside the OpenSandbox boundary (acp-bridge
@@ -62,6 +62,7 @@ RUN --mount=type=cache,target=/root/.npm \
     adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
+    cp /opt/moyai/claude-acp-steer-background.mjs "$adapter/dist/v1/moyai-steer-background.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json

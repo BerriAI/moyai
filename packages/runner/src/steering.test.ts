@@ -79,6 +79,66 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   assert.equal(await steering.submit("3", "after"), "promptRequired")
 })
 
+for (const harnessId of ["claude-code", "codex"]) test(`steering asks only the Claude adapter to background foreground tasks (${harnessId})`, { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-steering-"))
+  const path = process.env.PATH
+  const controller = new AbortController()
+  t.after(async () => {
+    controller.abort()
+    process.env.PATH = path
+    await rm(root, { recursive: true, force: true })
+  })
+  const harness = DEFAULT_HARNESSES.find(h => h.id === harnessId)!
+  // The patched Claude adapter is asked to background blocking foreground
+  // tasks so the steer reaches the model mid-command; Codex keeps its own
+  // steering timing and must see the request unchanged.
+  const expectForegroundTasks = harnessId === "claude-code" ? "background" : "undefined"
+  await writeFile(join(root, harness.command), `#!${process.execPath}
+const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
+let promptId
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined) return
+  if (method === "initialize") return send({ id, result: {
+    protocolVersion: params.protocolVersion, agentCapabilities: {}, _meta: { steering: { supported: true } },
+  } })
+  if (method === "session/new") return send({ id, result: { sessionId: "native" } })
+  if (method === "session/prompt") {
+    promptId = id
+    const emit = update => send({ method: "session/update", params: { sessionId: "native", update } })
+    emit({ sessionUpdate: "tool_call", toolCallId: "cmd", title: "run command", kind: "execute" })
+    emit({ sessionUpdate: "tool_call_update", toolCallId: "cmd", status: "completed", rawOutput: "ran" })
+    return
+  }
+  if (method !== "_session/steering") return send({ id, result: {} })
+  const steering = params._meta?.steering
+  const valid = steering?.idleBehavior === "promptRequired"
+    && String(steering?.foregroundTasks) === ${JSON.stringify(expectForegroundTasks)}
+  send({ id, result: { outcome: valid ? "injected" : "invalid" } })
+  send({ id: promptId, result: { stopReason: "end_turn" } })
+})
+`, { mode: 0o700 })
+  process.env.PATH = root + delimiter + path
+  const req = RunnerTurnRequestSchema.parse({
+    sessionId: "session", runId: "run", writerEpoch: 1, prompt: "begin", modelId: "example", streamMessages: true,
+    harness,
+    gatewayBaseUrl: "https://gateway.example.test", gatewayApiKey: randomUUID(),
+    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "session",
+      "x-moyai-run-id": "run", "x-moyai-harness-id": harness.id },
+  })
+  const steering = new TurnSteering(req)
+  const bridge = new AcpBridge()
+  t.after(() => bridge.close())
+  let ready!: () => void
+  const streaming = new Promise<void>(resolve => { ready = resolve })
+  const running = bridge.runTurn({ ...req, steering }, root, controller.signal, event => {
+    if (event.type === "tool_result") ready()
+  })
+  await Promise.race([streaming, running])
+  assert.equal(await steering.submit("1", "update"), "injected")
+  await running
+})
+
 test("steering is bound to an active turn and retries share the same adapter result", async t => {
   const app = Fastify()
   t.after(() => app.close())
