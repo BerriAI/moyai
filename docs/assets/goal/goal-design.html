@@ -3,121 +3,98 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>/goal — persistent goals for Moyai</title>
+<title>/goal — persistent until completion</title>
 <style>
   :root {
-    --bg: #ffffff;
-    --fg: #0d0d0d;
-    --muted: #6e6e73;
-    --line: #e8e8ea;
-    --card: #f7f7f8;
-    --accent: #0d0d0d;
+    --fg: #111113;
+    --muted: #86868b;
+    --soft: #4a4a4f;
+    --line: #ececee;
+    --card: #f6f6f7;
     --good: #10a37f;
-    --warn: #b45309;
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: var(--bg); color: var(--fg);
-    font: 15px/1.6 -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif;
+    background: #fff; color: var(--fg);
+    font: 15px/1.65 -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
-  .page { max-width: 880px; margin: 0 auto; padding: 56px 40px 64px; }
-  .eyebrow { font: 600 12px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 14px; }
-  h1 { font-size: 34px; font-weight: 650; letter-spacing: -.02em; margin-bottom: 10px; }
-  .lede { font-size: 17px; color: var(--muted); max-width: 640px; margin-bottom: 36px; }
-  .lede code, p code, li code { font: 500 .92em var(--mono); background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
-  h2 { font-size: 13px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 40px 0 14px; }
-  .flow { display: flex; gap: 10px; align-items: stretch; }
-  .step { flex: 1; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 16px 14px; }
-  .step .n { font: 600 11px/1 var(--mono); color: var(--muted); margin-bottom: 8px; }
-  .step .t { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
-  .step .d { font-size: 13px; color: var(--muted); line-height: 1.45; }
-  .states { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  .chip { font: 500 12px/1 var(--mono); padding: 7px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); }
-  .chip.active { background: #e7f6f1; border-color: #bfe7da; color: var(--good); }
-  .chip.terminal { background: var(--card); color: var(--muted); }
-  .chip.blocked { background: #fdf3e7; border-color: #f3dfc2; color: var(--warn); }
-  .note { font-size: 13px; color: var(--muted); }
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
-  .card h3 { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
-  .card ul { list-style: none; }
-  .card li { font-size: 13.5px; color: #3a3a3e; padding: 5px 0; border-top: 1px solid var(--line); }
-  .card li:first-child { border-top: 0; }
-  .card li b { color: var(--fg); font-weight: 600; }
+  .page { max-width: 760px; margin: 0 auto; padding: 88px 48px 72px; }
+  h1 { font-size: 40px; font-weight: 600; letter-spacing: -.022em; line-height: 1.15; margin-bottom: 18px; }
+  h1 .cmd { font-family: var(--mono); font-weight: 500; }
+  .lede { font-size: 18px; color: var(--soft); max-width: 600px; margin-bottom: 72px; }
+  .lede b { font-weight: 600; color: var(--fg); }
+  h2 { font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 64px 0 20px; }
+  code { font: 500 .9em var(--mono); color: var(--fg); }
+
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 32px; }
+  .step .t { font-weight: 600; font-size: 15px; margin-bottom: 6px; }
+  .step .d { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+
+  .states { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  .chip { font: 450 12.5px/1 var(--mono); padding: 8px 14px; border-radius: 999px; background: var(--card); color: var(--soft); }
+  .chip.active { background: #eafaf4; color: var(--good); }
+  .note { font-size: 14px; color: var(--muted); }
+
   .term {
-    background: #0d0d0d; color: #e8e8e8; border-radius: 12px; padding: 20px 22px;
-    font: 12.5px/1.75 var(--mono); overflow: hidden;
+    background: #141415; color: #d9d9dc; border-radius: 14px; padding: 26px 28px;
+    font: 13px/1.9 var(--mono);
   }
-  .term .dim { color: #8a8a8e; }
-  .term .ok { color: #34d399; }
-  .term .own { color: #93c5fd; }
-  .footer { margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
-  .footer code { font-family: var(--mono); }
+  .term .dim { color: #6e6e73; }
+  .term .ok { color: #3fd9a4; }
+
+  .rails { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; }
+  .rail .t { font-weight: 600; font-size: 14.5px; margin-bottom: 5px; }
+  .rail .d { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+
+  .footer { margin-top: 72px; padding-top: 20px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
 </style>
 </head>
 <body>
 <div class="page">
-  <div class="eyebrow">Moyai · Design + shipped implementation</div>
-  <h1>/goal — persistent until completion</h1>
-  <p class="lede">State an objective once. Moyai works it across server-scheduled turns until the acceptance criteria verifiably pass — surviving crashed turns and dead sandboxes — or until it is blocked on you, cancelled, or out of budget. It can’t end silently.</p>
+  <h1><span class="cmd">/goal</span><br>persistent until completion</h1>
+  <p class="lede">State an objective once. Moyai works it across server-scheduled turns until the acceptance criteria <b>verifiably pass</b> — surviving crashed turns and dead sandboxes. A goal can’t end silently.</p>
 
   <h2>How it works</h2>
-  <div class="flow">
-    <div class="step"><div class="n">01</div><div class="t">Ask</div><div class="d"><code>/goal keep main green</code> in the thread. The agent registers the goal with checkable done-criteria.</div></div>
-    <div class="step"><div class="n">02</div><div class="t">Work</div><div class="d">Each turn ends with a report: continue, blocked, or done. The server schedules the next check.</div></div>
-    <div class="step"><div class="n">03</div><div class="t">Recover</div><div class="d">A watchdog re-arms any turn that died mid-work. The goal record outlives the sandbox.</div></div>
-    <div class="step"><div class="n">04</div><div class="t">Finish</div><div class="d">Done needs external evidence — CI state, PR state, files — never the agent’s word alone.</div></div>
+  <div class="steps">
+    <div class="step"><div class="t">Ask</div><div class="d"><code>/goal keep main green</code> in the thread sets the objective and checkable done-criteria.</div></div>
+    <div class="step"><div class="t">Work</div><div class="d">Every turn ends with a report — continue, blocked, or done — and the server schedules the next check.</div></div>
+    <div class="step"><div class="t">Recover</div><div class="d">A watchdog re-arms any turn that dies mid-work. The goal outlives the sandbox.</div></div>
+    <div class="step"><div class="t">Finish</div><div class="d">Done requires external evidence — CI, PR state, files — never the agent’s word.</div></div>
   </div>
 
-  <h2>Goal states</h2>
+  <h2>States</h2>
   <div class="states">
     <span class="chip active">active</span>
-    <span class="chip blocked">blocked · daily recheck</span>
+    <span class="chip">blocked</span>
     <span class="chip">paused</span>
-    <span class="chip terminal">done</span>
-    <span class="chip terminal">cancelled</span>
-    <span class="chip terminal">expired · wrap-up turn</span>
+    <span class="chip">done</span>
+    <span class="chip">cancelled</span>
+    <span class="chip">expired</span>
   </div>
-  <p class="note">You stay in control: <code>/goal status</code> · <code>/goal pause</code> · <code>/goal resume</code> · <code>/goal cancel</code>. A pause always beats a late report from an in-flight turn.</p>
+  <p class="note">You stay in control: <code>/goal status</code> · <code>/goal pause</code> · <code>/goal resume</code> · <code>/goal cancel</code></p>
 
-  <h2>Live demo — crash, block, resume, done</h2>
+  <h2>Live demo</h2>
   <div class="term">
-<span class="own">10:00  owner   @Moyai /goal keep main green: fix failing CI, get the release approved</span><br>
-<span class="dim">10:00  agent   goal_create → state=active, budget 200 turns</span><br>
-<span class="dim">10:00  agent   turn 1: flaky test found, fix pushed, CI running → continue</span><br>
-10:10  server  wake fired → turn 2: CI green, release unapproved → continue<br>
-10:20  server  wake fired → turn 3: <span class="ok">sandbox crashed mid-turn — no report</span><br>
-10:41  server  watchdog past grace period → <span class="ok">re-armed the goal tick ✓</span><br>
-<span class="dim">10:41  agent   turn 4: approval needs a human → blocked, daily recheck parked</span><br>
-<span class="own">11:26  owner   approved PR #41 — /goal resume</span><br>
-<span class="dim">11:26  agent   turn 5: criteria verified → done</span><br>
-<span class="ok">11:26  server  goal done · evidence: “CI run 1832 green; PR #41 approved” · 0 pending wakes</span>
+<span class="dim">10:00</span>  /goal keep main green: fix failing CI, get the release approved<br>
+<span class="dim">10:00</span>  turn 1 · fix pushed, CI running <span class="dim">→ continue</span><br>
+<span class="dim">10:20</span>  turn 3 · <span class="ok">sandbox crashed mid-turn, no report</span><br>
+<span class="dim">10:41</span>  watchdog <span class="ok">re-armed the goal ✓</span><br>
+<span class="dim">10:41</span>  turn 4 · needs human approval <span class="dim">→ blocked, parked</span><br>
+<span class="dim">11:26</span>  owner approved · /goal resume<br>
+<span class="dim">11:26</span>  turn 5 · criteria verified <span class="ok">→ done · “CI run 1832 green; PR #41 approved”</span>
   </div>
 
-  <h2>Why it’s safe</h2>
-  <div class="cols">
-    <div class="card">
-      <h3>Rails</h3>
-      <ul>
-        <li><b>Budgets.</b> 200 working turns / 14 days by default; exhaustion ends in one explicit wrap-up report, never a silent stop.</li>
-        <li><b>One goal per session.</b> No forks, no duplicate pings; a new goal replaces a closed one cleanly.</li>
-        <li><b>No widened authority.</b> Ticks are ordinary turns under existing permissions; teammates can steer work but can’t touch your goal.</li>
-      </ul>
-    </div>
-    <div class="card">
-      <h3>Built on proven plumbing</h3>
-      <ul>
-        <li><b>Server owns the ledger.</b> Durable goal record in Postgres; the harness is just the worker each turn.</li>
-        <li><b>Ticks ride session wakes.</b> Same delivery as <code>schedule_task</code>: session locks, Slack thread replies, busy-session queuing.</li>
-        <li><b>Typed contract, no text parsing.</b> <code>goal_create</code> / <code>goal_update</code> MCP tools; 12 lifecycle tests, all green.</li>
-      </ul>
-    </div>
+  <h2>Rails</h2>
+  <div class="rails">
+    <div class="rail"><div class="t">Budgets</div><div class="d">200 turns / 14 days by default. Exhaustion ends in one explicit wrap-up report, never a silent stop.</div></div>
+    <div class="rail"><div class="t">One goal per session</div><div class="d">No forks, no duplicate pings. The server owns the record; the agent is just the worker.</div></div>
+    <div class="rail"><div class="t">No widened authority</div><div class="d">Ticks are ordinary turns under existing permissions. Teammates can steer, not control the goal.</div></div>
   </div>
 
   <div class="footer">
-    <span>Shipped in <code>BerriAI/moyai#1320</code> — server, Slack commands, tests, demo</span>
+    <span>Shipped in <code>BerriAI/moyai#1320</code> · 12 lifecycle tests green</span>
     <span>Dec 17, 2026</span>
   </div>
 </div>
