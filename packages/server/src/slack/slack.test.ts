@@ -2479,8 +2479,12 @@ test("only a current owner, linked sender and channel member can page through a 
         : { ok: true, members: ["U4"], response_metadata: { next_cursor: "members" } }
     }
     if (method === "users.info") {
-      assert.equal(body.user, "U3")
-      return { ok: true, user: { profile: { real_name: "Sam" } } }
+      const profiles: Record<string, unknown> = {
+        U3: { profile: { real_name: "Sam" } },
+        U9: { profile: { real_name: "Riley" } },
+      }
+      const user = profiles[String(body.user)]
+      return user ? { ok: true, user } : { ok: false, error: "user_not_found" }
     }
     assert.equal(method, "conversations.replies")
     assert.equal(body.channel, "C1")
@@ -2491,7 +2495,7 @@ test("only a current owner, linked sender and channel member can page through a 
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
-      { ts: "1700.102", user: "U3", text: "more info" },
+      { ts: "1700.102", user: "U3", text: "more info <@U9> <@U2>" },
       { ts: "1700.104", user: "U3", text: "!aside off the record" },
     ], response_metadata: { next_cursor: "replies" } }
   })
@@ -2504,11 +2508,13 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(first.nextCursor, "replies")
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
-  assert.equal(calls.mock.callCount(), 4)
+  assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
+  assert.equal(calls.mock.callCount(), 6)
   assert.ok(await workspace.isActiveThread(installation, "C1", root))
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
   }
