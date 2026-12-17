@@ -33,7 +33,9 @@ const Target = z.object({
   id: z.string().trim().min(1).max(64),
   name: z.string().trim().min(1).max(120),
   provider: z.enum(WORKLOAD_TARGET_PROVIDERS),
-  audience: z.string().trim().min(1).max(512).regex(AUDIENCE_PATTERN, "Audience must be printable ASCII without spaces"),
+  audience: z.string().trim().min(1).max(512).regex(AUDIENCE_PATTERN, "Audience must be printable ASCII without spaces")
+    // Saved targets are echoed into turn prompts as markdown and shell commands.
+    .regex(/^[^`']*$/, "Audience cannot contain quotes or backticks"),
   roleArn: z.string().trim().max(2048).optional(),
   region: z.string().trim().max(64).regex(/^[a-z0-9-]*$/).optional(),
   subjectKeys: z.array(z.enum(WORKLOAD_SUBJECT_KEYS)).min(1).max(WORKLOAD_SUBJECT_KEYS.length).optional(),
@@ -112,6 +114,7 @@ export class WorkloadIdentity {
   private cached?: { keys: SigningKey[]; until: number }
   private loading?: Promise<SigningKey[]>
   private settingsCache?: { stored: { settings: StoredSettings; updatedAt: string } | null; until: number }
+  private settingsEpoch = 0
 
   constructor(
     private readonly config: AppConfig,
@@ -180,8 +183,20 @@ export class WorkloadIdentity {
       }
     })
     await this.store.putSetting(CONFIG_SETTING_KEY, { enabled: input.enabled, targets } satisfies StoredSettings)
+    this.settingsEpoch += 1
     this.settingsCache = undefined
     return this.view()
+  }
+
+  /**
+   * The owner's team as the directory sees it right now, so announced targets
+   * match the team claim the token will actually carry. Deployments without a
+   * directory keep the session's team.
+   */
+  async ownerTeamId(userId: string, fallback: string | undefined): Promise<string | undefined> {
+    if (!usesDirectory(this.config)) return fallback
+    const owner = await findDirectoryUser(this.store, userId)
+    return owner && !owner.disabled ? owner.teamId ?? undefined : undefined
   }
 
   /** The configured targets a session of this team may be told about. */
@@ -193,10 +208,12 @@ export class WorkloadIdentity {
 
   private async settings(): Promise<{ settings: StoredSettings; updatedAt: string } | null> {
     if (this.settingsCache && this.settingsCache.until > this.now()) return this.settingsCache.stored
+    const epoch = this.settingsEpoch
     const setting = await this.store.getSetting(CONFIG_SETTING_KEY)
     const parsed = setting ? StoredSettings.safeParse(setting.value) : undefined
     const stored = parsed?.success ? { settings: parsed.data, updatedAt: setting!.updatedAt } : null
-    this.settingsCache = { stored, until: this.now() + SETTINGS_CACHE_MS }
+    // A read that started before a save must not reinstate the old settings.
+    if (epoch === this.settingsEpoch) this.settingsCache = { stored, until: this.now() + SETTINGS_CACHE_MS }
     return stored
   }
 
@@ -357,6 +374,16 @@ export function createWorkloadIdentity(config: AppConfig, store: Store, now?: ()
   return identity
 }
 
+/** Single-quotes a value for POSIX shells; the audience charset otherwise allows shell syntax. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+/** Admin-entered text goes into markdown next to code spans; keep it to one plain line. */
+function plain(value: string): string {
+  return value.replace(/[`\r\n]/g, " ").replace(/ {2,}/g, " ").trim()
+}
+
 /**
  * Announced to the agent at the start of every turn, so cloud access works
  * without anyone writing role ARNs into prompts by hand.
@@ -364,17 +391,17 @@ export function createWorkloadIdentity(config: AppConfig, store: Store, now?: ()
 export function workloadAccessPrompt(targets: readonly WorkloadIdentityTarget[]): string | undefined {
   if (!targets.length) return undefined
   const lines = targets.map(target => {
-    const notes = target.notes ? ` ${target.notes}` : ""
-    const subjectKeys = target.subjectKeys?.length ? ` --subject-keys "${target.subjectKeys.join(" ")}"` : ""
+    const notes = target.notes ? ` ${plain(target.notes)}` : ""
+    const subjectKeys = target.subjectKeys?.length ? ` --subject-keys '${target.subjectKeys.join(" ")}'` : ""
     if (target.provider === "aws") {
       const flags = [`--role-arn ${target.roleArn}`, target.region && `--region ${target.region}`,
-        target.audience !== "sts.amazonaws.com" && `--audience ${target.audience}`]
+        target.audience !== "sts.amazonaws.com" && `--audience ${shellQuote(target.audience)}`]
         .filter(Boolean).join(" ") + subjectKeys
-      return `- ${target.name}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`moyai-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
+      return `- ${plain(target.name)}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`moyai-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
     }
     const kind = target.provider === "gcp" ? "Google Cloud workload identity federation"
       : target.provider === "vault" ? "HashiCorp Vault JWT auth" : "OIDC federation"
-    return `- ${target.name}: ${kind}, audience "${target.audience}".${notes} Mint an identity token with \`moyai-oidc token --audience ${target.audience}${subjectKeys}\`.`
+    return `- ${plain(target.name)}: ${kind}, audience "${plain(target.audience)}".${notes} Mint an identity token with \`moyai-oidc token --audience ${shellQuote(target.audience)}${subjectKeys}\`.`
   })
   return [
     "## Cloud access",

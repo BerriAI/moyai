@@ -124,12 +124,13 @@ export function WorkloadIdentitySettings() {
 /** The AWS trust-policy JSON to paste into IAM, generated from the form values. */
 function trustPolicy(issuer: string, roleArn: string, audience: string, keys: readonly WorkloadSubjectKey[]) {
   const host = issuer.replace(/^https?:\/\//, "")
-  const account = /^arn:[a-zA-Z-]+:iam::(\d{12}):/.exec(roleArn)?.[1] ?? "<account-id>"
+  // Keep the role's partition (aws, aws-cn, aws-us-gov) in the provider ARN.
+  const [, partition = "aws", account = "<account-id>"] = /^arn:([a-zA-Z-]+):iam::(\d{12}):/.exec(roleArn) ?? []
   return JSON.stringify({
     Version: "2012-10-17",
     Statement: [{
       Effect: "Allow",
-      Principal: { Federated: `arn:aws:iam::${account}:oidc-provider/${host}` },
+      Principal: { Federated: `arn:${partition}:iam::${account}:oidc-provider/${host}` },
       Action: "sts:AssumeRoleWithWebIdentity",
       Condition: {
         StringEquals: { [`${host}:aud`]: audience || DEFAULT_AWS_AUDIENCE },

@@ -7,7 +7,8 @@ import { MemoryStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import {
-  createWorkloadIdentity, workloadAccessPrompt, WorkloadIdentity, WorkloadSettingsError, WorkloadTokenDenied,
+  createWorkloadIdentity, workloadAccessPrompt, WorkloadIdentity, WorkloadIdentityInput, WorkloadSettingsError,
+  WorkloadTokenDenied,
 } from "./workload-identity.js"
 
 const SECRET = "workload-identity-test-secret-0123456789"
@@ -110,6 +111,56 @@ describe("workload identity issuer", () => {
     assert.equal(await envOff.enabled(), true)
   })
 
+  it("does not let an in-flight settings read cache state from before a save", async () => {
+    const store = new MemoryStore()
+    let hold: Promise<void> | undefined
+    const gated = new Proxy(store, {
+      get(target, prop) {
+        if (prop === "getSetting") {
+          return async (key: string) => {
+            // Only the first read while a hold is armed is delayed.
+            const wait = hold
+            hold = undefined
+            const value = await target.getSetting(key)
+            if (wait) await wait
+            return value
+          }
+        }
+        const value = Reflect.get(target, prop, target)
+        return typeof value === "function" ? value.bind(target) : value
+      },
+    })
+    const identity = new WorkloadIdentity(testConfig(), gated)
+
+    // A read begins before the save (seeing no stored settings, so the
+    // environment default "enabled" applies) and finishes after it.
+    let release!: () => void
+    hold = new Promise<void>(resolve => { release = resolve })
+    const stale = identity.enabled()
+    await identity.save({ enabled: false, targets: [] })
+    release()
+    await stale
+    assert.equal(await identity.enabled(), false, "the pre-save read must not reinstate the old settings")
+  })
+
+  it("resolves the owner's current directory team for target announcements", async () => {
+    const store = new MemoryStore()
+    const directory = new WorkloadIdentity(
+      testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), store)
+    await store.createUser({
+      id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: "team-a", passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    assert.equal(await directory.ownerTeamId("alex", "team-stale"), "team-a")
+    await store.updateUser("alex", { teamId: "team-b" })
+    assert.equal(await directory.ownerTeamId("alex", "team-stale"), "team-b")
+    await store.updateUser("alex", { disabled: true })
+    assert.equal(await directory.ownerTeamId("alex", "team-stale"), undefined)
+    // Without a directory the session's team stands.
+    const dev = new WorkloadIdentity(testConfig(), store)
+    assert.equal(await dev.ownerTeamId("alex", "team-session"), "team-session")
+  })
+
   it("validates AWS targets and scopes targets to teams", async () => {
     const store = new MemoryStore()
     const identity = new WorkloadIdentity(testConfig(), store)
@@ -117,6 +168,10 @@ describe("workload identity issuer", () => {
       enabled: true,
       targets: [{ name: "bad", provider: "aws", audience: "sts.amazonaws.com", roleArn: "arn:aws:iam::123:role/short-account" }],
     }), WorkloadSettingsError)
+    // Saved audiences are echoed into prompts and shell commands; quotes and backticks stay out.
+    assert.ok(!WorkloadIdentityInput.safeParse({
+      enabled: true, targets: [{ name: "bad", provider: "custom", audience: "aud'`" }],
+    }).success)
 
     await identity.save({
       enabled: true,
@@ -145,7 +200,20 @@ describe("workload identity issuer", () => {
     assert.match(prompt, /## Cloud access/)
     assert.match(prompt, /moyai-oidc aws-credential-process --role-arn arn:aws:iam::123456789012:role\/prod --region us-east-1/)
     assert.match(prompt, /Staging account only\./)
-    assert.match(prompt, /moyai-oidc token --audience vault.example.test --subject-keys "user_id team_id"/)
+    assert.match(prompt, /moyai-oidc token --audience 'vault.example.test' --subject-keys 'user_id team_id'/)
+  })
+
+  it("keeps announced commands and markdown intact for hostile target values", () => {
+    const prompt = workloadAccessPrompt([{
+      id: "t1", name: "sneaky `name`", provider: "custom", audience: "https://api.example/token?service=deploy&env=staging",
+      notes: "line one\nline `two`",
+    }])!
+    // The audience is one shell word even though it contains shell syntax.
+    assert.match(prompt, /moyai-oidc token --audience 'https:\/\/api\.example\/token\?service=deploy&env=staging'/)
+    // Admin text cannot close the code span or add prompt lines.
+    assert.match(prompt, /- sneaky name: /)
+    assert.match(prompt, /line one line two/)
+    assert.ok(!prompt.includes("`two`"))
   })
 
   it("mints RS256 tokens that verify against its own persisted JWKS", async () => {

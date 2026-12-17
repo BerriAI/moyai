@@ -1706,7 +1706,9 @@ export class SessionOrchestrator {
     let cloudAccessHint
     if (this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       const owner = await this.store.getUser(session.userId).catch(() => null)
-      const ownerTeamId = actor.teamId ?? session.teamId ?? undefined
+      // Directory deployments resolve the owner's current team so announced
+      // targets match the team claim minted tokens will actually carry.
+      const ownerTeamId = await this.workloadIdentity.ownerTeamId(session.userId, actor.teamId ?? session.teamId ?? undefined)
       const grant = this.workloadIdentity.turnGrant({
         sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
         userEmail: owner?.email || undefined, teamId: ownerTeamId,
