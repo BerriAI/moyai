@@ -34,8 +34,23 @@ export interface GrantIdentity {
   user: AuthUser
   revision: string
   senderRevision?: string
+  /** Revisions of earlier sign-ins whose browser sessions stay signed in. */
+  browserRevisions?: string[]
   /** Browser session deadline. Zero means the browser signed out. */
   expires: number
+}
+
+/** How many earlier sign-ins keep their browser sessions; explicit logout ends them all. */
+export const MAX_BROWSER_SESSIONS = 10
+
+/** Earlier sign-ins stay signed in only while a browser session is still open, never after logout. */
+export function carryBrowserRevisions(previous: GrantIdentity): string[] | undefined {
+  if (previous.expires <= Date.now()) return undefined
+  return [previous.revision, ...(previous.browserRevisions ?? [])].slice(0, MAX_BROWSER_SESSIONS)
+}
+
+function matchesBrowserSession(grant: GrantIdentity, revision: string): boolean {
+  return revision === grant.revision || Boolean(grant.browserRevisions?.includes(revision))
 }
 
 type SavedGrant = Grant | (GrantIdentity & { awaitingSignIn: true })
@@ -60,7 +75,7 @@ export function matchesGrant(
   grant: GrantIdentity, userId: string, revision?: string, scope?: AccountScope | "browser" | "binding",
 ) {
   if (!grant.user.subject || grant.user.id !== userId) return false
-  if (scope === "browser") return grant.expires > Date.now() && !!revision && revision === grant.revision
+  if (scope === "browser") return grant.expires > Date.now() && !!revision && matchesBrowserSession(grant, revision)
   if (revision === undefined) return scope === "task" || (scope !== "binding" && grant.expires > Date.now())
   const expected = scope === "sender" || scope === "binding" ? grant.senderRevision ?? grant.revision : grant.revision
   return !!revision && revision === expected
@@ -74,7 +89,7 @@ export async function endBrowserSession(
   const purpose = `${prefix}:${ref.userId}`
   await store.updateGatewayGrant(ref.userId, async encrypted => {
     const saved = login.open<GrantIdentity>(purpose, encrypted)
-    if (saved?.revision !== ref.revision || !saved.expires) return encrypted
+    if (!saved || !matchesBrowserSession(saved, ref.revision) || !saved.expires) return encrypted
     return login.seal(purpose, { ...saved, expires: 0 })
   })
 }
@@ -280,6 +295,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       if (previous?.user.subject && previous.user.subject === grant.user.subject
           && previous.user.id === userId && previous.user.teamId === grant.user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
+        grant.browserRevisions = carryBrowserRevisions(previous)
       }
       return this.seal(`grant:${userId}`, grant)
     })

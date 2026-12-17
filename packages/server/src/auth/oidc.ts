@@ -6,7 +6,7 @@ import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
 import {
-  SESSION_SECONDS, SignInRequired, RenewalUnavailable, matchesGrant, endBrowserSession,
+  SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
@@ -593,6 +593,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           && previous.user.id === user.id && previous.user.teamId === user.teamId) {
         grant.senderRevision = previous.senderRevision ?? previous.revision
         grant.runRevision = previous.runRevision ?? previous.revision
+        grant.browserRevisions = carryBrowserRevisions(previous)
       }
       return this.seal(`oidc-grant:${user.id}`, grant)
     })

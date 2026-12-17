@@ -238,16 +238,20 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const latest = await login.account(user.id)
     assert.notEqual(latest.revision, revision)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
-    await assert.rejects(oidc.identify(original), SignInRequired)
+    // The earlier browser session stays signed in across the new sign-in, even after its tokens expired.
+    assert.equal((await oidc.identify(original)).id, user.id)
     assert.equal(await login.hasActiveGrant(user.id, revision), false)
 
     await login.logout(replacement)
     await assert.rejects(oidc.identify(replacement), SignInRequired)
+    await assert.rejects(oidc.identify(original), SignInRequired)
     await assert.rejects(login.account(user.id), SignInRequired)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
     const next = await signIn()
     await login.logout(replacement)
     assert.equal((await oidc.identify(next)).id, user.id)
+    // A sign-in after logout does not revive sessions the logout ended.
+    await assert.rejects(oidc.identify(original), SignInRequired)
     now += 8 * 86400 * 1000
     await assert.rejects(oidc.identify(next), SignInRequired)
     assert.equal(await messages.isLinked("test", user.id), true)
@@ -263,6 +267,55 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await login.revokeGrant(fresh)
     await signIn()
     assert.equal(await messages.isLinked("test", user.id), false, "explicit revocation breaks continuity")
+  })
+
+  it("keeps other browsers signed in across a new sign-in and heals them after token expiry", async (t) => {
+    const key = makeKeyPair("ES256", "ec-browsers")
+    let now = Date.now()
+    let nonce: string | null = null
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/revoke`) return new Response(null, { status: 200 })
+      assert.equal(url, `${idpIssuer}/oauth2/token`)
+      const iat = Math.floor(now / 1000)
+      // A short-lived, non-refreshable bearer, as issued by an IdP without the refresh grant.
+      return Response.json({ id_token: signJwt(key, baseClaims(nonce ?? "", iat, { iat, exp: iat + 3600 })) })
+    })
+    const store = new MemoryStore()
+    const oidc = new OidcLogin(oidcWithGatewayConfig, store)
+    const signIn = async () => {
+      const { url, flow } = await oidc.begin()
+      const params = new URL(url).searchParams
+      nonce = params.get("nonce")
+      return oidc.finish(flow, params.get("state"), "code")
+    }
+
+    // A second browser signs in without ending the first browser's session.
+    const laptop = await signIn()
+    const user = await oidc.identify(laptop)
+    const phone = await signIn()
+    assert.equal((await oidc.identify(laptop)).id, user.id)
+    assert.equal((await oidc.identify(phone)).id, user.id)
+
+    // When the non-refreshable bearer expires every browser signs out, and one new sign-in heals them all.
+    now += 3601_000
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(phone), SignInRequired)
+    const tablet = await signIn()
+    assert.equal((await oidc.identify(laptop)).id, user.id)
+    assert.equal((await oidc.identify(phone)).id, user.id)
+    assert.equal((await oidc.identify(tablet)).id, user.id)
+
+    // Logging out of any browser ends every session, and a later sign-in does not revive them.
+    await oidc.logout(phone)
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(tablet), SignInRequired)
+    const fresh = await signIn()
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(tablet), SignInRequired)
+    assert.equal((await oidc.identify(fresh)).id, user.id)
   })
 
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
@@ -591,6 +644,75 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         cookies: { [sessionCookie1.name]: sessionCookie1.value },
       })
       assert.equal(afterLogout.statusCode, 401)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it("keeps a signed-in browser working when the same person signs in from another browser in createServer()", async (t) => {
+    const key = makeKeyPair("RS256", "rsa-two-browsers")
+    let nextNonce = ""
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const nowSec = Math.floor(Date.now() / 1000)
+        return Response.json({
+          id_token: signJwt(key, baseClaims(nextNonce, nowSec, { groups: ["team-alpha"] })),
+          access_token: "opaque-access",
+          refresh_token: "refresh-alice",
+        })
+      }
+      if (url === `${idpIssuer}/oauth2/revoke`) return new Response(null, { status: 200 })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const server = await serverWithSso(accountsConfig)
+    try {
+      const signIn = async () => {
+        const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
+        assert.equal(start.statusCode, 200)
+        const authUrl = new URL(start.json().url)
+        nextNonce = authUrl.searchParams.get("nonce")!
+        const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+        const cb = await server.app.inject({
+          method: "GET",
+          url: `/auth/oidc/callback?code=code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`,
+          cookies: { [flowCookie.name]: flowCookie.value },
+        })
+        assert.equal(cb.statusCode, 303)
+        assert.equal(cb.headers.location, "/")
+        return cb.cookies.find((c) => c.name === "__Host-moyai_session")!
+      }
+      const me = (cookie: { name: string; value: string }) =>
+        server.app.inject({ method: "GET", url: "/api/me", cookies: { [cookie.name]: cookie.value } })
+
+      // Sign in from a first browser.
+      const browser1 = await signIn()
+      assert.equal((await me(browser1)).statusCode, 200)
+
+      // Signing in from a second browser must not sign the first browser out.
+      const browser2 = await signIn()
+      assert.notEqual(browser1.value, browser2.value)
+      const first = await me(browser1)
+      assert.equal(first.statusCode, 200)
+      assert.equal(first.json().user.email, "alice@example.test")
+      assert.equal((await me(browser2)).statusCode, 200)
+
+      // Logging out from either browser ends both sessions.
+      const logout = await server.app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        cookies: { [browser2.name]: browser2.value },
+      })
+      assert.equal(logout.statusCode, 200)
+      assert.equal((await me(browser1)).statusCode, 401)
+      assert.equal((await me(browser2)).statusCode, 401)
+
+      // A fresh sign-in works and does not revive the logged-out sessions.
+      const browser3 = await signIn()
+      assert.equal((await me(browser3)).statusCode, 200)
+      assert.equal((await me(browser1)).statusCode, 401)
     } finally {
       await server.close()
     }
