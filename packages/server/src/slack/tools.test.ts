@@ -118,8 +118,12 @@ async function fixture(
     assert.ok(route && typeof route !== "string" && route.beforeSubmit)
     await route.beforeSubmit(runId)
   }
-  const files = { uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4, posts: [] as Record<string, unknown>[] }
-  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
+  const files = {
+    uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4,
+    posts: [] as Record<string, unknown>[], shareChecks: 0, pendingShareChecks: 0, realShareCheck: false,
+  }
+  const apiCall = WebClient.prototype.apiCall
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
       case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: { id: "U2", access_token: "example-manager" } }
@@ -164,6 +168,8 @@ async function fixture(
       case "files.info":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         if (args.file === "F2") {
+          if (files.realShareCheck) return apiCall.call(this, method, args)
+          if (++files.shareChecks <= files.pendingShareChecks) return { ok: true, file: { id: "F2" } }
           return { ok: true, file: { id: "F2", shares: { public: {
             C1: [{ ts: "1700.999", thread_ts: files.uploadThread }],
           } } } }
@@ -1157,6 +1163,78 @@ test("Slack upload failures before publication are reported and safe to retry", 
   failRecheck = false
   assert.equal((await upload(2)).statusCode, 200)
   assert.equal(files.posts.length, 2)
+})
+
+test("Slack uploads wait for the thread share without publishing again", async t => {
+  const { app, start, files } = await fixture(t)
+  const turn = await start()
+  const metadata = Buffer.from(JSON.stringify({ requestId: 1, filename: "plot.png" }))
+  const payload = Buffer.concat([metadata, Buffer.from("plot")])
+  files.pendingShareChecks = 2
+  const transfer = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.hostname, "files.slack.com")
+    assert.equal(await new Request(url, init).text(), "plot")
+    return new Response("ok")
+  })
+
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.shareChecks, 3)
+  assert.equal(transfer.mock.callCount(), 1)
+  assert.equal(files.posts.length, 1)
+})
+
+test("Slack uploads cancel a stalled share check at the verification deadline", { timeout: 5_000 }, async t => {
+  const { app, start, files } = await fixture(t)
+  const turn = await start()
+  const metadata = Buffer.from(JSON.stringify({ requestId: 1, filename: "plot.png" }))
+  const payload = Buffer.concat([metadata, Buffer.from("plot")])
+  files.realShareCheck = true
+  const deadline = new AbortController()
+  const timeout = AbortSignal.timeout
+  const clock = t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 10_000 ? deadline.signal : timeout(ms))
+  const requests: string[] = []
+  let cancelled = false
+  t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
+    const { pathname } = new URL(url)
+    requests.push(pathname)
+    if (pathname === "/upload/example") {
+      assert.equal(await new Request(url, init).text(), "plot")
+      return new Response("ok")
+    }
+    assert.equal(pathname, "/api/files.info")
+    const signal = init.signal
+    assert.ok(signal)
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener("abort", () => {
+        cancelled = true
+        reject(signal.reason)
+      }, { once: true })
+      queueMicrotask(() => deadline.abort())
+    })
+  })
+
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+
+  assert.equal(response.statusCode, 409)
+  assert.ok(clock.mock.calls.some(call => call.arguments[0] === 10_000))
+  assert.equal(cancelled, true)
+  assert.deepEqual(requests, ["/upload/example", "/api/files.info"])
+  assert.equal(files.posts.length, 1)
 })
 
 test("signed file-only mentions and thread history expose references and support explicit uploads", async t => {
