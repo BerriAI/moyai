@@ -918,6 +918,26 @@ for (const fromSlack of [false, true]) {
   })
 }
 
+test("Slack avatar downloads can finish authorization after the transfer deadline", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  const png = Buffer.from("89504e470d0a1a0a", "hex")
+  t.mock.method(globalThis, "fetch", async () => {
+    controls.beforeMembers = async () => { deadline.abort() }
+    return new Response(png)
+  })
+  const result = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar",
+    headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+  })
+  assert.equal(deadline.signal.aborted, true)
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.rawPayload, png)
+})
+
 test("Slack avatar downloads cancel a stalled image stream at the deadline", async t => {
   const { start, app, controls } = await fixture(t)
   const turn = await start()

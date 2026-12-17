@@ -168,7 +168,8 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   const profile = user.profile
   const source = profile?.image_original ?? profile?.image_1024 ?? profile?.image_512 ?? profile?.image_192
   if (typeof source !== "string" || !URL.canParse(source)) throw denied()
-  const signal = AbortSignal.any([cancellation(reply), AbortSignal.timeout(15_000)])
+  const disconnected = cancellation(reply)
+  const signal = AbortSignal.any([disconnected, AbortSignal.timeout(15_000)])
   const response = await fetchAvatar(new URL(source), signal)
   if (!response.ok || !response.body ||
       (response.headers.has("content-length") && Number(response.headers.get("content-length")) > avatarLimit)) {
@@ -182,11 +183,12 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
     if (size > avatarLimit) throw denied()
     chunks.push(chunk as Buffer)
   }
+  signal.throwIfAborted()
   const image = Buffer.concat(chunks)
   const type = imageType(image)
   if (!type) throw denied()
   await authorize()
-  signal.throwIfAborted()
+  disconnected.throwIfAborted()
   return reply.type(type).header("content-disposition", "inline")
     .header("x-moyai-extension", "." + (type === "image/jpeg" ? "jpg" : type.slice("image/".length)))
     .header("content-length", image.length).send(image)
