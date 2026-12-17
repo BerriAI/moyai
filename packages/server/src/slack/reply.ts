@@ -159,9 +159,14 @@ export async function replyInPlace(
       const post = await workspace.prepareReply(installation, session.id, watch.managedBotId)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
+      let asleep = false
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
+        // Consume muted output so recovery cannot replay it after a later mention.
+        if (asleep) return { channel: target.channel }
         const ts = await post(target, text)
         return { channel: target.channel, ts: ts || undefined }
+      }, async () => {
+        if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
       if (sent.ts && target.threadTs) {
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
