@@ -297,6 +297,23 @@ describe("control plane orchestration MCP", () => {
     assert.equal(prompted1.run.id, prompted2.run.id)
     assert.ok(prompted1.deduplicated === true || prompted2.deduplicated === true)
 
+    // Reusing operationKey with different parameters or prompt is rejected
+    const mismatchedTitle = await call("run-idempotent-parent", undefined, "create_session", {
+      title: "Different Title",
+      prompt: "Build feature Y",
+      operationKey: "op-prompted-1",
+    })
+    assert.equal((mismatchedTitle.result as { isError?: boolean }).isError, true)
+    assert.match(parseJson(mismatchedTitle.result).error, /different create_session parameters/)
+
+    const mismatchedPrompt = await call("run-idempotent-parent", undefined, "create_session", {
+      title: "Prompted Child",
+      prompt: "Build feature Z instead",
+      operationKey: "op-prompted-1",
+    })
+    assert.equal((mismatchedPrompt.result as { isError?: boolean }).isError, true)
+    assert.match(parseJson(mismatchedPrompt.result).error, /different prompt/)
+
     // 3. Transient startWebTurn failure with operationKey: retry reuses the child and starts the turn
     const realStartWebTurn = orchestrator.startWebTurn.bind(orchestrator)
     let failOnce = true

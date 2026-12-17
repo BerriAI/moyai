@@ -116,17 +116,41 @@ export function registerOrchestration(
     }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       let child: Session | undefined
       try {
+        const resolvedTitle = title ?? (prompt ? prompt.slice(0, 80) : "Child session")
+        const resolvedHarnessId = harnessId ?? caller.harnessId
+        const resolvedBlueprintId = blueprintId ?? caller.blueprintId
+        const resolvedModelId = modelId ?? caller.modelId
         child = await orchestrator.createSession({
           userId: caller.userId,
           teamId: caller.teamId,
           parentSessionId: caller.id,
           botId: caller.botId,
-          title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
-          harnessId: harnessId ?? caller.harnessId,
-          blueprintId: blueprintId ?? caller.blueprintId,
-          modelId: modelId ?? caller.modelId,
+          title: resolvedTitle,
+          harnessId: resolvedHarnessId,
+          blueprintId: resolvedBlueprintId,
+          modelId: resolvedModelId,
           ...(operationKey ? { conversation: { key: `orch-create:${caller.id}:${operationKey}` } } : {}),
         })
+        if (operationKey) {
+          if (
+            child.title !== resolvedTitle
+            || child.harnessId !== resolvedHarnessId
+            || child.blueprintId !== resolvedBlueprintId
+            || child.modelId !== resolvedModelId
+          ) {
+            return textResult({
+              error: `operationKey "${operationKey}" was already used with different create_session parameters.`,
+            }, true)
+          }
+          if (!prompt) {
+            const existingRuns = await store.listRuns(child.id)
+            if (existingRuns.some((r) => r.operationKey === `orch-create:${operationKey}`)) {
+              return textResult({
+                error: `operationKey "${operationKey}" was already used with a prompt.`,
+              }, true)
+            }
+          }
+        }
         let initialRun: { id: string; status: string } | null = null
         let deduplicated = false
         if (prompt) {
@@ -140,6 +164,11 @@ export function registerOrchestration(
             interactive: !caller.botId,
           })
           if (started) {
+            if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
+              return textResult({
+                error: `operationKey "${operationKey}" was already used with a different prompt.`,
+              }, true)
+            }
             initialRun = { id: started.run.id, status: started.run.status }
             deduplicated = started.deduplicated
           }
