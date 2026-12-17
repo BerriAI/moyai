@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { WebClient, type OAuthV2AccessArguments } from "@slack/web-api"
+import { WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { ManagedApps } from "./managed.js"
@@ -186,28 +186,26 @@ export function formatSlackReply(text: string, link?: string) {
   return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
-type SlackBlocks = Extract<NonNullable<Parameters<WebClient["chat"]["postMessage"]>[0]>, { blocks: unknown }>["blocks"]
-
 export async function deliverSlackReply(
-  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: unknown[],
+  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[],
 ): Promise<string | void> {
   const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
-    ...(blocks ? { blocks: blocks as SlackBlocks } : {}),
+    ...(blocks && { blocks }),
     unfurl_links: false, unfurl_media: false,
   })
   return sent.ts
 }
 
-async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string, blocks?: unknown[]) {
+async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[]) {
   await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
     channel: target.channel,
     user: target.senderId,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
-    ...(blocks ? { blocks: blocks as SlackBlocks } : {}),
+    ...(blocks && { blocks }),
   })
 }
 
