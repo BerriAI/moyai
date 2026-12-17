@@ -1,4 +1,6 @@
 import React from "react"
+import { fromEvent } from "file-selector"
+import { useDropzone } from "react-dropzone"
 import { FileText, Plus, RotateCw, X } from "lucide-react"
 import { IMAGE_EXTENSIONS, MAX_UPLOADS, Upload, uploadError } from "@moyai/shared"
 import { api } from "../v2-api"
@@ -71,14 +73,13 @@ function DraftFile({ draft, update, remove, disabled }: {
 export function useComposerUploads(submitting: boolean) {
   const [drafts, setDrafts] = React.useState<Draft[]>([])
   const [error, setError] = React.useState("")
-  const [dragging, setDragging] = React.useState(false)
-  const picker = React.useRef<HTMLInputElement>(null)
   const update = React.useCallback((key: string, patch: Partial<Draft>) => {
     setDrafts(current => current.map(draft => draft.key === key ? { ...draft, ...patch } : draft))
   }, [])
 
   function add(files: File[]) {
-    if (submitting || !files.length) return
+    zone.clearFiles()
+    if (!files.length) return
     if (drafts.length + files.length > MAX_UPLOADS) return setError(`Attach up to ${MAX_UPLOADS} files per message.`)
     for (const file of files) {
       const issue = uploadError(file)
@@ -95,57 +96,39 @@ export function useComposerUploads(submitting: boolean) {
     setError("")
   }
 
-  function paste(event: React.ClipboardEvent) {
-    const { items, files } = event.clipboardData
-    const images = files.length ? Array.from(files).filter(file => file.type.startsWith("image/"))
-      : Array.from(items).filter(item => item.kind === "file" && item.type.startsWith("image/"))
-        .map(item => item.getAsFile()).filter(file => file !== null)
-    if (!images.length) return
-    event.preventDefault()
-    event.stopPropagation()
-    add(images)
-  }
-
-  function drag(event: React.DragEvent) {
-    if (!event.dataTransfer.types.includes("Files")) return
-    event.preventDefault()
-    event.stopPropagation()
-    event.dataTransfer.dropEffect = submitting ? "none" : "copy"
-    setDragging(!submitting)
-  }
-
-  const dropZone = {
-    "data-file-drag": dragging || undefined,
-    onDragEnterCapture: drag,
-    onDragOverCapture: drag,
-    onDragLeave(event: React.DragEvent) {
-      if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
-    },
-    onDropCapture(event: React.DragEvent) {
-      setDragging(false)
-      if (!event.dataTransfer.types.includes("Files")) return
-      event.preventDefault()
-      event.stopPropagation()
-      if (Array.from(event.dataTransfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
-        return setError("Zip the folder first, then attach the ZIP file.")
+  const zone = useDropzone({
+    disabled: submitting, noClick: true, noKeyboard: true, noDragEventsBubbling: true,
+    onDrop: add,
+    onError: error => setError(error.message),
+    async getFilesFromEvent(event) {
+      // Reject folders before file-selector recursively reads their contents.
+      if ("dataTransfer" in event && event.type === "drop" && event.dataTransfer) {
+        if (Array.from(event.dataTransfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+          throw new Error("Zip the folder first, then attach the ZIP file.")
+        }
       }
-      add(Array.from(event.dataTransfer.files))
+      return fromEvent(event)
+    },
+  })
+  // Give the composer first chance at files before Lexical handles the event.
+  const { onPaste, onDrop, ...root } = zone.getRootProps()
+  const dropZone = {
+    ...root, "data-file-drag": zone.isDragActive || undefined,
+    onDropCapture(event: React.DragEvent<HTMLElement>) {
+      if (event.dataTransfer.types.includes("Files")) onDrop?.(event)
     },
   }
 
   const ids = drafts.flatMap(draft => draft.upload ? [draft.upload.id] : [])
   return {
-    paste, dropZone, error, pending: ids.length !== drafts.length,
+    paste: onPaste, dropZone, error, pending: zone.isProcessing || ids.length !== drafts.length,
     ids: ids.length ? ids : undefined,
     clear() { setDrafts([]); setError("") },
     button: <>
-      <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={() => picker.current?.click()}>
+      <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
         <Plus size={19} />
       </button>
-      <input ref={picker} type="file" multiple hidden aria-label="Choose files" onChange={event => {
-        add(Array.from(event.target.files ?? []))
-        event.target.value = ""
-      }} />
+      <input {...zone.getInputProps()} aria-label="Choose files" />
     </>,
     previews: drafts.length > 0 && <div className="draft-files">
       {drafts.map(draft => <DraftFile key={draft.key} draft={draft} update={update} disabled={submitting} remove={() => remove(draft)} />)}
