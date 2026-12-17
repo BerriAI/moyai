@@ -4,12 +4,17 @@ import { Mentions, mentionText, type Mention, type MentionRef } from "@moyai/sha
 
 export interface MessageDraft { text: string; mentions: Mention[] }
 
-// Keep connector icons local. Registry metadata can contain arbitrary URLs.
+// Local fallbacks for connectors without a gateway logo.
 const icons = new Map([["github", Github], ["slack", Slack], ["calendar", CalendarDays], ["google calendar", CalendarDays]])
 
-export function ConnectorIcon({ name }: { name: string }) {
+// logoUrl comes from the gateway's MCP registry; the server only forwards
+// values that resolve to http(s). Anything that fails to load falls back here.
+export function ConnectorIcon({ name, logoUrl }: { name: string; logoUrl?: string }) {
+  const [failed, setFailed] = React.useState(false)
   const Icon = icons.get(name.toLowerCase()) ?? Plug
-  return <Icon size={16} aria-hidden />
+  if (!logoUrl || failed) return <Icon size={16} aria-hidden />
+  return <img className="connector-logo" src={logoUrl} alt="" referrerPolicy="no-referrer" loading="lazy"
+    onError={() => setFailed(true)} />
 }
 
 export function InlineMention({ item }: { item: MentionRef }) {

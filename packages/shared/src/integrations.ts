@@ -9,6 +9,10 @@ export const GatewayMcpServerSchema = z.object({
   url: z.string().optional(),
   transport: z.string().optional(),
   description: z.string().optional(),
+  logoUrl: z.string().optional(),
+  // True when the server requires a per-user connection on the gateway that
+  // this user has not completed, so its tools are left out of sessions.
+  needsConnection: z.boolean().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 

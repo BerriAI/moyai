@@ -219,6 +219,41 @@ describe("gateway MCP registry", () => {
     assert.deepEqual(paths, ["https://gateway.example/v1/mcp/server", "https://gateway.example/mcp/server"])
   })
 
+  it("discovers logos from mcp_info and flags servers awaiting a user connection", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/mcp/server") return Response.json([
+        { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code",
+          mcp_info: { logo_url: "/ui/assets/logos/linear.svg" } },
+        { server_id: "docs", alias: "docs", mcp_info: { logo_url: "javascript:alert(1)" } },
+        { server_id: "notion", alias: "notion", auth_type: "oauth2", oauth2_flow: "authorization_code",
+          mcp_info: { logo_url: "https://logos.example/notion.png" } },
+        { server_id: "crm", alias: "crm", is_byok: true, has_user_credential: false },
+      ])
+      if (url === "https://gateway.example/v1/mcp/user-credentials") return Response.json([
+        { server_id: "notion", credential_type: "oauth2", has_credential: true },
+      ])
+      throw new Error("unexpected request: " + url)
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [
+      { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", needsConnection: true },
+      { id: "docs", name: "docs" },
+      { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png" },
+      { id: "crm", name: "crm", needsConnection: true },
+    ])
+  })
+
+  it("claims nothing about connections when the credential list is unavailable", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/mcp/server") return Response.json([
+        { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+      ])
+      return new Response("Not found", { status: 404 })
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [{ id: "linear", name: "linear" }])
+  })
+
   it("rejects malformed responses instead of showing an empty registry", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json({ data: [null, { message: "unexpected response" }] }))
     await assert.rejects(new LiteLLMGateway(config).listMcpServers(), /MCP registry unavailable/)
