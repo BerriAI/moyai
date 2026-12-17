@@ -84,12 +84,28 @@ export class AutomationScheduler {
           })
           if (task?.session.id) {
             span.setAttribute("moyai.session_id", task.session.id)
+          } else {
+            await this.store.recordAutomationOutcome(auto.id, {
+              lastRunStatus: "skipped_concurrency",
+              lastRunError: "Skipped because a previous run is still active.",
+            })
           }
           return task?.session.id ?? null
         },
       )
     } catch (error) {
-      if (error instanceof SignInRequired) return null
+      if (error instanceof SignInRequired) {
+        await this.store.recordAutomationOutcome(auto.id, {
+          lastRunStatus: "auth_required",
+          lastRunError: "Sign in to LiteLLM Gateway to resume this automation.",
+        })
+        if (scheduled) return null
+        throw error
+      }
+      await this.store.recordAutomationOutcome(auto.id, {
+        lastRunStatus: "failed",
+        lastRunError: (error instanceof Error ? error.message : String(error)).slice(0, 500),
+      })
       throw error
     }
   }

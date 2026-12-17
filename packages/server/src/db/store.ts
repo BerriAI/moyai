@@ -206,6 +206,12 @@ export interface Store {
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
   noteAutomationRun(id: string): Promise<void>
+  recordAutomationOutcome(id: string, outcome: {
+    lastRunAt?: string
+    lastRunSessionId?: string | null
+    lastRunStatus: Automation["lastRunStatus"]
+    lastRunError?: string | null
+  }): Promise<void>
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
@@ -426,6 +432,21 @@ export class PostgresStore implements Store {
 
   async noteAutomationRun(id: string) {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
+  }
+
+  async recordAutomationOutcome(id: string, outcome: {
+    lastRunAt?: string
+    lastRunSessionId?: string | null
+    lastRunStatus: Automation["lastRunStatus"]
+    lastRunError?: string | null
+  }) {
+    const patch: Partial<typeof automationsTable.$inferInsert> = {
+      lastRunStatus: outcome.lastRunStatus,
+      lastRunError: outcome.lastRunError ?? null,
+    }
+    if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
+    if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
+    await this.db.update(automationsTable).set(patch).where(eq(automationsTable.id, id))
   }
 
   async enqueue(
@@ -1662,7 +1683,7 @@ export class PostgresStore implements Store {
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
-      const { id, ownerId, createdAt, lastRunAt, ...settings } = a
+      const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, ...settings } = a
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
@@ -1671,7 +1692,14 @@ export class PostgresStore implements Store {
           sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
         )).returning()
         : await tx.insert(automationsTable).values({
-          ...values, id, ownerId, createdAt: new Date(createdAt), lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+          ...values,
+          id,
+          ownerId,
+          createdAt: new Date(createdAt),
+          lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+          lastRunSessionId: lastRunSessionId ?? null,
+          lastRunStatus: lastRunStatus ?? null,
+          lastRunError: lastRunError ?? null,
         }).onConflictDoUpdate({ target: automationsTable.id, set: values }).returning()
       if (!saved) return null
       await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
@@ -2124,6 +2152,20 @@ export class MemoryStore implements Store {
   async noteAutomationRun(id: string) {
     const auto = this.automations.get(id)
     if (auto) auto.lastRunAt = new Date().toISOString()
+  }
+
+  async recordAutomationOutcome(id: string, outcome: {
+    lastRunAt?: string
+    lastRunSessionId?: string | null
+    lastRunStatus: Automation["lastRunStatus"]
+    lastRunError?: string | null
+  }) {
+    const auto = this.automations.get(id)
+    if (!auto) return
+    if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
+    if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
+    auto.lastRunStatus = outcome.lastRunStatus
+    auto.lastRunError = outcome.lastRunError ?? null
   }
 
   private sessions = new Map<string, Session>()
@@ -2597,7 +2639,13 @@ export class MemoryStore implements Store {
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
-    const saved = { ...a, lastRunAt: current?.lastRunAt ?? a.lastRunAt }
+    const saved = {
+      ...a,
+      lastRunAt: current?.lastRunAt ?? a.lastRunAt,
+      lastRunSessionId: current?.lastRunSessionId ?? a.lastRunSessionId,
+      lastRunStatus: current?.lastRunStatus ?? a.lastRunStatus,
+      lastRunError: current?.lastRunError ?? a.lastRunError,
+    }
     this.automations.set(a.id, saved)
     return { ...saved }
   }
@@ -2883,6 +2931,9 @@ function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
     triggerType: r.triggerType as Automation["triggerType"],
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
+    lastRunSessionId: r.lastRunSessionId ?? null,
+    lastRunStatus: (r.lastRunStatus as Automation["lastRunStatus"]) ?? null,
+    lastRunError: r.lastRunError ?? null,
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),
   }

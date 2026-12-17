@@ -983,7 +983,14 @@ export class SessionOrchestrator {
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
       }
-      if (automation) await store.noteAutomationRun(automation.id)
+      if (automation) {
+        await store.recordAutomationOutcome(automation.id, {
+          lastRunAt: new Date().toISOString(),
+          lastRunSessionId: session.id,
+          lastRunStatus: "running",
+          lastRunError: null,
+        })
+      }
       return { session, run, event, actor, deduplicated: false }
     })
     if (task && !task.deduplicated && !this.durable) {
@@ -1845,6 +1852,13 @@ export class SessionOrchestrator {
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const task = await store.getSession(sessionId)
+    if (task?.automationId) {
+      await store.recordAutomationOutcome(task.automationId, {
+        lastRunSessionId: task.id,
+        lastRunStatus: failed ? "failed" : "succeeded",
+        lastRunError: failed ? text.slice(0, 500) : null,
+      })
+    }
     const { report, followup } = task ? await this.reportFinishedTask(store, task, run, status, text) : {}
     const queued = followup ?? (task ? await this.enqueueTaskFollowup(store, task) : undefined)
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.

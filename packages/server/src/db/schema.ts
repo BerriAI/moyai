@@ -127,6 +127,9 @@ export const automationsTable = pgTable("automations", {
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
   lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastRunSessionId: text("last_run_session_id"),
+  lastRunStatus: text("last_run_status"),
+  lastRunError: text("last_run_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
@@ -477,10 +480,16 @@ CREATE TABLE IF NOT EXISTS session_commands (
   max_concurrency INTEGER NOT NULL DEFAULT 1,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   last_run_at TIMESTAMPTZ,
+  last_run_session_id TEXT,
+  last_run_status TEXT,
+  last_run_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_session_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_status TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_error TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

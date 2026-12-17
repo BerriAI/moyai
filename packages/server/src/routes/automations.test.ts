@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions } from "../runtime/schedules.js"
@@ -259,5 +260,40 @@ describe("automation management", () => {
       const after = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
       assert.equal(after.sessionWakes.length, 0)
     } finally { await context.close() }
+  })
+
+  it("records auth_required, skipped_concurrency, and failed run outcomes without swallowing failures", async () => {
+    const store = new MemoryStore()
+    let mode: "auth" | "skip" | "fail" = "auth"
+    const orchestrator = {
+      async startTask() {
+        if (mode === "auth") throw new SignInRequired("Sign in required")
+        if (mode === "skip") return null
+        throw new Error("Sandbox allocation timed out")
+      },
+    } as unknown as SessionOrchestrator
+    const scheduler = new AutomationScheduler(store, orchestrator)
+    const auto = automation()
+    await store.upsertAutomation(auto)
+
+    // Scheduled run on SignInRequired records auth_required instead of silently disappearing
+    assert.equal(await scheduler.trigger(auto, undefined, "op-1", true), null)
+    let saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+    assert.match(saved?.lastRunError ?? "", /Sign in/i)
+
+    // Concurrency limit records skipped_concurrency
+    mode = "skip"
+    assert.equal(await scheduler.trigger(auto, undefined, "op-2", true), null)
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "skipped_concurrency")
+    assert.match(saved?.lastRunError ?? "", /previous run/i)
+
+    // Unexpected failure records failed + error message and rethrows
+    mode = "fail"
+    await assert.rejects(() => scheduler.trigger(auto, undefined, "op-3", true), /Sandbox allocation timed out/)
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "failed")
+    assert.equal(saved?.lastRunError, "Sandbox allocation timed out")
   })
 })
