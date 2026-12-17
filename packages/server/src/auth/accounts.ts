@@ -65,8 +65,13 @@ export function directoryId(identity: AuthUser): string {
 }
 
 export async function isActiveDirectoryUser(store: Store, id: string): Promise<boolean> {
-  const user = (await store.getUser(id)) ?? (await store.findUserByGrant(id))
+  const user = await findDirectoryUser(store, id)
   return Boolean(user && !user.disabled)
+}
+
+/** The directory row for a person, by their row ID, their stable subject, or a team-scoped sign-in ID they hold. */
+export async function findDirectoryUser(store: Store, id: string): Promise<DirectoryUser | null> {
+  return (await store.getUser(id)) ?? store.findUserByGrant(id)
 }
 
 export class Accounts {
@@ -133,19 +138,26 @@ export class Accounts {
 
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
-    const user = (await this.store.getUser(directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
+    const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
     return { ...identity, role: user.role }
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
-    const user = (await this.store.getUser(directoryId(identity))) ?? await this.provision(identity)
+    const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
       throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
     }
+    const subject = directoryId(identity)
+    if (subject !== user.id && subject !== identity.id) {
+      // A linked password account is found by the stable SSO subject, not only by team-scoped sign-ins.
+      await this.store.updateUser(user.id, { addGrantId: subject })
+    }
     await this.store.updateUser(user.id, {
-      email: identity.email, name: identity.name, teamId: identity.teamId, lastSignInAt: new Date().toISOString(),
+      // A password account keeps its own email and name; the identity provider still assigns the team.
+      ...(user.passwordHash ? {} : { email: identity.email, name: identity.name }),
+      teamId: identity.teamId, lastSignInAt: new Date().toISOString(),
       addGrantId: identity.id,
     })
   }
@@ -247,7 +259,7 @@ export class Accounts {
   }
 
   async me(identity: AuthUser): Promise<MoyaiUser | null> {
-    const user = await this.store.getUser(directoryId(identity))
+    const user = await findDirectoryUser(this.store, directoryId(identity))
     return user ? publicUser(user) : null
   }
 
@@ -268,20 +280,18 @@ export class Accounts {
   }
 
   /**
-   * Adds someone signing in with SSO for the first time. They join as admin when their verified email belongs to an
-   * admin's password account or when no admin exists yet, and as a member otherwise.
+   * Adds someone signing in with SSO for the first time. When their vouched-for email belongs to a password
+   * account, that account becomes theirs — same row, role and disabled state — instead of a duplicate user.
+   * Otherwise they join as admin when no admin exists yet, and as a member.
    */
   private async provision(identity: AuthUser): Promise<DirectoryUser> {
     const member = this.member(identity)
     if (this.config.authMode !== "accounts") return this.store.ensureUser(member)
-    if (identity.emailVerified && await this.adminEmail(identity.email)) return this.store.ensureUser({ ...member, role: "admin" })
+    if (identity.emailVerified && identity.email.trim()) {
+      const account = await this.store.findSignInAccount(identity.email)
+      if (account) return account
+    }
     return (await this.store.createFirstAdmin({ ...member, role: "admin" })) ?? this.store.ensureUser(member)
-  }
-
-  private async adminEmail(email: string): Promise<boolean> {
-    const normalized = email.trim().toLowerCase()
-    return (await this.store.listUsers()).some(user =>
-      user.passwordHash && isActiveAdmin(user) && user.email.toLowerCase() === normalized)
   }
 
   private member(identity: AuthUser): DirectoryUser {

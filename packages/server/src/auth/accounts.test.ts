@@ -36,7 +36,7 @@ const config = loadConfig({
 function identityProvider(t: TestContext) {
   const pair = generateKeyPairSync("ec", { namedCurve: "P-256" })
   const jwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "idp-key", use: "sig", alg: "ES256" }
-  const idp = { nonce: "", sub: "okta-alice", email: "alice@example.test", emailVerified: true, groups: ["team-alpha"], gatewayAuth: [] as string[], gatewayRequests: [] as string[] }
+  const idp = { nonce: "", sub: "okta-alice", email: "alice@example.test", emailVerified: true as boolean | undefined, groups: ["team-alpha"], gatewayAuth: [] as string[], gatewayRequests: [] as string[] }
   const idToken = () => {
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
     const now = Math.floor(Date.now() / 1000)
@@ -853,22 +853,122 @@ describe("accounts, roles and settings", () => {
     assert.equal((await restarted.call("GET", "/api/admin/sso", carol)).json().teamClaim, "teams")
   })
 
-  it("makes an SSO sign-in an admin when its email belongs to an admin's password account", async (t) => {
+  it("attaches an SSO sign-in to the password account with the same email instead of adding a user", async (t) => {
     const idp = identityProvider(t)
     const { call, cookieFrom } = await moyai(t)
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     await call("POST", "/api/admin/users", admin, { name: "Mo", email: "mo@example.test", password: memberPassword, role: "member", teamId: "team-alpha" })
     await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
 
-    Object.assign(idp, { sub: "okta-ada", email: "ADA@example.test" })
+    // Entra ID and other common identity providers omit email_verified from the ID token.
+    Object.assign(idp, { sub: "okta-ada", email: "ADA@example.test", emailVerified: undefined })
     const ada = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
-    assert.deepEqual([(await call("GET", "/api/me", ada)).json().user.role, (await call("GET", "/api/me", ada)).json().signIn], ["admin", "sso"])
-    Object.assign(idp, { sub: "okta-mo", email: "mo@example.test" })
+    const me = (await call("GET", "/api/me", ada)).json()
+    assert.deepEqual([me.user.role, me.user.teamId, me.signIn, me.directoryId], ["admin", "team-alpha", "sso", adminId])
+
+    const users = (await call("GET", "/api/admin/users", ada)).json().users
+    assert.deepEqual(users.map((u: { email: string }) => u.email), ["ada@example.test", "mo@example.test"])
+    const adaRow = users.find((u: { id: string }) => u.id === adminId)
+    assert.deepEqual([adaRow.role, adaRow.teamId, adaRow.signIn, adaRow.name], ["admin", "team-alpha", "password", "Ada"])
+
+    // The identity provider moves them to another team; still the same single directory row.
+    idp.groups = ["team-beta"]
+    const moved = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", moved)).json().user.teamId, "team-beta")
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.find((u: { id: string }) => u.id === adminId).teamId, "team-beta")
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
+
+    // The password sign-in stays available alongside the SSO sign-in.
+    const password = await call("POST", "/api/auth/password", {}, { email: "ada@example.test", password: adminPassword })
+    assert.equal(password.statusCode, 200)
+    const viaPassword = (await call("GET", "/api/me", cookieFrom(password, "__Host-moyai_account"))).json()
+    assert.deepEqual([viaPassword.user.id, viaPassword.signIn, viaPassword.directoryId], [adminId, "password", adminId])
+
+    Object.assign(idp, { sub: "okta-mo", email: "mo@example.test", emailVerified: true, groups: ["team-alpha"] })
     const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", mo)).json().user.role, "member")
     Object.assign(idp, { sub: "okta-impostor", email: "ada@example.test", emailVerified: false })
     const impostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", impostor)).json().user.role, "member")
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 3)
+  })
+
+  it("rejects an SSO sign-in for a disabled password account and revokes grants without adding a user", async (t) => {
+    const idp = identityProvider(t)
+    const { call, cookieFrom, store } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", password: memberPassword, role: "member" })
+    await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
+    const graceId = (await call("GET", "/api/admin/users", admin)).json().users
+      .find((u: { email: string }) => u.email === "grace@example.test").id
+    await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: true })
+
+    Object.assign(idp, { sub: "okta-grace", email: "grace@example.test" })
+    const blocked = await signInWithSso(call, cookieFrom, idp)
+    assert.equal(blocked.headers.location, "/?signin=disabled")
+    assert.ok(!blocked.cookies.some(c => c.name === "__Host-moyai_session" && c.value))
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
+    assert.deepEqual(await store.listGatewayGrants("oidc-"), [])
+
+    // Restoring access links the next SSO sign-in to the same row; disabling signs both methods out again.
+    await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: false })
+    const grace = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.deepEqual([(await call("GET", "/api/me", grace)).json().user.role, (await call("GET", "/api/me", grace)).json().directoryId], ["member", graceId])
+    assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 2)
+    await call("PATCH", `/api/admin/users/${graceId}`, admin, { disabled: true })
+    assert.equal((await call("GET", "/api/me", grace)).statusCode, 401)
+    assert.equal((await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword })).statusCode, 403)
+    assert.deepEqual(await store.listGatewayGrants("oidc-"), [])
+  })
+
+  it("finds a linked password account by subject or team-scoped sign-in ID across teams, disabling and deletion", async () => {
+    const store = new MemoryStore()
+    const accounts = new Accounts(config, store)
+    await accounts.setup({ name: "Ada", email: "ada@example.test", password: adminPassword })
+    const mo = await accounts.createUser({ name: "Mo", email: "mo@example.test", role: "member", teamId: null, password: memberPassword })
+    const identity = {
+      id: "oidc-mo-alpha", subject: "oidc-mo", email: "MO@example.test", name: "Mo IdP",
+      role: "member" as const, teamId: "team-alpha", emailVerified: true,
+    }
+    await store.updateGatewayGrant(identity.id, async () => "sealed-grant")
+    await accounts.recordSignIn(identity)
+
+    const linked = await store.getUser(mo.id)
+    assert.deepEqual(
+      [linked?.role, linked?.teamId, linked?.name, linked?.email, linked?.grantIds],
+      ["member", "team-alpha", "Mo", "mo@example.test", ["oidc-mo", "oidc-mo-alpha"]])
+    assert.ok(linked?.lastSignInAt)
+    assert.equal((await accounts.listUsers()).length, 2)
+    assert.equal((await accounts.me(identity))?.id, mo.id)
+    assert.equal((await accounts.resolve(identity)).role, "member")
+    assert.deepEqual(
+      [await accounts.isActive(mo.id), await accounts.isActive("oidc-mo"), await accounts.isActive("oidc-mo-alpha")],
+      [true, true, true])
+
+    // The identity provider moves them to another team: the team-scoped sign-in ID changes.
+    const movedTeam = { ...identity, id: "oidc-mo-beta", teamId: "team-beta" }
+    await store.updateGatewayGrant(movedTeam.id, async () => "sealed-grant-beta")
+    await accounts.recordSignIn(movedTeam)
+    const moved = await store.getUser(mo.id)
+    assert.deepEqual([moved?.teamId, moved?.grantIds?.sort()], ["team-beta", ["oidc-mo", "oidc-mo-alpha", "oidc-mo-beta"]])
+    assert.equal((await accounts.listUsers()).length, 2)
+
+    // Disabling revokes every grant and blocks the next SSO sign-in without adding a user.
+    await accounts.updateUser(mo.id, { disabled: true })
+    assert.deepEqual(
+      [await store.getGatewayGrant("oidc-mo-alpha"), await store.getGatewayGrant("oidc-mo-beta")],
+      [null, null])
+    assert.deepEqual([await accounts.isActive(mo.id), await accounts.isActive("oidc-mo")], [false, false])
+    await assert.rejects(accounts.recordSignIn(movedTeam), { statusCode: 403 })
+    await assert.rejects(accounts.resolve(movedTeam), { statusCode: 403 })
+    assert.equal((await accounts.listUsers()).length, 2)
+
+    await accounts.updateUser(mo.id, { disabled: false })
+    await store.updateGatewayGrant("oidc-mo-beta", async () => "sealed-grant-beta")
+    await accounts.deleteUser(mo.id)
+    assert.deepEqual([await accounts.isActive("oidc-mo"), await store.getGatewayGrant("oidc-mo-beta")], [false, null])
+    assert.equal((await accounts.listUsers()).length, 1)
   })
 
   it("applies deployment SSO values once per change and skips an issuer without discovery", async (t) => {
