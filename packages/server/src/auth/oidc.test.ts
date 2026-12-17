@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
@@ -1079,6 +1082,111 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
     assert.equal(await store.getGatewayGrant(user.id), null)
   })
+})
+
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+it("dispatches a queued web follow-up after the same OIDC account signs in again", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const gateway = new LiteLLMGateway(config, login)
+  const sandboxEndpoint = "http://runner.test"
+  const orchestrator = new SessionOrchestrator(config, store, {
+    allocate: async () => ({ sandboxId: "oidc-queued-sandbox", endpoint: sandboxEndpoint, fromWarmPool: true, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }, {} as never, gateway)
+  const key = makeKeyPair("ES256", "queued-turn")
+  let nonce = ""
+  let submitted = false
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+    if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+    if (url === `${idpIssuer}/oauth2/token`) {
+      return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+    }
+    if (url === `${sandboxEndpoint}/turns`) {
+      submitted = true
+      return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+  const signIn = async () => {
+    const flow = await login.begin()
+    const params = new URL(flow.url).searchParams
+    nonce = params.get("nonce")!
+    return login.identify(await login.finish(flow.flow, params.get("state"), "code"))
+  }
+  const { id: userId } = await signIn()
+  const { revision } = await login.account(userId)
+  const session = await orchestrator.createSession({ userId })
+  try {
+    const started = await orchestrator.startWebTurn({
+      sessionId: session.id, userId, prompt: "Follow up", operationKey: "queued-oidc-turn", interactive: true,
+    })
+    assert.ok(started)
+    const { run } = started
+    assert.equal(run.status, "queued")
+    assert.equal((await signIn()).id, userId)
+    assert.notEqual((await login.account(userId)).revision, revision)
+    await orchestrator.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+    const completed = await store.getRun(run.id)
+    assert.equal(completed?.status, "completed", completed?.error ?? undefined)
+    assert.equal(submitted, true)
+  } finally {
+    await store.deleteSession(session.id)
+    await store.updateGatewayGrant(userId, async () => null)
+  }
+})
+
+it("rejects unusable or different OIDC grants at queued dispatch with bounded diagnostics", async t => {
+  const store = new MemoryStore()
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const userId = "queued-user"
+  const purpose = `oidc-grant:${userId}`
+  const grant = {
+    user: { id: userId, subject: "account-subject", teamId: "team", email: "queued@example.test" },
+    sub: "verified-subject",
+    revision: "original-revision",
+    expires: Date.now() + 60_000,
+    tokens: { renewAt: Date.now() + 60_000 },
+  }
+  await store.updateGatewayGrant(userId, async () => login.seal(purpose, grant))
+  const { queuedRevision } = await login.account(userId, undefined, "queue")
+  assert.ok(queuedRevision)
+  const otherIssuer = new OidcLogin({ ...oidcWithGatewayConfig, issuer: "https://other-idp.example.test" }, store)
+  const replacement = { ...grant, revision: "replacement-revision" }
+  const exporter = new InMemorySpanExporter()
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  t.after(() => tracer.shutdown())
+  const warn = t.mock.method(console, "warn", () => {})
+  let span = tracer.getTracer("test").startSpan("dispatch")
+  t.mock.method(trace, "getActiveSpan", () => span)
+  const cases = [
+    { login, saved: null, reason: "grant_missing" },
+    { login, saved: { ...replacement, sub: "different-subject" }, reason: "revision_mismatch_other_subject" },
+    { login: otherIssuer, saved: replacement, reason: "revision_mismatch_other_subject" },
+    { login, saved: { ...replacement, awaitingSignIn: true, tokens: null }, reason: "grant_needs_sign_in" },
+    { login, saved: { ...replacement, tokens: null }, reason: "grant_unusable" },
+    { login, saved: { ...replacement, tokens: { renewAt: 0 } }, reason: "no_refresh_token" },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    await store.updateGatewayGrant(userId, async () => entry.saved && entry.login.seal(purpose, entry.saved))
+    await assert.rejects(entry.login.account(userId, queuedRevision, "task"), SignInRequired)
+    assert.deepEqual(warn.mock.calls[index]?.arguments, ["OIDC grant rejected", { reason: entry.reason }])
+    span.end()
+    assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, { "moyai.oidc.grant_rejection_reason": entry.reason })
+    if (index + 1 < cases.length) span = tracer.getTracer("test").startSpan("dispatch")
+  }
+  assert.equal(warn.mock.callCount(), cases.length)
 })
 
 describe("OIDC recovery during a running turn", () => {

@@ -1055,10 +1055,9 @@ export class SessionOrchestrator {
   }
 
   private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
-    // A queued interactive turn must never pick up a replacement sign-in.
     if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
-      const { revision } = await this.gateway.login.account(params.userId)
-      params = { ...params, loginRevision: revision }
+      const { revision, queuedRevision } = await this.gateway.login.account(params.userId, undefined, "queue")
+      params = { ...params, loginRevision: queuedRevision ?? revision }
     }
     const recoveredFollowups: QueuedFollowup[] = []
     const enqueue = (store: Store) => store.withSession(params.sessionId,
