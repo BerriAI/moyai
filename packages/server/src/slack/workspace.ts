@@ -151,7 +151,7 @@ async function oauthAccess(grant: OAuthV2AccessArguments): Promise<SlackOAuthTok
   }
   return {
     botToken: response.access_token,
-    refreshToken: typeof response.refresh_token === "string" && response.refresh_token || undefined,
+    refreshToken: typeof response.refresh_token === "string" && response.refresh_token ? response.refresh_token : undefined,
     expiresIn: typeof response.expires_in === "number" && response.expires_in > 0 ? response.expires_in : undefined,
   }
 }
@@ -411,7 +411,9 @@ export class SlackWorkspace {
     const base = { channel, senderId, botUserId }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
-    const client = await this.botClient(installation)
+    const token = await this.activeBotToken(installation)
+    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    const client = new WebClient(token, slackClientOptions)
     await checkMembership(client, channel, senderId)
     if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)

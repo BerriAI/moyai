@@ -1,5 +1,5 @@
 import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
@@ -101,11 +101,10 @@ export class SlackThreadEvents {
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
   const missing = new Set(senderIds)
   const seen = new Set<string>()
-  for await (const page of client.paginate("conversations.members", { channel, limit: 200 })) {
+  const pages: AsyncIterable<ConversationsMembersResponse> = client.paginate("conversations.members", { channel, limit: 200 })
+  for await (const page of pages) {
     if (!page.ok) break
-    if (Array.isArray(page.members)) {
-      for (const id of page.members) missing.delete(id)
-    }
+    for (const id of page.members ?? []) missing.delete(id)
     if (!missing.size) return
     const cursor = page.response_metadata?.next_cursor
     if (!cursor || seen.has(cursor)) break
