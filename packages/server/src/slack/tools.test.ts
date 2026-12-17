@@ -1702,6 +1702,9 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.ok(turn.prompt.includes("Check the docs"))
   assert.equal(turn.slackToken, undefined)
   assert.equal(turn.hindsight, undefined)
+  const thread = (await store.getSession(turn.sessionId))!
+  const original = (await store.getRun(turn.runId))!
+  await sessions.wakes.schedule(thread, original, "Check again in this thread.", { delaySeconds: 60 })
   // A web request cannot piggyback on the open Slack turn to publish a task result.
   await assert.rejects(sessions.startTask({
     ...actor, bot, parentSessionId: turn.sessionId, prompt: "Private web request",
@@ -1731,4 +1734,19 @@ test("managed bot installation and signed mentions keep public threads separate 
   await send("app_mention", undefined, undefined, "1700.124")
   for (let i = 0; i < 100 && turns.length < 4; i++) await delay(5)
   assert.equal(turns[3]?.sessionId, turn.sessionId)
+  for (let i = 0; i < 100 && !(await store.getRun(turns[3].runId))?.finishedAt; i++) await delay(5)
+  await workspace.recover()
+  const before = notices.length
+  await sessions.wakes.tick(new Date(Date.now() + 90_000))
+  for (let i = 0; i < 100 && turns.length < 5; i++) await delay(5)
+  const scheduled = turns[4]
+  assert.equal(scheduled.sessionId, thread.id)
+  assert.ok(scheduled.prompt.includes("Check again in this thread."))
+  assert.ok(scheduled.prompt.includes("shared thread"))
+  assert.equal(scheduled.hindsight, undefined)
+  assert.equal(scheduled.slackToken, undefined)
+  for (let i = 0; i < 100 && !(await store.getRun(scheduled.runId))?.finishedAt; i++) await delay(5)
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices.slice(before), ["Done."])
 })

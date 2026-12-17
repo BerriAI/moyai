@@ -2045,7 +2045,7 @@ test("signed thread edits, deletions and bot posts survive retries and replica c
   assert.ok(await replica.isActiveThread(origin!.installation, "C1", root))
   const { linkId, ...source } = starts[0].message!.source
   assert.ok(linkId)
-  assert.deepEqual(source, { kind: "slack", ts: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
+  assert.deepEqual(source, { kind: "slack", ts: root, threadTs: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
   assert.equal(starts[0].message!.text, "run checks")
   const post = async (event: Record<string, unknown>, eventId: string, team = "T1") => {
     const body = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: team,

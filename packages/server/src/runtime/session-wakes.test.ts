@@ -1,0 +1,82 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import { loadConfig } from "../config.js"
+import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { WarmEndpointPoolProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
+import { SessionWakes } from "./session-wakes.js"
+
+const database = process.env.MOYAI_TEST_DATABASE_URL
+
+function fixture(store: Store) {
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: String(store instanceof PostgresStore),
+    MOYAI_CHECKPOINT_STORAGE: "local",
+  })
+  return new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
+    createCheckpointStorage(config), new LiteLLMGateway(config))
+}
+
+async function setup(store: Store) {
+  const sessions = fixture(store)
+  const session = await sessions.createSession({ userId: randomUUID() })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+    prompt: "Check this every morning", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  return { sessions, session, run }
+}
+
+it("coalesces missed heartbeats, handles daylight saving changes and rejects stale callers", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  let calls = 0
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async () => () => { calls++ })
+  const trigger = { cron: "0 9 * * *", timezone: "America/Los_Angeles" }
+  const saved = await wakes.schedule(session, run, "Review the release", trigger, new Date("2027-03-12T15:00:00Z"))
+  assert.equal(saved.dueAt, "2027-03-12T17:00:00.000Z")
+  const now = new Date("2027-03-14T16:30:00Z")
+  await wakes.tick(now)
+  assert.equal(calls, 0)
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  await assert.rejects(wakes.cancel(session, run, saved.id), /ended/)
+  await Promise.all([wakes.tick(now), wakes.tick(now)])
+  assert.equal(calls, 1)
+  assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].dueAt, "2027-03-15T16:00:00.000Z")
+  await store.updateSession(session.id, { status: "archived" })
+  await wakes.tick(new Date("2027-03-16T12:00:00Z"))
+  assert.equal(calls, 1)
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
+  const original = new PostgresStore(database!)
+  const first = new PostgresStore(database!)
+  const second = new PostgresStore(database!)
+  await original.init()
+  const { sessions, session, run } = await setup(original)
+  t.after(async () => {
+    try { await first.deleteSession(session.id) }
+    finally { await Promise.all([first.close(), second.close()]) }
+  })
+  const now = new Date()
+  const at = new Date(now.getTime() + 60_000).toISOString()
+  try {
+    await sessions.wakes.schedule(session, run, "Review pending changes", { at }, now)
+    await sessions.wakes.schedule(session, run, "Future check", { delaySeconds: 120 }, now)
+    await original.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  } finally { await original.close() }
+  await Promise.all([fixture(first).wakes.tick(new Date(at)), fixture(second).wakes.tick(new Date(at))])
+  const turns = await first.listRuns(session.id, { unfinishedOnly: true })
+  assert.equal(turns.length, 1)
+  assert.ok(turns[0].prompt.includes("Review pending changes"))
+  assert.ok(await second.hasCommand({ kind: "turn", id: turns[0].id, runId: turns[0].id, sessionId: session.id }))
+  assert.equal((await second.sessionWakes({ sessionId: session.id })).length, 1)
+  await first.deleteSession(session.id)
+  assert.deepEqual(await second.sessionWakes({ sessionId: session.id }), [])
+})

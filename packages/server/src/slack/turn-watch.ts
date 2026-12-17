@@ -11,21 +11,26 @@ export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch:
 
 // An automatic continuation has no incoming event. Reuse only the originating
 // signed mention. Delivery still rechecks linkage, app identity and membership.
-export async function managedContinuation(store: Store, box: SecretBox, parent: Session, parentRunId?: string) {
+export async function slackContinuation(store: Store, box: SecretBox, parent: Session, parentRunId?: string, scheduled?: string) {
   const managedBotId = parent.botId
-  if (!managedBotId || parent.isBotChat || parent.taskKey || !parentRunId) return
-  const source = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
-  if (source?.kind !== "slack" || source.delivery !== "thread" || !source.linkId || !source.threadTs ||
-    !source.channel || !source.senderId || source.ownerId) return
+  if ((!managedBotId && !scheduled) || parent.isBotChat || parent.taskKey || !parentRunId) return
+  const origin = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
+  if (origin?.kind !== "slack" || !origin.linkId || !origin.channel || !origin.senderId || origin.ownerId) return
+  if (origin.delivery !== "thread" || !origin.threadTs) {
+    if (managedBotId || origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
+  }
+  // Never replay a file grant or a participant's message as an automatic request.
+  const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts } = origin
+  const source = { kind, channel, senderId, linkId, delivery, botUserId, ts, ...(threadTs ? { threadTs } : {}) }
   const key = "slack:workspace"
   const settings = box.open<SlackSettings>(key, await store.getGatewayGrant(key))
   if (!settings?.botToken) return
-  const { channel, threadTs, senderId, linkId } = source
+  if (!managedBotId && settings.botUserId !== botUserId) return
   return {
-    message: { text: "Continue after the delegated task result.", source },
+    message: { text: scheduled ?? "Continue after the delegated task result.", source },
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
       installation: settings.installation, target: { channel, threadTs, senderId },
-      linkId, cursor, managedBotId, nativeReply: true,
+      linkId, cursor, managedBotId: managedBotId ?? undefined, nativeReply: true,
     }),
   }
 }

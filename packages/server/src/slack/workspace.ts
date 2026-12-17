@@ -977,6 +977,7 @@ export class SlackWorkspace {
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
+        ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,

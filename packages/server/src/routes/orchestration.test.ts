@@ -5,6 +5,7 @@ import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { GitHubAccess } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { createServer } from "../index.js"
 import { acpPeerToken, orchestrationAccess } from "../runtime/delegation-access.js"
@@ -355,5 +356,109 @@ describe("bot child sessions", () => {
       assert.equal((await call("parent", undefined, "create_session", args)).result?.isError, true)
     }
     assert.equal((await store.listSessions()).length, 1)
+  })
+})
+
+describe("session scheduling tools", () => {
+  for (const kind of ["chat", "bot", "child"]) {
+    it(`resumes the same ${kind} once after a busy period with no interactive grants`, async t => {
+      const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+      t.after(close)
+      const call = toolCaller(app, config)
+      const userId = "user-dev"
+      const other = await orchestrator.createSession({ userId })
+      const session = kind === "bot" ? (await app.inject({
+        method: "POST", url: "/api/bots/" + (await app.inject({ method: "POST", url: "/api/bots",
+          payload: { name: "Reviewer", systemPrompt: "Look for regressions." } })).json().bot.id + "/chat",
+      })).json().session : await orchestrator.createSession({ userId, parentSessionId: kind === "child" ? other.id : undefined })
+      await activeRun(store, session.id, "owner")
+      await activeRun(store, other.id, "other")
+      const invoke = (name: string, args: Record<string, unknown>) => call("owner", undefined, name, args)
+      const turns: RunnerTurnRequest[] = []
+      t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+        if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+        turns.push(JSON.parse(String(init.body)))
+        return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+      })
+      const prompt = "Check CI again"
+      const timer = parseJson((await invoke("schedule_task", { prompt, delaySeconds: 60 })).result)
+      assert.ok(timer.id && Date.parse(timer.dueAt) > Date.now())
+      assert.equal((await call("other", undefined, "cancel_scheduled_task", { id: timer.id })).result?.isError, true)
+      assert.deepEqual(parseJson((await call("other", undefined, "list_scheduled_tasks", {})).result).tasks, [])
+      const recurring = { prompt, cron: "0 9 * * 1-5", timezone: "America/Los_Angeles" }
+      const routine = parseJson((await invoke("schedule_task", recurring)).result)
+      assert.equal(parseJson((await invoke("schedule_task", recurring)).result).id, routine.id)
+      assert.equal(parseJson((await invoke("list_scheduled_tasks", {})).result).tasks.length, 2)
+      assert.equal(parseJson((await invoke("cancel_scheduled_task", { id: routine.id })).result).cancelled, routine.id)
+      for (const invalid of [{}, { at: "2020-01-01T00:00:00Z" }, { delaySeconds: -1 },
+        { ...recurring, timezone: "invalid" }, { ...recurring, delaySeconds: 2 }, { cron: "bad" }]) {
+        assert.equal((await invoke("schedule_task", { prompt, ...invalid })).result?.isError, true)
+      }
+      const due = new Date(timer.dueAt)
+      await orchestrator.wakes.tick(due)
+      assert.equal(turns.length, 0)
+      await store.updateRun("owner", { status: "completed", finishedAt: new Date().toISOString() })
+      await orchestrator.wakes.tick(new Date(due.getTime() - 1))
+      assert.equal(turns.length, 0)
+      await Promise.all([orchestrator.wakes.tick(due), orchestrator.wakes.tick(due)])
+      for (let i = 0; i < 200 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal(turns.length, 1)
+      assert.equal(turns[0].sessionId, session.id)
+      assert.ok(turns[0].prompt.includes(prompt))
+      if (kind === "bot") assert.ok(turns[0].prompt.includes("Look for regressions."))
+      assert.equal(turns[0].sessionLookup, undefined)
+      assert.equal(turns[0].computerKey, undefined)
+      assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+    })
+  }
+
+  it("filters PR events, deduplicates webhook deliveries, and retires watches at close", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const session = await orchestrator.createSession({ userId: "user-dev" })
+    await activeRun(store, session.id, "watching")
+    const call = toolCaller(app, config)
+    const repository = "example/project", prNumber = 42, headSha = "a".repeat(40)
+    const watch = (event: string, extra = {}) => call("watching", undefined, "watch", {
+      event, prompt: "Report the latest result", repository, prNumber, ...extra,
+    })
+    let allowed = false
+    t.mock.method(GitHubAccess.prototype, "sessionPullRequestDetails", async () => {
+      if (!allowed) throw new Error("Forbidden")
+      return { state: "open", headSha, mergeable: true, mergeableState: "clean" }
+    })
+    assert.equal((await watch("pr_comment")).result?.isError, true)
+    allowed = true
+    const comments = parseJson((await watch("pr_comment")).result)
+    const ci = parseJson((await watch("ci_completed", { once: true })).result)
+    const check = parseJson((await watch("ci_completed", { checkName: "lint" })).result)
+    const send = (event: string, payload: object, id = randomBytes(10).toString("hex")) => app.inject({
+      method: "POST", url: "/hooks/github", headers: { "x-github-event": event, "x-github-delivery": id },
+      payload: { repository: { full_name: repository }, ...payload },
+    })
+    const rows = () => store.sessionWakes({ sessionId: session.id })
+    const comment = (association: string) => ({
+      action: "created", issue: { number: prNumber, pull_request: {} },
+      comment: { author_association: association, user: { login: "alice" }, body: "Check the migration" },
+    })
+    const completed = { conclusion: "success", head_sha: headSha, pull_requests: [{ number: prNumber }] }
+    await send("issue_comment", comment("NONE"))
+    await send("check_run", { action: "completed", check_run: { ...completed, name: "test" } })
+    assert.equal((await rows()).filter(r => r.dueAt).length, 0)
+    assert.ok(comments.id && ci.id && check.id)
+    assert.equal((await send("issue_comment", comment("MEMBER"), "delivery")).json().handled, true)
+    assert.equal((await send("issue_comment", comment("MEMBER"), "delivery")).json().deduplicated, true)
+    await send("check_suite", { action: "completed", check_suite: completed })
+    await send("check_run", { action: "completed", check_run: { ...completed, name: "lint", head_sha: "b".repeat(40) } })
+    assert.equal((await rows()).filter(r => r.dueAt).length, 3)
+    await call("watching", undefined, "cancel_scheduled_task", { id: comments.id })
+    await store.updateRun("watching", { status: "completed", finishedAt: new Date().toISOString() })
+    await orchestrator.wakes.tick()
+    for (let i = 0; i < 100 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    await orchestrator.wakes.tick()
+    assert.equal((await store.listRuns(session.id)).filter(r => r.prompt.includes("concluded success")).length, 1)
+    assert.deepEqual((await rows()).map(r => [r.id, r.dueAt]), [[check.id, null]])
+    await send("pull_request", { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } })
+    assert.deepEqual(await rows(), [])
   })
 })
