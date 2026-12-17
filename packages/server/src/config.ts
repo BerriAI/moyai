@@ -156,6 +156,11 @@ const ConfigSchema = z.object({
     url: z.string().transform(value => gatewayRoot(value, "MOYAI_CREDENTIAL_GATEWAY")),
     signingKey: z.string().min(32),
     installation: z.string().trim().min(1).max(128),
+    resolver: z.string().url().refine(value => {
+      const url = new URL(value)
+      return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
+    }).optional(),
+    egress: z.array(z.string().regex(/^(?:\*\.)?[a-z0-9.-]+$/)).optional(),
     organization: z.string().trim().min(1).optional(),
   }).optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
@@ -333,6 +338,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       url: env.MOYAI_CREDENTIAL_GATEWAY,
       signingKey: env.MOYAI_CREDENTIAL_SIGNING_KEY,
       installation: env.MOYAI_CREDENTIAL_INSTALLATION,
+      resolver: env.MOYAI_CREDENTIAL_RESOLVER,
+      egress: env.MOYAI_CREDENTIAL_EGRESS?.split(",").map(s => s.trim().toLowerCase()).filter(Boolean),
       organization: env.MOYAI_CREDENTIAL_ORGANIZATION,
     } : undefined,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

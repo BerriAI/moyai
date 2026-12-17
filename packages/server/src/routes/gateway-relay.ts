@@ -14,6 +14,7 @@ import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry
 import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
+  allowCredentials?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -111,7 +112,8 @@ export function extractGatewayRelayTraceparent(
 
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
-export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
+export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway,
+  authorizeConnector?: (runId: string, name: string, body: object) => Promise<{ status: string; assertion?: string | null } | undefined>) {
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
@@ -303,6 +305,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
           if (!closing) headers.set("content-type", "application/json")
+          if (mcpMethod === "tools/call" && access.allowCredentials && authorizeConnector) {
+            const envelope = z.object({ id: z.union([z.string(), z.number()]), params: z.object({ name: z.string() }) }).parse(request.body)
+            const decision = await authorizeConnector(run.id, envelope.params.name, request.body as object)
+            if (decision && !decision.assertion) {
+              endSpan()
+              return reply.header("cache-control", "no-store").send({ jsonrpc: "2.0", id: envelope.id,
+                result: { isError: true, content: [{ type: "text", text: `Credential ${decision.status}. Stop and wait for the owner's decision.` }] } })
+            }
+            if (decision?.assertion) headers.set("x-scoped-assertion", decision.assertion)
+          }
           const send = (revision: string) => context.with(relayCtx, async () => {
             // Recompute policy with the restored login. MCP messages are JSON-RPC.
             const policy = mcp || path === "/v1/messages/count_tokens" ? undefined

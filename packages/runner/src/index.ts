@@ -177,7 +177,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
-  const credentials = registerCredentials(app, workspaceDir)
+  const credentials = registerCredentials(app)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
@@ -847,7 +847,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const credentialServer = credentials.begin(parsed.credentialAccess, controller.signal, value => secrets.push(value))
+          const credentialServer = credentials.begin(parsed.credentialAccess, controller.signal)
           if (credentialServer) additionalServers.credentials = credentialServer
           delete parsed.credentialAccess
           const waitServer = waits.begin(controller.signal)

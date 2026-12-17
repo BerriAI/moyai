@@ -14,6 +14,7 @@ import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type 
 import type { AppConfig } from "../config.js"
 import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
+import { credentialNetwork, syncVault, type ExchangeRule } from "./credential-vault.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
@@ -242,6 +243,7 @@ export class WarmPoolExhausted extends Error {
 }
 
 export interface SandboxProvider {
+  syncCredentials?(sandboxId: string, rules: ExchangeRule[], previousHosts?: string[]): Promise<void>
   warmup?(blueprint: Blueprint): void
   ready?(): Promise<boolean>
   allocate(sessionId: string, blueprint: Blueprint, signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox>
@@ -450,6 +452,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
     return {
+      ...credentialNetwork(this.config),
       image: this.config.sandboxImage || blueprint.imageRef,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
@@ -723,6 +726,20 @@ export class OpenSandboxProvider implements SandboxProvider {
         await sandbox.close()
       }
     })
+  }
+
+  async syncCredentials(sandboxId: string, rules: ExchangeRule[], previousHosts?: string[]) {
+    const settings = this.config.credentials
+    if (!settings?.resolver || !settings.egress?.length) throw new Error("Credential proxy not configured")
+    const sandbox = await Sandbox.connect({
+      sandboxId, connectionConfig: this.connectionConfig, adapterFactory: this.adapterFactory,
+      skipHealthCheck: true, signal: AbortSignal.timeout(10_000),
+    })
+    try {
+      await syncVault(sandbox, settings.resolver, settings.egress, rules, previousHosts)
+    } finally {
+      await sandbox.close()
+    }
   }
 
   async renew(sandboxId: string, seconds: number, signal?: AbortSignal) {

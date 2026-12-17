@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { CredentialService } from "./credentials.js"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
@@ -113,7 +114,7 @@ export const RunnerTurnRequestSchema = z.object({
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
-  credentialAccess: McpEndpointSchema.optional(),
+  credentialAccess: McpEndpointSchema.extend({ services: CredentialService.array().optional() }).optional(),
   orchestration: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),

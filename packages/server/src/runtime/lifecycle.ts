@@ -28,6 +28,7 @@ import {
   SessionWorkspaceListing,
   type SessionEvent,
   type SessionEventKind,
+  type RunnerTurnRequest,
   Mentions,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
@@ -36,6 +37,7 @@ import {
   workspacePreparationPayload,
   type Mention,
 } from "@moyai/shared"
+import { principal, services } from "../gateway/credentials.js"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
@@ -1612,6 +1614,7 @@ export class SessionOrchestrator {
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
+    const allowCredentials = !!this.config.credentials && allowTools && !source && supportsCredentials(session) && userId === session.userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     // Workspace tools, gateway access, and handoff are mutually independent after
@@ -1627,7 +1630,7 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined, allowCredentials,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -1686,9 +1689,15 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const credentialEndpoint = this.config.credentials && allowTools && !source && supportsCredentials(session)
-      && userId === session.userId ? credentialAccess(this.config, run.id) : undefined
-    if (credentialEndpoint) secrets.push(credentialEndpoint.token)
+    let credentialEndpoint: RunnerTurnRequest["credentialAccess"] = allowCredentials ? credentialAccess(this.config, run.id) : undefined
+    if (credentialEndpoint && this.config.credentials) {
+      secrets.push(credentialEndpoint.token)
+      const credentials = new SessionCredentials(this.store, this.config.credentials, this.config.sessionSecret, this.sandboxes)
+      const actor = await principal(this.store, this.config.credentials, userId, sessionId, run.id)
+      const catalog = await services(this.config.credentials, actor).catch(() => undefined)
+      credentialEndpoint = { ...credentialEndpoint, services: catalog?.filter(service => service.use === "tool" || this.config.credentials?.resolver) }
+      await credentials.activate(session, run, undefined, catalog)
+    }
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)
     secrets.push(orchestration.token)
@@ -2314,7 +2323,7 @@ export class SessionOrchestrator {
 
   private async clearCredentials(sessionId: string) {
     if (!this.config.credentials) return
-    const credentials = new SessionCredentials(this.store, this.config.credentials, this.config.sessionSecret)
+    const credentials = new SessionCredentials(this.store, this.config.credentials, this.config.sessionSecret, this.sandboxes)
     const state = await credentials.read(sessionId)
     if (state) await credentials.revoke(sessionId, state.user).catch(() => console.warn("Credential deletion queued for retry"))
   }

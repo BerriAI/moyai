@@ -12,8 +12,8 @@ function Summary({ item, view }: { item: Credential; view: CredentialView }) {
   return <div className="credential-summary">
     <strong>{item.name}</strong>
     <small>{item.scope === "user" ? "Only me" : view[item.scope]} · {item.use === "shell" ? "Shell / SDK" : "Gateway tool"}</small>
-    <code>{item.target}</code>
-    <small>{item.expires ? `Expires ${new Date(item.expires).toLocaleString()}` : "Saved permanently"}</small>
+    <code>{item.target}{item.env ? ` · ${item.env}` : ""}</code>
+    <small>{item.paused ? "Paused" : item.expires ? `Expires ${new Date(item.expires).toLocaleString()}` : "Saved permanently"}</small>
   </div>
 }
 
@@ -27,52 +27,45 @@ function CredentialForm({ view, busy, attach }: {
   const { request } = view
   const [scope, setScope] = React.useState<Credential["scope"]>("user")
   const [temporary, setTemporary] = React.useState(true)
-  const [use, setUse] = React.useState(request?.use ?? "shell")
-  const [servers, setServers] = React.useState<{ id: string; name: string }[]>([])
-  React.useEffect(() => {
-    if (request || use !== "tool") return
-    const controller = new AbortController()
-    void api.listGatewayMcps(controller.signal).then(res => setServers(res.mcps)).catch(() => {})
-    return () => controller.abort()
-  }, [use, request])
+  const [selected, setSelected] = React.useState(request?.target ?? view.targets[0]?.id)
+  const target = view.targets.find(item => item.id === selected)
   const shared = scope !== "user"
-  const canSave = !shared || view.admin
+  if (!target || (request && target.policy !== request.policy)) return <p>Ask an administrator to register this integration before attaching a credential.</p>
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const input = event.currentTarget.elements.namedItem("value") as HTMLInputElement
     input.value = ""
-    attach({ ...Object.fromEntries(form), use, scope, temporary, request: request?.id })
+    attach({ ...Object.fromEntries(form), target: target!.id, use: target!.use, scope: temporary ? "user" : scope,
+      env: request?.env ?? (form.get("env") || undefined), resource: request?.resource ?? (form.get("resource") || undefined),
+      temporary, request: request?.id })
   }
   return (
     <form className="credential-form" onSubmit={submit}>
+      {!request && <label>Service<select value={selected} onChange={event => setSelected(event.target.value)}>
+        {view.targets.map(item => <option key={item.id} value={item.id}>{item.id} · {item.host}</option>)}
+      </select></label>}
+      {!request && <small>{target.use === "tool" ? `Gateway connector · ${target.host} · ${target.tools.join(", ")}` :
+        `${target.method} https://${target.host}${target.path}`}</small>}
+      {!request && target.path?.includes("{id}") && <label>Resource ID<input name="resource" required pattern="[0-9]+" maxLength={32} /></label>}
+      {!request && target.use === "shell" && <label>SDK environment variable (optional)
+        <input name="env" maxLength={128} autoComplete="off" spellCheck={false} placeholder="STAGING_API_TOKEN" />
+      </label>}
       <label>Credential name<input name="name" autoComplete="off" placeholder="Staging orders" required maxLength={100} /></label>
       <ValueInput />
-      {!request && <div className="credential-options">
-        <button type="button" aria-pressed={use === "shell"} onClick={() => setUse("shell")}>Shell / SDK</button>
-        <button type="button" aria-pressed={use === "tool"} onClick={() => setUse("tool")}>Gateway tool</button>
-      </div>}
-      <label>{use === "shell" ? "Environment variable" : "Gateway MCP server ID"}
-        <input key={use} name="target" defaultValue={request?.target} readOnly={!!request} required maxLength={128}
-          list={use === "tool" ? "credential-servers" : undefined} autoComplete="off" spellCheck={false}
-          placeholder={use === "shell" ? "STAGING_API_TOKEN" : "Choose a server or enter its ID"} />
-        <datalist id="credential-servers">{servers.map(server => <option key={server.id} value={server.id}>{server.name}</option>)}</datalist>
-      </label>
-      <fieldset><legend>Who can use it?</legend><div className="credential-options">
-        {audiences.map(([id, label, Icon]) => <button type="button" key={id} aria-pressed={scope === id}
-          disabled={id !== "user" && !view[id]} onClick={() => {
-            setScope(id)
-            if (id !== "user" && !view.admin) setTemporary(true)
-          }}><Icon size={17} />{label}{id !== "user" && <small>{view[id] || "Unavailable"}</small>}</button>)}
-      </div></fieldset>
       <fieldset><legend>How long should we keep it?</legend><div className="credential-options">
-        <button type="button" aria-pressed={temporary} onClick={() => setTemporary(true)}><Clock3 size={15} />This session only</button>
-        <button type="button" disabled={!canSave} aria-pressed={!temporary} onClick={() => setTemporary(false)}><Save size={15} />Save permanently</button>
+        <button type="button" aria-pressed={temporary} onClick={() => { setScope("user"); setTemporary(true) }}><Clock3 size={15} />This session only</button>
+        <button type="button" aria-pressed={!temporary} onClick={() => setTemporary(false)}><Save size={15} />Save permanently</button>
       </div></fieldset>
-      <small>{!canSave ? "Only admins can save shared credentials permanently." : temporary ? "Removed when you end this session or after 24 hours of inactivity."
+      {!temporary && <fieldset><legend>Who can use it?</legend><div className="credential-options">
+        {audiences.map(([id, label, Icon]) => <button type="button" key={id} aria-pressed={scope === id}
+          disabled={id !== "user" && (!view[id] || !view.admin)} onClick={() => setScope(id)}>
+          <Icon size={17} />{label}{id !== "user" && <small>{view[id] || "Unavailable"}</small>}</button>)}
+      </div></fieldset>}
+      <small>{temporary ? "Only you can use this. Deleted at session end or after 24 hours of inactivity."
         : shared ? `Moyai will reuse this for ${view[scope]} members when it’s the only match.`
           : "Moyai will reuse this in future sessions when it’s the only match."}</small>
-      {use === "shell" && <small><ShieldCheck size={15} /> {shared && !temporary ? `${view[scope]} members can run code that reads this value.` : "The command you authorize can read this value."}</small>}
+      {target.use === "shell" && <small><ShieldCheck size={15} /> Any code in this workspace can use the approved operation during a run.</small>}
       <Button type="submit" disabled={busy}>{temporary ? "Attach to session" : "Save and attach"}</Button>
     </form>
   )
@@ -92,7 +85,7 @@ export function SessionCredentials({ session, running }: { session: string; runn
     async function poll() {
       const status = await api.pendingCredential(session).catch(() => null)
       if (!active || !status) return
-      setPending(running ? status.request : undefined)
+      setPending(status.request)
       setAttachedCount(status.attachedCount)
     }
     void poll()
@@ -125,9 +118,12 @@ export function SessionCredentials({ session, running }: { session: string; runn
   }
   const attached = view?.items.filter(item => view.attached.includes(item.id)) ?? []
   const request = view?.request
-  const saved = view?.items.filter(item => !item.temporary &&
-    (!request || (item.target === request.target && item.use === request.use)) &&
-    !attached.some(current => current.target === item.target && current.use === item.use)) ?? []
+  const requestedService = view?.targets.find(item => item.id === request?.target && item.policy === request.policy)
+  const eligible = view?.items.filter(item => !item.temporary &&
+    (!request || (item.target === request.target && item.use === request.use && item.policy === request.policy)) &&
+    (!request ? !attached.some(current => current.target === item.target && current.use === item.use) : true)) ?? []
+  const saved = eligible.filter(item => !request?.env || item.env === request.env)
+  const aliases = request?.env && !saved.length ? eligible : []
   const choosing = request && saved.length > 0
   const showForm = request ? !choosing : adding || (!saved.length && !attached.length)
   const title = choosing ? "Choose a credential" : request || showForm ? "Attach credential" : "Session credentials"
@@ -147,6 +143,13 @@ export function SessionCredentials({ session, running }: { session: string; runn
       {open && !view && !error && <small>Loading credentials…</small>}
       {open && view && <>
         {request && <p>{request.reason}</p>}
+        {request && requestedService && <section className="credential-summary">
+          <strong>{requestedService.id}</strong>
+          <code>{requestedService.use === "tool" ? `${requestedService.host} · ${requestedService.tools.join(", ")}`
+            : `${requestedService.method} https://${requestedService.host}${requestedService.path?.replace("{id}", request.resource ?? "")}`}</code>
+          {request.env && <code>{request.env}</code>}
+          {choosing && request.use === "shell" && <small>Any code in this workspace can use the approved operation during a run.</small>}
+        </section>}
         {!request && attached.length > 0 && <section className="credential-list">
           <h3>Attached to this session</h3>
           {attached.map(item => <div key={item.id} className="credential-row">
@@ -155,6 +158,14 @@ export function SessionCredentials({ session, running }: { session: string; runn
           </div>)}
           <Button variant="outline" disabled={busy} onClick={() => void perform(() => api.removeCredential(session), true)}>Remove all from session</Button>
         </section>}
+        {aliases.length > 0 && <section className="credential-list">
+          <h3>Link a saved credential as {request?.env}</h3>
+          {aliases.map(item => <div className="credential-row" key={item.id}>
+            <Summary item={item} view={view} />
+            <Button size="sm" disabled={busy} onClick={() => void perform(() =>
+              api.attachCredential(session, { id: item.id, request: request?.id }), true)}>Link for this session</Button>
+          </div>)}
+        </section>}
         {showForm && <CredentialForm key={request?.id} view={view} busy={busy}
           attach={data => void perform(() => api.attachCredential(session, data), true)} />}
         {!request && !showForm && <Button variant="outline" disabled={busy} onClick={() => setAdding(true)}>
@@ -162,11 +173,16 @@ export function SessionCredentials({ session, running }: { session: string; runn
         </Button>}
         {saved.length > 0 && <section className="credential-list">
           {!request && <h3>Saved credentials</h3>}
-          {saved.map(item => <div className="credential-row" key={item.id}>
+          {saved.map(item => <form className="credential-row" key={item.id} onSubmit={event => {
+            event.preventDefault()
+            const resource = new FormData(event.currentTarget).get("resource") || undefined
+            void perform(() => api.attachCredential(session, { id: item.id, request: request?.id, resource }), true)
+          }}>
             <Summary item={item} view={view} />
-            <Button size="sm" disabled={busy} onClick={() => void perform(() =>
-              api.attachCredential(session, { id: item.id, request: request?.id }), true)}>Attach to session</Button>
-          </div>)}
+            {!request && view.targets.find(t => t.id === item.target)?.path?.includes("{id}") &&
+              <label>Resource ID<input name="resource" required pattern="[0-9]+" maxLength={32} /></label>}
+            <Button type="submit" size="sm" disabled={busy}>Attach to session</Button>
+          </form>)}
         </section>}
       </>}
     </dialog>
@@ -197,6 +213,7 @@ export function SavedCredentials() {
       <div className="credential-row">
         <Summary item={item} view={view} />
         {item.manage && <div className="credential-actions">
+          <Button variant="outline" disabled={busy} onClick={() => void update(() => api.pauseCredential(item.id, !item.paused))}>{item.paused ? "Resume" : "Pause"}</Button>
           <Button variant="outline" disabled={busy} onClick={() => setRotating(rotating === item.id ? "" : item.id)}>{rotating === item.id ? "Cancel" : "Rotate"}</Button>
           <Button variant="ghost" disabled={busy} onClick={() => {
             if (window.confirm(`Delete ${item.name} and revoke access in all sessions?`)) void update(() => api.deleteCredential(item.id))

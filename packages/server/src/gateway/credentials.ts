@@ -1,11 +1,9 @@
 import { createHash, createHmac, randomBytes } from "node:crypto"
-import { CredentialDetails } from "@moyai/shared"
+import { CredentialDetails, CredentialService } from "@moyai/shared"
 import { z } from "zod"
 import { findDirectoryUser } from "../auth/accounts.js"
-import type { AccountLogin } from "../auth/account-login.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { GatewaySettings } from "./settings.js"
 
 export function unavailable(statusCode = 403, message = "Credential unavailable."): never {
   throw Object.assign(new Error(message), { statusCode })
@@ -18,6 +16,8 @@ export interface Principal {
   organization?: string | null
   session?: string
   run?: string
+  sandbox?: string
+  version?: number
   credential?: string
 }
 
@@ -31,7 +31,7 @@ export async function principal(store: Store, settings: Settings, userId: string
     admin: user.role === "admin", session, run }
 }
 
-function signed(settings: Settings, actor: Principal, purpose: "credentials" | "tool", data: object): RequestInit {
+export function signed(settings: Settings, actor: Principal, purpose: "credentials" | "tool", data: object): RequestInit {
   const body = JSON.stringify(data)
   const context = Buffer.from(JSON.stringify({ ...actor, installation: settings.installation,
     nonce: randomBytes(16).toString("hex"), timestamp: Math.floor(Date.now() / 1000) })).toString("base64url")
@@ -43,7 +43,8 @@ function signed(settings: Settings, actor: Principal, purpose: "credentials" | "
 
 const resultSchema = z.object({
   items: CredentialDetails.array().optional(), item: CredentialDetails.optional(),
-  id: z.string().uuid().optional(), value: z.string().min(1).optional(),
+  id: z.string().uuid().optional(), targets: CredentialService.array().optional(),
+  version: z.number().optional(), policy: z.string().optional(),
 })
 
 export async function scoped(settings: Settings, actor: Principal, operation: object) {
@@ -55,12 +56,8 @@ export async function scoped(settings: Settings, actor: Principal, operation: ob
   return parsed.data
 }
 
-export async function callConnector(config: AppConfig, login: AccountLogin, gatewaySettings: GatewaySettings | undefined,
-  userId: string, actor: Principal, data: object) {
-  const settings = config.credentials
-  const root = gatewaySettings ? (await gatewaySettings.current({ fresh: true }))?.url : config.litellmApiUrl
-  if (!settings || root !== settings.url) unavailable(409, "The connector must use the credential gateway.")
-  const response = await login.request(userId, "/mcp-rest/tools/call", signed(settings, actor, "tool", data))
-  if (!response.ok) unavailable(response.status === 403 ? 403 : 502, "Connector request failed.")
-  return { result: await response.json() as unknown }
+export async function services(settings: Settings, actor: Principal) {
+  const { targets } = await scoped(settings, actor, { action: "targets" })
+  if (!targets) unavailable(502)
+  return targets
 }

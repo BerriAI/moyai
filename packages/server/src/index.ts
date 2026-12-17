@@ -232,9 +232,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
-  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
+  const authorizeConnector = config.credentials && gatewayLogin
+    ? registerCredentialRoutes(app, config, store, gatewayLogin, sandboxes, orchestrator, gatewaySettings) : undefined
+  if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway, authorizeConnector)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
-  if (config.credentials && gatewayLogin) registerCredentialRoutes(app, config, store, gatewayLogin, gatewaySettings)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
