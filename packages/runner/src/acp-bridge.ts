@@ -248,7 +248,7 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
-function toolCallFailureReason(update: ToolCall | ToolCallUpdate, output?: string, permissionDenial?: string) {
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, details?: ToolActivityDetails, permissionDenial?: string) {
   if (permissionDenial) return "permission denied"
   const raw = update.rawOutput
   const error = field(raw, "error")
@@ -256,13 +256,11 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, output?: strin
     typeof raw === "string" ? raw : undefined,
     typeof error === "string" ? error : textField(error, "message"),
     textField(raw, "message"),
-    textField(raw, "output"),
     textField(raw, "stderr"),
-    output,
   ]
   const blocks = Array.isArray(update.content) ? update.content : []
   for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
-    if (block?.type === "content" && block.content?.type === "text") signals.push(block.content.text)
+    if (block?.type === "content" && block.content?.type === "text") signals.push(textField(block.content, "text"))
   }
   const rawContent = field(raw, "content")
   if (Array.isArray(rawContent)) {
@@ -270,8 +268,9 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, output?: strin
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
+  signals.push(textField(raw, "output"), textField(raw, "stdout"), details?.stderr, details?.output)
   for (const signal of signals) {
-    const text = signal?.slice(0, 4096)
+    const text = signal && (signal.length > 8192 ? signal.slice(-4096) + "\n" + signal.slice(0, 4096) : signal)
     if (!text) continue
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return `HTTP ${httpStatus}`
@@ -1738,7 +1737,7 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool.details?.output, denial)
+                  const reason = toolCallFailureReason(update, tool.details, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {
