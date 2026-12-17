@@ -1,7 +1,20 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
-import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
+import {
+  SkillName,
+  SkillPublishInputSchema,
+  SkillScope,
+  buildSkillMarkdown,
+  mentionText,
+  type Mention,
+  type Skill,
+  type SkillDetail,
+  type SkillPage,
+  type SkillPublishInput,
+  type SkillPublishResult,
+  type SkillRef,
+} from "@moyai/shared"
+import { packSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
@@ -13,11 +26,13 @@ const metadata = z.object({
   updated_at: z.string().nullish(),
   description: z.string().nullish(),
   visibility: z.enum(["private", "public"]),
+  scope: SkillScope.nullish(),
   content_url: z.string().nullish(),
   download_url: z.string().nullish(),
 }).transform((item): Skill => ({
   id: item.id, name: item.name, version: item.version ?? null, updatedAt: item.updated_at ?? null,
   description: item.description ?? "", visibility: item.visibility,
+  ...(item.scope ? { scope: item.scope } : {}),
   // Only managed Agent Skills expose both. Never follow a registry-supplied URL.
   portable: Boolean(item.content_url && item.download_url),
 }))
@@ -132,6 +147,91 @@ export class SkillsHub {
       throw new HubError(422, "This skill needs a valid ZIP with SKILL.md at its root.")
     }
   }
+
+  async publish(caller: string | LoginRef, rawInput: SkillPublishInput): Promise<SkillPublishResult> {
+    if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to publish skills.")
+    const input = SkillPublishInputSchema.parse(rawInput)
+    const auth = typeof caller === "string" ? await this.auth(caller) : caller
+    const skillMd = buildSkillMarkdown(input.name, input.description, input.instructions)
+    const extraFiles = (input.files ?? []).filter(file => file.path !== "SKILL.md")
+    let zip: Buffer
+    try {
+      zip = packSkillArchive([{ path: "SKILL.md", content: skillMd }, ...extraFiles])
+    } catch (error) {
+      throw new HubError(400, error instanceof Error ? error.message : "Invalid skill archive.")
+    }
+
+    const send = async (method: "POST" | "PUT", path: string) => {
+      const form = new FormData()
+      form.append("file", new Blob([new Uint8Array(zip)], { type: "application/zip" }), `${input.name}.zip`)
+      form.append("scope", input.scope)
+      if (input.teamId) form.append("team_id", input.teamId)
+      if (input.version) form.append("version", input.version)
+      return this.login!.request(auth.userId, root + path, {
+        method,
+        body: form,
+        headers: injectTraceHeaders(),
+        signal: AbortSignal.timeout(30_000),
+      }, auth.revision)
+    }
+
+    let response: Response
+    try {
+      response = await send("POST", "/upload")
+      if (response.status === 409 && input.updateIfExists !== false) {
+        await response.body?.cancel()
+        response = await send("PUT", `/${encodeURIComponent(input.name)}/upload`)
+      }
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof HubError) throw error
+      throw new HubError(502, "Couldn’t publish skill to LiteLLM. Try again.")
+    }
+
+    if (response.ok) {
+      const body = await response.json().catch(() => ({})) as Record<string, unknown>
+      const pending = response.status === 202 || body.status === "pending_review"
+      const submission = body.submission && typeof body.submission === "object"
+        ? body.submission as Record<string, unknown>
+        : undefined
+      const resolvedScope = SkillScope.safeParse(body.scope).data ?? input.scope
+      return {
+        status: pending ? "pending_review" : "published",
+        name: typeof body.name === "string" ? body.name : input.name,
+        scope: resolvedScope,
+        visibility: resolvedScope === "org" ? "public" : "private",
+        version: typeof body.version === "string" ? body.version : (input.version ?? null),
+        submissionId: typeof submission?.id === "string" ? submission.id : undefined,
+        message: typeof body.message === "string" ? body.message : undefined,
+      }
+    }
+
+    const detail = await readErrorDetail(response)
+    if (response.status === 400 || response.status === 422) {
+      throw new HubError(response.status, detail || "Skill upload was rejected by LiteLLM.")
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new HubError(403, detail || "Your LiteLLM account doesn’t have permission to publish this skill.")
+    }
+    if (response.status === 404) throw new HubError(404, detail || "Target team or skill not found in LiteLLM.")
+    if (response.status === 409) throw new HubError(409, detail || "A skill with that name already exists.")
+    if (response.status === 429) throw new HubError(429, detail || "Skills Hub is busy. Try again in a moment.")
+    throw new HubError(502, detail || "Couldn’t publish skill to LiteLLM. Try again.")
+  }
+}
+
+async function readErrorDetail(response: Response): Promise<string | undefined> {
+  try {
+    const body = await response.json() as Record<string, unknown>
+    if (typeof body.detail === "string") return body.detail
+    if (typeof body.message === "string") return body.message
+    if (body.error && typeof body.error === "object") {
+      const msg = (body.error as Record<string, unknown>).message
+      if (typeof msg === "string") return msg
+    }
+  } catch {
+    await response.body?.cancel().catch(() => {})
+  }
+  return undefined
 }
 
 function digest(content: Buffer) {

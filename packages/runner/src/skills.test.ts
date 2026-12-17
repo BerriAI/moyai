@@ -24,6 +24,16 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
+    if ((request.body as { action: string }).action === "publish") {
+      const { input } = request.body as { input: { name: string; scope: string } }
+      return reply.code(201).send({
+        status: "published",
+        name: input.name,
+        scope: input.scope,
+        visibility: input.scope === "org" ? "public" : "private",
+        version: "1.0.0",
+      })
+    }
     return reply.type("application/zip").send(archive)
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -64,7 +74,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + local.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["search_skills", "load_skill"])
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["search_skills", "load_skill", "save_skill"])
   assert.equal(calls.length, 0)
   const search = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
   assert.deepEqual(calls, [{ action: "search", query: "handoff", offset: 2 }])
@@ -78,6 +88,26 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const loaded = await load()
   assert.deepEqual(await load(), loaded)
   assert.equal(calls.length, 3)
+  const saved = await client.callTool({
+    name: "save_skill",
+    arguments: {
+      name: "handoff",
+      description: "Updated shift notes",
+      instructions: "Always include action items.",
+      scope: "personal",
+    },
+  })
+  assert.equal(saved.isError, undefined)
+  assert.deepEqual(JSON.parse((saved.content as { text: string }[])[0].text), {
+    status: "published",
+    name: "handoff",
+    scope: "personal",
+    visibility: "private",
+    version: "1.0.0",
+  })
+  // Cache entry for handoff was cleared by save_skill, so load_skill refetches.
+  await load()
+  assert.equal(calls.length, 5)
   const directory = /Directory: (.+)/.exec((loaded.content as { text: string }[])[0].text)![1]
   assert.equal(await readFile(join(directory, "notes.txt"), "utf8"), "Test notes")
   const probe = () => runner.inject({ method: "POST", url: "/skills/mcp", headers, payload: {} })

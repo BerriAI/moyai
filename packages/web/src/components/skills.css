@@ -1,7 +1,21 @@
 .skills-panel .skill-back { align-self: flex-start; margin-left: -12px; color: var(--ui-muted); }
 .skill-setup { display: flex; align-items: center; flex-wrap: wrap; gap: 14px 24px; animation: appear 140ms ease-out; }
 .skill-setup > div { flex: 1 1 360px; }
-.skill-setup small { margin-top: 4px; }
+.skill-setup small { margin-top: 4px; color: var(--ui-muted); }
+.skill-editor { padding: 16px; border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-secondary); }
+.skill-form { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.skill-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.skill-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.skill-form input, .skill-form textarea { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--ui-border); background: var(--ui-background, transparent); color: inherit; font: inherit; }
+.skill-form textarea { font: 13px/1.6 var(--ui-font-mono); resize: vertical; }
+.skill-scope-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.skill-scope-option { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--ui-border); background: transparent; color: inherit; font-size: 13px; cursor: pointer; }
+.skill-scope-option.active { border-color: currentColor; background: var(--ui-background, rgba(127, 127, 127, 0.14)); font-weight: 600; }
+.skill-instructions-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.skill-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.skill-hub-link { margin-left: auto; }
+.skill-notice { padding: 10px 12px; border-radius: 8px; background: var(--ui-secondary); font-size: 13px; }
+.skill-scope-badge { margin-inline-start: 8px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--ui-border); font-size: 11px; font-weight: 500; color: var(--ui-muted); vertical-align: 1px; }
 .skill-library > p[role=status] { padding: 16px 0; color: var(--ui-muted); }
 .skill-library > button { display: flex; margin: 16px auto; }
 .skill-row button > svg { color: var(--ui-muted); margin-inline-start: 7px; vertical-align: -1px; }
