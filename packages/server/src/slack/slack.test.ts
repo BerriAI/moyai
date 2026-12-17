@@ -1317,6 +1317,37 @@ test("signed Slack requests distinguish an expired sign-in from an account repla
   assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
 })
 
+for (const when of ["before", "after"] as const) {
+  test(`a signed Slack message reports an unlink ${when} the final profile read`, async t => {
+    const { send, link, starts, signIn, workspace } = await setup()
+    const app = Fastify()
+    registerSlackRoutes(app, config, workspace)
+    t.after(async () => { await app.close(); await workspace.close() })
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+
+    const read = workspace.messages.profileId.bind(workspace.messages)
+    let reads = 0
+    t.mock.method(workspace.messages, "profileId", async (...args: Parameters<typeof read>) => {
+      const finalRead = ++reads === 2
+      if (finalRead && when === "before") assert.match((await send(slackEvent("unlink")))!, /unlinked/)
+      const id = await read(...args)
+      if (finalRead && when === "after") assert.match((await send(slackEvent("unlink")))!, /unlinked/)
+      return id
+    })
+
+    const info = t.mock.method(console, "info", () => {})
+    const event = { ...slackEvent("do not start"), event_id: "EvUNLINK" }
+    await signedEvent(app, event)
+    assert.equal(reads, 2)
+    assert.deepEqual(starts, [])
+    const decisions = info.mock.calls.map(call => JSON.parse(String(call.arguments[0])))
+      .filter(decision => decision["slack.event.id"] === event.event_id)
+    assert.deepEqual(decisions.map(decision => decision["slack.reason"]), ["received", "received", "link_changed"])
+    assert.equal(decisions.at(-1)?.["slack.disposition"], "ignored")
+  })
+}
+
 test("a completed assistant response stays private when LiteLLM renewal becomes due", async () => {
   const { send, link, signIn, workspace } = await setup()
   try {

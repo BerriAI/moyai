@@ -732,6 +732,9 @@ export class WorkspaceMessages {
       if (!route || typeof route === "string") return route
       const { owner } = route
       const { userId, teamId, revision } = owner.account
+      const canDeliver = () => this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
+      const linkUnchanged = async () => await this.profileId(installation, owner.senderId) === owner.linkId
+      const linkChanged = () => context.onDecision?.("link_changed", "ignored")
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
         this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
@@ -749,9 +752,9 @@ export class WorkspaceMessages {
         await registerFollowUp()
         await release()
       } else if (route.configure) {
-        if (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
-          || await this.profileId(installation, owner.senderId) !== owner.linkId
-          || await context.isCurrentInstallation?.() === false) return
+        if (signal.aborted) return
+        if (!await canDeliver() || !await linkUnchanged()) return linkChanged()
+        if (await context.isCurrentInstallation?.() === false) return
         const response = await route.configure()
         if (response !== undefined) return response ?? undefined
       }
@@ -771,9 +774,11 @@ export class WorkspaceMessages {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
         const selection = await route.openingSettings?.(defaults.modelId)
-        if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
-          || await this.profileId(installation, owner.senderId) !== owner.linkId
-          || await context.isCurrentInstallation?.() === false)) return
+        if (route.openingSettings) {
+          if (signal.aborted) return
+          if (!await canDeliver() || !await linkUnchanged()) return linkChanged()
+          if (await context.isCurrentInstallation?.() === false) return
+        }
         if (typeof selection === "string") return selection
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
@@ -803,8 +808,8 @@ export class WorkspaceMessages {
       if (context.loadThreadContext && (!session.latestEventSeq
         || (session.writerEpoch === 0 && !(await this.store.listRuns(session.id)).length))) {
         threadContext = await context.loadThreadContext().catch(() => undefined)
-        if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
+        if (signal.aborted || await context.isCurrentInstallation?.() === false) return
+        if (!await canDeliver()) return linkChanged()
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== session.teamId) return
         session = current
@@ -836,9 +841,8 @@ export class WorkspaceMessages {
             const allowed = await route.allowed?.()
             if (allowed === "admission_blocked") return
             if (allowed === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
-            if (await this.profileId(installation, owner.senderId) !== owner.linkId
-              || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
-              || await context.isCurrentInstallation?.() === false || signal.aborted) return
+            if (!await linkUnchanged() || !await canDeliver()) return linkChanged()
+            if (await context.isCurrentInstallation?.() === false || signal.aborted) return
             if (configure) {
               const id = waiter
               const heartbeat = id && setInterval(() => {
@@ -883,8 +887,8 @@ export class WorkspaceMessages {
         }
         if (Date.now() >= deadline) throw new SessionBusy()
         await delay(1000, undefined, { signal }).catch(() => {})
-        if (signal.aborted || await context.isCurrentInstallation?.() === false
-          || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)) return
+        if (signal.aborted || await context.isCurrentInstallation?.() === false) return
+        if (!await canDeliver()) return linkChanged()
         const current = await this.store.getSession(session.id)
         if (!current || current.userId !== userId || current.teamId !== teamId) return
         if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
