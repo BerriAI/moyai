@@ -27,7 +27,7 @@ import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/g
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerKnowledgeRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
@@ -230,13 +230,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  registerKnowledgeRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerBotRoutes(app, config, store, orchestrator)
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   registerDelegation(app, config, store, orchestrator)
   registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)
@@ -255,6 +256,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
+    orchestrator.wakes.start()
     void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
   })
 
@@ -318,6 +320,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
+    await orchestrator.wakes.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()

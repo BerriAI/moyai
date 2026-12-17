@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
+import { watchTurn } from "./turn-watch.js"
 import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice } from "../workspace/messages.js"
@@ -25,12 +26,11 @@ export class SlackNotices {
     private store: Store,
     private box: SecretBox,
     private workspace: SlackWorkspace,
-    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string) => Promise<void>,
+    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void>,
   ) {}
 
   async watch(tx: Store, runId: string, watch: Watch) {
-    const key = `slack:turn:${runId}:watch`
-    await tx.updateGatewayGrant(key, async () => this.box.seal(key, watch))
+    await watchTurn(tx, this.box, runId, watch)
   }
 
   // The live receiver and restart recovery share a claim. Never hold a database
@@ -98,7 +98,7 @@ export class SlackNotices {
       }
       return
     }
-    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id)
+    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return

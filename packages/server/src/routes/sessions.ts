@@ -15,7 +15,7 @@ import {
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -190,7 +190,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
 
-    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
@@ -227,13 +227,14 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals] = await Promise.all([
+    const [events, runs, approvals, context] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
+      botContext(store, session),
     ])
-    return { session: { ...session, sandboxEndpoint: null }, events, approvals, runs }
+    return { session: { ...session, sandboxEndpoint: null, botPersonalTools: context?.personal }, events, approvals, runs }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -294,7 +295,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
-    if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
@@ -325,7 +326,7 @@ export function registerSessionRoutes(
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
-  // The /feedback command: freezes the session so far and files it for admin review.
+  // The /flag command: freezes the session so far and files it for admin review.
   app.post("/api/sessions/:id/feedback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })

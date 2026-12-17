@@ -25,7 +25,7 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
-  StoredKnowledgeEntry,
+  KnowledgeEntry,
   TeamSummary,
   TeamView,
   UserRole,
@@ -120,9 +120,11 @@ export const api = {
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   changePassword: (currentPassword: string, password: string) =>
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
-  knowledge: () => req<{ knowledge: StoredKnowledgeEntry[] }>("/api/settings/knowledge"),
-  deleteKnowledge: (name: string) =>
-    req<{ ok: true }>(`/api/settings/knowledge?name=${encodeURIComponent(name)}`, { method: "DELETE" }),
+  knowledge: () => req<{ knowledge: KnowledgeEntry[] }>("/api/settings/knowledge"),
+  updateKnowledge: (id: string, content: string) =>
+    req<{ entry: KnowledgeEntry }>(`/api/settings/knowledge/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
+  deleteKnowledge: (id: string) =>
+    req<{ ok: true }>(`/api/settings/knowledge/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
   listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
   saveTeamAlias: (teamId: string, alias: string | null) =>
@@ -246,6 +248,9 @@ export const api = {
       body: JSON.stringify({ approved }),
     }),
 
+  botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
+  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
   listBots: () => req<{ bots: Bot[] }>("/api/bots"),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -253,10 +258,10 @@ export const api = {
     req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string) =>
+  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[]) =>
     req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
       method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId }),
+      body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions }),
     }),
 
   listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),

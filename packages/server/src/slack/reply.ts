@@ -16,6 +16,7 @@ export type ReplyRefusal =
   | "sender_unlinked"
 
 export interface Destination {
+  managedBotId?: string
   target: SlackTarget
   installation: string
   linkId: string
@@ -61,6 +62,15 @@ async function postRefusal(
   source: Record<string, string>,
 ): Promise<ReplyRefusal | undefined> {
   const { target, installation, linkId } = watch
+  if (watch.managedBotId) {
+    if (watch.managedBotId !== session.botId || source.threadTs !== target.threadTs) return "thread_changed"
+    const current = await store.getSession(session.id)
+    if (!current || current.status === "archived" || current.botId !== session.botId) return "session_changed"
+    const grant = await workspace.managed.authorize(current, source)
+    if (!grant || grant.installation !== installation) return "conversation_unlinked"
+    await checkMembership(grant.client, target.channel, target.senderId)
+    return
+  }
   const thread = await workspace.threadFor(session)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
     thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
@@ -146,7 +156,7 @@ export async function replyInPlace(
       }
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
-      const post = await workspace.prepareReply(installation, session.id)
+      const post = await workspace.prepareReply(installation, session.id, watch.managedBotId)
       await renew()
       const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {

@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Blocks, BookOpen, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, Trash2, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { Blocks, BookOpen, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Pencil, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, Trash2, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { KnowledgeEntry, KnowledgeScope, FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -195,56 +195,82 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
   </ManagementDialog>
 }
 
+const scopeLabel: Record<KnowledgeScope, string> = { personal: "Personal", team: "Team", org: "Organization" }
+
 function KnowledgeSettings() {
   const { data, setData, error } = useLoad(api.knowledge)
   const [search, setSearch] = React.useState("")
+  const [scope, setScope] = React.useState("all")
+  const [action, setAction] = React.useState<{ entry: KnowledgeEntry; remove: boolean }>()
+  const [busy, setBusy] = React.useState(false)
   const [actionError, setActionError] = React.useState("")
   const rows = data?.knowledge ?? []
   const query = search.trim().toLowerCase()
-  const shown = rows.filter(entry => `${entry.name} ${entry.description} ${entry.type ?? ""} ${entry.content}`.toLowerCase().includes(query))
+  const shown = rows.filter(entry => (scope === "all" || entry.scope === scope) && entry.content.toLowerCase().includes(query))
 
-  async function remove(name: string) {
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!action) return
+    const { id } = action.entry
+    setBusy(true)
     setActionError("")
     try {
-      await api.deleteKnowledge(name)
-      setData(current => current && { knowledge: current.knowledge.filter(entry => entry.name !== name) })
-    } catch (err) { setActionError(errorMessage(err)) }
+      if (action.remove) {
+        await api.deleteKnowledge(id)
+        setData(current => current && { knowledge: current.knowledge.filter(row => row.id !== id) })
+      } else {
+        const content = String(new FormData(event.currentTarget).get("content"))
+        const { entry } = await api.updateKnowledge(id, content)
+        setData(current => current && { knowledge: [entry, ...current.knowledge.filter(row => row.id !== id)] })
+      }
+      setAction(undefined)
+    } catch (err) { setActionError(errorMessage(err)) } finally { setBusy(false) }
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Knowledge"
-      description="What your coding agents remember from your sessions, updated after each turn. Removing an entry here doesn’t stop an agent from saving it again later." />
-    {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
+    <PanelHeader title="Knowledge" description="Ask Moyai to remember something for future chats. Facts are personal unless you ask to share them with your team or organization." />
+    {error && <ErrorNotice>{error}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={BookOpen} title="Nothing remembered yet"
-      description="When an agent saves something to its memory during one of your sessions, it shows up here once the turn finishes." />}
+      description="Try “Remember that I prefer brief PR summaries” or “Add our release process to org memory.”" />}
     {rows.length > 0 && <div className="management-toolbar">
-      <SearchField value={search} onChange={setSearch} placeholder="Search remembered entries" />
+      <SearchField value={search} onChange={setSearch} placeholder="Search knowledge" />
+      <select className="management-input" aria-label="Knowledge scope" value={scope} onChange={event => setScope(event.target.value)}>
+        <option value="all">All scopes</option>
+        {Object.entries(scopeLabel).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
       <span className="management-count">{shown.length} {shown.length === 1 ? "entry" : "entries"}</span>
     </div>}
     {rows.length > 0 && !shown.length && <p className="management-muted">No matching entries.</p>}
     {shown.length > 0 && <div className="settings-card">
       <table className="settings-table">
-        <thead><tr><th>Entry</th><th>Remembered</th><th>Type</th><th>Updated</th><th><span className="sr-only">Actions</span></th></tr></thead>
-        <tbody>{shown.map(entry => <tr key={entry.name}>
-          <td><div className="settings-person"><span>
-            <strong>{entry.name}</strong>
-            {entry.description && <small>{entry.description}</small>}
-          </span></div></td>
-          <td className="settings-knowledge-cell">
-            {entry.content ? <details>
-              <summary><span className="settings-knowledge-content">{entry.content}</span></summary>
-            </details> : <span className="settings-muted-cell">—</span>}
-          </td>
-          <td>{entry.type ? <span className="settings-tag">{entry.type}</span> : <span className="settings-muted-cell">—</span>}</td>
+        <thead><tr><th>Fact</th><th>Scope</th><th>Updated</th><th><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{shown.map(entry => <tr key={entry.id}>
+          <td className="settings-knowledge-cell">{entry.content}</td>
+          <td><span className="settings-tag">{scopeLabel[entry.scope]}</span></td>
           <td className="settings-muted-cell">{reportedAt(entry.updatedAt)}</td>
-          <td className="settings-actions-cell">
-            <Button variant="ghost" size="icon" aria-label={`Remove ${entry.name}`} onClick={() => void remove(entry.name)}>
+          <td className="settings-actions-cell">{entry.canEdit && <>
+            <Button variant="ghost" size="icon" aria-label={`Edit ${entry.content.slice(0, 60)}`} onClick={() => setAction({ entry, remove: false })}>
+              <Pencil size={16} />
+            </Button>
+            <Button variant="ghost" size="icon" aria-label={`Remove ${entry.content.slice(0, 60)}`} onClick={() => setAction({ entry, remove: true })}>
               <Trash2 size={16} />
             </Button>
-          </td>
+          </>}</td>
         </tr>)}</tbody>
       </table>
     </div>}
+    {action && <ManagementDialog open onOpenChange={open => { if (!open && !busy) { setAction(undefined); setActionError("") } }}
+      title={action.remove ? "Remove fact?" : "Edit fact"}
+      description={action.entry.scope === "personal" ? "Only you can see this fact." :
+        `This change applies to everyone in your ${action.entry.scope === "org" ? "organization" : "team"}.`}
+      footer={<><Button variant="outline" disabled={busy} onClick={() => { setAction(undefined); setActionError("") }}>Cancel</Button>
+        <Button type="submit" form="knowledge-form" disabled={busy}>{action.remove ? "Remove" : "Save"}</Button></>}>
+      <form id="knowledge-form" className="management-form" onSubmit={submit}>
+        {action.remove ? <p className="settings-knowledge-cell">{action.entry.content}</p> :
+          <Field label="Fact"><textarea name="content" rows={5} autoFocus required maxLength={2000} defaultValue={action.entry.content} /></Field>}
+        {actionError && <ErrorNotice>{actionError}</ErrorNotice>}
+      </form>
+    </ManagementDialog>}
   </section>
 }
 
@@ -625,10 +651,10 @@ function FeedbackSettings() {
 
   return <section className="settings-section">
     <PanelHeader title="Feedback"
-      description="Sessions people flagged with /feedback, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
+      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /feedback <what you expected> in the session or in its Slack thread." />}
+      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
     {rows.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>

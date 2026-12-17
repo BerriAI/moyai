@@ -585,6 +585,16 @@ describe("GitHub App turn credential refresh", () => {
 })
 
 describe("organization GitHub App access", () => {
+  it("distinguishes headerless secondary limits from denied access during PR lookups", async () => {
+    for (const [message, statusCode] of [
+      ["You have exceeded a secondary rate limit. Please wait before retrying.", 429],
+      ["Resource not accessible by integration", 403],
+    ] as const) {
+      const github = new GitHubAccess(config, async () => json({ message }, 403), () => now)
+      await assert.rejects(github.sessionPullRequestDetails("alice", "example/repo-1", 19), { statusCode })
+    }
+  })
+
   it("posts the exact review command and finds only matching comments from the configured actor", async () => {
     const bodies: string[] = []
     const github = new GitHubAccess(config, async (input, init) => {

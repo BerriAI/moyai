@@ -1,5 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@moyai/shared"
+import type { Bot, KnowledgeScope, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -178,6 +178,15 @@ export const usersTable = pgTable("users", {
   lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
 })
 
+export const knowledgeTable = pgTable("knowledge", {
+  id: text("id").primaryKey(),
+  scope: text("scope").notNull().$type<KnowledgeScope>(),
+  scopeId: text("scope_id").notNull(),
+  authorId: text("author_id").notNull(),
+  content: text("content").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 export const appSettingsTable = pgTable("app_settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull().$type<Record<string, unknown>>(),
@@ -278,6 +287,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS session_wakeups (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  due_at TIMESTAMPTZ,
+  pull_request TEXT,
+  payload JSONB NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_due ON session_wakeups(due_at) WHERE due_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_session ON session_wakeups(session_id)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_pr ON session_wakeups(pull_request) WHERE pull_request IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_ci ON session_wakeups(split_part(pull_request, '#', 1)) WHERE payload->'watch'->>'event' = 'ci_completed'`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
@@ -460,6 +480,15 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   last_sign_in_at TIMESTAMPTZ
 )`,
 `CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS knowledge (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL CHECK (scope IN ('personal', 'team', 'org')),
+  scope_id TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS knowledge_scope_updated ON knowledge (scope, scope_id, updated_at DESC)`,
 `CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,

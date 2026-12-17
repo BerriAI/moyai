@@ -4,7 +4,9 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { botContext } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
+import { knowledgeMember, registerKnowledgeTools } from "../knowledge.js"
 import { validSessionLookup } from "../runtime/delegation-access.js"
 
 const SNIPPET_CHARS = 200
@@ -44,10 +46,15 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     const run = await store.getRun(runId)
     if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
     const caller = await store.getSession(run.sessionId)
-    // Only interactive turns receive this endpoint; a bot's turn must not widen into its owner's sessions.
-    if (!caller || caller.botId) return reply.code(403).send()
+    // A shared bot definition or a Slack thread cannot grant personal session access.
+    if (!caller || (caller.botId && !(await botContext(store, caller))?.personal)) return reply.code(403).send()
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
+    const start = await store.turnStart(caller.id, run.id)
+    if (start && !start.background && !start.taskOrigin) {
+      const member = await knowledgeMember(store, config, caller, start.source)
+      if (member) registerKnowledgeTools(server, store, member)
+    }
     server.registerTool("search_sessions", {
       description: "Search the session owner's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Results stay within what the owner can already see.",
       inputSchema: {

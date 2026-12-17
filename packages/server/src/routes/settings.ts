@@ -10,9 +10,9 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
-import { DEFAULT_HARNESSES, KnowledgeEntrySchema } from "@moyai/shared"
+import { DEFAULT_HARNESSES, KnowledgeContent } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
-import { readKnowledge, removeKnowledge } from "../knowledge.js"
+import { changeKnowledge, readKnowledge } from "../knowledge.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -72,17 +72,6 @@ export function registerSettingsRoutes(
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
-    routes.get("/api/settings/knowledge", async request => ({
-      knowledge: await readKnowledge(store, getRequestUser(request, config)!.id),
-    }))
-
-    routes.delete("/api/settings/knowledge", async (request, reply) => {
-      const { name } = KnowledgeEntrySchema.pick({ name: true }).parse(request.query)
-      const removed = await removeKnowledge(store, getRequestUser(request, config)!.id, name)
-      if (!removed) return reply.code(404).send({ error: "No remembered entry with that name." })
-      return { ok: true }
-    })
-
     routes.get("/api/admin/teams", async () => {
       const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
       const counts = new Map<string, number>()
@@ -141,5 +130,30 @@ export function registerSettingsRoutes(
         return gateway.test((path, init) => gatewayLogin.exchange(user.id, path, init))
       })
     }
+  })
+}
+
+export function registerKnowledgeRoutes(app: FastifyInstance, config: AppConfig, store: Store) {
+  app.register(async routes => {
+    routes.addHook("onRequest", async (request, reply) => {
+      if (!getRequestUser(request, config)) return reply.code(401).send({ error: "Not authenticated" })
+    })
+
+    routes.get("/api/settings/knowledge", async request => ({
+      knowledge: await readKnowledge(store, getRequestUser(request, config)!),
+    }))
+
+    routes.patch<{ Params: { id: string } }>("/api/settings/knowledge/:id", async (request, reply) => {
+      const { content } = z.object({ content: KnowledgeContent }).parse(request.body)
+      const entry = await changeKnowledge(store, getRequestUser(request, config)!, request.params.id, content)
+      if (!entry) return reply.code(404).send({ error: "Entry not found or not editable." })
+      return { entry }
+    })
+
+    routes.delete<{ Params: { id: string } }>("/api/settings/knowledge/:id", async (request, reply) => {
+      const removed = await changeKnowledge(store, getRequestUser(request, config)!, request.params.id, null)
+      if (!removed) return reply.code(404).send({ error: "Entry not found or not editable." })
+      return { ok: true }
+    })
   })
 }
