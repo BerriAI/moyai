@@ -9,7 +9,16 @@ export const SESSION_DEFAULTS_KEY = "session_defaults"
 const HarnessId = z.string().trim().refine(id => !id || DEFAULT_HARNESSES.some(harness => harness.id === id))
 const ModelId = z.string().trim().max(512)
 
-export const ModelPreferenceInput = z.object({ modelId: ModelId.min(1) }).strict()
+export const StoredModelPreference = z.object({
+  modelId: ModelId.min(1),
+  version: z.number().int().safe().nonnegative().default(0),
+})
+
+export const ModelPreferenceInput = StoredModelPreference.extend({
+  accountId: z.string().min(1),
+  // Bound clock skew so a bad client timestamp cannot permanently block later picks.
+  version: z.number().int().safe().positive().refine(version => version <= Date.now() + 300_000),
+}).strict()
 
 export function modelPreferenceKey(directoryId: string) {
   return `session_model:${directoryId}`

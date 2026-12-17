@@ -10,7 +10,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { modelPreferenceKey, resolveSessionDefaults } from "../session-defaults.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
 const publicUrl = "https://moyai.example.test"
@@ -265,18 +265,35 @@ describe("accounts, roles and settings", () => {
     const login = { email: "grace@example.test", password: memberPassword }
     await call("POST", "/api/admin/users", admin, { name: "Grace", role: "member", ...login })
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
-    assert.equal((await call("GET", "/api/me", member)).json().preferredModelId, undefined)
-    const saved = await call("PUT", path, member, { modelId })
+    const me = (await call("GET", "/api/me", member)).json()
+    assert.equal(me.preferredModelId, undefined)
+    const accountId = me.directoryId
+    await store.putSetting(modelPreferenceKey(accountId), { modelId: "legacy" })
+    assert.equal((await call("GET", "/api/me", member)).json().preferredModelId, "legacy")
+    const pick = { accountId, modelId, version: 2 }
+    const saved = await call("PUT", path, member, pick)
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), { ok: true })
-    for (const invalid of [{ modelId: " " }, { modelId: "x".repeat(513) }, { modelId, userId: "other" }]) {
-      assert.equal((await call("PUT", path, member, invalid)).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, pick)).statusCode, 409)
+    for (const invalid of [
+      { modelId: " " }, { modelId: "x".repeat(513) }, { userId: "other" },
+      { version: 0 }, { version: 1.5 }, { version: Number.MAX_SAFE_INTEGER },
+    ]) {
+      assert.equal((await call("PUT", path, member, { ...pick, ...invalid })).statusCode, 400)
     }
     const replica = await moyai(t, config, store)
     const fresh = cookieFrom(await replica.call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
-    assert.equal((await replica.call("GET", "/api/me", fresh)).json().preferredModelId, modelId)
+    // Both a late keepalive and a duplicate retry are harmless on another server.
+    for (const version of [1, 2]) {
+      assert.equal((await replica.call("PUT", path, fresh, { accountId, modelId: "older", version })).statusCode, 200)
+    }
+    const restored = (await replica.call("GET", "/api/me", fresh)).json()
+    assert.equal(restored.preferredModelId, modelId)
+    assert.equal(restored.modelPreferenceVersion, 2)
     assert.equal((await replica.call("GET", "/api/me", admin)).json().preferredModelId, undefined)
     assert.equal((await resolveSessionDefaults(store, config)).modelId, config.defaultModel)
+    assert.equal((await call("DELETE", `/api/admin/users/${accountId}`, admin)).statusCode, 200)
+    assert.equal(await store.getSetting(modelPreferenceKey(accountId)), null)
   })
 
   it("lets only admins save or clear session defaults and exposes effective defaults to members", async t => {
@@ -892,6 +909,8 @@ describe("accounts, roles and settings", () => {
     const ada = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     const me = (await call("GET", "/api/me", ada)).json()
     assert.deepEqual([me.user.role, me.user.teamId, me.signIn, me.directoryId], ["admin", "team-alpha", "sso", adminId])
+    const preference = { accountId: adminId, modelId: "anthropic/claude-fable-5-2", version: 1 }
+    assert.equal((await call("PUT", "/api/me/model-preference", ada, preference)).statusCode, 200)
 
     const users = (await call("GET", "/api/admin/users", ada)).json().users
     assert.deepEqual(users.map((u: { email: string }) => u.email), ["ada@example.test", "mo@example.test"])
@@ -910,6 +929,7 @@ describe("accounts, roles and settings", () => {
     assert.equal(password.statusCode, 200)
     const viaPassword = (await call("GET", "/api/me", cookieFrom(password, "__Host-moyai_account"))).json()
     assert.deepEqual([viaPassword.user.id, viaPassword.signIn, viaPassword.directoryId], [adminId, "password", adminId])
+    assert.equal(viaPassword.preferredModelId, preference.modelId)
 
     Object.assign(idp, { sub: "okta-mo", email: "mo@example.test", emailVerified: true, groups: ["team-alpha"] })
     const mo = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")

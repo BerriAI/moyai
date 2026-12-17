@@ -30,9 +30,10 @@ import {
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import {
-  createModelPreferenceSaver, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice,
+  draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice,
   selectDraftDefaults, selectDraftHarness, sortModels,
 } from "./modelSelection"
+import { createModelPreferenceSaver } from "./modelPreference"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -157,9 +158,15 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
-  const saveModelPreference = React.useMemo(() => createModelPreferenceSaver(api.saveModelPreference, () => {
-    setSessionError("Couldn’t save your model choice for future sessions.")
-  }), [])
+  const preferenceOwner = account?.directoryId ?? account?.subject ?? accountId
+  const modelPreference = React.useMemo(() => preferenceOwner && createModelPreferenceSaver(
+    preferenceOwner, account?.modelPreferenceVersion ?? 0, api.saveModelPreference,
+    preferredModelId => onAccountChange({ preferredModelId }),
+    () => setSessionError("Couldn’t save your model choice for future sessions."),
+  ), [preferenceOwner, account?.modelPreferenceVersion, onAccountChange])
+  React.useEffect(() => {
+    if (modelPreference) return modelPreference.subscribe()
+  }, [modelPreference])
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -172,10 +179,7 @@ function App({ account, onAccountChange }: {
     } else if (draftOverride || !account) {
       setDraftOverride({ ...draftOverride, modelId })
     }
-    if (account) {
-      onAccountChange({ preferredModelId: modelId })
-      void saveModelPreference(modelId)
-    }
+    if (modelPreference) void modelPreference.pick(modelId)
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 

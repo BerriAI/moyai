@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
+import { createRequire } from "node:module"
 import test from "node:test"
+import { createModelPreferenceSaver } from "../src/modelPreference.js"
+import type { ModelPreference } from "../src/v2-api.js"
 import {
-  createModelPreferenceSaver, draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice,
+  draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice,
   retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels,
 } from "../src/modelSelection.js"
 
@@ -21,29 +24,59 @@ test("uses an available personal model for both the new session picker and the s
   assert.deepEqual(draft(models, switched), switched)
 })
 
-test("a slow or failed preference save cannot supersede a newer pick", async () => {
-  const writes: string[] = []
+test("start every pick immediately and replay only the newest unsaved version for this account", async t => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom")
+  const { window } = new JSDOM("", { url: "https://moyai.example.test" })
+  Object.defineProperty(globalThis, "window", { configurable: true, value: window })
+  const cleanup: (() => void)[] = []
+  t.after(() => {
+    for (const unsubscribe of cleanup) unsubscribe()
+    window.close()
+    Reflect.deleteProperty(globalThis, "window")
+  })
+  t.mock.method(Date, "now", () => 100)
+  const writes: ModelPreference[] = []
   let errors = 0
   let rejectFirst!: () => void
   const first = new Promise<void>((_, reject) => { rejectFirst = () => reject(new Error("offline")) })
-  const save = createModelPreferenceSaver(async modelId => {
-    writes.push(modelId)
-    if (modelId === "first") await first
-    if (modelId === "failed") throw new Error("offline")
-  }, () => { errors++ })
-  void save("first")
-  await Promise.resolve()
-  void save("middle")
-  const last = save("last")
-  assert.deepEqual(writes, ["first"])
+  const open = (accountId: string, version: number) => {
+    const picks: string[] = []
+    const saver = createModelPreferenceSaver(accountId, version, async (owner, choice) => {
+      assert.equal(owner, "ada")
+      writes.push(choice)
+      if (choice.modelId === "first") await first
+      if (choice.modelId === "last" && writes.length === 2) throw new Error("offline")
+    }, id => picks.push(id), () => { errors++ })
+    cleanup.push(saver.subscribe())
+    return { picks, pick: saver.pick }
+  }
+  const tab = open("ada", 0)
+  const other = open("ada", 0)
+  const pending = tab.pick("first")
+  await tab.pick("last")
+  assert.deepEqual(writes, [{ modelId: "first", version: 100 }, { modelId: "last", version: 101 }])
   rejectFirst()
-  await last
-  assert.deepEqual(writes, ["first", "last"])
-  assert.equal(errors, 0)
-  await save("failed")
-  await save("retry")
+  await pending
   assert.equal(errors, 1)
-  assert.equal(writes.at(-1), "retry")
+  assert.deepEqual(open("grace", 0).picks, [])
+  assert.deepEqual(open("ada", 100).picks, ["last"])
+  assert.deepEqual(open("ada", 101).picks, [])
+  assert.deepEqual(open("ada", 102).picks, [])
+  assert.equal(writes.length, 3)
+  assert.deepEqual(writes[2], writes[1])
+  await other.pick("another tab")
+  assert.deepEqual(writes.at(-1), { modelId: "another tab", version: 102 })
+  window.dispatchEvent(new window.StorageEvent("storage", { key: window.localStorage.key(0) }))
+  assert.equal(writes.length, 4)
+  assert.deepEqual(tab.picks, ["first", "last", "another tab"])
+})
+
+test("without browser storage, still send selections newer than the account version", async () => {
+  const writes: ModelPreference[] = []
+  const version = Date.now() + 10_000
+  const saver = createModelPreferenceSaver("ada", version, async (_, choice) => writes.push(choice), () => {}, assert.fail)
+  await saver.pick("new")
+  assert.deepEqual(writes, [{ modelId: "new", version: version + 1 }])
 })
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
