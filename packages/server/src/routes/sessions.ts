@@ -20,7 +20,6 @@ import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
-import { readMessage } from "./uploads.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -75,7 +74,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (!session || session.userId !== user.id || ((request.isMultipart?.() || path.endsWith("/uploads/:fileId")) && session.teamId !== user.teamId)) {
+    if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
@@ -197,8 +196,8 @@ export function registerSessionRoutes(
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { body, uploads } = await readMessage(request)
-    const input = CreateSessionInputSchema.parse(body ?? {})
+    const input = CreateSessionInputSchema.parse(request.body ?? {})
+    const uploads = input.uploadIds
     if (uploads && !input.prompt?.trim()) return reply.code(400).send({ error: "Expected a message." })
 
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
@@ -334,8 +333,8 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const { body, uploads } = await readMessage(request)
-    const input = SendMessageInputSchema.parse(body)
+    const input = SendMessageInputSchema.parse(request.body)
+    const uploads = input.uploadIds
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 

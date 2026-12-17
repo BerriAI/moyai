@@ -305,6 +305,21 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
+`CREATE TABLE IF NOT EXISTS web_uploads (
+  id UUID PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  team_id TEXT,
+  name TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS web_upload_chunks (
+  upload_id UUID NOT NULL REFERENCES web_uploads(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (upload_id, seq)
+)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

@@ -29,8 +29,6 @@ import { GatewaySettings } from "./gateway/settings.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
-import multipart from "@fastify/multipart"
-import { MAX_UPLOADS } from "@moyai/shared"
 import { registerUploads } from "./routes/uploads.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
@@ -207,12 +205,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
   await app.register(fastifyRateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   await app.register(fastifyCookie)
-  await app.register(multipart, { limits: { files: MAX_UPLOADS, fileSize: Infinity, fields: 1, fieldSize: app.initialConfig.bodyLimit } })
-  app.addHook("preValidation", async (request, reply) => {
-    if (!request.isMultipart()) return
-    const messages = ["/api/sessions", "/api/sessions/:id/messages", "/api/bots/:id/delegate"]
-    if (request.method !== "POST" || !messages.includes(request.routeOptions.url ?? "")) return reply.code(415).send()
-  })
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const upgradeSockets = new Set<Duplex>()
   const trackUpgrade = (_request: IncomingMessage, socket: Duplex) => {

@@ -39,7 +39,6 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import type { WebUpload } from "../db/attachments.js"
 import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -84,7 +83,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  uploads?: WebUpload[]
+  uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
@@ -829,11 +828,11 @@ export class SessionOrchestrator {
     )
   }
 
-  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploads?: WebUpload[] }) {
+  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploads?: string[] }) {
     if (!input.uploads) return
     const message = await store.turnStart(run.sessionId, run.id)
     const sent = Upload.array().parse(message?.uploads ?? [])
-    if (input.prompt !== run.prompt || sent.length !== input.uploads.length || sent.some((file, i) => file.id !== input.uploads?.[i].file.id)) {
+    if (input.prompt !== run.prompt || sent.length !== input.uploads.length || sent.some((file, i) => file.id !== input.uploads?.[i])) {
       throw taskError(409, "These files were already sent with a different message.")
     }
   }
@@ -1012,11 +1011,7 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    for (const { file, read } of params.uploads ?? []) {
-      await store.attachments.save({
-        sessionId: session.id, reference: `web:${file.id}`, size: file.size, read, signal: new AbortController().signal,
-      })
-    }
+    const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
@@ -1030,7 +1025,7 @@ export class SessionOrchestrator {
       ...((params.background || params.followup) && { background: true }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
-      ...(params.uploads && { uploads: params.uploads.map(upload => upload.file) }),
+      ...(uploads && { uploads }),
       ...((params.message || params.followup) && { contextRunId: run.id }),
     }, { userAuthored: params.userAuthored })
     await params.onQueued?.(store, run.id, event.seq)

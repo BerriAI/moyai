@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
+import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
@@ -14,7 +15,7 @@ function auth(id: string) {
   return { authorization: `Bearer ${token}` }
 }
 
-for (const backend of ["memory", "postgres"]) test(`${backend} binds multipart attachments to the submitted turn and its transcript`, async t => {
+for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, then binds them to the sent turn and its transcript`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL
   if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
   const { app, store, close } = await createServer({
@@ -24,25 +25,32 @@ for (const backend of ["memory", "postgres"]) test(`${backend} binds multipart a
   t.after(close)
   const owner = auth(randomUUID())
   const operationKey = randomUUID()
-  async function send(name: string, contents: Uint8Array<ArrayBuffer>) {
-    const form = new FormData()
-    form.set("message", JSON.stringify({ operationKey, prompt: "read" }))
-    form.set("files", new Blob([contents]), name)
-    const body = new Response(form)
-    return app.inject({
-      method: "POST", url: "/api/sessions", payload: Buffer.from(await body.arrayBuffer()),
-      headers: { ...owner, "content-type": body.headers.get("content-type")! },
-    })
-  }
-  const bytes = Buffer.concat([Buffer.alloc(65535, 65), Buffer.from("🗿 notes")])
-  assert.equal((await send("incomplete.md", bytes.subarray(0, 65536))).statusCode, 400)
-  for (const name of ["photo.png", "file.zip", "payload.exe"]) assert.equal((await send(name, bytes)).statusCode, 400)
-  const first = await send("notes.md", bytes)
+  const upload = (name: string, contents: Buffer, headers: Record<string, string> = owner) => app.inject({
+    method: "POST", url: `/api/uploads?name=${name}`, payload: contents, headers: { ...headers, "content-type": UPLOAD_CONTENT_TYPE },
+  })
+  const send = (uploadIds: string[], prompt = "read", headers = owner) => app.inject({
+    method: "POST", url: "/api/sessions", payload: { operationKey, prompt, uploadIds }, headers,
+  })
+  const bytes = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 65), Buffer.from("🗿 notes")])
+  assert.equal((await upload("incomplete.md", bytes.subarray(0, 1024 * 1024))).statusCode, 400)
+  for (const name of ["photo.png", "file.zip", "payload.exe"]) assert.equal((await upload(name, bytes)).statusCode, 400)
+  assert.equal((await upload("large.md", bytes, { ...owner, "content-length": String(MAX_UPLOAD_BYTES + 1) })).statusCode, 400)
+  const removed = (await upload("notes.md", bytes)).json().id
+  assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })).statusCode, 200)
+  assert.equal((await send([removed])).statusCode, 409)
+  const saved = await upload("notes.md", bytes)
+  assert.equal(saved.statusCode, 201, saved.body)
+  const { id } = saved.json()
+  assert.equal((await send([id], "read", auth("other"))).statusCode, 409)
+  const first = await send([id])
   assert.equal(first.statusCode, 201, first.body)
   const { session, event, run } = first.json()
-  assert.equal((await send("notes.md", bytes)).json().session.id, session.id)
-  assert.equal((await send("notes.md", Buffer.from("changed"))).statusCode, 409)
-  const [{ id }] = event.payload.uploads
+  assert.deepEqual(event.payload.uploads, [{ id, name: "notes.md", size: bytes.length }])
+  assert.equal((await send([id])).json().session.id, session.id)
+  assert.equal((await send([id], "changed")).statusCode, 409)
+  const crowd = auth(randomUUID())
+  for (let i = 0; i < 24; i++) assert.equal((await upload("a.md", Buffer.from("a"), crowd)).statusCode, 201)
+  assert.equal((await upload("a.md", Buffer.from("a"), crowd)).statusCode, 429)
   const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`
   assert.equal((await app.inject({ url, headers: auth("other") })).statusCode, 404)
   assert.equal((await app.inject({ url })).statusCode, 401)

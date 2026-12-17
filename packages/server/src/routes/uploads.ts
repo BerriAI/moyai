@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto"
-import { createReadStream } from "node:fs"
+import { randomUUID } from "node:crypto"
 import { extname } from "node:path"
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { Readable } from "node:stream"
+import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, Upload, uploadError } from "@moyai/shared"
+import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, UPLOAD_CONTENT_TYPE, Upload, uploadError } from "@moyai/shared"
+import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
-import type { WebUpload } from "../db/attachments.js"
 import type { Store } from "../db/store.js"
 import { imageType } from "../image-type.js"
 import { validUploadAccess } from "../runtime/delegation-access.js"
@@ -19,38 +19,30 @@ function matchesHeader(name: string, bytes: Buffer) {
   return false
 }
 
-// Only the multipart parser supplies file paths. JSON messages carry no upload references.
-export async function readMessage(request: FastifyRequest) {
-  if (!request.isMultipart?.()) return { body: request.body, uploads: undefined }
-  const { files, values } = await request.saveRequestFiles()
-  const field = z.object({ value: z.string(), valueTruncated: z.literal(false) }).parse(values.message)
-  let body: unknown
-  try { body = JSON.parse(field.value) } catch { throw Object.assign(new Error("Invalid message."), { statusCode: 400 }) }
-  const { operationKey } = z.object({ operationKey: z.string().min(1).max(256) }).parse(body)
-  const uploads: WebUpload[] = []
-  for (const { filename: name, filepath } of files) {
-    const hash = createHash("sha256").update(JSON.stringify([operationKey, uploads.length, name]))
-    const decoder = TEXT_EXTENSIONS.test(name) && new TextDecoder("utf-8", { fatal: true })
-    const invalid = () => Object.assign(new Error("File contents do not match the extension."), { statusCode: 400 })
-    let size = 0
-    for await (const bytes of createReadStream(filepath)) {
-      if (!decoder && !size && !matchesHeader(name, bytes)) throw invalid()
-      if (decoder) {
-        if (bytes.includes(0)) throw invalid()
-        try { decoder.decode(bytes, { stream: true }) } catch { throw invalid() }
-      }
-      hash.update(bytes)
-      size += bytes.length
-    }
+// Check the type as the bytes arrive, before any of the file is published.
+async function* checked(name: string, body: Readable) {
+  const decoder = TEXT_EXTENSIONS.test(name) && new TextDecoder("utf-8", { fatal: true })
+  const invalid = () => Object.assign(new Error("File contents do not match the extension."), { statusCode: 400 })
+  // The first network read can be shorter than a file signature.
+  let head: Buffer | undefined = Buffer.alloc(0)
+  for await (let bytes of body.iterator({ destroyOnReturn: false })) {
     if (decoder) {
-      try { decoder.decode() } catch { throw invalid() }
+      if (bytes.includes(0)) throw invalid()
+      try { decoder.decode(bytes, { stream: true }) } catch { throw invalid() }
+    } else if (head) {
+      bytes = head = Buffer.concat([head, bytes])
+      if (head.length < 16) continue
+      if (!matchesHeader(name, head)) throw invalid()
+      head = undefined
     }
-    const error = uploadError({ name, size })
-    if (error) throw Object.assign(new Error(error), { statusCode: 400 })
-    uploads.push({ file: { id: hash.digest("hex"), name, size }, read: async () => createReadStream(filepath) })
+    yield bytes
   }
-  if (!uploads.length) throw Object.assign(new Error("Expected an attachment."), { statusCode: 400 })
-  return { body, uploads }
+  if (decoder) {
+    try { decoder.decode() } catch { throw invalid() }
+  } else if (head) {
+    if (!matchesHeader(name, head)) throw invalid()
+    yield head
+  }
 }
 
 async function serve(reply: FastifyReply, store: Store, sessionId: string, id: string, uploads: unknown) {
@@ -70,6 +62,38 @@ async function serve(reply: FastifyReply, store: Store, sessionId: string, id: s
 }
 
 export function registerUploads(app: FastifyInstance, config: AppConfig, store: Store) {
+  app.register(async routes => {
+    // Take the file as a stream, so its declared length is checked before any byte is read.
+    routes.addContentTypeParser(UPLOAD_CONTENT_TYPE, (_request, body, done) => done(null, body))
+    routes.post("/api/uploads", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      const { name } = z.object({ name: z.string() }).parse(request.query)
+      const { body } = request
+      const file = { id: randomUUID(), name, size: Number(request.headers["content-length"]) }
+      if (!(body instanceof Readable) || !Number.isSafeInteger(file.size)) return reply.code(400).send({ error: "Expected a file." })
+      const error = uploadError(file)
+      if (error) return reply.code(400).send({ error })
+      // Stopping the upload in the composer closes the connection.
+      const stopped = new AbortController()
+      reply.raw.once("close", () => stopped.abort())
+      try {
+        await store.attachments.draft(user, file, { size: file.size, signal: stopped.signal, read: async () => Readable.from(checked(name, body)) })
+      } catch (error) {
+        // Read the rest of a rejected file. The browser only receives the reason once it has finished sending.
+        body.resume()
+        throw error
+      }
+      return reply.code(201).send(file)
+    })
+  })
+  app.delete<{ Params: { id: string } }>("/api/uploads/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    await store.attachments.discard(user, z.string().uuid().parse(request.params.id))
+    return { ok: true }
+  })
+
   app.get<{ Params: { id: string; fileId: string } }>("/api/sessions/:id/uploads/:fileId", async (request, reply) => {
     const { id, fileId } = request.params
     const { seq } = z.object({ seq: z.coerce.number().int().positive() }).parse(request.query)
