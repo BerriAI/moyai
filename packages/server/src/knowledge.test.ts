@@ -6,30 +6,32 @@ import { loadConfig } from "./config.js"
 import { WarmEndpointPoolProvider } from "./runtime/opensandbox.js"
 import { Knowledge, canUseMemory, targetsMemory } from "./knowledge.js"
 
-it("uses the delegated account and the same gateway tools for listing, correcting and forgetting", async () => {
+it("uses the delegated account and only Memory v2 for listing, correcting and forgetting", async () => {
   const id = randomUUID()
   const calls: string[] = []
   const knowledge = new Knowledge({ exchange: async (user, path, init) => {
     assert.equal(user, "member")
-    assert.equal(path, "/mcp-rest/tools/call")
-    const { name, arguments: args } = JSON.parse(String(init?.body))
-    calls.push(name)
-    assert.equal(args.litellm_tool_target, "litellm_memory")
-    assert.ok(!("user_id" in args))
-    if (name === "litellm_search_memory") {
-      assert.equal(args.query, "loop")
-      assert.equal(args.scope, "org")
-      return result({ entries: [{ id, content: "Bot Loop", scope: "org", name: "Example", updated_at: "2026-09-01", can_edit: true }], next_offset: 50 })
+    const [route, search] = path.split("?")
+    calls.push(init!.method!)
+    if (init?.method === "GET") {
+      assert.equal(route, "/v2/memory")
+      const params = new URLSearchParams(search)
+      assert.equal(params.get("query"), "loop")
+      assert.equal(params.get("scope"), "org")
+      assert.equal(params.get("semantic"), "false")
+      assert.equal(params.has("user_id"), false)
+      return Response.json({ entries: [{ id, content: "Bot Loop", scope: "org", name: "Example", updated_at: "2026-09-01", can_edit: true }], next_offset: 50 })
     }
-    assert.equal(args.id, id)
-    return result({ id, action: args.content ? "updated" : "forgotten" })
+    assert.equal(path, `/v2/memory/${id}`)
+    if (init?.method === "PATCH") assert.deepEqual(JSON.parse(String(init.body)), { content: "New definition" })
+    return Response.json({ id, action: init?.method === "PATCH" ? "updated" : "forgotten" })
   } })
   const page = await knowledge.list("member", "loop", 0, "org")
   assert.equal(page.knowledge[0].name, "Example")
   assert.equal(page.nextOffset, 50)
   await knowledge.change("member", id, "New definition")
   await knowledge.change("member", id)
-  assert.deepEqual(calls, ["litellm_search_memory", "litellm_update_memory", "litellm_forget_memory"])
+  assert.deepEqual(calls, ["GET", "PATCH", "DELETE"])
 })
 
 function result(value: unknown) {
@@ -41,7 +43,7 @@ it("never falls back to a shared credential or legacy storage after a denied or 
   for (const status of [403, 404, 500]) {
     let calls = 0
     const knowledge = new Knowledge({ exchange: async () => { calls++; return new Response(null, { status }) } })
-    await assert.rejects(knowledge.list("member", "", 0), status === 500 ? /Try again/ : /upgrade/)
+    await assert.rejects(knowledge.list("member", "", 0), status === 500 ? /Try again/ : status === 404 ? /Memory v2.*upgrade/ : /access/)
     assert.equal(calls, 1)
   }
 })
@@ -64,7 +66,7 @@ it("recognizes wrapped memory calls and revokes access as soon as steering joins
 it("uses the run's delegated revision without the service account session and withholds late results", async () => {
   const body = {
     id: 7, method: "tools/call",
-    params: { name: "litellm_search_memory", arguments: { litellm_tool_target: "litellm_memory" } },
+    params: { name: "search_knowledge", arguments: { litellm_tool_target: "litellm_memory" } },
   }
   const access = { userId: "owner", revision: "current" }
   let permitted = true
@@ -88,27 +90,28 @@ it("normalizes direct, prefixed and virtual memory calls and rejects unrelated t
   const call = (params: object) => knowledge.relay(access, { method: "tools/call", id: 1, params }, async () => true)
   const knowledge = new Knowledge({ exchange: async (_user, _path, init) => {
     const payload = JSON.parse(String(init?.body))
-    assert.equal(payload.name, "litellm_search_memory")
+    assert.equal(payload.name, "search_knowledge")
     assert.deepEqual(payload.arguments, args)
     return result({ entries: [] })
   } })
+  await call({ name: "litellm_search_memory", arguments: args })
   for (const prefix of ["", "memory-", "litellm_memory-", "memory__"]) {
-    const name = prefix + "litellm_search_memory"
+    const name = prefix + "search_knowledge"
     await call({ name, arguments: args })
     await call({ name: "mcp_tool_call", arguments: { tool_name: name, arguments: args } })
   }
-  for (const name of ["other-litellm_search_memory", "memory-unknown"]) {
+  for (const name of ["other-search_knowledge", "memory-unknown"]) {
     await assert.rejects(call({ name, arguments: args }))
     await assert.rejects(call({ name: "mcp_tool_call", arguments: { tool_name: name, arguments: args } }))
   }
-  await assert.rejects(call({ name: "litellm_search_memory", arguments: {} }))
+  await assert.rejects(call({ name: "search_knowledge", arguments: {} }))
 })
 
 it("distinguishes revoked access during account exchange and propagates disconnects to writes", async () => {
   const access = { userId: "owner", revision: "current" }
   const body = {
     id: 2, method: "tools/call",
-    params: { name: "litellm_remember", arguments: { litellm_tool_target: "litellm_memory", content: "Brief summaries" } },
+    params: { name: "save_knowledge", arguments: { litellm_tool_target: "litellm_memory", content: "Brief summaries" } },
   }
   let permitted = true
   const revoked = new Knowledge({ exchange: async (_user, _path, _init, _revision, allowed) => {
