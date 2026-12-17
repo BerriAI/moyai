@@ -2,6 +2,16 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { loadConfig } from "./config.js"
 
+it("requires a complete Hindsight service configuration and validates its destination", () => {
+  const key = { MOYAI_HINDSIGHT_API_KEY: "test-key" }
+  const url = "http://hindsight.memory.svc.cluster.local:8888"
+  assert.equal(loadConfig({}).hindsightService, undefined)
+  assert.throws(() => loadConfig(key), /MOYAI_HINDSIGHT_URL/)
+  assert.throws(() => loadConfig({ MOYAI_HINDSIGHT_URL: url }), /MOYAI_HINDSIGHT_API_KEY/)
+  assert.throws(() => loadConfig({ ...key, MOYAI_HINDSIGHT_URL: "http://memory.example.com" }), /HTTPS/)
+  assert.deepEqual(loadConfig({ ...key, MOYAI_HINDSIGHT_URL: `${url}/` }).hindsightService, { url, token: "test-key" })
+})
+
 it("uses the default for blank gateway request tagging settings", () => {
   for (const value of ["", "   "]) {
     assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: value }).gatewayRequestTagsEnabled, true)

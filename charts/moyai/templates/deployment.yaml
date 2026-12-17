@@ -261,6 +261,15 @@ spec:
                   name: {{ .Values.gateway.existingSecret }}
                   key: LITELLM_API_KEY
             {{- end }}
+            {{- if or .Values.hindsight.url .Values.hindsight.apiKeyExistingSecret }}
+            - name: MOYAI_HINDSIGHT_URL
+              value: {{ required "Set hindsight.url" .Values.hindsight.url | quote }}
+            - name: MOYAI_HINDSIGHT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set hindsight.apiKeyExistingSecret" .Values.hindsight.apiKeyExistingSecret | quote }}
+                  key: HINDSIGHT_API_TENANT_API_KEY
+            {{- end }}
             {{- if .Values.hindsight.existingSecret }}
             - name: MOYAI_HINDSIGHT_MCP
               valueFrom:

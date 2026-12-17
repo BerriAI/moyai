@@ -157,8 +157,11 @@ gateway:
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
-# Existing Kubernetes Secret with MOYAI_HINDSIGHT_MCP, keyed by user and bot ID.
 hindsight:
+  # Set both for automatic per-user, per-bot memory. The service must use stateless HTTP MCP.
+  url: ""
+  apiKeyExistingSecret: "" # Key HINDSIGHT_API_TENANT_API_KEY
+  # Optional per-user, per-bot overrides, key MOYAI_HINDSIGHT_MCP.
   existingSecret: ""
 
 # Opt-in QA test services forwarded to sandbox turns on the listed blueprint IDs.

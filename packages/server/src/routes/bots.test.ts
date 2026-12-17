@@ -4,7 +4,7 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
 import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { delegationAccess, hindsightAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
@@ -201,6 +201,59 @@ describe("bot customization and delegation", () => {
     assert.deepEqual(turns.map(turn => turn.hindsight), [endpoint, undefined, undefined, undefined])
     assert.equal(listedDelegation, true)
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
+  })
+
+  it("binds Hindsight requests to the active run's user and bot and honors direct overrides", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_HINDSIGHT_URL: "https://memory.example.org",
+      MOYAI_HINDSIGHT_API_KEY: "tenant-key",
+      MOYAI_HINDSIGHT_MCP: JSON.stringify({ sam: { custom: { url: "https://other.example.org/mcp/custom/", token: "other" } } }),
+    })
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    await store.upsertBot({ ...bot, id: "custom" })
+    const banks: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.match(url, /^https:\/\/memory\.example\.org\/mcp\/moyai-[a-f0-9]{64}\/$/)
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("authorization"), "Bearer tenant-key")
+      assert.equal(headers.has("x-bank-id"), false)
+      assert.equal(headers.has("mcp-session-id"), false)
+      banks.push(url)
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } })
+    })
+    async function start(userId: string, botId: string, isBotChat = true) {
+      const session = await orchestrator.createSession({ userId, botId, isBotChat })
+      const id = randomUUID()
+      await store.createRun({
+        id, sessionId: session.id, operationKey: id, status: "running", prompt: "Review", harnessId: "codex",
+        modelId: "example", sandboxId: null, writerEpoch: 1, traceId: null, error: null,
+        startedAt: new Date().toISOString(), finishedAt: null,
+      })
+      return id
+    }
+    const call = (id: string, token = hindsightAccess(config, id).token) => app.inject({
+      method: "POST", url: `/api/internal/hindsight/${id}`,
+      headers: { authorization: `Bearer ${token}`, "x-bank-id": "custom", "mcp-session-id": "spoof" },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    })
+    const id = await start("alex", bot.id)
+    assert.equal((await call(id, delegationAccess(config, id).token)).statusCode, 401)
+    assert.equal((await call(id, hindsightAccess(config, "other").token)).statusCode, 401)
+    assert.equal((await call(id)).statusCode, 200)
+    await store.updateRun(id, { finishedAt: new Date().toISOString(), status: "completed" })
+    assert.equal((await call(id)).statusCode, 403)
+    assert.equal((await call(await start("alex", bot.id))).statusCode, 200)
+    assert.equal((await call(await start("sam", bot.id))).statusCode, 200)
+    assert.equal((await call(await start("alex", "custom"))).statusCode, 200)
+    assert.equal((await call(await start("sam", "custom"))).statusCode, 403)
+    assert.equal((await call(await start("alex", bot.id, false))).statusCode, 403)
+    assert.equal(banks.length, 4)
+    assert.equal(banks[0], banks[1])
+    assert.equal(new Set(banks).size, 3)
   })
 
   it("exposes PR publishing but not delegation to a task-result follow-up", async t => {

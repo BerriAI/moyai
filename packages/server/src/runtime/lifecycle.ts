@@ -54,7 +54,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { acpPeerToken, delegationAccess, hindsightAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -1689,7 +1689,10 @@ export class SessionOrchestrator {
     secrets.push(orchestration.token)
     const peerAcp = acpPeerToken(this.config, sessionId, session.writerEpoch)
     secrets.push(peerAcp)
-    const hindsight = context?.memory ? this.config.hindsightMcp?.[session.userId]?.[context.bot.id] : undefined
+    const hindsight = context?.memory
+      ? this.config.hindsightMcp?.[session.userId]?.[context.bot.id]
+        ?? (this.config.hindsightService && hindsightAccess(this.config, run.id))
+      : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, session.userId)
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)

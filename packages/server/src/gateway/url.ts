@@ -8,7 +8,7 @@ export function loopback(url: URL): boolean {
   return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
 }
 
-function endpoint(value: string, setting: string, allowHttp: boolean): string {
+export function endpoint(value: string, setting: string, allowHttp: boolean): string {
   const url = URL.canParse(value) ? new URL(value) : null
   if (!url || !/^https?:\/\//i.test(value)
     || (url.protocol === "http:" && !allowHttp && !loopback(url))
