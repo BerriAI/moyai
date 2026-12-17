@@ -823,6 +823,7 @@ function pendingMentionWorkspace(t: TestContext, options: {
   notice?: (text: string) => Promise<void>
   create?: (title: string) => Promise<void>
   start?: (prompt: string) => Promise<void>
+  listModels?: SlackModelCatalog
 } = {}) {
   const devConfig = { ...config, authMode: "dev" as const }
   const store = new MemoryStore()
@@ -869,6 +870,8 @@ function pendingMentionWorkspace(t: TestContext, options: {
     async (_botToken, target, text) => { dms.push({ target, text }) },
     async (_botToken, target, text) => { ephemerals.push({ target, text }); await options.notice?.(text) },
     async () => {},
+    undefined,
+    options.listModels,
   )
   return { workspace: makeWorkspace(), makeWorkspace, store, devConfig, starts, ephemerals, dms, advance: (ms: number) => { now += ms } }
 }
@@ -1024,6 +1027,54 @@ for (const scenario of ["link during notice", "delete during notice", "metadata 
     }
   })
 }
+
+for (const edit of ["remove", "replace", "reorder"] as const) {
+  test(`parked mention: ${edit} files without changing text`, async t => {
+    const { workspace, store, starts, ephemerals } = pendingMentionWorkspace(t)
+    t.after(() => workspace.close())
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const settings = (await workspace.current())!
+    const pendingKey = `slack:pending-mention:${settings.installation}:U2`
+    const event = slackEvent("review these files", "channel", "U2", { ts: "1700.100" })
+    const files = [{ id: "F12345", name: "first.txt" }, { id: "F67890", name: "second.txt" }]
+    const previous = { ...event.event, files }
+    await workspace.handleEvent({ ...event, event: previous }, settings)
+    await nextTick()
+    assert.ok(await store.getGatewayGrant(pendingKey))
+
+    const editedFiles = edit === "remove" ? undefined : edit === "replace"
+      ? [files[0], { id: "F23456", name: "replacement.txt" }]
+      : [{ ...files[1], name: "renamed.txt" }, files[0]]
+    await workspace.observeEvent({ ...event, event_id: randomUUID(), event: {
+      type: "message", subtype: "message_changed", channel: event.event.channel,
+      previous_message: previous, message: { ...event.event, files: editedFiles },
+    } }, settings)
+    assert.equal(Boolean(await store.getGatewayGrant(pendingKey)), edit === "reorder")
+    const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+    await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+    await nextTick()
+    assert.equal(starts.length, edit === "reorder" ? 1 : 0)
+  })
+}
+
+test("an unlinked mention asking to use a catalog model is not parked", async t => {
+  const { workspace, store, starts, ephemerals } = pendingMentionWorkspace(t, {
+    listModels: async () => [{ id: "gpt-4o", provider: "openai" }],
+  })
+  t.after(() => workspace.close())
+  await workspace.saveApp(null, appCreds)
+  await installOAuth(workspace)
+  const settings = (await workspace.current())!
+  await workspace.handleEvent(slackEvent("use gpt-4o", "channel", "U2"), settings)
+  await nextTick()
+  assert.match(ephemerals[0].text, /send your request again/)
+  assert.equal(await store.getGatewayGrant(`slack:pending-mention:${settings.installation}:U2`), null)
+  const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+  await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+  await nextTick()
+  assert.equal(starts.length, 0)
+})
 
 test("signed mentions survive logout, restart, expiry and refresh without another Slack link", async t => {
   const { workspace, store, send, starts, delivered, makeWorkspace } = await setup()

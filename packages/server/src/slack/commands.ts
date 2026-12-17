@@ -173,6 +173,13 @@ export class SlackSessionCommands {
       || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
+  isPotentialChatSwitch(text: string) {
+    const chat = chatSwitch(text)
+    if (!chat) return false
+    const { explicit, eligible } = this.chatSwitchSelection(chat)
+    return explicit || eligible
+  }
+
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return
@@ -188,17 +195,22 @@ export class SlackSessionCommands {
     }
   }
 
-  private async resolveChatSwitch(chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
+  private chatSwitchSelection(chat: ChatSwitch) {
     const harness = chat.kind !== "model" && this.findHarness(chat.target)
+    const wanted = harness ? chat.model : chat.target
+    const explicit = Boolean(chat.kind || harness || claudeTier.test(chat.target.toLowerCase()))
+    const eligible = (Boolean(harness) || chat.model === undefined) && (!wanted || explicit || !/\s/.test(wanted))
+    return { harness, wanted, explicit, eligible }
+  }
+
+  private async resolveChatSwitch(chat: ChatSwitch, sender: SenderProfile, currentModel: string) {
+    const { harness, wanted, explicit, eligible } = this.chatSwitchSelection(chat)
     if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
       return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available()}.`
     }
-    if (!harness && chat.model !== undefined) return
-    const wanted = harness ? chat.model : chat.target
-    const explicit = Boolean(chat.kind || harness || claudeTier.test(chat.target.toLowerCase()))
+    if (!eligible) return
     let modelId: string | undefined
     if (wanted) {
-      if (!explicit && /\s/.test(wanted)) return
       let models
       try {
         models = await this.listModels?.(sender.account.userId, sender.account.revision)

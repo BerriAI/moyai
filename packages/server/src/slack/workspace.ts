@@ -106,6 +106,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
+function slackFileSetChanged(previous: unknown, next: unknown) {
+  const ids = (files: unknown) => new Set(Array.isArray(files)
+    ? files.flatMap(file => isRecord(file) && typeof file.id === "string" ? [file.id] : [])
+    : [])
+  const before = ids(previous)
+  const after = ids(next)
+  return before.size !== after.size || [...before].some(id => !after.has(id))
+}
+
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
   for (const value of values) {
     const trimmed = value?.trim()
@@ -450,7 +459,8 @@ export class SlackWorkspace {
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
       const { channel, subtype, previous_message: previous, message } = payload.event
       const edited = subtype === "message_changed" && isRecord(previous) && isRecord(message)
-        && typeof previous.text === "string" && typeof message.text === "string" && previous.text !== message.text
+        && ((typeof previous.text === "string" && typeof message.text === "string" && previous.text !== message.text)
+          || slackFileSetChanged(previous.files, message.files))
       const changed = subtype === "message_deleted" ? previous : edited ? message : null
       if (typeof channel === "string" && isRecord(changed) && typeof changed.ts === "string") {
         await this.inbox.cancel(settings.installation, channel, changed.ts)
@@ -784,7 +794,7 @@ export class SlackWorkspace {
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     // Park plain prompts only. A command run long after it was typed would
     // change a session or record feedback the sender no longer expects.
-    const park = !request.command && !this.commands.isChatCommand(request.message.text) && Boolean(request.message.text.trim())
+    const park = !request.command && !this.commands.isPotentialChatSwitch(request.message.text) && Boolean(request.message.text.trim())
     const followUp = park ? "I’ll pick up this request once you’re linked." : "Then send your request again."
     try {
       await this.deliverEphemeral(botToken, target,
