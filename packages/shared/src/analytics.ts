@@ -9,6 +9,14 @@ export type UsageAnalyticsScope = z.infer<typeof UsageAnalyticsScopeSchema>
 export const UsageAnalyticsOriginSchema = z.enum(["manual", "automation", "bot"])
 export type UsageAnalyticsOrigin = z.infer<typeof UsageAnalyticsOriginSchema>
 
+export const USAGE_ANALYTICS_FEATURES = ["bots", "sessions", "automations", "subagents"] as const
+export const UsageAnalyticsFeatureSchema = z.enum(USAGE_ANALYTICS_FEATURES)
+export type UsageAnalyticsFeature = z.infer<typeof UsageAnalyticsFeatureSchema>
+
+export const USAGE_SESSION_SIZE_BUCKETS = ["xs", "s", "m", "l", "xl"] as const
+export type UsageSessionSizeBucket = typeof USAGE_SESSION_SIZE_BUCKETS[number]
+export type UsageSessionSizeCounts = Record<UsageSessionSizeBucket, number>
+
 export const UsagePullRequestStatusSchema = z.enum(["open", "clean", "merged", "closed"])
 export type UsagePullRequestStatus = z.infer<typeof UsagePullRequestStatusSchema>
 
@@ -18,6 +26,7 @@ export const UsageAnalyticsQuerySchema = z.object({
     { message: "days must be one of 7, 14, 30, 90" },
   ).default(30),
   scope: UsageAnalyticsScopeSchema.default("all"),
+  feature: UsageAnalyticsFeatureSchema.optional(),
   teamId: z.string().trim().min(1).max(255).optional(),
   harnessId: z.string().trim().min(1).max(128).optional(),
   refresh: z.union([z.literal("1"), z.literal("true"), z.boolean()]).optional()
@@ -59,9 +68,23 @@ export interface UsageAnalyticsSummary {
   prsMergedPerDay: number
 }
 
+export interface UsageAnalyticsFeatureRow {
+  feature: UsageAnalyticsFeature
+  label: string
+  spendUsd: number
+  shareOfSpend: number
+  sessionsCount: number
+  prsCreatedCount: number
+  prsMergedCount: number
+  costPerPrUsd: number | null
+  costPerMergedPrUsd: number | null
+}
+
 export interface UsageAnalyticsDailyPoint {
   date: string
   spendUsd: number
+  cumulativeSpendUsd: number
+  spendByFeature: Record<UsageAnalyticsFeature, number>
   totalTokens: number
   sessionsCount: number
   manualSessionsCount: number
@@ -82,6 +105,8 @@ export interface UsageAnalyticsSessionRow {
   harnessId: string
   modelId: string
   origin: UsageAnalyticsOrigin
+  feature: UsageAnalyticsFeature
+  sizeBucket: UsageSessionSizeBucket
   status: string
   runsCount: number
   spendUsd: number
@@ -89,6 +114,7 @@ export interface UsageAnalyticsSessionRow {
   promptTokens: number
   completionTokens: number
   costPerPrUsd: number | null
+  costPerMergedPrUsd: number | null
   prs: UsageAnalyticsPullRequest[]
   createdAt: string
   lastActiveAt: string
@@ -107,7 +133,10 @@ export interface UsageAnalyticsUserRow {
   spendUsd: number
   totalTokens: number
   costPerPrUsd: number | null
+  costPerMergedPrUsd: number | null
   costPerSessionUsd: number | null
+  sessionsBySize: UsageSessionSizeCounts
+  mergedPrSessionsBySize: UsageSessionSizeCounts
 }
 
 export interface UsageAnalyticsModelRow {
@@ -151,6 +180,7 @@ export interface UsageAnalyticsResponse {
   }
   gateway: UsageAnalyticsGatewayStatus
   summary: UsageAnalyticsSummary
+  features: UsageAnalyticsFeatureRow[]
   daily: UsageAnalyticsDailyPoint[]
   sessions: UsageAnalyticsSessionRow[]
   users: UsageAnalyticsUserRow[]
@@ -159,5 +189,6 @@ export interface UsageAnalyticsResponse {
   filters: {
     teams: Array<{ id: string; label: string }>
     harnesses: string[]
+    features: UsageAnalyticsFeature[]
   }
 }

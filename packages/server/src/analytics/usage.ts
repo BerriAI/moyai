@@ -1,16 +1,21 @@
-import type {
-  Session,
-  UsageAnalyticsDailyPoint,
-  UsageAnalyticsDays,
-  UsageAnalyticsHarnessRow,
-  UsageAnalyticsModelRow,
-  UsageAnalyticsOrigin,
-  UsageAnalyticsPullRequest,
-  UsageAnalyticsQuery,
-  UsageAnalyticsResponse,
-  UsageAnalyticsScope,
-  UsageAnalyticsSessionRow,
-  UsageAnalyticsUserRow,
+import {
+  USAGE_ANALYTICS_FEATURES,
+  type Session,
+  type UsageAnalyticsDailyPoint,
+  type UsageAnalyticsDays,
+  type UsageAnalyticsFeature,
+  type UsageAnalyticsFeatureRow,
+  type UsageAnalyticsHarnessRow,
+  type UsageAnalyticsModelRow,
+  type UsageAnalyticsOrigin,
+  type UsageAnalyticsPullRequest,
+  type UsageAnalyticsQuery,
+  type UsageAnalyticsResponse,
+  type UsageAnalyticsScope,
+  type UsageAnalyticsSessionRow,
+  type UsageAnalyticsUserRow,
+  type UsageSessionSizeBucket,
+  type UsageSessionSizeCounts,
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
@@ -68,10 +73,40 @@ function buildDateWindow(days: UsageAnalyticsDays, now = new Date()): DateWindow
   }
 }
 
+const FEATURE_LABELS: Record<UsageAnalyticsFeature, string> = {
+  bots: "Bots",
+  sessions: "Sessions",
+  automations: "Automations",
+  subagents: "Subagents",
+}
+
+function emptyFeatureSpend(): Record<UsageAnalyticsFeature, number> {
+  return { bots: 0, sessions: 0, automations: 0, subagents: 0 }
+}
+
+function emptySizeCounts(): UsageSessionSizeCounts {
+  return { xs: 0, s: 0, m: 0, l: 0, xl: 0 }
+}
+
 function sessionOrigin(session: Session): UsageAnalyticsOrigin {
   if (session.automationId) return "automation"
-  if (session.botId) return "bot"
+  if (session.botId || session.isBotChat) return "bot"
   return "manual"
+}
+
+function sessionFeature(session: Session): UsageAnalyticsFeature {
+  if (session.automationId) return "automations"
+  if (session.botId || session.isBotChat) return "bots"
+  if (session.parentSessionId) return "subagents"
+  return "sessions"
+}
+
+function sessionSizeBucket(spendUsd: number): UsageSessionSizeBucket {
+  if (spendUsd < 1) return "xs"
+  if (spendUsd < 5) return "s"
+  if (spendUsd < 15) return "m"
+  if (spendUsd < 50) return "l"
+  return "xl"
 }
 
 function pullRequestUrl(pr: SessionPullRequest): string {
@@ -129,6 +164,7 @@ export class UsageAnalyticsService {
 
     const filters = this.collectFilters(allScopedSessions, teamAliases)
     const filteredSessions = allScopedSessions.filter(session => {
+      if (query.feature && sessionFeature(session) !== query.feature) return false
       if (query.teamId && session.teamId !== query.teamId) return false
       if (query.harnessId && session.harnessId !== query.harnessId) return false
       return true
@@ -162,7 +198,7 @@ export class UsageAnalyticsService {
     const currentSessionMap = new Map<string, Session>(currentSessions.map(s => [s.id, s]))
     const previousSessionIds = new Set(previousSessions.map(s => s.id))
     const sessionSpend = new Map<string, SessionSpendAccumulator>()
-    const dailySpend = new Map<string, { spendUsd: number; totalTokens: number }>()
+    const dailySpend = new Map<string, { spendUsd: number; totalTokens: number; spendByFeature: Record<UsageAnalyticsFeature, number> }>()
     const modelSpend = new Map<string, { provider: string; spendUsd: number; totalTokens: number; sessions: Set<string>; runs: number }>()
 
     let totalSpendUsd = 0
@@ -171,7 +207,7 @@ export class UsageAnalyticsService {
     let promptTokens = 0
     let completionTokens = 0
 
-    const isUnfilteredAllScope = effectiveScope === "all" && !query.teamId && !query.harnessId
+    const isUnfilteredAllScope = effectiveScope === "all" && !query.feature && !query.teamId && !query.harnessId
 
     for (const entry of spendResult.entries) {
       const inCurrent = entry.date >= window.startDate && entry.date <= window.endDate
@@ -198,9 +234,17 @@ export class UsageAnalyticsService {
       promptTokens += entry.promptTokens
       completionTokens += entry.completionTokens
 
-      const dayBucket = dailySpend.get(entry.date) ?? { spendUsd: 0, totalTokens: 0 }
+      const entryFeature: UsageAnalyticsFeature = matchedCurrentSession
+        ? sessionFeature(matchedCurrentSession)
+        : "sessions"
+      const dayBucket = dailySpend.get(entry.date) ?? {
+        spendUsd: 0,
+        totalTokens: 0,
+        spendByFeature: emptyFeatureSpend(),
+      }
       dayBucket.spendUsd += entry.spendUsd
       dayBucket.totalTokens += entry.totalTokens
+      dayBucket.spendByFeature[entryFeature] += entry.spendUsd
       dailySpend.set(entry.date, dayBucket)
 
       if (matchedCurrentSession) {
@@ -232,6 +276,7 @@ export class UsageAnalyticsService {
       .map(session => {
         const spend = sessionSpend.get(session.id)
         const prs = (prsBySession.get(session.id) ?? []).map(toAnalyticsPullRequest)
+        const mergedCount = prs.filter(pr => pr.status === "merged").length
         const dirUser = usersById.get(session.userId)
         const userName = dirUser?.name || (session.userId === user.id ? (user.name || user.email || user.id) : session.userId)
         const userEmail = dirUser?.email || (session.userId === user.id ? (user.email ?? null) : null)
@@ -247,6 +292,8 @@ export class UsageAnalyticsService {
           harnessId: session.harnessId,
           modelId: session.modelId,
           origin: sessionOrigin(session),
+          feature: sessionFeature(session),
+          sizeBucket: sessionSizeBucket(spendUsd),
           status: session.status,
           runsCount: runCounts[session.id] ?? 0,
           spendUsd,
@@ -254,6 +301,7 @@ export class UsageAnalyticsService {
           promptTokens: spend?.promptTokens ?? 0,
           completionTokens: spend?.completionTokens ?? 0,
           costPerPrUsd: ratio(spendUsd, prs.length),
+          costPerMergedPrUsd: ratio(spendUsd, mergedCount),
           prs,
           createdAt: session.createdAt,
           lastActiveAt: session.lastActiveAt,
@@ -261,18 +309,26 @@ export class UsageAnalyticsService {
       })
       .sort((a, b) => b.spendUsd - a.spendUsd || b.createdAt.localeCompare(a.createdAt))
 
+    let runningCumulativeSpend = 0
     const dailyMap = new Map<string, UsageAnalyticsDailyPoint>(
-      window.dateKeys.map(date => [date, {
-        date,
-        spendUsd: dailySpend.get(date)?.spendUsd ?? 0,
-        totalTokens: dailySpend.get(date)?.totalTokens ?? 0,
-        sessionsCount: 0,
-        manualSessionsCount: 0,
-        automatedSessionsCount: 0,
-        botSessionsCount: 0,
-        prsCreatedCount: 0,
-        prsMergedCount: 0,
-      }]),
+      window.dateKeys.map(date => {
+        const dayEntry = dailySpend.get(date)
+        const daySpendUsd = dayEntry?.spendUsd ?? 0
+        runningCumulativeSpend += daySpendUsd
+        return [date, {
+          date,
+          spendUsd: daySpendUsd,
+          cumulativeSpendUsd: runningCumulativeSpend,
+          spendByFeature: dayEntry ? { ...dayEntry.spendByFeature } : emptyFeatureSpend(),
+          totalTokens: dayEntry?.totalTokens ?? 0,
+          sessionsCount: 0,
+          manualSessionsCount: 0,
+          automatedSessionsCount: 0,
+          botSessionsCount: 0,
+          prsCreatedCount: 0,
+          prsMergedCount: 0,
+        }]
+      }),
     )
 
     let manualSessionsCount = 0
@@ -288,6 +344,26 @@ export class UsageAnalyticsService {
 
     const userAgg = new Map<string, UsageAnalyticsUserRow>()
     const harnessAgg = new Map<string, UsageAnalyticsHarnessRow>()
+    const featureAgg = new Map<UsageAnalyticsFeature, UsageAnalyticsFeatureRow>(
+      USAGE_ANALYTICS_FEATURES.map(feature => [feature, {
+        feature,
+        label: FEATURE_LABELS[feature],
+        spendUsd: 0,
+        shareOfSpend: 0,
+        sessionsCount: 0,
+        prsCreatedCount: 0,
+        prsMergedCount: 0,
+        costPerPrUsd: null,
+        costPerMergedPrUsd: null,
+      }]),
+    )
+
+    for (const dayPoint of dailyMap.values()) {
+      for (const feature of USAGE_ANALYTICS_FEATURES) {
+        const bucket = featureAgg.get(feature)!
+        bucket.spendUsd += dayPoint.spendByFeature[feature]
+      }
+    }
 
     for (const row of sessionRows) {
       activeUsers.add(row.userId)
@@ -324,6 +400,11 @@ export class UsageAnalyticsService {
         }
       }
 
+      const featureRow = featureAgg.get(row.feature)!
+      featureRow.sessionsCount++
+      featureRow.prsCreatedCount += row.prs.length
+      featureRow.prsMergedCount += rowMerged
+
       const existingUser = userAgg.get(row.userId) ?? {
         userId: row.userId,
         name: row.userName,
@@ -337,13 +418,18 @@ export class UsageAnalyticsService {
         spendUsd: 0,
         totalTokens: 0,
         costPerPrUsd: null,
+        costPerMergedPrUsd: null,
         costPerSessionUsd: null,
+        sessionsBySize: emptySizeCounts(),
+        mergedPrSessionsBySize: emptySizeCounts(),
       }
       existingUser.sessionsCount++
       existingUser.prsCreatedCount += row.prs.length
       existingUser.prsMergedCount += rowMerged
       existingUser.spendUsd += row.spendUsd
       existingUser.totalTokens += row.totalTokens
+      existingUser.sessionsBySize[row.sizeBucket]++
+      if (rowMerged > 0) existingUser.mergedPrSessionsBySize[row.sizeBucket]++
       userAgg.set(row.userId, existingUser)
 
       const existingHarness = harnessAgg.get(row.harnessId) ?? {
@@ -376,14 +462,25 @@ export class UsageAnalyticsService {
       modelSpend.set(row.modelId, modelBucket)
     }
 
+    const features: UsageAnalyticsFeatureRow[] = USAGE_ANALYTICS_FEATURES.map(feature => {
+      const entry = featureAgg.get(feature)!
+      return {
+        ...entry,
+        shareOfSpend: totalSpendUsd > 0 ? entry.spendUsd / totalSpendUsd : 0,
+        costPerPrUsd: ratio(entry.spendUsd, entry.prsCreatedCount),
+        costPerMergedPrUsd: ratio(entry.spendUsd, entry.prsMergedCount),
+      }
+    })
+
     const users: UsageAnalyticsUserRow[] = [...userAgg.values()]
       .map(entry => ({
         ...entry,
         mergeRate: ratio(entry.prsMergedCount, entry.prsCreatedCount),
         costPerPrUsd: ratio(entry.spendUsd, entry.prsCreatedCount),
+        costPerMergedPrUsd: ratio(entry.spendUsd, entry.prsMergedCount),
         costPerSessionUsd: ratio(entry.spendUsd, entry.sessionsCount),
       }))
-      .sort((a, b) => b.spendUsd - a.spendUsd || b.sessionsCount - a.sessionsCount)
+      .sort((a, b) => b.sessionsCount - a.sessionsCount || b.spendUsd - a.spendUsd)
 
     const harnesses: UsageAnalyticsHarnessRow[] = [...harnessAgg.values()]
       .map(entry => ({
@@ -446,6 +543,7 @@ export class UsageAnalyticsService {
         costPerSessionUsd: ratio(totalSpendUsd, currentSessions.length),
         prsMergedPerDay: prsMergedCount / window.days,
       },
+      features,
       daily: window.dateKeys.map(date => dailyMap.get(date)!),
       sessions: sessionRows,
       users,
@@ -471,6 +569,7 @@ export class UsageAnalyticsService {
         .map(id => ({ id, label: teamAliases.get(id) ?? id }))
         .sort((a, b) => a.label.localeCompare(b.label)),
       harnesses: [...harnessIds].sort((a, b) => a.localeCompare(b)),
+      features: [...USAGE_ANALYTICS_FEATURES],
     }
   }
 }

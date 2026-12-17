@@ -200,15 +200,43 @@ describe("UsageAnalyticsService", () => {
     assert.equal(sess1.runsCount, 2)
     assert.equal(sess1.prs.length, 2)
     assert.equal(sess1.costPerPrUsd, 3.0)
+    assert.equal(sess1.costPerMergedPrUsd, 6.0)
+    assert.equal(sess1.feature, "sessions")
+    assert.equal(sess1.sizeBucket, "m")
 
     const sess3 = report.sessions.find(s => s.id === "sess-3")!
     assert.equal(sess3.origin, "bot")
+    assert.equal(sess3.feature, "bots")
     assert.equal(sess3.costPerPrUsd, null)
+    assert.equal(sess3.costPerMergedPrUsd, null)
+
+    const sessionsFeature = report.features.find(f => f.feature === "sessions")!
+    const automationsFeature = report.features.find(f => f.feature === "automations")!
+    assert.equal(sessionsFeature.spendUsd, 6.0)
+    assert.equal(sessionsFeature.prsMergedCount, 1)
+    assert.equal(sessionsFeature.costPerMergedPrUsd, 6.0)
+    assert.equal(automationsFeature.spendUsd, 3.0)
+    assert.equal(automationsFeature.prsMergedCount, 1)
+    assert.equal(automationsFeature.costPerMergedPrUsd, 3.0)
+
+    const adminUser = report.users.find(u => u.userId === "user-admin")!
+    assert.equal(adminUser.costPerMergedPrUsd, 6.0)
+    assert.equal(adminUser.sessionsBySize.m, 1)
+    assert.equal(adminUser.mergedPrSessionsBySize.m, 1)
 
     assert.equal(report.users.length, 2)
     assert.equal(report.models.length, 2)
     assert.equal(report.harnesses.length, 2)
     assert.equal(report.daily.length, 7)
+    assert.equal(report.daily[report.daily.length - 1].cumulativeSpendUsd, 9.0)
+
+    const automationsOnly = await service.getUsage(
+      { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin", teamId: "team-core" },
+      { days: 7, scope: "all", feature: "automations", refresh: false },
+    )
+    assert.equal(automationsOnly.summary.sessionsCount, 1)
+    assert.equal(automationsOnly.summary.totalSpendUsd, 3.0)
+    assert.equal(automationsOnly.summary.costPerMergedPrUsd, 3.0)
   })
 
   it("restricts non-admin users to their own sessions even when requesting scope=all", async () => {

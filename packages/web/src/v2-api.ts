@@ -19,6 +19,7 @@ import type {
   SessionGitStatus,
   SessionWorkspaceFile,
   UsageAnalyticsDays,
+  UsageAnalyticsFeature,
   UsageAnalyticsResponse,
   UsageAnalyticsScope,
   SessionWorkspaceListing,
@@ -324,6 +325,7 @@ export const api = {
     params: {
       days?: UsageAnalyticsDays
       scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
       teamId?: string
       harnessId?: string
       refresh?: boolean
@@ -333,6 +335,7 @@ export const api = {
     const query = new URLSearchParams()
     if (params.days) query.set("days", String(params.days))
     if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
     if (params.teamId) query.set("teamId", params.teamId)
     if (params.harnessId) query.set("harnessId", params.harnessId)
     if (params.refresh) query.set("refresh", "1")

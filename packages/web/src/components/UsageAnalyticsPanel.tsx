@@ -1,8 +1,10 @@
-import React from "react"
+import React, { useCallback, useEffect, useMemo, useState } from "react"
 import {
   AlertTriangle,
   ArrowUpDown,
   BarChart3,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   GitMerge,
@@ -11,11 +13,17 @@ import {
 } from "lucide-react"
 import {
   USAGE_ANALYTICS_DAYS,
+  USAGE_ANALYTICS_FEATURES,
+  USAGE_SESSION_SIZE_BUCKETS,
   type UsageAnalyticsDailyPoint,
   type UsageAnalyticsDays,
+  type UsageAnalyticsFeature,
   type UsageAnalyticsResponse,
   type UsageAnalyticsScope,
   type UsageAnalyticsSessionRow,
+  type UsageAnalyticsUserRow,
+  type UsageSessionSizeBucket,
+  type UsageSessionSizeCounts,
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -24,20 +32,44 @@ import { HarnessLogo } from "./HarnessLogo"
 import "./management.css"
 import "./analytics.css"
 
-type BreakdownTab = "sessions" | "users" | "models"
-type ChartMetric = "spend" | "sessions"
-type SessionSortKey = "spendUsd" | "costPerPrUsd" | "prs" | "runsCount" | "totalTokens" | "createdAt"
+type BreakdownTab = "users" | "sessions" | "models"
+type SessionSortKey = "spendUsd" | "costPerPrUsd" | "costPerMergedPrUsd" | "prs" | "runsCount" | "totalTokens" | "createdAt"
+type UserSortKey = "sessionsCount" | "spendUsd" | "costPerSessionUsd" | "costPerPrUsd" | "costPerMergedPrUsd"
 
-function formatUsd(value: number | null | undefined): string {
+const FEATURE_META: Record<UsageAnalyticsFeature, { label: string; color: string }> = {
+  bots: { label: "Bots", color: "#76b900" },
+  sessions: { label: "Sessions", color: "#2563eb" },
+  automations: { label: "Automations", color: "#06b6d4" },
+  subagents: { label: "Subagents", color: "#c27832" },
+}
+
+const SIZE_BUCKET_META: Record<UsageSessionSizeBucket, { label: string; range: string; color: string }> = {
+  xs: { label: "XS", range: "< $1", color: "#2563eb" },
+  s: { label: "S", range: "$1-$5", color: "#16a34a" },
+  m: { label: "M", range: "$5-$15", color: "#ca8a04" },
+  l: { label: "L", range: "$15-$50", color: "#ea580c" },
+  xl: { label: "XL", range: "$50+", color: "#dc2626" },
+}
+
+function formatUsd(value: number | null | undefined, compact = false): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "--"
-  if (value === 0) return "$0.00"
-  if (value < 0.01) return `$${value.toFixed(4)}`
-  if (value < 100) return `$${value.toFixed(2)}`
-  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  if (compact && value >= 1000) return `$${(value / 1000).toFixed(1)}k`
+  if (value >= 1000) return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  if (value >= 100) return `$${value.toFixed(0)}`
+  if (value >= 1) return `$${value.toFixed(2)}`
+  if (value >= 0.01) return `$${value.toFixed(2)}`
+  if (value > 0) return `$${value.toFixed(4)}`
+  return "$0.00"
+}
+
+function formatAxisUsd(value: number): string {
+  if (value <= 0) return "$0"
+  if (value >= 1000) return `$${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k`
+  if (value >= 10) return `$${Math.round(value)}`
+  return `$${value.toFixed(2)}`
 }
 
 function formatCompactNumber(value: number): string {
-  if (!Number.isFinite(value)) return "0"
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
   return String(Math.round(value))
@@ -49,64 +81,72 @@ function formatPercent(value: number | null | undefined): string {
 }
 
 function formatShortDate(isoDate: string): string {
-  const parts = isoDate.slice(0, 10).split("-")
-  if (parts.length !== 3) return isoDate
-  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-  const month = months[Number(parts[1]) - 1] ?? parts[1]
-  return `${month} ${Number(parts[2])}`
+  const parsed = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime())) return isoDate
+  return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
 }
 
-function computeDelta(current: number, previous: number | null): { label: string; tone: "up" | "down" | "flat" } | null {
-  if (previous === null) return null
-  if (previous === 0 && current === 0) return { label: "0%", tone: "flat" }
-  if (previous === 0) return { label: "New", tone: "up" }
-  const pct = Math.round(((current - previous) / previous) * 100)
-  if (pct === 0) return { label: "0%", tone: "flat" }
-  return { label: `${pct > 0 ? "+" : ""}${pct}%`, tone: pct > 0 ? "up" : "down" }
+function formatDelta(current: number, previous: number | null): { text: string; tone: "up" | "down" | "flat" } | null {
+  if (previous === null || !Number.isFinite(previous)) return null
+  if (previous === 0) {
+    if (current === 0) return { text: "0%", tone: "flat" }
+    return { text: "New", tone: "up" }
+  }
+  const pct = ((current - previous) / previous) * 100
+  const rounded = Math.round(pct)
+  if (rounded === 0) return { text: "0%", tone: "flat" }
+  return {
+    text: `${rounded > 0 ? "+" : ""}${rounded}%`,
+    tone: rounded > 0 ? "up" : "down",
+  }
 }
 
-function csvCell(value: string | number | null | undefined): string {
-  const raw = value === null || value === undefined ? "" : String(value)
-  return /[",\n]/.test(raw) ? `"${raw.replace(/"/g, "\"\"")}"` : raw
-}
-
-function exportSessionsCsv(data: UsageAnalyticsResponse): void {
-  const header = [
+function exportSessionsCsv(data: UsageAnalyticsResponse) {
+  const headers = [
     "Session ID",
     "Title",
+    "Feature",
     "User",
+    "Email",
     "Team",
-    "Origin",
     "Harness",
     "Model",
     "Runs",
-    "PRs",
-    "Merged PRs",
     "Tokens",
     "Spend (USD)",
+    "PRs Created",
+    "PRs Merged",
     "Cost per PR (USD)",
+    "Cost per Merged PR (USD)",
     "Created At",
   ]
+  const escapeCell = (value: string | number | null) => {
+    const str = value === null ? "" : String(value)
+    return /[",\n]/.test(str) ? `"${str.replace(/"/g, "\"\"")}"` : str
+  }
   const rows = data.sessions.map(session => {
-    const mergedCount = session.prs.filter(pr => pr.status === "merged").length
+    const merged = session.prs.filter(pr => pr.status === "merged").length
     return [
       session.id,
       session.title,
+      FEATURE_META[session.feature].label,
       session.userName,
+      session.userEmail ?? "",
       session.teamLabel ?? "",
-      session.origin,
       session.harnessId,
       session.modelId,
       session.runsCount,
-      session.prs.length,
-      mergedCount,
       session.totalTokens,
       session.spendUsd.toFixed(4),
-      session.costPerPrUsd === null ? "" : session.costPerPrUsd.toFixed(4),
+      session.prs.length,
+      merged,
+      session.costPerPrUsd !== null ? session.costPerPrUsd.toFixed(4) : "",
+      session.costPerMergedPrUsd !== null ? session.costPerMergedPrUsd.toFixed(4) : "",
       session.createdAt,
-    ].map(csvCell).join(",")
+    ].map(escapeCell).join(",")
   })
-  const blob = new Blob([[header.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8" })
+  const csv = [headers.join(","), ...rows].join("\n")
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
@@ -115,224 +155,195 @@ function exportSessionsCsv(data: UsageAnalyticsResponse): void {
   URL.revokeObjectURL(url)
 }
 
-function DailyBarChart({
-  daily,
-  metric,
-  onMetricChange,
+function SizeDistributionBar({
+  counts,
+  expanded,
 }: {
-  daily: UsageAnalyticsDailyPoint[]
-  metric: ChartMetric
-  onMetricChange: (next: ChartMetric) => void
+  counts: UsageSessionSizeCounts
+  expanded: boolean
 }) {
-  const [hovered, setHovered] = React.useState<UsageAnalyticsDailyPoint | null>(null)
-  const width = 640
-  const height = 180
-  const padLeft = 44
-  const padRight = 10
-  const padTop = 12
-  const padBottom = 26
-  const innerWidth = width - padLeft - padRight
-  const innerHeight = height - padTop - padBottom
-
-  const values = daily.map(point => (metric === "spend" ? point.spendUsd : point.sessionsCount))
-  const maxValue = Math.max(...values, metric === "spend" ? 0.01 : 1)
-  const barStep = daily.length > 0 ? innerWidth / daily.length : innerWidth
-  const barWidth = Math.max(4, Math.min(26, barStep * 0.68))
-  const labelStride = Math.max(1, Math.ceil(daily.length / 7))
-
-  const activePoint = hovered ?? daily[daily.length - 1] ?? null
+  const total = USAGE_SESSION_SIZE_BUCKETS.reduce((sum, key) => sum + counts[key], 0)
+  if (total === 0) {
+    return <span className="an-empty-cell">--</span>
+  }
+  const tooltip = USAGE_SESSION_SIZE_BUCKETS
+    .filter(key => counts[key] > 0)
+    .map(key => `${SIZE_BUCKET_META[key].label} (${SIZE_BUCKET_META[key].range}): ${counts[key]}`)
+    .join(" · ")
 
   return (
-    <section className="usage-card">
-      <div className="usage-card-header">
-        <div>
-          <h3>{metric === "spend" ? "Daily gateway spend" : "Daily sessions by trigger"}</h3>
-          <p>
-            {metric === "spend"
-              ? "Spend pulled from LiteLLM Gateway across active sessions"
-              : "Manual, automation, and bot sessions created per day"}
-          </p>
-        </div>
-        <div className="usage-segment" role="group" aria-label="Chart metric">
-          <button type="button" aria-pressed={metric === "spend"} onClick={() => onMetricChange("spend")}>
-            Spend
-          </button>
-          <button type="button" aria-pressed={metric === "sessions"} onClick={() => onMetricChange("sessions")}>
-            Sessions
-          </button>
-        </div>
+    <div className="an-size-cell" title={tooltip}>
+      <div className="an-size-bar" aria-label={tooltip}>
+        {USAGE_SESSION_SIZE_BUCKETS.map(key => {
+          const count = counts[key]
+          if (count <= 0) return null
+          return (
+            <span
+              key={key}
+              className="an-size-seg"
+              style={{
+                width: `${(count / total) * 100}%`,
+                backgroundColor: SIZE_BUCKET_META[key].color,
+              }}
+            />
+          )
+        })}
       </div>
-
-      <div className="usage-chart-wrap">
-        <svg className="usage-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Daily usage chart">
-          {[0, 0.5, 1].map(tick => {
-            const y = padTop + innerHeight * (1 - tick)
-            const tickVal = maxValue * tick
-            return (
-              <g key={tick}>
-                <line className="usage-chart-grid" x1={padLeft} x2={width - padRight} y1={y} y2={y} />
-                <text className="usage-chart-axis" x={padLeft - 6} y={y + 3} textAnchor="end">
-                  {metric === "spend" ? formatUsd(tickVal) : Math.round(tickVal)}
-                </text>
-              </g>
-            )
-          })}
-
-          {daily.map((point, index) => {
-            const x = padLeft + index * barStep + (barStep - barWidth) / 2
-            const showLabel = index === 0 || index === daily.length - 1 || index % labelStride === 0
-
-            if (metric === "spend") {
-              const barH = point.spendUsd > 0 ? Math.max(2, (point.spendUsd / maxValue) * innerHeight) : 0
-              const y = padTop + innerHeight - barH
-              return (
-                <g
-                  key={point.date}
-                  onMouseEnter={() => setHovered(point)}
-                  onMouseLeave={() => setHovered(null)}
-                >
-                  <rect x={padLeft + index * barStep} y={padTop} width={barStep} height={innerHeight} fill="transparent" />
-                  {barH > 0 && (
-                    <rect
-                      className="usage-chart-bar"
-                      x={x}
-                      y={y}
-                      width={barWidth}
-                      height={barH}
-                      rx={3}
-                      fill="var(--ui-accent)"
-                    />
-                  )}
-                  {showLabel && (
-                    <text className="usage-chart-axis" x={x + barWidth / 2} y={height - 6} textAnchor="middle">
-                      {formatShortDate(point.date)}
-                    </text>
-                  )}
-                </g>
-              )
-            }
-
-            const total = point.sessionsCount
-            const totalH = total > 0 ? Math.max(2, (total / maxValue) * innerHeight) : 0
-            const manualH = total > 0 ? (point.manualSessionsCount / total) * totalH : 0
-            const autoH = total > 0 ? (point.automatedSessionsCount / total) * totalH : 0
-            const botH = Math.max(0, totalH - manualH - autoH)
-            const baseY = padTop + innerHeight
-
-            return (
-              <g
-                key={point.date}
-                onMouseEnter={() => setHovered(point)}
-                onMouseLeave={() => setHovered(null)}
-              >
-                <rect x={padLeft + index * barStep} y={padTop} width={barStep} height={innerHeight} fill="transparent" />
-                {manualH > 0 && (
-                  <rect className="usage-chart-bar" x={x} y={baseY - manualH} width={barWidth} height={manualH} rx={2} fill="var(--ui-accent)" />
-                )}
-                {autoH > 0 && (
-                  <rect className="usage-chart-bar" x={x} y={baseY - manualH - autoH} width={barWidth} height={autoH} rx={2} fill="var(--ui-success)" />
-                )}
-                {botH > 0 && (
-                  <rect className="usage-chart-bar" x={x} y={baseY - manualH - autoH - botH} width={barWidth} height={botH} rx={2} fill="var(--ui-warning)" />
-                )}
-                {showLabel && (
-                  <text className="usage-chart-axis" x={x + barWidth / 2} y={height - 6} textAnchor="middle">
-                    {formatShortDate(point.date)}
-                  </text>
-                )}
-              </g>
-            )
-          })}
-        </svg>
-      </div>
-
-      {metric === "sessions" && (
-        <div className="usage-legend">
-          <span className="usage-legend-item"><span className="usage-swatch" style={{ background: "var(--ui-accent)" }} />User-triggered</span>
-          <span className="usage-legend-item"><span className="usage-swatch" style={{ background: "var(--ui-success)" }} />Automations</span>
-          <span className="usage-legend-item"><span className="usage-swatch" style={{ background: "var(--ui-warning)" }} />Bots</span>
+      {expanded && (
+        <div className="an-size-counts">
+          {USAGE_SESSION_SIZE_BUCKETS.map(key => counts[key] > 0 ? (
+            <span key={key} className="an-size-count-chip">
+              <i style={{ backgroundColor: SIZE_BUCKET_META[key].color }} />
+              {SIZE_BUCKET_META[key].label} {counts[key]}
+            </span>
+          ) : null)}
         </div>
       )}
-
-      {activePoint && (
-        <div className="usage-chart-tooltip">
-          <span><strong>{formatShortDate(activePoint.date)}</strong></span>
-          <span>Spend: <strong>{formatUsd(activePoint.spendUsd)}</strong></span>
-          <span>Tokens: <strong>{formatCompactNumber(activePoint.totalTokens)}</strong></span>
-          <span>Sessions: <strong>{activePoint.sessionsCount}</strong></span>
-          <span>PRs: <strong>{activePoint.prsCreatedCount}</strong> ({activePoint.prsMergedCount} merged)</span>
-        </div>
-      )}
-    </section>
+    </div>
   )
 }
 
-function PullRequestOutcomesCard({ data }: { data: UsageAnalyticsResponse }) {
-  const { summary } = data
-  const totalPrs = summary.prsCreatedCount
-  const openTotal = summary.prsOpenCount + summary.prsCleanCount
-  const mergedPct = totalPrs > 0 ? (summary.prsMergedCount / totalPrs) * 100 : 0
-  const openPct = totalPrs > 0 ? (openTotal / totalPrs) * 100 : 0
-  const closedPct = totalPrs > 0 ? (summary.prsClosedCount / totalPrs) * 100 : 0
+function StackedSpendChart({
+  daily,
+  selectedFeature,
+}: {
+  daily: UsageAnalyticsDailyPoint[]
+  selectedFeature: UsageAnalyticsFeature | ""
+}) {
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
+  const visibleFeatures = selectedFeature ? [selectedFeature] : USAGE_ANALYTICS_FEATURES
+
+  const width = 920
+  const height = 248
+  const padLeft = 56
+  const padRight = 60
+  const padTop = 16
+  const padBottom = 34
+  const plotW = width - padLeft - padRight
+  const plotH = height - padTop - padBottom
+
+  const maxDaily = Math.max(...daily.map(d => d.spendUsd), 1)
+  const maxCumulative = Math.max(...daily.map(d => d.cumulativeSpendUsd), maxDaily, 1)
+  const slotW = daily.length > 0 ? plotW / daily.length : plotW
+  const barW = Math.max(4, Math.min(24, slotW * 0.68))
+
+  const labelInterval = daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
+  const activePoint = hoveredIndex !== null ? daily[hoveredIndex] : daily[daily.length - 1]
+
+  const cumulativePath = daily.map((point, index) => {
+    const x = padLeft + index * slotW + slotW / 2
+    const y = padTop + plotH - (point.cumulativeSpendUsd / maxCumulative) * plotH
+    return `${index === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`
+  }).join(" ")
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1]
 
   return (
-    <section className="usage-card">
-      <div className="usage-card-header">
-        <div>
-          <h3>PR outcomes &amp; efficiency</h3>
-          <p>Pull requests opened and tracked across Moyai sessions</p>
-        </div>
-      </div>
+    <div className="an-chart-wrap">
+      <svg
+        className="an-chart-svg"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label="Daily spend by software factory area with cumulative spend line"
+        onMouseLeave={() => setHoveredIndex(null)}
+      >
+        {yTicks.map(tick => {
+          const y = padTop + plotH * (1 - tick)
+          return (
+            <g key={tick}>
+              <line x1={padLeft} x2={width - padRight} y1={y} y2={y} className="an-chart-grid" />
+              <text x={padLeft - 8} y={y + 4} textAnchor="end" className="an-chart-axis">
+                {formatAxisUsd(maxDaily * tick)}
+              </text>
+              <text x={width - padRight + 8} y={y + 4} textAnchor="start" className="an-chart-axis an-chart-axis-right">
+                {formatAxisUsd(maxCumulative * tick)}
+              </text>
+            </g>
+          )
+        })}
 
-      <div className="usage-outcome-bar" aria-label="Pull request outcome distribution">
-        {mergedPct > 0 && <div className="usage-outcome-seg-merged" style={{ width: `${mergedPct}%` }} />}
-        {openPct > 0 && <div className="usage-outcome-seg-open" style={{ width: `${openPct}%` }} />}
-        {closedPct > 0 && <div className="usage-outcome-seg-closed" style={{ width: `${closedPct}%` }} />}
-      </div>
+        {daily.map((point, index) => {
+          const x = padLeft + index * slotW + (slotW - barW) / 2
+          const isHovered = hoveredIndex === index
+          let stackedHeight = 0
 
-      <div className="usage-outcome-list">
-        <div className="usage-outcome-row">
-          <span className="usage-outcome-label">
-            <span className="usage-swatch" style={{ background: "var(--ui-success)" }} />
-            Merged
-          </span>
-          <span><strong>{summary.prsMergedCount}</strong> <span className="usage-muted">({formatPercent(totalPrs > 0 ? summary.prsMergedCount / totalPrs : null)})</span></span>
-        </div>
-        <div className="usage-outcome-row">
-          <span className="usage-outcome-label">
-            <span className="usage-swatch" style={{ background: "var(--ui-accent)" }} />
-            Open / Review clean
-          </span>
-          <span><strong>{openTotal}</strong> <span className="usage-muted">({formatPercent(totalPrs > 0 ? openTotal / totalPrs : null)})</span></span>
-        </div>
-        <div className="usage-outcome-row">
-          <span className="usage-outcome-label">
-            <span className="usage-swatch" style={{ background: "var(--ui-muted)" }} />
-            Closed unmerged
-          </span>
-          <span><strong>{summary.prsClosedCount}</strong> <span className="usage-muted">({formatPercent(totalPrs > 0 ? summary.prsClosedCount / totalPrs : null)})</span></span>
-        </div>
-      </div>
+          return (
+            <g
+              key={point.date}
+              className={`an-chart-col${isHovered ? " hovered" : ""}`}
+              onMouseEnter={() => setHoveredIndex(index)}
+            >
+              <rect
+                x={padLeft + index * slotW}
+                y={padTop}
+                width={slotW}
+                height={plotH}
+                fill={isHovered ? "var(--ui-secondary)" : "transparent"}
+                fillOpacity={isHovered ? 0.55 : 0}
+              />
+              {visibleFeatures.map(feature => {
+                const value = point.spendByFeature[feature] ?? 0
+                if (value <= 0) return null
+                const segH = Math.max(1.5, (value / maxDaily) * plotH)
+                const y = padTop + plotH - stackedHeight - segH
+                stackedHeight += segH
+                return (
+                  <rect
+                    key={feature}
+                    x={x}
+                    y={y}
+                    width={barW}
+                    height={segH}
+                    fill={FEATURE_META[feature].color}
+                    rx={1.5}
+                  />
+                )
+              })}
+              {(index === daily.length - 1 || (index % labelInterval === 0 && daily.length - 1 - index >= Math.ceil(labelInterval / 2))) && (
+                <text
+                  x={padLeft + index * slotW + slotW / 2}
+                  y={height - 10}
+                  textAnchor="middle"
+                  className="an-chart-axis"
+                >
+                  {formatShortDate(point.date)}
+                </text>
+              )}
+            </g>
+          )
+        })}
 
-      <div className="usage-outcome-metrics">
-        <div className="usage-mini-stat">
-          <span>Cost / merged PR</span>
-          <strong>{formatUsd(summary.costPerMergedPrUsd)}</strong>
+        {daily.length > 1 && (
+          <path d={cumulativePath} fill="none" className="an-cumulative-line" />
+        )}
+        {hoveredIndex !== null && daily[hoveredIndex] && (
+          <circle
+            cx={padLeft + hoveredIndex * slotW + slotW / 2}
+            cy={padTop + plotH - (daily[hoveredIndex].cumulativeSpendUsd / maxCumulative) * plotH}
+            r={3.5}
+            className="an-cumulative-dot"
+          />
+        )}
+      </svg>
+
+      {activePoint && (
+        <div className="an-chart-readout">
+          <strong>{formatShortDate(activePoint.date)}</strong>
+          <span>Daily: <b>{formatUsd(activePoint.spendUsd)}</b></span>
+          <span>Cumulative: <b>{formatUsd(activePoint.cumulativeSpendUsd)}</b></span>
+          {visibleFeatures
+            .filter(feature => (activePoint.spendByFeature[feature] ?? 0) > 0)
+            .map(feature => (
+              <span key={feature} className="an-readout-feature">
+                <i style={{ backgroundColor: FEATURE_META[feature].color }} />
+                {FEATURE_META[feature].label}: {formatUsd(activePoint.spendByFeature[feature])}
+              </span>
+            ))}
+          <span>Sessions: {activePoint.sessionsCount}</span>
+          <span>PRs: {activePoint.prsCreatedCount} ({activePoint.prsMergedCount} merged)</span>
         </div>
-        <div className="usage-mini-stat">
-          <span>PRs merged / day</span>
-          <strong>{summary.prsMergedPerDay.toFixed(2)}</strong>
-        </div>
-        <div className="usage-mini-stat">
-          <span>Sessions with PRs</span>
-          <strong>{formatPercent(summary.sessionsWithPrRate)}</strong>
-        </div>
-        <div className="usage-mini-stat">
-          <span>Active users</span>
-          <strong>{summary.activeUsersCount}</strong>
-        </div>
-      </div>
-    </section>
+      )}
+    </div>
   )
 }
 
@@ -341,144 +352,166 @@ export default function UsageAnalyticsPanel({
 }: {
   onOpenSession: (sessionId: string) => void
 }) {
-  const [days, setDays] = React.useState<UsageAnalyticsDays>(30)
-  const [scope, setScope] = React.useState<UsageAnalyticsScope>("all")
-  const [teamId, setTeamId] = React.useState<string>("")
-  const [harnessId, setHarnessId] = React.useState<string>("")
-  const [metric, setMetric] = React.useState<ChartMetric>("spend")
-  const [tab, setTab] = React.useState<BreakdownTab>("sessions")
-  const [search, setSearch] = React.useState("")
-  const [sortKey, setSortKey] = React.useState<SessionSortKey>("spendUsd")
-  const [sortDesc, setSortDesc] = React.useState(true)
-  const [data, setData] = React.useState<UsageAnalyticsResponse | null>(null)
-  const [loading, setLoading] = React.useState(true)
-  const [refreshing, setRefreshing] = React.useState(false)
-  const [error, setError] = React.useState<string | null>(null)
+  const [days, setDays] = useState<UsageAnalyticsDays>(30)
+  const [scope, setScope] = useState<UsageAnalyticsScope>("all")
+  const [feature, setFeature] = useState<UsageAnalyticsFeature | "">("")
+  const [teamId, setTeamId] = useState("")
+  const [harnessId, setHarnessId] = useState("")
+  const [tab, setTab] = useState<BreakdownTab>("users")
+  const [search, setSearch] = useState("")
+  const [userSortBy, setUserSortBy] = useState<UserSortKey>("sessionsCount")
+  const [userSortDir, setUserSortDir] = useState<"desc" | "asc">("desc")
+  const [sessionSortBy, setSessionSortBy] = useState<SessionSortKey>("spendUsd")
+  const [sessionSortDir, setSessionSortDir] = useState<"desc" | "asc">("desc")
+  const [expandSizeLegend, setExpandSizeLegend] = useState(false)
+  const [data, setData] = useState<UsageAnalyticsResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
-  const load = React.useCallback(async (opts?: { refresh?: boolean; signal?: AbortSignal }) => {
-    const isRefresh = Boolean(opts?.refresh)
-    if (isRefresh) setRefreshing(true)
-    else setLoading(true)
+  const load = useCallback(async (forceRefresh = false, signal?: AbortSignal) => {
+    if (forceRefresh) setRefreshing(true)
+    else setLoading(prev => prev && !data)
     setError(null)
     try {
-      const next = await api.getUsageAnalytics({
+      const response = await api.getUsageAnalytics({
         days,
         scope,
+        feature: feature || undefined,
         teamId: teamId || undefined,
         harnessId: harnessId || undefined,
-        refresh: isRefresh,
-      }, opts?.signal)
-      setData(next)
+        refresh: forceRefresh,
+      }, signal)
+      setData(response)
+      if (!response.scope.canViewAll && scope === "all") setScope("mine")
     } catch (err) {
-      if (opts?.signal?.aborted) return
-      setError(err instanceof Error ? err.message : "Could not load usage analytics.")
+      if ((err as { name?: string })?.name === "AbortError") return
+      setError(err instanceof Error ? err.message : "Failed to load usage analytics")
     } finally {
-      if (!opts?.signal?.aborted) {
-        setLoading(false)
-        setRefreshing(false)
-      }
+      setLoading(false)
+      setRefreshing(false)
     }
-  }, [days, scope, teamId, harnessId])
+  }, [days, scope, feature, teamId, harnessId])
 
-  React.useEffect(() => {
+  useEffect(() => {
     const controller = new AbortController()
-    void load({ signal: controller.signal })
+    void load(false, controller.signal)
     return () => controller.abort()
   }, [load])
 
-  function toggleSort(nextKey: SessionSortKey) {
-    if (sortKey === nextKey) setSortDesc(prev => !prev)
+  const filteredUsers = useMemo(() => {
+    if (!data) return []
+    const q = search.trim().toLowerCase()
+    const rows = q
+      ? data.users.filter(user =>
+          user.name.toLowerCase().includes(q)
+          || (user.email ?? "").toLowerCase().includes(q)
+          || (user.teamLabel ?? "").toLowerCase().includes(q))
+      : data.users
+
+    const dir = userSortDir === "desc" ? -1 : 1
+    const numeric = (user: UsageAnalyticsUserRow) => {
+      if (userSortBy === "sessionsCount") return user.sessionsCount
+      if (userSortBy === "spendUsd") return user.spendUsd
+      if (userSortBy === "costPerSessionUsd") return user.costPerSessionUsd ?? -1
+      if (userSortBy === "costPerPrUsd") return user.costPerPrUsd ?? -1
+      return user.costPerMergedPrUsd ?? -1
+    }
+    return [...rows].sort((a, b) => (numeric(a) - numeric(b)) * dir)
+  }, [data, search, userSortBy, userSortDir])
+
+  const filteredSessions = useMemo(() => {
+    if (!data) return []
+    const q = search.trim().toLowerCase()
+    const rows = q
+      ? data.sessions.filter(session =>
+          session.title.toLowerCase().includes(q)
+          || session.userName.toLowerCase().includes(q)
+          || (session.userEmail ?? "").toLowerCase().includes(q)
+          || session.harnessId.toLowerCase().includes(q)
+          || session.modelId.toLowerCase().includes(q)
+          || FEATURE_META[session.feature].label.toLowerCase().includes(q)
+          || session.prs.some(pr => `${pr.repository}#${pr.prNumber}`.toLowerCase().includes(q)))
+      : data.sessions
+
+    const dir = sessionSortDir === "desc" ? -1 : 1
+    return [...rows].sort((a, b) => {
+      const val = (row: UsageAnalyticsSessionRow) => {
+        if (sessionSortBy === "prs") return row.prs.length
+        if (sessionSortBy === "costPerPrUsd") return row.costPerPrUsd ?? -1
+        if (sessionSortBy === "costPerMergedPrUsd") return row.costPerMergedPrUsd ?? -1
+        if (sessionSortBy === "createdAt") return Date.parse(row.createdAt)
+        return row[sessionSortBy]
+      }
+      return (val(a) - val(b)) * dir
+    })
+  }, [data, search, sessionSortBy, sessionSortDir])
+
+  const toggleUserSort = (key: UserSortKey) => {
+    if (userSortBy === key) setUserSortDir(d => d === "desc" ? "asc" : "desc")
     else {
-      setSortKey(nextKey)
-      setSortDesc(true)
+      setUserSortBy(key)
+      setUserSortDir("desc")
     }
   }
 
-  const query = search.trim().toLowerCase()
-  const visibleSessions = React.useMemo(() => {
-    if (!data) return []
-    const filtered = query
-      ? data.sessions.filter(row =>
-        row.title.toLowerCase().includes(query)
-        || row.userName.toLowerCase().includes(query)
-        || (row.userEmail?.toLowerCase().includes(query) ?? false)
-        || row.harnessId.toLowerCase().includes(query)
-        || row.modelId.toLowerCase().includes(query)
-        || row.prs.some(pr => `${pr.repository}#${pr.prNumber}`.toLowerCase().includes(query)))
-      : data.sessions
-    const sorted = [...filtered].sort((a: UsageAnalyticsSessionRow, b: UsageAnalyticsSessionRow) => {
-      const dir = sortDesc ? -1 : 1
-      switch (sortKey) {
-        case "costPerPrUsd": {
-          const av = a.costPerPrUsd ?? -1
-          const bv = b.costPerPrUsd ?? -1
-          return (av - bv) * dir
-        }
-        case "prs":
-          return (a.prs.length - b.prs.length) * dir
-        case "runsCount":
-          return (a.runsCount - b.runsCount) * dir
-        case "totalTokens":
-          return (a.totalTokens - b.totalTokens) * dir
-        case "createdAt":
-          return a.createdAt.localeCompare(b.createdAt) * dir
-        case "spendUsd":
-        default:
-          return (a.spendUsd - b.spendUsd) * dir
-      }
-    })
-    return sorted
-  }, [data, query, sortKey, sortDesc])
+  const toggleSessionSort = (key: SessionSortKey) => {
+    if (sessionSortBy === key) setSessionSortDir(d => d === "desc" ? "asc" : "desc")
+    else {
+      setSessionSortBy(key)
+      setSessionSortDir("desc")
+    }
+  }
 
-  const visibleUsers = React.useMemo(() => {
-    if (!data) return []
-    if (!query) return data.users
-    return data.users.filter(user =>
-      user.name.toLowerCase().includes(query)
-      || (user.email?.toLowerCase().includes(query) ?? false)
-      || (user.teamLabel?.toLowerCase().includes(query) ?? false))
-  }, [data, query])
-
-  const spendDelta = data ? computeDelta(data.summary.totalSpendUsd, data.summary.previousSpendUsd) : null
-  const sessionsDelta = data ? computeDelta(data.summary.sessionsCount, data.summary.previousSessionsCount) : null
+  const spendDelta = data ? formatDelta(data.summary.totalSpendUsd, data.summary.previousSpendUsd) : null
 
   return (
-    <div className="management-panel">
-      <div className="management-inner usage-analytics">
+    <div className="an-panel">
+      <div className="an-inner">
         <PanelHeader
           title="Usage analytics"
-          description="Gateway spend, session activity, and pull request efficiency across Moyai."
+          description="Gateway spend by software factory area, user efficiency, and cost per pull request."
         >
-          <div className="usage-actions">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void load({ refresh: true })}
-              disabled={loading || refreshing}
-            >
-              <RefreshCw size={14} className={refreshing ? "animate-spin" : undefined} />
-              Refresh
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => data && exportSessionsCsv(data)}
-              disabled={!data || data.sessions.length === 0}
-            >
-              <Download size={14} />
-              Export CSV
-            </Button>
-          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void load(true)}
+            disabled={refreshing}
+          >
+            <RefreshCw size={14} className={refreshing ? "an-spin" : undefined} />
+            Refresh
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => data && exportSessionsCsv(data)}
+            disabled={!data || data.sessions.length === 0}
+          >
+            <Download size={14} />
+            Export CSV
+          </Button>
         </PanelHeader>
 
-        <div className="usage-toolbar">
-          <div className="usage-filters">
-            <div className="usage-segment" role="group" aria-label="Date range">
+        <div className="an-controls">
+          <div className="an-control-group">
+            <select
+              className="an-select"
+              aria-label="Filter by feature area"
+              value={feature}
+              onChange={e => setFeature(e.target.value as UsageAnalyticsFeature | "")}
+            >
+              <option value="">All features</option>
+              {USAGE_ANALYTICS_FEATURES.map(item => (
+                <option key={item} value={item}>{FEATURE_META[item].label}</option>
+              ))}
+            </select>
+
+            <div className="an-segmented" role="group" aria-label="Date range">
               {USAGE_ANALYTICS_DAYS.map(option => (
                 <button
                   key={option}
                   type="button"
-                  aria-pressed={days === option}
+                  className={days === option ? "active" : undefined}
                   onClick={() => setDays(option)}
                 >
                   {option}d
@@ -487,17 +520,17 @@ export default function UsageAnalyticsPanel({
             </div>
 
             {data?.scope.canViewAll && (
-              <div className="usage-segment" role="group" aria-label="Usage scope">
+              <div className="an-segmented" role="group" aria-label="Usage scope">
                 <button
                   type="button"
-                  aria-pressed={scope === "all"}
+                  className={scope === "all" ? "active" : undefined}
                   onClick={() => setScope("all")}
                 >
                   All users
                 </button>
                 <button
                   type="button"
-                  aria-pressed={scope === "mine"}
+                  className={scope === "mine" ? "active" : undefined}
                   onClick={() => setScope("mine")}
                 >
                   My usage
@@ -507,10 +540,10 @@ export default function UsageAnalyticsPanel({
 
             {data && data.filters.teams.length > 0 && (
               <select
-                className="usage-select"
+                className="an-select"
                 aria-label="Filter by team"
                 value={teamId}
-                onChange={event => setTeamId(event.target.value)}
+                onChange={e => setTeamId(e.target.value)}
               >
                 <option value="">All teams</option>
                 {data.filters.teams.map(team => (
@@ -521,21 +554,21 @@ export default function UsageAnalyticsPanel({
 
             {data && data.filters.harnesses.length > 0 && (
               <select
-                className="usage-select"
+                className="an-select"
                 aria-label="Filter by harness"
                 value={harnessId}
-                onChange={event => setHarnessId(event.target.value)}
+                onChange={e => setHarnessId(e.target.value)}
               >
                 <option value="">All harnesses</option>
-                {data.filters.harnesses.map(harness => (
-                  <option key={harness} value={harness}>{harness}</option>
+                {data.filters.harnesses.map(h => (
+                  <option key={h} value={h}>{h}</option>
                 ))}
               </select>
             )}
           </div>
 
           {data && (
-            <span className="usage-muted">
+            <span className="an-range-label">
               {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} (UTC)
             </span>
           )}
@@ -543,121 +576,144 @@ export default function UsageAnalyticsPanel({
 
         {error && <ErrorNotice>{error}</ErrorNotice>}
 
-        {data && data.gateway.source === "unavailable" && (
-          <div className="usage-banner" role="status">
-            <AlertTriangle size={16} />
-            <div>
-              <strong>Gateway spend unavailable.</strong>{" "}
-              {data.gateway.message ?? "Showing Moyai session and PR metrics without LiteLLM Gateway spend."}
-            </div>
+        {data?.gateway.source === "unavailable" && (
+          <div className="an-banner" role="status">
+            <AlertTriangle size={15} />
+            <span>
+              <strong>Gateway spend unavailable:</strong>{" "}
+              {data.gateway.message || "Configure a LiteLLM Gateway to pull live spend logs."} Session and PR counts are still shown below.
+            </span>
           </div>
         )}
 
-        {data && data.gateway.truncated && (
-          <div className="usage-banner" role="status">
-            <AlertTriangle size={16} />
-            <div>
-              Showing the most recent 2,000 Gateway spend log rows in this window. Narrow the date range for complete totals.
-            </div>
+        {data?.gateway.truncated && (
+          <div className="an-banner" role="status">
+            <AlertTriangle size={15} />
+            <span>
+              Gateway returned more spend log pages than the per-request cap; narrow the date range or filter for complete totals.
+            </span>
           </div>
         )}
 
         {loading && !data ? (
-          <EmptyState
-            icon={BarChart3}
-            title="Loading usage analytics"
-            description="Fetching sessions, pull requests, and LiteLLM Gateway spend logs."
-          />
-        ) : data && (
+          <div className="an-loading">Loading usage analytics...</div>
+        ) : !data ? null : (
           <>
-            <section className="usage-kpis" aria-label="Usage summary">
-              <article className="usage-kpi">
-                <div className="usage-kpi-top">
-                  <span>Total spend</span>
-                  {spendDelta && <span className={`usage-delta usage-delta-${spendDelta.tone}`}>{spendDelta.label}</span>}
+            <section className="an-card an-hero-card" aria-label="Spend by software factory area">
+              <div className="an-hero-top">
+                <div className="an-hero-spend">
+                  <div className="an-hero-figure-row">
+                    <span className="an-hero-amount">{formatUsd(data.summary.totalSpendUsd)}</span>
+                    {spendDelta && (
+                      <span className={`an-delta ${spendDelta.tone}`}>{spendDelta.text}</span>
+                    )}
+                  </div>
+                  <span className="an-hero-sub">
+                    {formatCompactNumber(data.summary.totalTokens)} tokens across {data.summary.sessionsCount} sessions
+                  </span>
                 </div>
-                <div className="usage-kpi-value">
-                  {data.gateway.source === "litellm" ? formatUsd(data.summary.totalSpendUsd) : "--"}
-                </div>
-                <div className="usage-kpi-sub">
-                  <span>{formatCompactNumber(data.summary.totalTokens)} tokens</span>
-                </div>
-              </article>
 
-              <article className="usage-kpi">
-                <div className="usage-kpi-top">
-                  <span>Sessions</span>
-                  {sessionsDelta && <span className={`usage-delta usage-delta-${sessionsDelta.tone}`}>{sessionsDelta.label}</span>}
+                <div className="an-hero-pr-kpis">
+                  <div className="an-hero-stat">
+                    <span className="an-hero-stat-label">
+                      <GitPullRequest size={13} /> Cost per PR
+                    </span>
+                    <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerPrUsd)}</strong>
+                    <span className="an-hero-stat-sub">{data.summary.prsCreatedCount} opened</span>
+                  </div>
+                  <div className="an-hero-stat an-hero-stat-accent">
+                    <span className="an-hero-stat-label">
+                      <GitMerge size={13} /> Cost per merged PR
+                    </span>
+                    <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerMergedPrUsd)}</strong>
+                    <span className="an-hero-stat-sub">
+                      {data.summary.prsMergedCount} merged · {formatPercent(data.summary.mergeRate)} rate
+                    </span>
+                  </div>
+                  <div className="an-hero-stat">
+                    <span className="an-hero-stat-label">Cost per session</span>
+                    <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerSessionUsd)}</strong>
+                    <span className="an-hero-stat-sub">
+                      {formatPercent(data.summary.sessionsWithPrRate)} opened a PR
+                    </span>
+                  </div>
                 </div>
-                <div className="usage-kpi-value">{data.summary.sessionsCount}</div>
-                <div className="usage-kpi-sub">
-                  <span>{data.summary.manualSessionsCount} manual</span>
-                  <span>&middot;</span>
-                  <span>{data.summary.automatedSessionsCount} auto</span>
-                  {data.summary.botSessionsCount > 0 && (
-                    <>
-                      <span>&middot;</span>
-                      <span>{data.summary.botSessionsCount} bot</span>
-                    </>
-                  )}
-                </div>
-              </article>
+              </div>
 
-              <article className="usage-kpi">
-                <div className="usage-kpi-top">
-                  <span>PRs merged</span>
-                  <GitMerge size={14} />
-                </div>
-                <div className="usage-kpi-value">{data.summary.prsMergedCount}</div>
-                <div className="usage-kpi-sub">
-                  <span>{data.summary.prsCreatedCount} opened</span>
-                  <span>&middot;</span>
-                  <span>{formatPercent(data.summary.mergeRate)} merge rate</span>
-                </div>
-              </article>
+              <div className="an-feature-bar" role="img" aria-label="Spend share by software factory area">
+                {data.summary.totalSpendUsd > 0 ? (
+                  data.features.map(row => row.spendUsd > 0 ? (
+                    <button
+                      key={row.feature}
+                      type="button"
+                      className="an-feature-bar-seg"
+                      style={{
+                        width: `${row.shareOfSpend * 100}%`,
+                        backgroundColor: FEATURE_META[row.feature].color,
+                      }}
+                      title={`${row.label}: ${formatUsd(row.spendUsd)} (${formatPercent(row.shareOfSpend)})`}
+                      onClick={() => setFeature(prev => prev === row.feature ? "" : row.feature)}
+                    />
+                  ) : null)
+                ) : (
+                  <span className="an-feature-bar-empty" />
+                )}
+              </div>
 
-              <article className="usage-kpi">
-                <div className="usage-kpi-top">
-                  <span>Cost per PR</span>
-                  <GitPullRequest size={14} />
-                </div>
-                <div className="usage-kpi-value">
-                  {data.gateway.source === "litellm" ? formatUsd(data.summary.costPerPrUsd) : "--"}
-                </div>
-                <div className="usage-kpi-sub">
-                  <span>{data.gateway.source === "litellm" ? `${formatUsd(data.summary.costPerMergedPrUsd)} / merged` : "Gateway spend required"}</span>
-                </div>
-              </article>
+              <div className="an-feature-legend">
+                {data.features.map(row => {
+                  const isSelected = feature === row.feature
+                  return (
+                    <button
+                      key={row.feature}
+                      type="button"
+                      className={`an-legend-item${isSelected ? " active" : ""}${feature && !isSelected ? " dimmed" : ""}`}
+                      onClick={() => setFeature(prev => prev === row.feature ? "" : row.feature)}
+                    >
+                      <span className="an-legend-dot" style={{ backgroundColor: FEATURE_META[row.feature].color }} />
+                      <span className="an-legend-label">{row.label}</span>
+                      <span className="an-legend-val">{formatUsd(row.spendUsd)}</span>
+                    </button>
+                  )
+                })}
+                <span className="an-legend-cumulative">
+                  <span className="an-legend-line" />
+                  Cumulative
+                </span>
+              </div>
 
-              <article className="usage-kpi">
-                <div className="usage-kpi-top">
-                  <span>Cost per session</span>
-                </div>
-                <div className="usage-kpi-value">
-                  {data.gateway.source === "litellm" ? formatUsd(data.summary.costPerSessionUsd) : "--"}
-                </div>
-                <div className="usage-kpi-sub">
-                  <span>{formatPercent(data.summary.sessionsWithPrRate)} opened a PR</span>
-                </div>
-              </article>
+              <StackedSpendChart daily={data.daily} selectedFeature={feature} />
             </section>
 
-            <div className="usage-charts">
-              <DailyBarChart daily={data.daily} metric={metric} onMetricChange={setMetric} />
-              <PullRequestOutcomesCard data={data} />
-            </div>
-
-            <section className="usage-table-card">
-              <div className="usage-table-head">
-                <div className="usage-tabs" role="tablist" aria-label="Usage breakdowns">
-                  <button type="button" role="tab" aria-selected={tab === "sessions"} onClick={() => setTab("sessions")}>
-                    Sessions <span className="usage-tab-count">{data.sessions.length}</span>
+            <section className="an-card an-table-card">
+              <div className="an-table-header">
+                <div className="an-tabs" role="tablist" aria-label="Usage breakdowns">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "users"}
+                    className={tab === "users" ? "active" : undefined}
+                    onClick={() => setTab("users")}
+                  >
+                    Users <span>{data.users.length}</span>
                   </button>
-                  <button type="button" role="tab" aria-selected={tab === "users"} onClick={() => setTab("users")}>
-                    Users <span className="usage-tab-count">{data.users.length}</span>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "sessions"}
+                    className={tab === "sessions" ? "active" : undefined}
+                    onClick={() => setTab("sessions")}
+                  >
+                    Sessions <span>{data.sessions.length}</span>
                   </button>
-                  <button type="button" role="tab" aria-selected={tab === "models"} onClick={() => setTab("models")}>
-                    Models &amp; Harnesses <span className="usage-tab-count">{data.models.length}</span>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "models"}
+                    className={tab === "models" ? "active" : undefined}
+                    onClick={() => setTab("models")}
+                  >
+                    Models &amp; Harnesses <span>{data.models.length}</span>
                   </button>
                 </div>
 
@@ -665,117 +721,103 @@ export default function UsageAnalyticsPanel({
                   <SearchField
                     value={search}
                     onChange={setSearch}
-                    placeholder={tab === "sessions" ? "Search sessions, users, PRs..." : "Search users or teams..."}
+                    placeholder={tab === "users" ? "Search users or emails..." : "Search sessions, features, PRs..."}
                   />
                 )}
               </div>
 
-              {tab === "sessions" && (
-                visibleSessions.length === 0 ? (
+              {tab === "users" && expandSizeLegend && (
+                <div className="an-size-legend" role="note">
+                  <span className="an-size-legend-title">Session size (Gateway spend):</span>
+                  {USAGE_SESSION_SIZE_BUCKETS.map(key => (
+                    <span key={key} className="an-size-legend-item">
+                      <i style={{ backgroundColor: SIZE_BUCKET_META[key].color }} />
+                      <strong>{SIZE_BUCKET_META[key].label}</strong> {SIZE_BUCKET_META[key].range}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {tab === "users" && (
+                filteredUsers.length === 0 ? (
                   <EmptyState
                     icon={BarChart3}
-                    title="No sessions in this window"
-                    description="Adjust the date range or filters to see session spend and pull request costs."
+                    title="No user activity in this period"
+                    description="Adjust the date window or feature filter to inspect user spend and PR efficiency."
                   />
                 ) : (
-                  <div className="usage-table-scroll">
-                    <table className="usage-table">
+                  <div className="an-table-scroll">
+                    <table className="an-table an-users-table">
                       <thead>
                         <tr>
-                          <th>Session</th>
-                          <th>User</th>
-                          <th>Harness / Model</th>
-                          <th>
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("prs")}>
-                              Pull requests <ArrowUpDown size={12} />
+                          <th>Email</th>
+                          <th>Name</th>
+                          <th className="num">
+                            <button type="button" className={userSortBy === "spendUsd" ? "active" : undefined} onClick={() => toggleUserSort("spendUsd")}>
+                              Total cost <ArrowUpDown size={11} />
                             </button>
                           </th>
                           <th className="num">
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("runsCount")}>
-                              Runs <ArrowUpDown size={12} />
+                            <button type="button" className={userSortBy === "sessionsCount" ? "active" : undefined} onClick={() => toggleUserSort("sessionsCount")}>
+                              Sessions created <ArrowUpDown size={11} />
                             </button>
                           </th>
                           <th className="num">
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("totalTokens")}>
-                              Tokens <ArrowUpDown size={12} />
+                            <button type="button" className={userSortBy === "costPerSessionUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerSessionUsd")}>
+                              $ per session <ArrowUpDown size={11} />
                             </button>
                           </th>
                           <th className="num">
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("spendUsd")}>
-                              Spend <ArrowUpDown size={12} />
+                            <button type="button" className={userSortBy === "costPerPrUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerPrUsd")}>
+                              Cost / PR <ArrowUpDown size={11} />
                             </button>
                           </th>
                           <th className="num">
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("costPerPrUsd")}>
-                              Cost / PR <ArrowUpDown size={12} />
+                            <button type="button" className={userSortBy === "costPerMergedPrUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerMergedPrUsd")}>
+                              Cost / merged PR <ArrowUpDown size={11} />
                             </button>
                           </th>
-                          <th className="num">
-                            <button type="button" className="usage-sort" onClick={() => toggleSort("createdAt")}>
-                              Created <ArrowUpDown size={12} />
+                          <th className="an-size-col">
+                            <button
+                              type="button"
+                              className="an-expand-col-btn"
+                              onClick={() => setExpandSizeLegend(v => !v)}
+                            >
+                              {expandSizeLegend ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                              Sessions by size
+                            </button>
+                          </th>
+                          <th className="an-size-col">
+                            <button
+                              type="button"
+                              className="an-expand-col-btn"
+                              onClick={() => setExpandSizeLegend(v => !v)}
+                            >
+                              {expandSizeLegend ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                              Sessions with merged PRs by size
                             </button>
                           </th>
                         </tr>
                       </thead>
                       <tbody>
-                        {visibleSessions.map(session => (
-                          <tr key={session.id}>
-                            <td>
-                              <div className="usage-cell-stack">
-                                <button
-                                  type="button"
-                                  className="usage-session-link"
-                                  onClick={() => onOpenSession(session.id)}
-                                  title={session.title}
-                                >
-                                  {session.title}
-                                </button>
-                                <div>
-                                  <span className="usage-origin-pill">{session.origin}</span>
-                                </div>
-                              </div>
+                        {filteredUsers.map(userRow => (
+                          <tr key={userRow.userId}>
+                            <td className="an-email-cell">{userRow.email || userRow.userId}</td>
+                            <td className="an-name-cell">
+                              <strong>{userRow.name}</strong>
+                              {userRow.teamLabel && <span className="an-sub-inline">{userRow.teamLabel}</span>}
                             </td>
-                            <td>
-                              <div className="usage-cell-stack">
-                                <span>{session.userName}</span>
-                                {session.teamLabel && <span className="usage-muted">{session.teamLabel}</span>}
-                              </div>
+                            <td className="num strong">{formatUsd(userRow.spendUsd)}</td>
+                            <td className="num">{userRow.sessionsCount.toLocaleString("en-US")}</td>
+                            <td className="num">{formatUsd(userRow.costPerSessionUsd)}</td>
+                            <td className="num">{formatUsd(userRow.costPerPrUsd)}</td>
+                            <td className="num strong">{formatUsd(userRow.costPerMergedPrUsd)}</td>
+                            <td className="an-size-col">
+                              <SizeDistributionBar counts={userRow.sessionsBySize} expanded={expandSizeLegend} />
                             </td>
-                            <td>
-                              <div className="usage-cell-stack">
-                                <span className="usage-harness-cell">
-                                  <HarnessLogo harnessId={session.harnessId} size={14} />
-                                  {session.harnessId}
-                                </span>
-                                <span className="usage-muted">{session.modelId}</span>
-                              </div>
+                            <td className="an-size-col">
+                              <SizeDistributionBar counts={userRow.mergedPrSessionsBySize} expanded={expandSizeLegend} />
                             </td>
-                            <td>
-                              {session.prs.length === 0 ? (
-                                <span className="usage-muted">--</span>
-                              ) : (
-                                <div className="usage-pr-list">
-                                  {session.prs.map(pr => (
-                                    <a
-                                      key={`${pr.repository}#${pr.prNumber}`}
-                                      href={pr.url}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className={`usage-pr-pill usage-pr-${pr.status}`}
-                                      title={`${pr.repository}#${pr.prNumber} (${pr.status})`}
-                                    >
-                                      #{pr.prNumber} {pr.status}
-                                      <ExternalLink size={10} />
-                                    </a>
-                                  ))}
-                                </div>
-                              )}
-                            </td>
-                            <td className="num">{session.runsCount}</td>
-                            <td className="num">{formatCompactNumber(session.totalTokens)}</td>
-                            <td className="num">{data.gateway.source === "litellm" ? formatUsd(session.spendUsd) : "--"}</td>
-                            <td className="num">{data.gateway.source === "litellm" ? formatUsd(session.costPerPrUsd) : "--"}</td>
-                            <td className="num usage-muted">{formatShortDate(session.createdAt)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -784,48 +826,109 @@ export default function UsageAnalyticsPanel({
                 )
               )}
 
-              {tab === "users" && (
-                visibleUsers.length === 0 ? (
+              {tab === "sessions" && (
+                filteredSessions.length === 0 ? (
                   <EmptyState
                     icon={BarChart3}
-                    title="No user activity"
-                    description="No users matched the current filters in this date range."
+                    title="No sessions in this period"
+                    description="Start a session or widen the date window to inspect Gateway spend and cost per PR."
                   />
                 ) : (
-                  <div className="usage-table-scroll">
-                    <table className="usage-table">
+                  <div className="an-table-scroll">
+                    <table className="an-table">
                       <thead>
                         <tr>
+                          <th>Session</th>
+                          <th>Area</th>
                           <th>User</th>
-                          <th>Team</th>
-                          <th className="num">Sessions</th>
-                          <th className="num">PRs opened</th>
-                          <th className="num">PRs merged</th>
-                          <th className="num">Merge rate</th>
-                          <th className="num">Tokens</th>
-                          <th className="num">Spend</th>
-                          <th className="num">Cost / PR</th>
-                          <th className="num">Cost / session</th>
+                          <th>Harness / Model</th>
+                          <th>
+                            <button type="button" onClick={() => toggleSessionSort("prs")}>
+                              Pull requests <ArrowUpDown size={11} />
+                            </button>
+                          </th>
+                          <th className="num">
+                            <button type="button" onClick={() => toggleSessionSort("spendUsd")}>
+                              Spend <ArrowUpDown size={11} />
+                            </button>
+                          </th>
+                          <th className="num">
+                            <button type="button" onClick={() => toggleSessionSort("costPerPrUsd")}>
+                              Cost / PR <ArrowUpDown size={11} />
+                            </button>
+                          </th>
+                          <th className="num">
+                            <button type="button" onClick={() => toggleSessionSort("costPerMergedPrUsd")}>
+                              Cost / merged <ArrowUpDown size={11} />
+                            </button>
+                          </th>
+                          <th className="num">
+                            <button type="button" onClick={() => toggleSessionSort("createdAt")}>
+                              Created <ArrowUpDown size={11} />
+                            </button>
+                          </th>
                         </tr>
                       </thead>
                       <tbody>
-                        {visibleUsers.map(user => (
-                          <tr key={user.userId}>
+                        {filteredSessions.map(session => (
+                          <tr key={session.id}>
+                            <td className="an-session-cell">
+                              <button
+                                type="button"
+                                className="an-session-link"
+                                onClick={() => onOpenSession(session.id)}
+                                title={session.title}
+                              >
+                                {session.title || session.id}
+                              </button>
+                            </td>
                             <td>
-                              <div className="usage-cell-stack">
-                                <span>{user.name}</span>
-                                {user.email && <span className="usage-muted">{user.email}</span>}
+                              <span className="an-area-pill">
+                                <i style={{ backgroundColor: FEATURE_META[session.feature].color }} />
+                                {FEATURE_META[session.feature].label}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="an-user-cell">
+                                <span>{session.userName}</span>
+                                {session.teamLabel && <span className="an-sub">{session.teamLabel}</span>}
                               </div>
                             </td>
-                            <td>{user.teamLabel ?? <span className="usage-muted">--</span>}</td>
-                            <td className="num">{user.sessionsCount}</td>
-                            <td className="num">{user.prsCreatedCount}</td>
-                            <td className="num">{user.prsMergedCount}</td>
-                            <td className="num">{formatPercent(user.mergeRate)}</td>
-                            <td className="num">{formatCompactNumber(user.totalTokens)}</td>
-                            <td className="num">{data.gateway.source === "litellm" ? formatUsd(user.spendUsd) : "--"}</td>
-                            <td className="num">{data.gateway.source === "litellm" ? formatUsd(user.costPerPrUsd) : "--"}</td>
-                            <td className="num">{data.gateway.source === "litellm" ? formatUsd(user.costPerSessionUsd) : "--"}</td>
+                            <td>
+                              <div className="an-harness-cell">
+                                <span className="an-harness-badge">
+                                  <HarnessLogo harnessId={session.harnessId} size={13} />
+                                  {session.harnessId}
+                                </span>
+                                <span className="an-sub an-mono">{session.modelId}</span>
+                              </div>
+                            </td>
+                            <td>
+                              {session.prs.length === 0 ? (
+                                <span className="an-empty-cell">--</span>
+                              ) : (
+                                <div className="an-pr-list">
+                                  {session.prs.map(pr => (
+                                    <a
+                                      key={`${pr.repository}#${pr.prNumber}`}
+                                      href={pr.url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className={`an-pr-pill ${pr.status}`}
+                                      title={`${pr.repository}#${pr.prNumber} (${pr.status})`}
+                                    >
+                                      #{pr.prNumber}
+                                      <span>{pr.status}</span>
+                                      <ExternalLink size={10} />
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                            <td className="num strong">{formatUsd(session.spendUsd)}</td>
+                            <td className="num">{formatUsd(session.costPerPrUsd)}</td>
+                            <td className="num strong">{formatUsd(session.costPerMergedPrUsd)}</td>
+                            <td className="num">{formatShortDate(session.createdAt)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -835,11 +938,13 @@ export default function UsageAnalyticsPanel({
               )}
 
               {tab === "models" && (
-                <div className="usage-split-grid">
-                  <div className="usage-subtable-box">
-                    <div className="usage-subtable-title">By model</div>
-                    <div className="usage-table-scroll">
-                      <table className="usage-table">
+                <div className="an-models-grid">
+                  <div>
+                    <h4 className="an-subtable-title">By model</h4>
+                    {data.models.length === 0 ? (
+                      <p className="an-empty-note">No model usage recorded in this window.</p>
+                    ) : (
+                      <table className="an-table">
                         <thead>
                           <tr>
                             <th>Model</th>
@@ -853,31 +958,28 @@ export default function UsageAnalyticsPanel({
                           {data.models.map(model => (
                             <tr key={model.modelId}>
                               <td>
-                                <div className="usage-cell-stack">
-                                  <span>{model.modelId}</span>
-                                  <span className="usage-muted">{model.provider}</span>
+                                <div className="an-user-cell">
+                                  <span className="an-mono">{model.modelId}</span>
+                                  <span className="an-sub">{model.provider}</span>
                                 </div>
                               </td>
                               <td className="num">{model.sessionsCount}</td>
                               <td className="num">{formatCompactNumber(model.totalTokens)}</td>
-                              <td className="num">{data.gateway.source === "litellm" ? formatUsd(model.spendUsd) : "--"}</td>
-                              <td className="num">
-                                <span className="usage-share-bar">
-                                  <span className="usage-share-fill" style={{ width: `${Math.round(model.shareOfSpend * 100)}%` }} />
-                                </span>
-                                {formatPercent(model.shareOfSpend)}
-                              </td>
+                              <td className="num strong">{formatUsd(model.spendUsd)}</td>
+                              <td className="num">{formatPercent(model.shareOfSpend)}</td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    )}
                   </div>
 
-                  <div className="usage-subtable-box">
-                    <div className="usage-subtable-title">By harness</div>
-                    <div className="usage-table-scroll">
-                      <table className="usage-table">
+                  <div>
+                    <h4 className="an-subtable-title">By harness</h4>
+                    {data.harnesses.length === 0 ? (
+                      <p className="an-empty-note">No harness activity recorded in this window.</p>
+                    ) : (
+                      <table className="an-table">
                         <thead>
                           <tr>
                             <th>Harness</th>
@@ -891,20 +993,20 @@ export default function UsageAnalyticsPanel({
                           {data.harnesses.map(harness => (
                             <tr key={harness.harnessId}>
                               <td>
-                                <span className="usage-harness-cell">
-                                  <HarnessLogo harnessId={harness.harnessId} size={15} />
+                                <span className="an-harness-badge">
+                                  <HarnessLogo harnessId={harness.harnessId} size={13} />
                                   {harness.harnessId}
                                 </span>
                               </td>
                               <td className="num">{harness.sessionsCount}</td>
                               <td className="num">{harness.prsCreatedCount} ({harness.prsMergedCount} merged)</td>
-                              <td className="num">{data.gateway.source === "litellm" ? formatUsd(harness.spendUsd) : "--"}</td>
-                              <td className="num">{data.gateway.source === "litellm" ? formatUsd(harness.costPerPrUsd) : "--"}</td>
+                              <td className="num strong">{formatUsd(harness.spendUsd)}</td>
+                              <td className="num">{formatUsd(harness.costPerPrUsd)}</td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    )}
                   </div>
                 </div>
               )}
