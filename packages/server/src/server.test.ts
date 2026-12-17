@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -545,7 +545,7 @@ it("proxies workspace browsing and changed files to the runner for the session o
   assert.equal(unavailable.statusCode, 409, unavailable.body)
 })
 
-async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string) {
+async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise<void>, databaseUrl?: string, gatewayApiKey?: string, blueprintIdleTimeouts?: string, releaseTaskSandboxesAfterTurn?: string) {
   const directory = await mkdtemp(join(tmpdir(), "moyai-switch-"))
   const { privateKey, publicKey } = runnerBindKeys()
   const runners = ["source", "target"].map(name => {
@@ -605,6 +605,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     DATABASE_URL: databaseUrl,
     MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
     MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
+    MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN: releaseTaskSandboxesAfterTurn,
   }) })
   t.after(() => server.close())
 
@@ -968,6 +969,57 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
     })
   }
+
+  it("releases task sandboxes after each turn when configured and leaves regular sessions warm", async t => {
+    const { server, send } = await harnessSwitchFixture(t, undefined, undefined, undefined, undefined, "true")
+    const created = await server.app.inject({
+      method: "POST", url: "/api/sessions",
+      payload: { harnessId: "claude-code", releaseSandboxAfterTurn: true },
+    })
+    assert.equal(created.statusCode, 201, created.body)
+    const { session: regular } = created.json()
+    const now = new Date().toISOString()
+    const bot = BotSchema.parse({ id: "review-bot", ownerId: regular.userId, name: "Reviewer", createdAt: now, updatedAt: now })
+    await server.store.upsertBot(bot)
+    const task = await server.orchestrator.startTask({ userId: regular.userId, bot, prompt: "Start work" })
+    assert.ok(task)
+    const { session, run } = task
+    assert.equal(session.blueprintId, regular.blueprintId)
+
+    async function waitForRelease(count: number) {
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const events = await server.store.listEvents(session.id)
+        const current = await server.store.getSession(session.id)
+        if (current?.status === "paused" && events.filter(event => event.kind === "sandbox_released").length === count) {
+          return current
+        }
+        await delay(20)
+      }
+      assert.fail("Task sandbox was not released after the turn")
+    }
+
+    const released = await waitForRelease(1)
+    assert.equal((await server.store.getRun(run.id))?.status, "completed")
+    assert.equal(released.sandboxId, null)
+    assert.ok(released.latestCheckpointKey)
+
+    const accepted = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Continue work" },
+    })
+    assert.equal(accepted.statusCode, 202, accepted.body)
+    const { run: next } = accepted.json()
+    await waitForRelease(2)
+    assert.equal((await server.store.getRun(next.id))?.status, "completed")
+    const events = await server.store.listEvents(session.id)
+    assert.ok(events.some(event => event.runId === next.id && event.kind === "sandbox_resumed"))
+
+    assert.equal("releaseSandboxAfterTurn" in regular, false)
+    await send(regular.id, "Keep the workspace")
+    await server.orchestrator.reapIdleSessions()
+    const warm = await server.store.getSession(regular.id)
+    assert.equal(warm?.status, "idle")
+    assert.ok(warm.sandboxId)
+  })
 
   it("continues in a fresh workspace when the saved checkpoint is missing", async t => {
     const { server, checkpointDir, createSource, send, workspaceFor } = await harnessSwitchFixture(t)

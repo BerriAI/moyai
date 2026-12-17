@@ -3001,11 +3001,16 @@ export class SessionOrchestrator {
     return current ? clear(this.store, current) : false
   }
 
+  private releasesSandboxAfterTurn(session: Session): boolean {
+    return (this.config.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
+      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0
+  }
+
   private async reapAfterTurn(sessionId: string): Promise<void> {
-    if (!this.config.blueprintIdleTimeouts) return
+    if (!this.config.releaseTaskSandboxesAfterTurn && !this.config.blueprintIdleTimeouts) return
     try {
       const session = await this.store.getSession(sessionId)
-      if (session && this.config.blueprintIdleTimeouts[session.blueprintId] === 0) {
+      if (session && this.releasesSandboxAfterTurn(session)) {
         await this.reapIdleSession(session)
       }
     } catch {
@@ -3016,7 +3021,7 @@ export class SessionOrchestrator {
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
     const blueprint = this.blueprints.get(s.blueprintId)
-    const timeout = this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
+    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
     try {

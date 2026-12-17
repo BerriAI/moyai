@@ -82,6 +82,8 @@ opensandbox:
   #     memory: 16Gi
   # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
   blueprintIdleTimeouts: {}
+  # Checkpoint and release task sandboxes after each turn without changing chat idle timeouts.
+  releaseTaskSandboxesAfterTurn: false
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 

@@ -58,6 +58,12 @@ it("renders blueprint idle timeouts including zero", () => {
   )
 })
 
+it("makes immediate task sandbox release opt-in", () => {
+  assert.match(renderDeployment([]), /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "false"/)
+  assert.match(renderDeployment(["opensandbox.releaseTaskSandboxesAfterTurn=true"]),
+    /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "true"/)
+})
+
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
   assert.doesNotMatch(renderDeployment([]), /database-tls/)
   const sets = ["auth.mode=accounts", "database.existingSecret=moyai-db", "database.caSecretName=moyai-db"]
