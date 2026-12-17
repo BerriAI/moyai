@@ -7,9 +7,10 @@ import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
-  type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type LoginRef,
+  type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type GrantStatus, type LoginRef, type ParkReason,
 } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
+import { SubjectIndex } from "../gateway/subject-index.js"
 
 // A rejected refresh or an unusable bearer needs a fresh interactive login.
 // Failed signature, issuer, subject or team checks invalidate the whole grant.
@@ -81,6 +82,10 @@ interface OidcGrant extends GrantIdentity {
   runRevision?: string
   awaitingSignIn?: boolean
   tokens: OidcTokenState | null
+  /** Set before a rotating refresh token is spent, so a replay after a crash reads as an interrupted refresh. */
+  refreshingAt?: number
+  parkedAt?: number
+  parkReason?: ParkReason
 }
 
 // Retain the identity binding when the provider needs interactive sign-in.
@@ -203,6 +208,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
   private cachedJwks?: { keys: Record<string, unknown>[]; fetchedAt: number; until: number }
   private resolvedClientAuthMethod?: "client_secret_basic" | "client_secret_post"
 
+  private readonly subjects: SubjectIndex
+
   constructor(options: OidcOptions, private readonly store: Store) {
     if (options.sessionSecret.trim().length < 32) {
       throw new Error("SSO requires MOYAI_SESSION_SECRET with at least 32 characters.")
@@ -235,6 +242,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       ]),
       32,
     ))
+    this.subjects = new SubjectIndex(store, this)
   }
 
   seal(purpose: string, value: object): string {
@@ -587,6 +595,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
       accessHasTeamClaim,
       revision,
       expires: Date.now() + SESSION_SECONDS * 1000,
+      signedInAt: Date.now(),
       tokens,
     }
 
@@ -608,7 +617,26 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (prev?.tokens?.refreshToken && prev.tokens.refreshToken !== grant.tokens?.refreshToken) {
       await this.revoke(prev)
     }
+    await this.subjects.save(user)
     return this.seal("session", { userId: user.id, revision } satisfies LoginRef)
+  }
+
+  /**
+   * Commits the renewal attempt before a rotating refresh token is spent, so a
+   * replay after a crashed commit reads as an interrupted refresh rather than
+   * a revoked account. Returns whether this is the first attempt; the exchange
+   * itself still runs serialized under the grant lock.
+   */
+  private async claimRefresh(userId: string, current: OidcGrant): Promise<boolean> {
+    const purpose = `oidc-grant:${userId}`
+    let firstAttempt = false
+    await this.store.updateGatewayGrant(userId, async (encrypted) => {
+      const saved = this.open<OidcGrant>(purpose, encrypted)
+      if (!saved?.tokens || saved.awaitingSignIn || saved.revision !== current.revision || saved.tokens.renewAt > Date.now()) return encrypted
+      firstAttempt = !saved.refreshingAt
+      return firstAttempt ? this.seal(purpose, { ...saved, refreshingAt: Date.now() }) : encrypted
+    })
+    return firstAttempt
   }
 
   private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<OidcGrant> {
@@ -619,6 +647,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current
 
+    const firstAttempt = await this.claimRefresh(userId, current)
     let refreshed: OidcGrant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<OidcGrant>(purpose, encrypted)
@@ -666,13 +695,16 @@ export class OidcLogin implements DelegatedGatewayLogin {
           return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
-        refreshed = { ...saved, tokens: nextTokens }
+        refreshed = { ...saved, tokens: nextTokens, refreshingAt: undefined }
         return this.seal(purpose, refreshed)
       } catch (error) {
         if (error instanceof ReauthenticationRequired) {
           // Retain only the identity binding for reauthentication. Neither the
           // browser nor the runner may use the rejected credentials again.
-          return this.seal(purpose, { ...saved, tokens: null, awaitingSignIn: true })
+          return this.seal(purpose, {
+            ...saved, tokens: null, awaitingSignIn: true, refreshingAt: undefined,
+            parkedAt: Date.now(), parkReason: firstAttempt ? "rejected" : "interrupted",
+          })
         }
         if (error instanceof SignInRequired) return null
         throw new RenewalUnavailable()
@@ -692,6 +724,22 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !needsSignIn(current)))
+  }
+
+  async grantStatus(userId: string): Promise<GrantStatus | undefined> {
+    const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!current) return
+    if (current.awaitingSignIn) return { active: false, signedInAt: current.signedInAt, parkedAt: current.parkedAt, reason: current.parkReason ?? "rejected" }
+    if (needsSignIn(current)) return { active: false, signedInAt: current.signedInAt, parkedAt: current.tokens?.renewAt, reason: "expired" }
+    return { active: true, signedInAt: current.signedInAt }
+  }
+
+  async accountForSubject(subject: string) {
+    const userId = await this.subjects.resolve(subject)
+    if (!userId) return
+    const saved = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!saved || saved.user.subject !== subject || needsSignIn(saved)) return
+    return this.account(userId, saved.senderRevision ?? saved.revision, "sender")
   }
 
   async account(userId: string, expectedRevision?: string, scope?: AccountScope) {
