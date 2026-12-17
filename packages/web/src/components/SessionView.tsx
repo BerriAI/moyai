@@ -1,8 +1,9 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, Bug, ChevronRight, FileCode, FlaskConical, GitBranch, GitPullRequest, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff, Wrench } from "lucide-react"
 import { feedbackCommand } from "@commit/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@commit/shared"
 import { Button } from "@/components/ui/button"
+import { ByLiteLLM, CommitBrand } from "../brand"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
@@ -136,7 +137,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Commit` : "New session · Commit"
+    document.title = session ? `${session.title} · LiteLLM Commit` : "New session · LiteLLM Commit"
   }, [session])
 
   React.useEffect(() => {
@@ -193,7 +194,7 @@ export function SessionView({
   }
 
   const label = session ? "Follow-up message" : "Message"
-  const placeholder = !session ? "Describe a task or ask a question…"
+  const placeholder = !session ? "Describe a feature, bug fix, or PR to ship…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
@@ -258,22 +259,63 @@ export function SessionView({
     </form>
   </>
 
+  const applyStarter = (text: string) => {
+    if (mentionsEnabled && editor.current) {
+      editor.current.setText(text)
+    } else {
+      setDraft({ text, mentions: [] })
+      promptRef.current?.focus()
+    }
+  }
+
   const { files, filesTruncated } = timeline
-  if (!session) return (
-    <section className="home">
-      <div className="home-content">
-        <h1>What are we building?</h1>
-        <div className="home-prompt">{composer}</div>
-        <div>
-          <div className="session-access">
-            <GitHubSessionAccess onManage={onManageRepositories} />
-            <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+  if (!session) {
+    const activeCount = sessions.filter(item => item.status === "running" || item.status === "waiting_approval").length
+    const pulseText = activeCount > 0
+      ? `${activeCount} active · ${sessions.length} ${sessions.length === 1 ? "session" : "sessions"}`
+      : sessions.length > 0
+        ? `${sessions.length} ${sessions.length === 1 ? "session" : "sessions"} · Ready to ship`
+        : "Ready to ship"
+    return (
+      <section className="home">
+        <div className="home-content">
+          <header className="home-hero">
+            <div className="home-meta">
+              <CommitBrand />
+              <ByLiteLLM pill />
+              <span className="home-pulse" data-active={activeCount > 0 ? "true" : undefined}>
+                <span className="home-pulse-dot" aria-hidden />
+                {pulseText}
+              </span>
+            </div>
+            <h1>What are we shipping?</h1>
+          </header>
+          <div className="home-prompt">{composer}</div>
+          <div>
+            <div className="home-starters" aria-label="Quick start tasks">
+              <button type="button" onClick={() => applyStarter("Implement and open a PR for ")}>
+                <GitPullRequest size={14} aria-hidden />Ship a PR
+              </button>
+              <button type="button" onClick={() => applyStarter("Investigate, fix, and add a regression test for ")}>
+                <Bug size={14} aria-hidden />Fix a bug
+              </button>
+              <button type="button" onClick={() => applyStarter("Add unit and integration test coverage for ")}>
+                <FlaskConical size={14} aria-hidden />Add tests
+              </button>
+              <button type="button" onClick={() => applyStarter("Refactor and simplify ")}>
+                <Wrench size={14} aria-hidden />Refactor code
+              </button>
+            </div>
+            <div className="session-access">
+              <GitHubSessionAccess onManage={onManageRepositories} />
+              <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+            </div>
+            <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />
           </div>
-          <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />
         </div>
-      </div>
-    </section>
-  )
+      </section>
+    )
+  }
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const childSessions = sessions

@@ -2,20 +2,64 @@
   container: home / inline-size;
   display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto;
   padding: clamp(30px, 6dvh, 76px) var(--ui-gutter);
+  background: radial-gradient(760px 320px at 50% 0%, color-mix(in srgb, var(--ui-accent) 9%, transparent), transparent 72%);
 }
 .home-content {
   display: grid; grid-template: minmax(min-content, 1fr) auto minmax(min-content, 1fr) / minmax(0, 1fr);
   width: 100%; max-width: 760px; flex: 1; margin: 0 auto;
 }
-.home-content h1 { align-self: end; }
-.home h1 {
-  margin: 0 0 24px; font-size: clamp(29px, 2.7vw, 40px);
-  line-height: 1.13; letter-spacing: -.05em; font-weight: 570; text-wrap: balance;
+.home-hero { align-self: end; display: grid; gap: 14px; margin-bottom: 22px; }
+.home-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.home-meta .commit-brand { font-size: 16px; min-height: auto; gap: 8px; }
+.home-meta .commit-brand img { width: 20px; height: 20px; }
+.home-pulse {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 10px; border-radius: 999px;
+  border: 1px solid var(--ui-border); background: var(--ui-subtle);
+  color: var(--ui-muted); font: 500 12px/1 var(--ui-font-mono); letter-spacing: -.01em;
 }
-.home .composer { --input-min: clamp(80px, 11dvh, 112px); --input-size: 17px; --inset: 16px; border-radius: 20px; }
+.home-pulse-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--ui-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-success) 20%, transparent);
+}
+.home-pulse[data-active="true"] {
+  color: var(--ui-foreground);
+  border-color: color-mix(in srgb, var(--ui-success) 38%, var(--ui-border));
+}
+.home h1 {
+  margin: 0; font-size: clamp(31px, 3vw, 42px);
+  line-height: 1.09; letter-spacing: -.05em; font-weight: 600; text-wrap: balance;
+}
+.home .composer {
+  --input-min: clamp(80px, 11dvh, 112px); --input-size: 17px; --inset: 16px;
+  border-radius: 20px; border: 1px solid var(--ui-border);
+  transition: border-color 140ms, box-shadow 140ms;
+}
+.home .composer:focus-within {
+  border-color: color-mix(in srgb, var(--ui-accent) 62%, var(--ui-border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 16%, transparent);
+}
+.home .composer-send:enabled { background: #1D4ED8; color: #fff; }
 .home .composer-actions { margin-block-start: 12px; }
+.home-starters {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: 14px;
+}
+.home-starters button {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 32px; padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--ui-border); background: var(--ui-subtle);
+  color: var(--ui-muted); font-size: 12.5px; font-weight: 480;
+  transition: background-color 120ms, border-color 120ms, color 120ms;
+}
+.home-starters button:hover, .home-starters button:focus-visible {
+  background: var(--ui-secondary);
+  border-color: color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border));
+  color: var(--ui-foreground);
+}
 .session-access, .home-bots-heading { display: flex; flex-wrap: wrap; align-items: center; }
-.session-access { gap: 2px; margin: 6px 0 0 4px; }
+.session-access { gap: 2px; margin: 10px 0 0 0; }
 .session-access button, .home-bots-heading button {
   display: inline-flex; align-items: center; gap: 7px; min-height: var(--ui-control-height);
   color: var(--ui-muted); font-size: 13.5px; font-weight: 470;
@@ -44,7 +88,7 @@
   .home-bots { grid-template-columns: minmax(0, 1fr); }
   .home .composer { --input-size: 16px; --inset: 12px; --input-min: 120px; border-radius: 18px; }
   .session-access { margin-left: -4px; }
-  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); margin-bottom: 22px; }
+  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); }
 }
 @media (max-width: 720px) {
   .home { padding-top: clamp(30px, 5vh, 56px); }
