@@ -50,6 +50,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     return {
       user,
       directoryId: account?.id ?? null,
+      credentialsEnabled: Boolean(config.credentials),
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.

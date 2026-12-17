@@ -10,6 +10,7 @@ import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
+import { SavedCredentials } from "./Credentials"
 import { GitHubAccess } from "./GitHubAccess"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
@@ -18,7 +19,7 @@ import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "credentials" | "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -59,6 +60,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
+  if (account?.credentialsEnabled) groups[0].items.splice(1, 0, ["credentials", "Credentials", KeyRound])
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = visible.includes(section) ? section : "profile"
   return <div className="settings-layout">
@@ -72,6 +74,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     </SidebarPane>
     <div className="management-panel" key={active}>
       <div className="panel-content settings-content">
+        {active === "credentials" && <SavedCredentials />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}

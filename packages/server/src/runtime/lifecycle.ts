@@ -54,7 +54,8 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { SessionCredentials, supportsCredentials } from "./credential-attachments.js"
+import { acpPeerToken, credentialAccess, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -973,6 +974,7 @@ export class SessionOrchestrator {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    if (session.status === "archived") throw taskError(409, "This session has ended.")
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
@@ -1684,6 +1686,9 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
+    const credentialEndpoint = this.config.credentials && allowTools && !source && supportsCredentials(session)
+      && userId === session.userId ? credentialAccess(this.config, run.id) : undefined
+    if (credentialEndpoint) secrets.push(credentialEndpoint.token)
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)
     secrets.push(orchestration.token)
@@ -1703,7 +1708,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation: delegationPayload, sessionLookup, credentialAccess: credentialEndpoint, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
@@ -2307,6 +2312,25 @@ export class SessionOrchestrator {
     return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined }
   }
 
+  private async clearCredentials(sessionId: string) {
+    if (!this.config.credentials) return
+    const credentials = new SessionCredentials(this.store, this.config.credentials, this.config.sessionSecret)
+    const state = await credentials.read(sessionId)
+    if (state) await credentials.revoke(sessionId, state.user).catch(() => console.warn("Credential deletion queued for retry"))
+  }
+
+  async endSession(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session || !supportsCredentials(session)) throw taskError(409, "This session cannot be ended.")
+    if (session.sandboxId) await this.checkpointAndRelease(sessionId)
+    await this.store.withSession(sessionId, async (tx, current) => {
+      if (current.sandboxId || await tx.hasUnfinishedRun(sessionId)) throw new SessionBusy()
+      await tx.updateSession(sessionId, { status: "archived" })
+      await tx.appendEvent(sessionId, null, "status", { message: "Session ended." })
+    })
+    await this.clearCredentials(sessionId)
+  }
+
   async deleteSession(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
@@ -2314,7 +2338,9 @@ export class SessionOrchestrator {
       throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
     }
     if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
-    return this.store.deleteSession(sessionId)
+    const deleted = await this.store.deleteSession(sessionId)
+    if (deleted) await this.clearCredentials(sessionId)
+    return deleted
   }
 
   async sendQueuedTurnNow(sessionId: string, activeRunId: string, queuedRunId: string): Promise<boolean> {

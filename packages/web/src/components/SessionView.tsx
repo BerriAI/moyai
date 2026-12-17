@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import { SessionCredentials } from "./Credentials"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
@@ -49,6 +50,7 @@ interface SessionViewProps {
   onSelectSession: (id: string) => void
   onViewBots: () => void
   pendingSkill?: SkillRef
+  credentialsEnabled?: boolean
   mentionsEnabled: boolean
   allowToolChoice?: boolean
   onOpenSlackSettings?: () => void
@@ -59,6 +61,7 @@ interface SessionViewProps {
   onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
+  onEndSession?: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
@@ -85,7 +88,7 @@ export function SessionView({
   onSelectSession,
   onViewBots,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings,
+  credentialsEnabled, mentionsEnabled, allowToolChoice, onOpenSlackSettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -93,6 +96,7 @@ export function SessionView({
   onSubmitPrompt,
   onInterrupt,
   onCheckpoint,
+  onEndSession,
   onSwitchHarness,
   onDecideApproval,
   onSendNow,
@@ -274,6 +278,8 @@ export function SessionView({
     </section>
   )
 
+  const canAttach = credentialsEnabled && !session.botId && !session.taskKey && !session.parentSessionId
+    && !session.automationId && session.status !== "archived"
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const childSessions = sessions
     .filter(item => item.parentSessionId === session.id)
@@ -341,6 +347,12 @@ export function SessionView({
               setFilesOpen(!filesOpen)
             }} />}
           <ComputerButton computer={computer} />
+          {canAttach && onEndSession && !running && <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
+            onClick={() => {
+              if (window.confirm("End this session? Your transcript will stay available. Temporary values will be deleted and saved credentials detached.")) {
+                void perform(onEndSession)
+              }
+            }}>End session</Button>}
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
               title={computer.open ? "Close Computer before pausing" : undefined}
@@ -356,7 +368,11 @@ export function SessionView({
             followUpRuns={followUpRuns} activeRunId={runningRunId}
             compactionStartedAt={compactionStartedAt}
             onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />
-          <div className="composer-wrap">{composer}</div>
+          <div className="composer-wrap">
+            {canAttach &&
+              <SessionCredentials key={session.id} session={session.id} running={running} />}
+            {session.status !== "archived" && composer}
+          </div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}

@@ -152,6 +152,12 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
+  credentials: z.object({
+    url: z.string().transform(value => gatewayRoot(value, "MOYAI_CREDENTIAL_GATEWAY")),
+    signingKey: z.string().min(32),
+    installation: z.string().trim().min(1).max(128),
+    organization: z.string().trim().min(1).optional(),
+  }).optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
@@ -323,6 +329,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    credentials: env.MOYAI_CREDENTIAL_GATEWAY && ["accounts", "litellm"].includes(env.MOYAI_AUTH_MODE ?? "") ? {
+      url: env.MOYAI_CREDENTIAL_GATEWAY,
+      signingKey: env.MOYAI_CREDENTIAL_SIGNING_KEY,
+      installation: env.MOYAI_CREDENTIAL_INSTALLATION,
+      organization: env.MOYAI_CREDENTIAL_ORGANIZATION,
+    } : undefined,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,

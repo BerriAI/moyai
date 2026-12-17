@@ -1,5 +1,7 @@
 import type {
   Approval,
+  CredentialRequest,
+  CredentialView,
   Automation,
   Blueprint,
   Bot,
@@ -111,7 +113,15 @@ function slackChanged<T>(result: T) {
   return result
 }
 
+const credentialsPath = (session?: string) => session ? `/api/sessions/${encodeURIComponent(session)}/credentials` : "/api/credentials"
+
 export const api = {
+  credentials: (session?: string) => req<CredentialView>(credentialsPath(session)),
+  pendingCredential: (session: string) => req<{ request?: CredentialRequest }>(`${credentialsPath(session)}?pending=true`),
+  attachCredential: (session: string, data: object) => req(credentialsPath(session), { method: "POST", body: JSON.stringify(data) }),
+  removeCredential: (session: string, id?: string) => req(credentialsPath(session) + (id ? `/${id}` : ""), { method: "DELETE" }),
+  deleteCredential: (id: string) => req(`/api/credentials/${id}`, { method: "DELETE" }),
+  rotateCredential: (id: string, value: string) => req(`/api/credentials/${id}`, { method: "PATCH", body: JSON.stringify({ value }) }),
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
@@ -218,6 +228,7 @@ export const api = {
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  endSession: (id: string) => req(`/api/sessions/${encodeURIComponent(id)}/end`, { method: "POST" }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {

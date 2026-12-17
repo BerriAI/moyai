@@ -103,6 +103,7 @@ export function registerProxyApiAuthentication(
     ].includes(path)) return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
+    if (request.method === "POST" && path === "/api/internal/credentials/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return

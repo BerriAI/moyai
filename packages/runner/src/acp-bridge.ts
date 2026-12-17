@@ -1988,6 +1988,8 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    req.additionalServers?.credentials && entry.capabilities?.mcpCapabilities?.http ?
+                      "When a task needs a secret, use request_credential with the reason and exact environment variable or gateway server ID. Never ask for values in chat. Use run_with_credential for shell and SDK commands or call_with_credential for gateway tools. Respect a skip. Never display or persist a secret." : null,
                     req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,

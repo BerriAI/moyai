@@ -28,6 +28,7 @@ import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
+import { registerCredentials } from "./credentials.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
@@ -103,6 +104,7 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   sessionLookup?: { token?: string }
+  credentialAccess?: { token: string }
   orchestration?: { token?: string }
   hindsight?: { token?: string }
   acpPeerToken?: string
@@ -115,6 +117,7 @@ function collectTurnSecrets(req: {
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.skills) secrets.push(req.skills.token)
+  if (req.credentialAccess) secrets.push(req.credentialAccess.token)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
@@ -137,7 +140,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
+const localMcpRoutes = new Set(["/credentials/mcp", "/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -174,6 +177,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  const credentials = registerCredentials(app, workspaceDir)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
@@ -843,6 +847,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
+          const credentialServer = credentials.begin(parsed.credentialAccess, controller.signal, value => secrets.push(value))
+          if (credentialServer) additionalServers.credentials = credentialServer
+          delete parsed.credentialAccess
           const waitServer = waits.begin(controller.signal)
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
@@ -866,6 +873,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => credentials.end())
       .finally(() => waits.end())
       .finally(async () => {
         if (resumePreparation) {
