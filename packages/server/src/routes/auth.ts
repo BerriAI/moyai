@@ -69,7 +69,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const preference = ModelPreferenceInput.parse(request.body)
     await store.putSetting(modelPreferenceKey(directoryId(user)), preference)
-    return preference
+    return { ok: true }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

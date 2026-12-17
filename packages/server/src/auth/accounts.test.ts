@@ -266,7 +266,9 @@ describe("accounts, roles and settings", () => {
     await call("POST", "/api/admin/users", admin, { name: "Grace", role: "member", ...login })
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
     assert.equal((await call("GET", "/api/me", member)).json().preferredModelId, undefined)
-    assert.equal((await call("PUT", path, member, { modelId })).statusCode, 200)
+    const saved = await call("PUT", path, member, { modelId })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), { ok: true })
     for (const invalid of [{ modelId: " " }, { modelId: "x".repeat(513) }, { modelId, userId: "other" }]) {
       assert.equal((await call("PUT", path, member, invalid)).statusCode, 400)
     }
