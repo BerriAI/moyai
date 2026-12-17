@@ -3,6 +3,10 @@ import {
   type KeyObject,
 } from "node:crypto"
 import { z } from "zod"
+import {
+  AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
+  type WorkloadIdentitySettingsView, type WorkloadIdentityTarget, type WorkloadSubjectKey,
+} from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
@@ -11,16 +15,47 @@ import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
 import { findDirectoryUser } from "./accounts.js"
 
+export { DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, type WorkloadSubjectKey }
+
 /** Matches the short-lived tokens cloud providers expect from workload identity federation. */
 export const WORKLOAD_TOKEN_TTL_SECONDS = 300
 
-export const WORKLOAD_SUBJECT_KEYS = ["user_id", "user_email", "team_id", "session_id"] as const
-export type WorkloadSubjectKey = (typeof WORKLOAD_SUBJECT_KEYS)[number]
-export const DEFAULT_WORKLOAD_SUBJECT_KEYS: readonly WorkloadSubjectKey[] = ["user_id"]
-
 const SETTING_KEY = "workload_identity_signing"
+const CONFIG_SETTING_KEY = "workload_identity"
 const CAPABILITY_PURPOSE = "workload-identity-turn"
 const KEY_CACHE_MS = 60_000
+const SETTINGS_CACHE_MS = 10_000
+
+// RFC 7519 audiences are case-sensitive StringOrURI values; printable ASCII without spaces.
+const AUDIENCE_PATTERN = /^[\x21-\x7e]+$/
+
+const Target = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  provider: z.enum(WORKLOAD_TARGET_PROVIDERS),
+  audience: z.string().trim().min(1).max(512).regex(AUDIENCE_PATTERN, "Audience must be printable ASCII without spaces"),
+  roleArn: z.string().trim().max(2048).optional(),
+  region: z.string().trim().max(64).regex(/^[a-z0-9-]*$/).optional(),
+  subjectKeys: z.array(z.enum(WORKLOAD_SUBJECT_KEYS)).min(1).max(WORKLOAD_SUBJECT_KEYS.length).optional(),
+  teamId: z.string().trim().max(255).nullish(),
+  notes: z.string().trim().max(500).optional(),
+})
+
+const StoredSettings = z.object({
+  enabled: z.boolean(),
+  targets: z.array(Target).max(100).default([]),
+})
+type StoredSettings = z.infer<typeof StoredSettings>
+
+export const WorkloadIdentityInput = z.object({
+  enabled: z.boolean(),
+  targets: z.array(Target.extend({ id: Target.shape.id.optional() })).max(100),
+})
+export type WorkloadIdentityInput = z.infer<typeof WorkloadIdentityInput>
+
+export class WorkloadSettingsError extends Error {
+  readonly statusCode = 400
+}
 
 const StoredKeys = z.object({
   keys: z.array(z.object({
@@ -62,10 +97,6 @@ export class WorkloadTokenDenied extends Error {
   constructor(message: string, readonly statusCode = 403) { super(message) }
 }
 
-export function workloadIdentityEnabled(config: AppConfig): boolean {
-  return config.workloadIdentity
-}
-
 /**
  * Deployment-local OIDC issuer for workload identity federation: every active
  * turn can mint short-lived, audience-scoped identity tokens that cloud
@@ -75,26 +106,98 @@ export function workloadIdentityEnabled(config: AppConfig): boolean {
  */
 export class WorkloadIdentity {
   readonly issuer: string
+  /** Why this deployment cannot issue tokens, or null when it can. */
+  readonly requirement: string | null
   private readonly box: SecretBox
   private cached?: { keys: SigningKey[]; until: number }
   private loading?: Promise<SigningKey[]>
+  private settingsCache?: { stored: { settings: StoredSettings; updatedAt: string } | null; until: number }
 
   constructor(
     private readonly config: AppConfig,
     private readonly store: Store,
     private readonly now: () => number = Date.now,
   ) {
+    let requirement: string | null = null
     if (!config.sessionSecret || config.sessionSecret === DEFAULT_SESSION_SECRET || config.sessionSecret.length < 32) {
-      throw new Error("MOYAI_WORKLOAD_IDENTITY requires MOYAI_SESSION_SECRET with at least 32 characters.")
+      requirement = "Workload identity requires MOYAI_SESSION_SECRET with at least 32 characters."
     }
-    const issuer = stripTrailingSlashes(config.publicUrl.trim())
-    const url = new URL(issuer)
-    // AWS and GCP only trust HTTPS issuers; keep localhost available for development.
-    if (url.protocol !== "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") {
-      throw new Error("MOYAI_WORKLOAD_IDENTITY requires an https MOYAI_PUBLIC_URL: cloud providers only trust HTTPS issuers.")
+    let issuer = ""
+    try {
+      issuer = stripTrailingSlashes(config.publicUrl.trim())
+      const url = new URL(issuer)
+      // AWS and GCP only trust HTTPS issuers; keep localhost available for development.
+      if (url.protocol !== "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") {
+        requirement ??= "Workload identity requires an https MOYAI_PUBLIC_URL: cloud providers only trust HTTPS issuers."
+      }
+    } catch {
+      issuer = ""
+      requirement ??= "Workload identity requires a valid https MOYAI_PUBLIC_URL."
     }
     this.issuer = issuer
+    this.requirement = requirement
     this.box = new SecretBox(config.sessionSecret, "moyai-workload-identity-v1")
+  }
+
+  /**
+   * Whether tokens may be issued right now. Admin settings win; the
+   * MOYAI_WORKLOAD_IDENTITY environment value is the default until an admin
+   * saves. Replicas pick up changes within a few seconds.
+   */
+  async enabled(): Promise<boolean> {
+    if (this.requirement) return false
+    const stored = await this.settings()
+    return stored ? stored.settings.enabled : this.config.workloadIdentity
+  }
+
+  async view(): Promise<WorkloadIdentitySettingsView> {
+    const stored = await this.settings()
+    return {
+      enabled: await this.enabled(),
+      requirement: this.requirement,
+      issuer: this.issuer,
+      discoveryUrl: this.issuer && `${this.issuer}/.well-known/openid-configuration`,
+      jwksUrl: this.issuer && `${this.issuer}/.well-known/jwks.json`,
+      subjectKeys: WORKLOAD_SUBJECT_KEYS,
+      defaultSubjectKeys: DEFAULT_WORKLOAD_SUBJECT_KEYS,
+      targets: stored?.settings.targets ?? [],
+      updatedAt: stored?.updatedAt ?? null,
+    }
+  }
+
+  async save(input: WorkloadIdentityInput): Promise<WorkloadIdentitySettingsView> {
+    if (input.enabled && this.requirement) throw new WorkloadSettingsError(this.requirement)
+    const targets = input.targets.map(target => {
+      if (target.provider === "aws" && !AWS_ROLE_ARN_PATTERN.test(target.roleArn ?? "")) {
+        throw new WorkloadSettingsError(`Enter a valid IAM role ARN for "${target.name}", like arn:aws:iam::123456789012:role/my-role.`)
+      }
+      return {
+        ...target,
+        id: target.id ?? randomUUID(),
+        roleArn: target.provider === "aws" ? target.roleArn : undefined,
+        region: target.provider === "aws" && target.region ? target.region : undefined,
+        teamId: target.teamId || null,
+      }
+    })
+    await this.store.putSetting(CONFIG_SETTING_KEY, { enabled: input.enabled, targets } satisfies StoredSettings)
+    this.settingsCache = undefined
+    return this.view()
+  }
+
+  /** The configured targets a session of this team may be told about. */
+  async targetsFor(teamId: string | undefined): Promise<WorkloadIdentityTarget[]> {
+    const stored = await this.settings()
+    if (!stored?.settings.enabled) return []
+    return stored.settings.targets.filter(target => !target.teamId || target.teamId === teamId)
+  }
+
+  private async settings(): Promise<{ settings: StoredSettings; updatedAt: string } | null> {
+    if (this.settingsCache && this.settingsCache.until > this.now()) return this.settingsCache.stored
+    const setting = await this.store.getSetting(CONFIG_SETTING_KEY)
+    const parsed = setting ? StoredSettings.safeParse(setting.value) : undefined
+    const stored = parsed?.success ? { settings: parsed.data, updatedAt: setting!.updatedAt } : null
+    this.settingsCache = { stored, until: this.now() + SETTINGS_CACHE_MS }
+    return stored
   }
 
   discovery(): Record<string, unknown> {
@@ -139,6 +242,8 @@ export class WorkloadIdentity {
     audience: string,
     subjectKeys?: readonly WorkloadSubjectKey[],
   ): Promise<{ token: string; expiresAt: number; claims: Record<string, unknown> }> {
+    // An admin turning the feature off cuts off capabilities already inside sandboxes.
+    if (!(await this.enabled())) throw new WorkloadTokenDenied("Workload identity token request denied")
     const grant = this.box.open<SealedTurnGrant>(CAPABILITY_PURPOSE, capability)
     if (!grant || grant.expires <= this.now()) throw new WorkloadTokenDenied("Workload identity token request denied")
     const run = await this.store.getRun(grant.runId)
@@ -244,7 +349,36 @@ export class WorkloadIdentity {
   }
 }
 
-export function createWorkloadIdentity(config: AppConfig, store: Store, now?: () => number): WorkloadIdentity | undefined {
-  if (!workloadIdentityEnabled(config)) return undefined
-  return new WorkloadIdentity(config, store, now)
+export function createWorkloadIdentity(config: AppConfig, store: Store, now?: () => number): WorkloadIdentity {
+  const identity = new WorkloadIdentity(config, store, now)
+  // Opting in through the environment on a deployment that cannot meet the
+  // requirements is a misconfiguration worth failing fast on at startup.
+  if (config.workloadIdentity && identity.requirement) throw new Error(identity.requirement)
+  return identity
+}
+
+/**
+ * Announced to the agent at the start of every turn, so cloud access works
+ * without anyone writing role ARNs into prompts by hand.
+ */
+export function workloadAccessPrompt(targets: readonly WorkloadIdentityTarget[]): string | undefined {
+  if (!targets.length) return undefined
+  const lines = targets.map(target => {
+    const notes = target.notes ? ` ${target.notes}` : ""
+    const subjectKeys = target.subjectKeys?.length ? ` --subject-keys "${target.subjectKeys.join(" ")}"` : ""
+    if (target.provider === "aws") {
+      const flags = [`--role-arn ${target.roleArn}`, target.region && `--region ${target.region}`,
+        target.audience !== "sts.amazonaws.com" && `--audience ${target.audience}`]
+        .filter(Boolean).join(" ") + subjectKeys
+      return `- ${target.name}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`moyai-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
+    }
+    const kind = target.provider === "gcp" ? "Google Cloud workload identity federation"
+      : target.provider === "vault" ? "HashiCorp Vault JWT auth" : "OIDC federation"
+    return `- ${target.name}: ${kind}, audience "${target.audience}".${notes} Mint an identity token with \`moyai-oidc token --audience ${target.audience}${subjectKeys}\`.`
+  })
+  return [
+    "## Cloud access",
+    "This session has OIDC workload identity: the `moyai-oidc` CLI (already on PATH) mints short-lived identity tokens that cloud providers exchange for temporary credentials. Tokens only work while this turn is active; no stored cloud secrets are involved. Use these targets when the task needs them:",
+    ...lines,
+  ].join("\n")
 }

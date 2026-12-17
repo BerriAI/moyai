@@ -1,7 +1,9 @@
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
+import type { AppConfig } from "../config.js"
+import { getRequestUser } from "../auth/auth.js"
 import {
-  WORKLOAD_SUBJECT_KEYS, WorkloadTokenDenied, type WorkloadIdentity,
+  WORKLOAD_SUBJECT_KEYS, WorkloadIdentityInput, WorkloadTokenDenied, type WorkloadIdentity,
 } from "../auth/workload-identity.js"
 
 const TokenRequestSchema = z.object({
@@ -13,26 +15,21 @@ const TokenRequestSchema = z.object({
 
 /**
  * Workload identity OIDC issuer endpoints. Discovery and JWKS are public by
- * design — cloud providers fetch them to verify token signatures. The token
- * endpoint authenticates its own sealed per-turn capability.
+ * design — cloud providers fetch them to verify token signatures — but stay
+ * 404 while the feature is off (also keeping the static web fallback from
+ * serving index.html on these extensionless paths). The token endpoint
+ * authenticates its own sealed per-turn capability. Admins configure the
+ * feature and its cloud targets in Settings.
  */
-export function registerWorkloadIdentityRoutes(app: FastifyInstance, identity: WorkloadIdentity | undefined): void {
-  if (!identity) {
-    // Explicit 404s: without them the static web fallback would serve the UI's
-    // index.html on these extensionless paths and confuse provider discovery.
-    for (const path of ["/.well-known/openid-configuration", "/.well-known/jwks.json"]) {
-      app.get(path, async (_request, reply) =>
-        reply.code(404).send({ error: "Workload identity is not enabled on this deployment." }))
-    }
-    return
-  }
-
+export function registerWorkloadIdentityRoutes(app: FastifyInstance, config: AppConfig, identity: WorkloadIdentity): void {
   app.get("/.well-known/openid-configuration", async (_request, reply) => {
+    if (!(await identity.enabled())) return reply.code(404).send({ error: "Workload identity is not enabled on this deployment." })
     reply.header("cache-control", "public, max-age=300")
     return identity.discovery()
   })
 
   app.get("/.well-known/jwks.json", async (_request, reply) => {
+    if (!(await identity.enabled())) return reply.code(404).send({ error: "Workload identity is not enabled on this deployment." })
     reply.header("cache-control", "public, max-age=300")
     return identity.jwks()
   })
@@ -50,5 +47,19 @@ export function registerWorkloadIdentityRoutes(app: FastifyInstance, identity: W
       if (error instanceof WorkloadTokenDenied) return reply.code(error.statusCode).send({ error: error.message })
       throw error
     }
+  })
+
+  app.get("/api/admin/workload-identity", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure workload identity." })
+    return identity.view()
+  })
+
+  app.put("/api/admin/workload-identity", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure workload identity." })
+    return identity.save(WorkloadIdentityInput.parse(request.body))
   })
 }

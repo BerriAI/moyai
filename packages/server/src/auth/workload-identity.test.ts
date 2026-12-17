@@ -6,7 +6,9 @@ import { loadConfig } from "../config.js"
 import { MemoryStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
-import { createWorkloadIdentity, WorkloadIdentity, WorkloadTokenDenied } from "./workload-identity.js"
+import {
+  createWorkloadIdentity, workloadAccessPrompt, WorkloadIdentity, WorkloadSettingsError, WorkloadTokenDenied,
+} from "./workload-identity.js"
 
 const SECRET = "workload-identity-test-secret-0123456789"
 
@@ -55,19 +57,95 @@ async function verifyAgainstJwks(identity: WorkloadIdentity, token: string) {
 }
 
 describe("workload identity issuer", () => {
-  it("is disabled by default", () => {
-    assert.equal(createWorkloadIdentity(loadConfig({
+  it("is disabled by default", async () => {
+    const identity = createWorkloadIdentity(loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
-    }), new MemoryStore()), undefined)
+    }), new MemoryStore())
+    assert.equal(await identity.enabled(), false)
+    assert.equal((await identity.view()).requirement, null)
   })
 
-  it("rejects the default session secret and non-https issuers", () => {
-    assert.throws(() => new WorkloadIdentity(loadConfig({
+  it("rejects the default session secret and non-https issuers when the environment opts in", () => {
+    assert.throws(() => createWorkloadIdentity(loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_WORKLOAD_IDENTITY: "true",
     }), new MemoryStore()), /MOYAI_SESSION_SECRET/)
-    assert.throws(() => new WorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://moyai.example.test" }), new MemoryStore()),
+    assert.throws(() => createWorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://moyai.example.test" }), new MemoryStore()),
       /https/)
-    assert.ok(new WorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://localhost:8787" }), new MemoryStore()))
+    assert.ok(createWorkloadIdentity(testConfig({ MOYAI_PUBLIC_URL: "http://localhost:8787" }), new MemoryStore()))
+  })
+
+  it("surfaces unmet requirements instead of enabling, and refuses to enable over them", async () => {
+    const identity = createWorkloadIdentity(loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_PUBLIC_URL: "http://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
+    }), new MemoryStore())
+    assert.match(identity.requirement ?? "", /https/)
+    assert.equal(await identity.enabled(), false)
+    await assert.rejects(identity.save({ enabled: true, targets: [] }), WorkloadSettingsError)
+    // Saving targets while staying disabled is fine: admins can prepare first.
+    await identity.save({ enabled: false, targets: [] })
+  })
+
+  it("lets admin settings override the environment default and gate token issuing", async () => {
+    const store = new MemoryStore()
+    await activeTurnFixture(store)
+    const identity = new WorkloadIdentity(testConfig(), store)
+    const { capability } = identity.turnGrant(binding)
+    await identity.issueTurnToken(capability, "aud")
+
+    const disabled = await identity.save({ enabled: false, targets: [] })
+    assert.equal(disabled.enabled, false)
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+
+    const enabled = await identity.save({
+      enabled: true,
+      targets: [{ name: "Prod deployer", provider: "aws", audience: "sts.amazonaws.com", roleArn: "arn:aws:iam::123456789012:role/prod", region: "us-east-1" }],
+    })
+    assert.equal(enabled.enabled, true)
+    assert.equal(enabled.targets.length, 1)
+    assert.ok(enabled.targets[0].id, "the server assigns target ids")
+    await identity.issueTurnToken(capability, "aud")
+
+    // Env-off deployments can enable purely through settings (replicas see it within the cache window).
+    const envOff = new WorkloadIdentity(testConfig({ MOYAI_WORKLOAD_IDENTITY: "false" }), store)
+    assert.equal(await envOff.enabled(), true)
+  })
+
+  it("validates AWS targets and scopes targets to teams", async () => {
+    const store = new MemoryStore()
+    const identity = new WorkloadIdentity(testConfig(), store)
+    await assert.rejects(identity.save({
+      enabled: true,
+      targets: [{ name: "bad", provider: "aws", audience: "sts.amazonaws.com", roleArn: "arn:aws:iam::123:role/short-account" }],
+    }), WorkloadSettingsError)
+
+    await identity.save({
+      enabled: true,
+      targets: [
+        { name: "Everyone", provider: "custom", audience: "api.example.test" },
+        { name: "Platform only", provider: "vault", audience: "vault.example.test", teamId: "team-platform" },
+      ],
+    })
+    assert.deepEqual((await identity.targetsFor("team-platform")).map(target => target.name), ["Everyone", "Platform only"])
+    assert.deepEqual((await identity.targetsFor("team-data")).map(target => target.name), ["Everyone"])
+    assert.deepEqual((await identity.targetsFor(undefined)).map(target => target.name), ["Everyone"])
+
+    await identity.save({ enabled: false, targets: (await identity.view()).targets })
+    assert.deepEqual(await identity.targetsFor("team-platform"), [], "disabled means no announced targets")
+  })
+
+  it("announces configured targets as a turn prompt with ready-to-run commands", () => {
+    assert.equal(workloadAccessPrompt([]), undefined)
+    const prompt = workloadAccessPrompt([
+      {
+        id: "t1", name: "Prod deployer", provider: "aws", audience: "sts.amazonaws.com",
+        roleArn: "arn:aws:iam::123456789012:role/prod", region: "us-east-1", notes: "Staging account only.",
+      },
+      { id: "t2", name: "Vault CI", provider: "vault", audience: "vault.example.test", subjectKeys: ["user_id", "team_id"] },
+    ])!
+    assert.match(prompt, /## Cloud access/)
+    assert.match(prompt, /moyai-oidc aws-credential-process --role-arn arn:aws:iam::123456789012:role\/prod --region us-east-1/)
+    assert.match(prompt, /Staging account only\./)
+    assert.match(prompt, /moyai-oidc token --audience vault.example.test --subject-keys "user_id team_id"/)
   })
 
   it("mints RS256 tokens that verify against its own persisted JWKS", async () => {
@@ -244,9 +322,75 @@ describe("workload identity issuer", () => {
     })
     t.after(close)
     assert.equal((await app.inject({ method: "GET", url: "/.well-known/jwks.json" })).statusCode, 404)
+    assert.equal((await app.inject({ method: "GET", url: "/.well-known/openid-configuration" })).statusCode, 404)
     assert.equal((await app.inject({
       method: "POST", url: "/api/internal/workload-identity/token",
       payload: { capability: "x", audience: "aud" },
-    })).statusCode, 404)
+    })).statusCode, 403)
+  })
+
+  it("lets admins configure the feature and targets through the settings API", async t => {
+    // Dev mode: every request acts as the deployment admin.
+    const { app, close } = await createServer({
+      config: loadConfig({
+        MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: SECRET,
+      }),
+      sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    t.after(close)
+
+    const view = await app.inject({ method: "GET", url: "/api/admin/workload-identity" })
+    assert.equal(view.statusCode, 200)
+    const initial = JSON.parse(view.body)
+    assert.equal(initial.enabled, false)
+    assert.equal(initial.requirement, null)
+    assert.equal(initial.issuer, "https://moyai.example.test")
+    assert.equal(initial.jwksUrl, "https://moyai.example.test/.well-known/jwks.json")
+
+    // The issuer endpoints follow the saved setting without a restart.
+    assert.equal((await app.inject({ method: "GET", url: "/.well-known/jwks.json" })).statusCode, 404)
+    const enabled = await app.inject({
+      method: "PUT", url: "/api/admin/workload-identity",
+      payload: {
+        enabled: true,
+        targets: [{
+          name: "Prod deployer", provider: "aws", audience: "sts.amazonaws.com",
+          roleArn: "arn:aws:iam::123456789012:role/prod", region: "us-east-1", subjectKeys: ["user_id"],
+        }],
+      },
+    })
+    assert.equal(enabled.statusCode, 200)
+    const saved = JSON.parse(enabled.body)
+    assert.equal(saved.enabled, true)
+    assert.equal(saved.targets[0].name, "Prod deployer")
+    assert.ok(saved.targets[0].id)
+    assert.equal((await app.inject({ method: "GET", url: "/.well-known/jwks.json" })).statusCode, 200)
+    assert.equal((await app.inject({ method: "GET", url: "/.well-known/openid-configuration" })).statusCode, 200)
+
+    const badTarget = await app.inject({
+      method: "PUT", url: "/api/admin/workload-identity",
+      payload: { enabled: true, targets: [{ name: "bad", provider: "aws", audience: "sts.amazonaws.com", roleArn: "not-an-arn" }] },
+    })
+    assert.equal(badTarget.statusCode, 400)
+
+    const disabled = await app.inject({
+      method: "PUT", url: "/api/admin/workload-identity", payload: { enabled: false, targets: [] },
+    })
+    assert.equal(disabled.statusCode, 200)
+    assert.equal((await app.inject({ method: "GET", url: "/.well-known/jwks.json" })).statusCode, 404)
+  })
+
+  it("keeps the settings API away from unauthenticated callers", async t => {
+    // Proxy mode: no identity headers means no user at all.
+    const { app, close } = await createServer({
+      config: testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }),
+      sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    t.after(close)
+    assert.equal((await app.inject({ method: "GET", url: "/api/admin/workload-identity" })).statusCode, 401)
+    assert.equal((await app.inject({
+      method: "PUT", url: "/api/admin/workload-identity", payload: { enabled: false, targets: [] },
+    })).statusCode, 401)
   })
 })

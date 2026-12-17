@@ -257,7 +257,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
-  registerWorkloadIdentityRoutes(app, workloadIdentity)
+  registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
