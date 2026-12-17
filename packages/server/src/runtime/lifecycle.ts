@@ -2362,6 +2362,11 @@ export class SessionOrchestrator {
       if (!activity.canRelease) {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
+      if ((activity.sessionId != null && activity.sessionId !== session.id) ||
+          (activity.sandboxId !== undefined && activity.sandboxId !== session.sandboxId) ||
+          activity.writerEpoch > session.writerEpoch) {
+        throw new StaleSandboxError(session.sandboxId, "its endpoint no longer serves this workspace")
+      }
       if (activity.needsRestore) {
         if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
         await this.store.withSession(sessionId, async (tx, current) => {

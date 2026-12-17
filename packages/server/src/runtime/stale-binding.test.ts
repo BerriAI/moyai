@@ -247,6 +247,34 @@ test("the idle reaper forgets a Terminated sandbox without renewing it", async t
   assert.equal(f.renew.mock.callCount(), 0)
 })
 
+test("the idle reaper releases a legacy sandbox bound to a different session without checkpointing it", async t => {
+  const f = await incidentFixture(t)
+  f.podBySandbox.set("sandbox-1", "http://pod-1.test")
+  const runner = f.healthy("sandbox-1", "sess-previous-owner", 1)
+  delete runner.activity.sandboxId
+  f.pods.set("http://pod-1.test", runner)
+  await f.store.updateSession(f.session.id, {
+    status: "failed", sandboxId: "sandbox-1", sandboxEndpoint: "http://pod-1.test",
+    writerEpoch: 1, lastActiveAt: new Date(0).toISOString(),
+  })
+  let checkpoints = 0
+  const fetchImpl = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]).endsWith("/checkpoint")) {
+      checkpoints++
+      return Response.json({ code: "STALE_WRITER" }, { status: 409 })
+    }
+    return fetchImpl(...args)
+  })
+  await f.sessions.reapIdleSessions()
+  await f.sessions.reapIdleSessions()
+
+  assert.equal(checkpoints, 0)
+  assert.equal(f.renew.mock.callCount(), 0)
+  assert.equal(f.kill.mock.callCount(), 1)
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
+})
+
 for (const [description, sandboxId, sessionId] of [
   ["another unbound sandbox", "wrong-sandbox", null],
   ["another session", "sandbox-1", "sess-other"],
