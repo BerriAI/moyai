@@ -31,6 +31,7 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-session-id": z.string().optional(),
   "x-litellm-tags": z.string().optional(),
   "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
