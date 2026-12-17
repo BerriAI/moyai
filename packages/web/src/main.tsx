@@ -30,6 +30,7 @@ import {
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -133,16 +134,12 @@ function App({ account, onAccountChange }: {
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
-  const harnessCatalogGeneration = React.useRef(0)
-  const refreshHarnessCatalog = React.useCallback(async (accept: () => boolean = () => true) => {
-    const generation = ++harnessCatalogGeneration.current
-    const result = await api.harnesses()
-    if (!accept() || generation !== harnessCatalogGeneration.current) return
+  const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
     setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
     setDefaults(result.defaults)
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
-  }, [])
+  }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draftChoice)
@@ -699,7 +696,7 @@ function App({ account, onAccountChange }: {
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
-              onCatalogChange={() => { void refreshHarnessCatalog().catch(() => {}) }}
+              onCatalogChange={refreshHarnessCatalog}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
