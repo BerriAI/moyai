@@ -805,6 +805,7 @@ export class SlackWorkspace {
 
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
+    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)
@@ -954,7 +955,8 @@ export class SlackWorkspace {
       if (!await this.inbox.starting(settings.installation, channel, threadTs)
         && !await this.threads.owner(settings.installation, channel, threadTs)) return
     }
-    await this.inbox.receive(request, linkId)
+    const waitingForMention = isChannelReply && await this.steering.asleep(settings.installation, channel, threadTs)
+    await this.inbox.receive(request, linkId, waitingForMention)
   }
 
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
@@ -1030,7 +1032,8 @@ export class SlackWorkspace {
       isCurrentInstallation: async () => {
         const current = await this.current()
         return Boolean(current?.botToken && current.installation === settings.installation
-          && (!admission || await admission.current()))
+          && (!admission || await admission.current())
+          && (!isChannelReply || !await this.steering.ignoresReply(request)))
       },
       loadThreadContext: !direct && threadTs && threadTs !== ts
         ? async () => {
@@ -1058,7 +1061,7 @@ export class SlackWorkspace {
   }
 
   async recover() {
-    await this.inbox.recover()
+    await this.inbox.recover(request => this.steering.asleep(request.installation, request.channel, request.threadTs))
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

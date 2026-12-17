@@ -474,6 +474,22 @@ test("a blank reply after a tool does not replay earlier narration after recover
   assert.deepEqual(notices, [])
 })
 
+test("sleep suppresses a running turn's replies during live delivery and recovery", async t => {
+  const { workspace, start, complete, controls, notices, store } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Done" }]
+  await start()
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "app_mention", channel_type: "channel", channel: "C1", user: "U2",
+      thread_ts: "1700.123", ts: "1700.124", text: "<@U1> sleep" },
+  })
+  await complete()
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
+})
+
 test("queued turns keep their original delivery contract", () => {
   assert.equal(workspaceReply(undefined), undefined)
   const pending = workspaceReply({ kind: "slack", senderId: "U2" })

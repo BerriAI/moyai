@@ -2405,6 +2405,75 @@ test("a tagged sleep silently pauses just this thread until the next mention", a
   assert.equal(starts[2].sessionId, starts[0].sessionId)
 })
 
+test("sleep also ignores untagged prompts and commands delivered late", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.103", "sleep", "U2"))
+  assert.equal(await send(reply("1700.102", "/help", "U3", "message")), undefined)
+  await send(reply("1700.101", "delayed prompt", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("help stays available when a teammate cannot check the owner's account", async t => {
+  const { send, reply, workspace, starts } = await sharedThread(t)
+  const profile = workspace.messages.profile.bind(workspace.messages)
+  const lookup = t.mock.method(workspace.messages, "profile", async (...args: Parameters<typeof profile>) => {
+    if (args[1] === "U2") throw new Error("renewal unavailable")
+    return profile(...args)
+  })
+  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), slackCommandHelp)
+  assert.equal(lookup.mock.callCount(), 0)
+  await send(reply("1700.102", "sleep", "U2"))
+  assert.equal(await send(reply("1700.103", "/help", "U3")), slackCommandHelp)
+  await send(reply("1700.104", "still quiet", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("a queued reply rechecks sleep before starting a turn", async t => {
+  const { workspace, starts, reply, send } = await sharedThread(t)
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    const result = await route(...args)
+    if (args[0].ts === "1700.102") await send(reply("1700.101", "sleep", "U2"))
+    return result
+  })
+  await send(reply("1700.102", "queued", "U2", "message"))
+  assert.equal(starts.length, 1)
+})
+
+test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {
+  const { workspace, starts, reply, send, store, makeWorkspace } = await sharedThread(t)
+  const replica = makeWorkspace()
+  t.after(() => replica.close())
+  await send(reply("1700.101", "sleep", "U2"))
+  for (const [ts, text] of [["1700.102", "private chatter"], ["1700.104", "after tag"]]) {
+    await workspace.handleEvent(reply(ts, text, "U2", "message"), (await workspace.current())!)
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts.length, 1)
+  await send(reply("1700.103", "resume", "U3"))
+  await send(reply("1700.105", "another tag", "U2"))
+  await Promise.all([workspace.recover(), replica.recover()])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.slice(1).map(turn => turn.message?.text), ["resume", "another tag", "after tag"])
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+})
+
+test("a teammate losing steering during membership lookup cannot change sleep", async t => {
+  const { workspace, installation, starts, controls, reply, send } = await sharedThread(t)
+  controls.lookup = async () => {
+    await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  }
+  assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  await send(reply("1700.102", "still awake", "U2", "message"))
+  assert.equal(starts.length, 2)
+  controls.lookup = async () => {}
+  await send(reply("1700.103", "allow <@U3>", "U2"))
+  controls.lookup = async () => { await send(reply("1700.104", "/revoke <@U3>", "U2")) }
+  assert.match((await send(reply("1700.105", "sleep")))!, /can’t steer/)
+  await send(reply("1700.106", "still awake after revoke", "U2", "message"))
+  assert.equal(starts.length, 3)
+})
+
 test("a bare Moyai tag resumes replies without a separate command", async t => {
   const { starts, send, reply } = await sharedThread(t)
   await send(reply("1700.101", "sleep", "U2"))

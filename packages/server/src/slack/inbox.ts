@@ -30,6 +30,7 @@ interface Ticket {
   linkId: string | null
   owner: string
   until: number
+  waitingForMention?: boolean
 }
 export interface Admission {
   linkId: string | null
@@ -51,9 +52,9 @@ export class SlackInbox {
     private readonly dispatch: (request: SlackRequest, admission: Admission) => Promise<void>,
   ) {}
 
-  async receive(request: SlackRequest, linkId: string | null) {
+  async receive(request: SlackRequest, linkId: string | null, waitingForMention = false) {
     const key = prefix + request.installation + ":" + request.message.id
-    const ticket: Ticket = { request, linkId, owner: randomUUID(), until: Date.now() + leaseMs }
+    const ticket: Ticket = { request, linkId, waitingForMention, owner: randomUUID(), until: Date.now() + leaseMs }
     let received = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) return raw
@@ -61,7 +62,9 @@ export class SlackInbox {
       received = true
       return this.box.seal(key, ticket)
     })
-    if (received) this.process(key, ticket)
+    // A resume mention may arrive after a newer reply. Keep that reply in
+    // the existing inbox for one lease, without blocking the mention itself.
+    if (received && !waitingForMention) this.process(key, ticket)
   }
 
   async starting(installation: string, channel: string, threadTs: string) {
@@ -87,14 +90,16 @@ export class SlackInbox {
     for (const row of pending) await this.store.updateGatewayGrant(row.key, async () => null)
   }
 
-  async recover() {
+  async recover(asleep: (request: SlackRequest) => Promise<boolean>) {
     for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
       if (this.signal.aborted) return
       const ticket = this.box.open<Ticket>(key, encrypted)
-      if (!ticket || ticket.until > Date.now()) continue
+      if (!ticket) continue
+      if (ticket.until > Date.now() && (!ticket.waitingForMention || await asleep(ticket.request))) continue
       let claimed = false
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
+        delete ticket.waitingForMention
         ticket.owner = randomUUID()
         ticket.until = Date.now() + leaseMs
         claimed = true

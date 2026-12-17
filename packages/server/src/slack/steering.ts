@@ -13,11 +13,16 @@ type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; 
 interface Thread {
   owner: Owner
   access: Record<string, Access>
-  lastMention?: { ts: string; asleep: boolean }
+  lastMention?: { ts: string; asleep: boolean; resumedAt?: string }
 }
 
 function key(installation: string, channel: string, ts: string) {
   return `slack:steering:${installation}:${channel}:${ts}`
+}
+
+function ignoresReply(thread: Thread | null | undefined, ts: string) {
+  const mention = thread?.lastMention
+  return !!mention && (mention.asleep || Number(ts) <= Number(mention.resumedAt))
 }
 
 function isOwner(owner: Owner, sender: SenderProfile) {
@@ -142,18 +147,48 @@ export class SlackSteering {
       : `<@${target}> can no longer steer this thread.`
   }
 
+  async asleep(installation: string, channel: string, threadTs?: string) {
+    if (!threadTs || channel.startsWith("D")) return false
+    return (await this.read(key(installation, channel, threadTs)))?.lastMention?.asleep === true
+  }
+
+  async ignoresReply(request: SlackRequest) {
+    const { installation, channel, threadTs, ts } = request
+    return !!threadTs && ignoresReply(await this.read(key(installation, channel, threadTs)), ts)
+  }
+
   // Only the latest authorized mention controls replies, even if Slack delivers it first.
-  private async recordMention(request: SlackRequest, current?: Admission["current"]) {
+  private async recordMention(
+    request: SlackRequest, current?: Admission["current"],
+    grant?: { owner: SenderProfile; sender: SenderProfile; permissionId: string },
+  ) {
     const { installation, channel, threadTs, ts, isMention, command } = request
-    if (!isMention || !threadTs || threadTs === ts) return
+    if (!isMention || !threadTs || threadTs === ts) return true
     const id = key(installation, channel, threadTs)
+    let allowed = false
     await this.store.updateGatewayGrant(id, async (raw, tx) => {
       if (await current?.(tx) === false) return raw
       const thread = this.box.open<Thread>(id, raw)
-      if (!thread || Number(thread.lastMention?.ts) >= Number(ts)) return raw
-      thread.lastMention = { ts, asleep: command?.action === "sleep" }
+      if (!thread) return raw
+      if (grant) {
+        const { owner, sender, permissionId } = grant
+        if (!isOwner(thread.owner, owner) || permission(thread, owner, sender, ts) !== permissionId) return raw
+        // Membership I/O may overlap a revoke, unlink or policy change.
+        for (const profile of [owner, sender].sort((a, b) => a.senderId.localeCompare(b.senderId))) {
+          if (!await this.messages.profileUnchanged(tx, installation, profile)) return raw
+        }
+      }
+      allowed = true
+      const previous = thread.lastMention
+      if (previous && Number(previous.ts) >= Number(ts)) return raw
+      const asleep = command?.action === "sleep"
+      // Retain the first tag after sleep so later tags cannot move the cutoff
+      // for out-of-order follow-ups held by the inbox.
+      const resumedAt = asleep ? undefined : previous?.asleep ? ts : previous?.resumedAt
+      thread.lastMention = { ts, asleep, resumedAt }
       return this.box.seal(id, thread)
     })
+    return allowed
   }
 
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
@@ -172,7 +207,8 @@ export class SlackSteering {
       }
       return
     }
-    if (!isMention && thread.lastMention?.asleep && Number(ts) > Number(thread.lastMention.ts)) return
+    if (!isMention && ignoresReply(thread, ts)) return
+    if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
       await this.recordMention(request, current)
       if (command?.action === "sleep") return
@@ -180,14 +216,22 @@ export class SlackSteering {
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
-    const owner = await this.otherProfile(installation, thread.owner.senderId)
-    const permissionId = owner && isOwner(thread.owner, owner) && permission(thread, owner, sender, ts)
     const denied = `You can’t steer <@${thread.owner.senderId}>’s session. Ask them to reply with \`@Moyai allow @yourname\` in this thread.`
-    // Commands return before the normal turn membership check.
-    if (isMention && (command || chatCommand)) {
-      const canSteer = permissionId && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
-      if (canSteer) await this.recordMention(request, current)
-      if (command?.action === "sleep") return canSteer ? undefined : denied
+    let owner: SenderProfile | undefined
+    let permissionId: string | undefined
+    try {
+      owner = await this.otherProfile(installation, thread.owner.senderId)
+      if (owner && isOwner(thread.owner, owner)) permissionId = permission(thread, owner, sender, ts)
+      // Commands return before the normal turn membership check.
+      if (isMention && (command || chatCommand)) {
+        const canSteer = owner && permissionId
+          && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
+          && await this.recordMention(request, current, { owner, sender, permissionId })
+        if (command?.action === "sleep") return canSteer ? undefined : denied
+      }
+    } catch (error) {
+      // Help remains available even when the separate permission check fails.
+      if (command?.action !== "help") throw error
     }
     if (command?.action === "help") return slackCommandHelp
     if (command?.action === "feedback") {
@@ -217,8 +261,7 @@ export class SlackSteering {
       owner, source,
       allowed: async () => {
         if (!await this.authorized(installation, workspaceId, owner.account, participant)) return false
-        await this.recordMention(request, current)
-        return true
+        return this.recordMention(request, current, { owner, sender, permissionId })
       },
       beforeSubmit: runId => this.join(runId, participant),
     }
