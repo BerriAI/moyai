@@ -453,15 +453,8 @@ export class WorkspaceMessages {
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
-    // The login lookup above may renew credentials. Recheck the link under
-    // the sender lock before claiming the confirmation on any replica.
-    const key = `${this.channel.id}:sender:${installation}:${sender.senderId}`
-    let first = false
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (this.sender(key, raw)?.linkId !== pending.linkId || pending.expiresAt <= Date.now()) throw invalidProfileLink()
-      first = await tx.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
-      return raw
-    })
+    // The delivery record is first-wins on every replica, so one prompt sends one DM.
+    const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
     return first ? sender.senderId : undefined
   }
 
