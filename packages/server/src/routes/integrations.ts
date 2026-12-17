@@ -7,6 +7,7 @@ import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
@@ -77,7 +78,7 @@ export function registerIntegrationRoutes(
 
   if (connectorOAuth) {
     const page = (heading: string, detail: string, ok: boolean) =>
-      connectorResultPage(heading, detail, ok, config.publicUrl.replace(/\/+$/, ""))
+      connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
