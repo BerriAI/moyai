@@ -26,20 +26,28 @@ export async function listWorkspaceDirectory(root: string, dir: string): Promise
   const listing = await withCheckout(root, dir, async cwd => {
     const handle = await opendir(cwd).catch(() => null)
     if (!handle) return null
-    const entries: SessionWorkspaceEntry[] = []
+    // Scan names beyond the response limit so sorting happens before truncation; otherwise
+    // readdir order would decide which entries a large folder keeps.
+    const scanLimit = SESSION_WORKSPACE_LIMITS.entries * 20
+    const names: Array<{ name: string; kind: SessionWorkspaceEntry["kind"] }> = []
     let truncated = false
     for await (const entry of handle) {
-      if (entries.length >= SESSION_WORKSPACE_LIMITS.entries) {
+      if (names.length >= scanLimit) {
         truncated = true
         break
       }
-      const kind = entryKind(entry)
-      const size = kind === "file"
-        ? await lstat(join(cwd, entry.name)).then(stats => stats.size, () => undefined)
-        : undefined
-      entries.push({ name: entry.name, kind, ...(size === undefined ? {} : { size }) })
+      names.push({ name: entry.name, kind: entryKind(entry) })
     }
-    entries.sort((a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || a.name.localeCompare(b.name))
+    names.sort((a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || a.name.localeCompare(b.name))
+    const kept = names.slice(0, SESSION_WORKSPACE_LIMITS.entries)
+    truncated ||= kept.length < names.length
+    const entries: SessionWorkspaceEntry[] = []
+    for (const { name, kind } of kept) {
+      const size = kind === "file"
+        ? await lstat(join(cwd, name)).then(stats => stats.size, () => undefined)
+        : undefined
+      entries.push({ name, kind, ...(size === undefined ? {} : { size }) })
+    }
     return { entries, truncated }
   })
   if (!listing) throw new WorkspaceReadError("This folder does not exist in the workspace.", 404)

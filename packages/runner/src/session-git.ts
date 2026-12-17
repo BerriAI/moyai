@@ -220,9 +220,20 @@ function entryPath(entry: string, fixedFields: number): string | undefined {
   return entry.slice(index) || undefined
 }
 
+const CHANGE_PATH_MAX = 1024
+
 export function parseChangedFiles(output: string): SessionGitChanges {
   const files: SessionGitChange[] = []
   let truncated = false
+  // A path longer than the shared schema allows is dropped as truncation, never sent to fail the whole response.
+  const push = (file: string | undefined, status: SessionGitChange["status"], from?: string) => {
+    if (!file) return
+    if (file.length > CHANGE_PATH_MAX || (from !== undefined && from.length > CHANGE_PATH_MAX)) {
+      truncated = true
+      return
+    }
+    files.push({ file, status, ...(from === undefined ? {} : { from }) })
+  }
   const fields = output.split("\0")
   for (let i = 0; i < fields.length; i++) {
     const entry = fields[i]
@@ -232,19 +243,20 @@ export function parseChangedFiles(output: string): SessionGitChanges {
       break
     }
     if (entry.startsWith("? ")) {
-      files.push({ file: entry.slice(2), status: "untracked" })
+      push(entry.slice(2), "untracked")
     } else if (entry.startsWith("1 ")) {
       const xy = entry.slice(2, 4)
-      const file = entryPath(entry, 8)
-      if (file) files.push({ file, status: xy.includes("D") ? "deleted" : xy.includes("A") ? "added" : "modified" })
+      push(entryPath(entry, 8), xy.includes("D") ? "deleted" : xy.includes("A") ? "added" : "modified")
     } else if (entry.startsWith("2 ")) {
-      // A rename entry carries its original path as the following NUL-separated field.
+      // A rename or copy entry carries its original path as the following NUL-separated field.
+      const xy = entry.slice(2, 4)
       const file = entryPath(entry, 9)
-      const from = fields[++i]
-      if (file) files.push({ file, status: "renamed", ...(from ? { from } : {}) })
+      const from = fields[++i] || undefined
+      // A copy leaves the original in place, so the destination is a new file, not a rename.
+      if (xy.includes("C")) push(file, "added")
+      else push(file, "renamed", from)
     } else if (entry.startsWith("u ")) {
-      const file = entryPath(entry, 10)
-      if (file) files.push({ file, status: "modified" })
+      push(entryPath(entry, 10), "modified")
     }
   }
   return { files, truncated }

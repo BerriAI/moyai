@@ -111,6 +111,18 @@ it("refuses to follow symlinks or read directories as files", async t => {
   await assert.rejects(listWorkspaceDirectory(root, "leakdir"), (error: WorkspaceReadError) => error.statusCode === 404)
 })
 
+it("sorts a large folder before truncating its listing", async t => {
+  const root = await workspaceFixture(t)
+  for (let i = 0; i < 510; i++) await writeFile(join(root, `file-${String(i).padStart(3, "0")}.txt`), "x")
+  await mkdir(join(root, "zzz-last-dir"))
+  const listing = await listWorkspaceDirectory(root, ".")
+  assert.equal(listing.truncated, true)
+  assert.equal(listing.entries.length, 500)
+  // The directory sorts last by name but first by kind; truncation must not drop it.
+  assert.deepEqual(listing.entries[0], { name: "zzz-last-dir", kind: "dir" })
+  assert.equal(listing.entries[1]?.name, "file-000.txt")
+})
+
 it("parses porcelain v2 change entries, including renames and spaces in paths", () => {
   const h = "0".repeat(40)
   const output = [
@@ -134,6 +146,27 @@ it("parses porcelain v2 change entries, including renames and spaces in paths", 
       { file: "notes.txt", status: "untracked" },
     ],
     truncated: false,
+  })
+})
+
+it("reports copies as additions and drops oversize paths as truncation", () => {
+  const h = "0".repeat(40)
+  const long = "d/".repeat(600) + "deep.ts"
+  const output = [
+    `2 C. N... 100644 100644 100644 ${h} ${h} C95 copied.ts`,
+    "source.ts",
+    `? ${long}`,
+    "? kept.ts",
+    "",
+  ].join("\0")
+  // A copy leaves the original in place; labeling it a rename would hide that. Oversize paths
+  // must degrade to truncation instead of failing the whole response against the shared schema.
+  assert.deepEqual(parseChangedFiles(output), {
+    files: [
+      { file: "copied.ts", status: "added" },
+      { file: "kept.ts", status: "untracked" },
+    ],
+    truncated: true,
   })
 })
 

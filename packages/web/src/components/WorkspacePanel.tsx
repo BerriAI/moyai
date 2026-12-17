@@ -129,7 +129,7 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
       </div>
       {error && <p className="workspace-error" role="alert">{error}</p>}
       {changes && changes.files.length === 0 && !error && <p className="workspace-note">No uncommitted changes in this checkout.</p>}
-      {changes && changes.files.length > 0 && (
+      {!error && changes && changes.files.length > 0 && (
         <ul className="workspace-changes" aria-label="Changed files">
           {changes.files.map(change => <ChangedFile key={`${repo.path}:${change.status}:${change.file}`} sessionId={id}
             path={repo.path} change={change} completedTurn={completedTurn} refreshedAt={refreshedAt} />)}
@@ -260,9 +260,10 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         {crumbs.flatMap((crumb, index) => index ? [<ChevronRight key={`sep-${index}`} size={12} aria-hidden />, crumb] : [crumb])}
       </nav>
       {error && <p className="workspace-error" role="alert">{error}</p>}
-      {file ? (
-        !content && !error ? <WorkspaceLoading /> : content && <FileView file={file} content={content} />
-      ) : !entries && !error ? <WorkspaceLoading /> : (
+      {/* A failed read hides the previous result: a deleted file must not keep its old preview. */}
+      {error ? null : file ? (
+        !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
+      ) : !entries ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
             {entries?.entries.map(entry => (
@@ -294,7 +295,13 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
 }
 
 function FileView({ file, content }: { file: string; content: SessionWorkspaceFile }) {
-  const text = React.useMemo(() => content.binary ? "" : decodeBase64Text(content.content), [content])
+  const lines = React.useMemo(() => {
+    if (content.binary) return []
+    // The trailing newline ends the last line; it is not an extra blank line.
+    const split = decodeBase64Text(content.content).split("\n")
+    if (split.at(-1) === "") split.pop()
+    return split
+  }, [content])
   return (
     <div className="workspace-file" aria-label={file}>
       <p className="workspace-file-meta">{formatByteSize(content.size)}{content.truncated && " · showing the first part"}{content.binary && " · binary file"}</p>
@@ -302,7 +309,7 @@ function FileView({ file, content }: { file: string; content: SessionWorkspaceFi
         ? <p className="workspace-note">This file is not a text file, so there is no preview.</p>
         : (
           <div className="workspace-code">
-            {text.split("\n").map((line, index) => (
+            {lines.map((line, index) => (
               <div key={index} className="code-line">
                 <span className="diff-gutter" aria-hidden>{index + 1}</span>
                 <span className="diff-text">{line}</span>
