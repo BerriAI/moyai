@@ -184,6 +184,42 @@ it("aborts active and detached watches when the wait session ends", { timeout: 1
   assert.equal(restarted.outcome, "exited")
 })
 
+it("delivers a resumed watch error once and lets a later call recover", { timeout: 12_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-watch-error-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace, { callBudgetMs: 300 })
+  const client = new Client({ name: "wait-error-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const server = wait.begin(new AbortController().signal)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const call = (watch_id?: string) => client.callTool({
+    name: "wait_for_task", arguments: { status_file: "task.status", timeout_seconds: 5, watch_id },
+  })
+  const text = (result: unknown) => (result as { content: Array<{ text: string }> }).content[0].text
+  const pending = JSON.parse(text(await call()))
+  assert.equal(pending.outcome, "pending")
+  assert.equal(typeof pending.watch_id, "string")
+  const path = join(workspace, "task.status")
+  await mkdir(path)
+  const error = await call(pending.watch_id)
+  assert.equal(error.isError, true)
+  assert.equal(text(error), "Watch regular, non-hidden files inside the workspace.")
+  const restarted = await call(pending.watch_id)
+  assert.equal(restarted.isError, true)
+  assert.match(text(restarted), /^Watch not found; started a fresh watch\./)
+  await rm(path, { recursive: true })
+  await writeFile(path, "0")
+  assert.equal(JSON.parse(text(await call())).outcome, "exited")
+})
+
 it("waits for a wrapped background command to exit or log a pattern, bounded and turn-scoped", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-"))
   const outside = await mkdtemp(join(tmpdir(), "moyai-wait-outside-"))

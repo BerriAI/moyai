@@ -154,6 +154,12 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
     " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it."
   const watches = new Map<string, Watch>()
   const expiry = new Map<string, ReturnType<typeof setTimeout>>()
+  function removeWatch(id: string) {
+    clearTimeout(expiry.get(id))
+    expiry.delete(id)
+    watches.delete(id)
+  }
+
   signal.addEventListener("abort", () => {
     watches.clear()
     for (const timer of expiry.values()) clearTimeout(timer)
@@ -188,10 +194,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
       watch = task
       id = taskId
       watches.set(taskId, task)
-      const timer = setTimeout(() => {
-        watches.delete(taskId)
-        expiry.delete(taskId)
-      }, timeout_seconds * 1000 + watchGraceMs)
+      const timer = setTimeout(() => removeWatch(taskId), timeout_seconds * 1000 + watchGraceMs)
       expiry.set(taskId, timer.unref())
       void watchTask(workspace, watching, task.deadline, status_file, log_file, pattern).then(async outcome => {
         const logTail = log_file ? await readWatched(workspace, log_file, TAIL_BYTES) : undefined
@@ -221,6 +224,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
           }, restarted)
         }
       }
+      if (id !== undefined) removeWatch(id)
       if ("error" in watch.result) return failure(restarted ? "Watch not found; started a fresh watch. " + watch.result.error : watch.result.error)
       return waitResult(watch.result, restarted)
     } catch {
@@ -228,9 +232,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
     } finally {
       if (cancel && !watch.exposed && id !== undefined) {
         cancel.abort()
-        clearTimeout(expiry.get(id))
-        expiry.delete(id)
-        watches.delete(id)
+        removeWatch(id)
       }
     }
   }
