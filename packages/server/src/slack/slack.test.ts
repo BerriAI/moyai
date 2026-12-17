@@ -1033,14 +1033,21 @@ test("separate Slack threads get separate sessions while replies in one thread s
   }
 })
 
-test("a bare Slack mention from a linked sender gets a prompt hint instead of silence", async () => {
-  const { send, link, starts, signIn, workspace } = await setup()
+test("a bare Slack mention opens a session and another tag resumes it", async () => {
+  const { send, link, starts, signIn, workspace, store } = await setup()
   try {
     await signIn("first")
     const code = (await send(slackEvent("link")))!.split("`")[1]
     await link(code, false)
-    assert.equal(await send(slackEvent("", "channel", "U2", { ts: "1700.100" })), "Send a text prompt to start a task.")
-    assert.equal(starts.length, 0)
+    const root = "1700.100"
+    const ping = slackEvent("", "channel", "U2", { ts: root })
+    ping.event.text = "<@U1>"
+    assert.equal(await send(ping), undefined)
+    await send(ping)
+    await send(slackEvent("", "channel", "U2", { threadTs: root, ts: "1700.101" }))
+    assert.deepEqual(starts.map(turn => turn.prompt), ["@Moyai", "@Moyai"])
+    assert.equal(starts[0].sessionId, starts[1].sessionId)
+    assert.equal((await store.listSessions()).length, 1)
   } finally {
     await workspace.close()
   }
@@ -2053,7 +2060,7 @@ test("signed thread edits, deletions and bot posts survive retries and replica c
   assert.ok(await replica.isActiveThread(origin!.installation, "C1", root))
   const { linkId, ...source } = starts[0].message!.source
   assert.ok(linkId)
-  assert.deepEqual(source, { kind: "slack", ts: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
+  assert.deepEqual(source, { kind: "slack", ts: root, threadTs: root, channel: "C1", senderId: "U2", delivery: "thread", botUserId: "U1" })
   assert.equal(starts[0].message!.text, "run checks")
   const post = async (event: Record<string, unknown>, eventId: string, team = "T1") => {
     const body = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: team,
@@ -2373,6 +2380,7 @@ test("only the owner can grant steering, and a grant never transfers the session
   await send(reply("1700.107", "also the time", "U2", "message"))
   assert.deepEqual(directions.map(d => [d.sessionId, d.message.source?.senderId]), [[initial.sessionId, "U3"], [initial.sessionId, "U2"]])
   assert.match(directions[1].prompt, /U2 \(session owner\)/)
+  assert.match(directions[1].prompt, /Message ts 1700\.107/)
   assert.match((await send(reply("1700.108", "revoke <@U3>", "U2")))!, /can no longer/)
   await send(reply("1700.109", "ignored", "U3", "message"))
   assert.equal(directions.length, 2)
