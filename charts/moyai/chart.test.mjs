@@ -26,6 +26,7 @@ function renderDeployment(sets) {
 
 it("renders default and operator-configured gateway attribution", () => {
   assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
+  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
   const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
   assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
   assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)

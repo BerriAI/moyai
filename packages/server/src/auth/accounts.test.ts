@@ -628,6 +628,37 @@ describe("accounts, roles and settings", () => {
     assert.equal(await login.hasActiveGrant(id, run.revision), true)
   })
 
+  it("attributes catalog, relay and connection test requests only to saved LiteLLM gateways", async (t) => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const requests: Array<{ url: string; tags: string | null; agent: string | null }> = []
+    t.mock.method(globalThis, "fetch", async (input: URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      requests.push({ url: String(input), tags: headers.get("x-litellm-tags"), agent: headers.get("user-agent") })
+      return Response.json({ data: [] })
+    })
+
+    for (const url of ["https://api.openai.com", "https://api.anthropic.com", gatewayUrl]) {
+      await settings.save({ url: url + "/v1", method: "service-account", token: randomUUID() })
+      await gateway.listModels(id)
+      await login.request(id, "/v1/chat/completions", { headers: gateway.buildAttributionHeaders({
+        userId: id, sessionId: "session", runId: "run", harnessId: "codex",
+      }) })
+      assert.deepEqual(await settings.test(async () => assert.fail("unexpected token exchange")), { modelCount: 0 })
+      const tagged = url === gatewayUrl
+      assert.deepEqual(requests.splice(0), [
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
+      ])
+    }
+  })
+
   it("sends service account requests only beneath the configured gateway root", async (t) => {
     const urls: string[] = []
     const original = globalThis.fetch
