@@ -39,7 +39,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -966,10 +966,6 @@ export class SessionOrchestrator {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }).catch(async error => {
-        // A failed first send must release the new task key so the same upload can be retried.
-        if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
-        throw error
       })
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
@@ -1015,20 +1011,14 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    const draft: Run = {
+    const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
-    }
-    const save = (uploads?: Upload[]) => this.saveTurn(store, session, draft, params, uploads)
-    return params.uploads ? store.withUploads(session, draft.id, params.uploads, save) : save()
-  }
-
-  private async saveTurn(store: Store, session: Session, draft: Run, params: TurnInput, uploads?: Upload[]) {
-    const { modelId, operationKey } = draft
-    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
-    const run = await store.createRun(draft)
+    })
     const event = await store.appendEvent(session.id, run.id, "user_message", {
       ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
       ...(params.followup ? { automatic: true } : { userId: params.userId }),

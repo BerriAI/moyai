@@ -19,6 +19,7 @@ export interface AttachmentStore {
   // A file attached in the composer is a draft of its uploader until a sent message claims it for the session.
   draft(owner: Owner, file: Upload, bytes: Bytes): Promise<void>
   discard(owner: Owner, id: string): Promise<void>
+  claim(session: Session, ids: string[]): Promise<Upload[]>
   read(sessionId: string, id: string): Promise<File | undefined>
 }
 
@@ -91,10 +92,11 @@ export class PostgresAttachments implements AttachmentStore {
       AND owner_id = $2 AND team_id IS NOT DISTINCT FROM $3`, [id, owner.id, owner.teamId])
   }
 
-  // Runs in the transaction that queues the turn, and moves no bytes. A send that fails keeps every draft.
+  // Runs in the transaction that queues the turn, and moves no bytes. A file belongs to the first chat it is sent in.
+  // Claiming it there again changes nothing, so a send that failed can be retried.
   async claim(session: Session, ids: string[]) {
     const { rows } = await this.db.execute<Upload>(sql`UPDATE web_uploads SET session_id = ${session.id}
-      WHERE session_id IS NULL AND chunks IS NOT NULL AND id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
+      WHERE (session_id IS NULL OR session_id = ${session.id}) AND chunks IS NOT NULL AND id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
         AND owner_id = ${session.userId} AND team_id IS NOT DISTINCT FROM ${session.teamId}
       RETURNING id, name, size::float8 AS size`)
     return ids.map(id => rows.find(file => file.id === id) ?? unavailable())
@@ -171,71 +173,68 @@ type Import = Promise<Buffer[] | undefined>
 export class MemoryAttachments implements AttachmentStore {
   private sessions = new Map<string, Map<string, Import>>()
 
-  delete(sessionId: string) { this.sessions.delete(sessionId) }
+  // Keyed like the table: a file by its id, a fork's copy by a new one.
+  private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; sessionId?: string }>()
 
-  copyUploads(sessionId: string, targetId: string) {
-    const files = this.sessions.get(sessionId)
-    if (files) this.sessions.set(targetId, new Map([...files].filter(([key]) => key.startsWith("web:"))))
+  delete(sessionId: string) {
+    this.sessions.delete(sessionId)
+    for (const [key, held] of this.uploads) if (held.sessionId === sessionId) this.uploads.delete(key)
   }
 
-  private drafts = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; reserved?: boolean }>()
+  copyUploads(sessionId: string, targetId: string) {
+    for (const held of [...this.uploads.values()]) if (held.sessionId === sessionId) this.uploads.set(randomUUID(), { ...held, sessionId: targetId })
+  }
+
+  private find(id: string, sessionId?: string) {
+    return [...this.uploads.values()].find(held => held.file.id === id && held.sessionId === sessionId)
+  }
 
   private trim(owner: Owner) {
-    for (const [id, held] of this.drafts) if (held.created < Date.now() - draftLifetime) this.drafts.delete(id)
+    const drafts = [...this.uploads].filter(([, held]) => !held.sessionId)
+    for (const [id, held] of drafts) if (held.created < Date.now() - draftLifetime) this.uploads.delete(id)
     // The map lists files in the order they started or finished loading.
     for (const loaded of [true, false]) {
-      const mine = [...this.drafts].filter(([, held]) => held.owner.id === owner.id && !!held.parts === loaded)
-      for (const [id] of mine.slice(0, -maxDrafts)) this.drafts.delete(id)
+      const mine = drafts.filter(([, held]) => held.owner.id === owner.id && !!held.parts === loaded)
+      for (const [id] of mine.slice(0, -maxDrafts)) this.uploads.delete(id)
     }
   }
 
   async draft(owner: Owner, file: Upload, bytes: Bytes) {
     const draft = { owner, file, created: Date.now() }
-    this.drafts.set(file.id, draft)
+    this.uploads.set(file.id, draft)
     this.trim(owner)
     try {
       const parts: Buffer[] = []
       await ingest(bytes, async data => { parts.push(data) })
-      if (this.drafts.get(file.id) !== draft) unavailable()
-      this.drafts.delete(file.id)
-      this.drafts.set(file.id, { ...draft, created: Date.now(), parts })
+      if (this.uploads.get(file.id) !== draft) unavailable()
+      this.uploads.delete(file.id)
+      this.uploads.set(file.id, { ...draft, created: Date.now(), parts })
       this.trim(owner)
     } catch (error) {
-      if (this.drafts.get(file.id) === draft) this.drafts.delete(file.id)
+      if (this.uploads.get(file.id) === draft) this.uploads.delete(file.id)
       throw error
     }
   }
 
   async discard(owner: Owner, id: string) {
-    const draft = this.drafts.get(id)
-    if (draft?.owner.id === owner.id && draft.owner.teamId === owner.teamId) this.drafts.delete(id)
+    const draft = this.find(id)
+    if (draft?.owner.id === owner.id && draft.owner.teamId === owner.teamId) this.uploads.delete(id)
   }
 
-  // Reserve the whole batch before yielding. Move the bytes only after the turn is saved.
-  async withClaim<T>(session: Session, ids: string[], save: (uploads: Upload[]) => Promise<T>) {
-    const claimed = ids.map(id => {
-      const draft = this.drafts.get(id)
-      if (!draft?.parts || draft.reserved || draft.owner.id !== session.userId || draft.owner.teamId !== session.teamId) unavailable()
-      return draft
+  // Checks the whole batch before taking any of it, and takes it without yielding.
+  async claim(session: Session, ids: string[]) {
+    const files = ids.map(id => {
+      const held = this.find(id, session.id) ?? this.find(id)
+      if (!held?.parts || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
+      return held
     })
-    for (const draft of claimed) draft.reserved = true
-    try {
-      const result = await save(claimed.map(draft => draft.file))
-      const files = this.sessions.get(session.id) ?? new Map<string, Import>()
-      this.sessions.set(session.id, files)
-      for (const { file, parts } of claimed) {
-        this.drafts.delete(file.id)
-        files.set(`web:${file.id}`, Promise.resolve(parts))
-      }
-      return result
-    } finally {
-      for (const draft of claimed) delete draft.reserved
-    }
+    for (const held of files) held.sessionId = session.id
+    return files.map(held => held.file)
   }
 
   async read(sessionId: string, id: string) {
-    const chunks = await this.sessions.get(sessionId)?.get(`web:${id}`)
-    if (chunks) return { head: chunks[0], body: Readable.from(chunks, { objectMode: false }) }
+    const parts = this.find(id, sessionId)?.parts
+    if (parts) return { head: parts[0], body: Readable.from(parts, { objectMode: false }) }
   }
 
   async open(source: Source): Promise<File> {

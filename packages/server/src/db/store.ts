@@ -13,7 +13,6 @@ import type {
   Bot,
   Connection,
   FeedbackStatus,
-  Upload,
   UserRole,
   Run,
   Session,
@@ -164,7 +163,6 @@ function canChangeApproval(
 
 export interface Store {
   readonly attachments: AttachmentStore
-  withUploads<T>(session: Session, runId: string, ids: string[], save: (uploads: Upload[]) => Promise<T>): Promise<T>
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -375,10 +373,6 @@ export class PostgresStore implements Store {
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
-  }
-
-  async withUploads<T>(session: Session, _runId: string, ids: string[], save: (uploads: Upload[]) => Promise<T>) {
-    return save(await this.attachments.claim(session, ids))
   }
 
   warmSlots(pool: string) {
@@ -1909,30 +1903,6 @@ export class PostgresStore implements Store {
 
 export class MemoryStore implements Store {
   readonly attachments = new MemoryAttachments()
-
-  // Session admission is serialized in memory, but has no database transaction to undo a failed write.
-  withUploads<T>(session: Session, runId: string, ids: string[], save: (uploads: Upload[]) => Promise<T>) {
-    return this.attachments.withClaim(session, ids, async uploads => {
-      const preview = this.sidebarMessages.get(session.id)
-      try {
-        return await save(uploads)
-      } catch (error) {
-        this.runs.delete(runId)
-        const current = this.sessions.get(session.id)
-        const events = this.events.get(session.id)
-        if (current && events?.at(-1)?.runId === runId) {
-          events.pop()
-          current.latestEventSeq = session.latestEventSeq
-          current.lastActiveAt = session.lastActiveAt
-          if (preview) this.sidebarMessages.set(session.id, preview)
-          else this.sidebarMessages.delete(session.id)
-        }
-        if (current) current.modelId = session.modelId
-        throw error
-      }
-    })
-  }
-
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 

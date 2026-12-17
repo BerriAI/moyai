@@ -48,15 +48,9 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.equal((await send([id, id])).statusCode, 400)
   assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
   if (backend === "memory") {
+    // No transaction undoes a failed write here. The retry finds the chat, and the files it already holds.
     t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
     assert.equal((await send([id])).statusCode, 500)
-    const append = store.appendEvent.bind(store)
-    t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
-      await append(...args)
-      throw new Error("Failed after appending the message")
-    }, { times: 1 })
-    assert.equal((await send([id])).statusCode, 500)
-    assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
   }
   const first = await send([id])
   assert.equal(first.statusCode, 201, first.body)
@@ -88,6 +82,10 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.deepEqual((await read(token)).rawPayload, bytes)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await read(token)).statusCode, 403)
+  // A sent file stays with its chat. It can be sent there again, and its uploader can no longer remove it.
+  await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: owner })
+  const again = await app.inject({ method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "again", uploadIds: [id] }, headers: owner })
+  assert.equal(again.statusCode, 202, again.body)
   const fork = await store.createSession({ ...session, id: randomUUID(), latestEventSeq: 0 })
   await store.copyTranscript((await store.getSession(session.id))!, fork.id, ["user_message"], "Codex")
   await store.deleteSession(session.id)
