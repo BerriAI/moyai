@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto"
+import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -26,6 +27,7 @@ type ActiveTurn = {
   onActivity?: () => void
   discoveryOnly?: boolean
   lastGatewayError?: GatewayError
+  modelGate?: { holds: number; ready: AbortController }
 }
 
 async function* tapStream(
@@ -121,6 +123,21 @@ export class AcpRelaySession {
 
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
+  }
+
+  holdModelRequests(): (() => void) | undefined {
+    const turn = this.active
+    if (!turn?.gateway) return
+    const gate = turn.modelGate ??= { holds: 0, ready: new AbortController() }
+    gate.holds++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--gate.holds !== 0) return
+      turn.modelGate = undefined
+      gate.ready.abort()
+    }
   }
 
   extendDiscovery(servers: HttpMcp[]): boolean {
@@ -257,6 +274,9 @@ export class AcpRelaySession {
       } catch {
         // Let the gateway handle an invalid request as it does without metadata.
       }
+    }
+    while (model && method === "POST" && turn.modelGate) {
+      await once(turn.modelGate.ready.signal, "abort", { signal })
     }
     signal.throwIfAborted()
     const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {

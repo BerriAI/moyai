@@ -650,6 +650,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
+  app.post("/turns/:runId/approvals/:approvalId/acknowledge-expiry", async (request, reply) => {
+    const { runId, approvalId } = request.params as { runId: string; approvalId: string }
+    if (turn?.runId !== runId || !turn.acknowledgeApprovalExpiry(approvalId)) return reply.code(404).send()
+    return reply.code(204).send()
+  })
+
   app.get("/turns/:runId/events", async (request, reply) => {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
@@ -850,6 +856,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           secrets.push(...tokens)
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+            onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
           if (preparingResume) await preparingResume
           await withRedactedSecrets(tokens, () =>
