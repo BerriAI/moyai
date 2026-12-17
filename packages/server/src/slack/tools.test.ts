@@ -395,7 +395,7 @@ test("a signed greeting gets just the model’s answer, including after recovery
   controls.stream = [{ type: "message", text: "Hey!" }, { type: "complete", text: "Hey!" }]
   const turn = await start()
   assert.match(turn.prompt, /Answer greetings and quick questions in a single message/)
-  assert.match(turn.prompt, /When a task will take time,.*before the first tool call/)
+  assert.match(turn.prompt, /Before your first tool call on a task,.*one short line/)
   await workspace.recover()
   assert.deepEqual(notices, [])
   await complete()
@@ -1309,7 +1309,7 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /restating the request/)
     assert.match(turn.prompt, /narration after the opening acknowledgement/)
     assert.match(turn.prompt, /caveat that changes what the reader should do/)
-    assert.match(turn.prompt, /one short line, before the first tool call/)
+    assert.match(turn.prompt, /Before your first tool call on a task, first tell the user what you’ll do in one short line/)
     for (const command of ["/model", "/agent", "/harness", "/allow", "/revoke", "/help", "/commands"]) {
       assert.ok(turn.prompt.includes(command), `Slack turn prompt missing ${command}`)
     }
