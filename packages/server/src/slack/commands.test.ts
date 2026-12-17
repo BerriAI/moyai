@@ -54,6 +54,22 @@ test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
 })
 
+test("channel watch commands parse only in slash form", () => {
+  assert.deepEqual(
+    parseSlackCommand("<@U1> /watch triage and fix, then reply with ✅", bot),
+    { action: "watch", prompt: "triage and fix, then reply with ✅" },
+  )
+  assert.deepEqual(parseSlackCommand("<@U1> /watch", bot), { action: "watch", prompt: "" })
+  assert.deepEqual(parseSlackCommand("/watch keep an eye out", bot), { action: "watch", prompt: "keep an eye out" })
+  assert.deepEqual(parseSlackCommand("<@U1> /unwatch", bot), { action: "unwatch" })
+  assert.deepEqual(parseSlackCommand("/unwatch", bot), { action: "unwatch" })
+  assert.deepEqual(parseSlackCommand("<@U1> /unwatch now", bot), { action: "help" })
+  // Without the slash these are prompts, matching the other keywords.
+  assert.equal(parseSlackCommand("<@U1> watch the deploy", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> unwatch", bot), undefined)
+  assert.equal(parseSlackCommand("unwatch", bot), undefined)
+})
+
 test("only a bot mention followed by sleep pauses a thread", () => {
   assert.deepEqual(parseSlackCommand("<@U1> sleep", bot), { action: "sleep" })
   assert.deepEqual(parseSlackCommand("  <@U1>  Sleep  ", bot), { action: "sleep" })
