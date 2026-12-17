@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
 import { ExternalLink, Slack, RefreshCw } from "lucide-react"
 import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -7,6 +8,8 @@ import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMess
 import { SlackAccess } from "./SlackAccount"
 
 export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolChoice?: boolean }) {
+  const location = useLocation()
+  const navigate = useNavigate()
   const [status, setStatus] = React.useState<SlackStatus>()
   const [error, setError] = React.useState("")
   const [dialog, setDialog] = React.useState<"connect" | "disconnect" | null>(null)
@@ -21,14 +24,14 @@ export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolCh
     finally { setLoading(false) }
   }
   React.useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
+    const params = new URLSearchParams(location.search)
     const oauthError = params.get("slack_error")
     if (oauthError) setError(oauthError)
     if (oauthError || params.has("slack")) {
       params.delete("slack")
       params.delete("slack_error")
       const next = params.toString()
-      window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`)
+      navigate({ pathname: location.pathname, search: next ? `?${next}` : "", hash: location.hash }, { replace: true })
     }
     void refresh(Boolean(oauthError))
   }, [])

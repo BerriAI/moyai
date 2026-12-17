@@ -13,6 +13,7 @@ import { Field, ManagementDialog } from "./ManagementUI"
 import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
+import type { NavTab } from "../routing"
 import "./sidebar.css"
 
 const destinations = [
@@ -23,7 +24,7 @@ const destinations = [
   ["integrations", "Integrations", Plug],
 ] as const
 
-export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
+export type { NavTab }
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -187,7 +188,6 @@ export function Sidebar({
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
-    onSelectTab("sessions")
   }
 
   async function remove() {

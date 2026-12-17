@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@moyai/shared"
@@ -6,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
-import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
+import { consumePendingRoute, savePendingRoute } from "../routing"
 import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
@@ -46,12 +47,14 @@ export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
 export function GatewaySignIn({ children }: {
   children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
 }) {
-  const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(location.search).has("local"))
+  const routerLocation = useLocation()
+  const navigate = useNavigate()
+  const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(location.search).get("signin") ?? ""] ?? "")
+  const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
 
@@ -62,10 +65,10 @@ export function GatewaySignIn({ children }: {
     const response = await fetch("/api/me").catch(() => null)
     if (signedIn && response?.status === 401) {
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
-      if (straightToSso(config, location.search)) {
+      if (straightToSso(config, window.location.search)) {
         try {
-          savePendingSessionId(location.pathname)
-          return location.replace((await api.startOidcLogin()).url)
+          savePendingRoute(window.location.pathname)
+          return window.location.replace((await api.startOidcLogin()).url)
         } catch (err) {
           setError(errorMessage(err))
         }
@@ -85,13 +88,12 @@ export function GatewaySignIn({ children }: {
       setStatus("setup")
       return
     }
-    const pendingSession = consumePendingSessionId(location.pathname)
-    if (pendingSession) {
-      const nextUrl = buildSessionUrl(location.href, pendingSession)
-      if (nextUrl) history.replaceState(history.state, "", nextUrl)
+    const pendingRoute = consumePendingRoute(window.location.pathname)
+    if (pendingRoute) {
+      navigate(pendingRoute, { replace: true })
     }
     setStatus("ready")
-  }, [])
+  }, [navigate])
 
   React.useEffect(() => {
     void load().catch(() => setStatus("error"))
@@ -107,7 +109,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
-        savePendingSessionId: () => savePendingSessionId(location.pathname),
+        savePendingSessionId: () => savePendingRoute(window.location.pathname),
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
       })
@@ -126,7 +128,7 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       await action()
-      history.replaceState({}, "", location.pathname)
+      navigate(window.location.pathname, { replace: true })
       await load()
     } catch (err) {
       setError(errorMessage(err))
@@ -140,8 +142,8 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
-      const isRetry = new URLSearchParams(location.search).has("signin")
-      if (!isRetry || location.pathname !== "/") savePendingSessionId(location.pathname)
+      const isRetry = new URLSearchParams(window.location.search).has("signin")
+      if (!isRetry || window.location.pathname !== "/") savePendingRoute(window.location.pathname)
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
