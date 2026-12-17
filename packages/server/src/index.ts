@@ -94,7 +94,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
-      startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+      startPath: login.startPath, callbackPath: login.callbackPath,
+      skillsHubUrl: login.skillsHubUrl, mcpDashboardUrl: login.mcpDashboardUrl,
+      current: async () => login,
     })
   } else if (sso) {
     const settings = sso

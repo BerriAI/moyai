@@ -13,6 +13,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export interface LoginProvider {
   startPath: string
   callbackPath: string
+  /** Browser-facing gateway pages, when the provider knows an issuer that differs from the API address. */
+  skillsHubUrl?: string
+  mcpDashboardUrl?: string
   current(): Promise<DelegatedGatewayLogin | null>
 }
 
@@ -44,9 +47,9 @@ export class AccountLogin implements DelegatedGatewayLogin {
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-accounts-v1", "run-capability", 32))
     if (config.litellmApiUrl) {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
-      this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
-      this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
     }
+    this.skillsHubUrl = provider.skillsHubUrl ?? (this.gatewayRoot && `${this.gatewayRoot}/ui/skills`)
+    this.mcpDashboardUrl = provider.mcpDashboardUrl ?? (this.gatewayRoot && `${this.gatewayRoot}/ui/mcp-servers`)
   }
 
   private async login(): Promise<DelegatedGatewayLogin> {

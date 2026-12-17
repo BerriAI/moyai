@@ -81,6 +81,27 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(config.authMode, "litellm")
   })
 
+  it("links gateway pages to the browser-facing issuer when it differs from the API address", () => {
+    const privateApi = "https://moyai-gateway.internal.example.test"
+    const split = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: privateApi,
+      MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
+      MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+        issuer, gateway: privateApi, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
+      }),
+    })
+    const store = new MemoryStore()
+    const login = new GatewayLogin(split, store)
+    const account = new AccountLogin(split, store, {
+      startPath: login.startPath, callbackPath: login.callbackPath,
+      skillsHubUrl: login.skillsHubUrl, mcpDashboardUrl: login.mcpDashboardUrl,
+      current: async () => login,
+    })
+    assert.equal(account.skillsHubUrl, issuer + "/ui/skills")
+    assert.equal(account.mcpDashboardUrl, issuer + "/ui/mcp-servers")
+  })
+
   it("requires a protected deployment and binds the callback to the initiating browser", async () => {
     const store = new MemoryStore()
     assert.throws(() => new GatewayLogin({ ...config, sessionSecret: "short" }, store), /MOYAI_SESSION_SECRET/)
