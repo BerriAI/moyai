@@ -93,6 +93,7 @@ export const AutomationSchema = z.object({
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
+  timezone: z.string().trim().min(1).default("UTC"),
   webhookProvider: IntegrationProviderSchema.nullable().default(null),
   prompt: z.string(),
   harnessId: z.string().default("claude-code"),
@@ -104,3 +105,22 @@ export const AutomationSchema = z.object({
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+export const LiveSessionWakeSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  prompt: z.string(),
+  dueAt: z.string().nullable(),
+  cron: z.string().optional(),
+  timezone: z.string().optional(),
+  watch: z.object({
+    repository: z.string(),
+    prNumber: z.number().int().positive(),
+    event: z.enum(["pr_comment", "ci_completed"]),
+    checkName: z.string().optional(),
+    once: z.boolean().optional(),
+  }).optional(),
+  destination: z.enum(["slack", "session"]),
+})
+export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
