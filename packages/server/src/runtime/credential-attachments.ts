@@ -46,27 +46,38 @@ export class SessionCredentials {
     return this.box.open<Attachments>(key, await this.store.getGatewayGrant(key)) ?? { attached: [], declined: [] }
   }
 
-  // One change at a time per session. The sandbox is updated first, so a failed update leaves the saved state as it was.
-  private async change<T>(session: Session, fn: (state: Attachments) => T, resync = false) {
+  // One change at a time per session. LiteLLM is told first, then the sandbox is updated and the state saved under the
+  // session's lock, so a failed update leaves the saved state as it was. Signing in to LiteLLM reads the database, which
+  // must not happen while the lock holds a connection, so a change that lost to another one starts over instead.
+  private async change<T>(session: Session, fn: (state: Attachments) => T, resync = false): Promise<T> {
     const key = prefix + session.id
-    let result!: T
-    await this.store.updateGatewayGrant(key, async data => {
-      const state = this.box.open<Attachments>(key, data) ?? { attached: [], declined: [] }
+    let told = false
+    for (;;) {
+      const seen = await this.store.getGatewayGrant(key)
+      const state = this.box.open<Attachments>(key, seen) ?? { attached: [], declined: [] }
       const usable = () => JSON.stringify(state.withheld ? [] : state.attached.map(({ id, resource }) => ({ id, resource })))
       const before = usable()
-      result = fn(state)
-      if (usable() !== before || (resync && state.attached.length)) await this.sync(session, JSON.parse(usable()))
-      return state.attached.length || state.request || state.declined.length || state.withheld ? this.box.seal(key, state) : null
-    })
-    return result
+      const result = fn(state)
+      const update: (() => Promise<void>) | undefined = session.sandboxId && (told || usable() !== before || (resync && state.attached.length))
+        ? await this.grant(session.userId, session.sandboxId, session.id, JSON.parse(usable())) : undefined
+      told ||= !!update
+      let saved = false
+      await this.store.updateGatewayGrant(key, async data => {
+        if (data !== seen) return data
+        await update?.()
+        saved = true
+        return state.attached.length || state.request || state.declined.length || state.withheld ? this.box.seal(key, state) : null
+      })
+      if (saved) return result
+    }
   }
 
-  /** Lets the session's sandbox use these, and nothing else. LiteLLM is told first, so a removal holds even if the sandbox update fails. */
-  private async sync(session: Session, credentials: { id: string; resource?: string }[]) {
-    if (!session.sandboxId) return
-    const { resolver, rules } = await this.gateway.grant(session.userId, session.sandboxId, session.id, credentials)
-    if (!this.sandboxes.syncCredentials || (rules.length && !resolver)) unavailable(503, "Credentials are not set up on this deployment.")
-    await this.sandboxes.syncCredentials(session.sandboxId, resolver ?? "", rules)
+  /** Lets the sandbox use these in LiteLLM, and nothing else. Returns the matching sandbox update. */
+  private async grant(userId: string, sandbox: string, session: string, credentials: { id: string; resource?: string }[]) {
+    const { resolver, rules } = await this.gateway.grant(userId, sandbox, session, credentials)
+    const sync = this.sandboxes.syncCredentials?.bind(this.sandboxes)
+    if (!sync || (rules.length && !resolver)) unavailable(503, "Credentials are not set up on this deployment.")
+    return () => sync(sandbox, resolver ?? "", rules)
   }
 
   private async discard(session: Session, items: Attachment[]) {
@@ -77,13 +88,14 @@ export class SessionCredentials {
 
   /** Called as the owner's own turn starts. Returns the services the agent may ask for. */
   async begin(session: Session, runId: string) {
+    const state = await this.read(session.id)
     const { resolver, targets, credentials } = await this.gateway.list(session.userId, session.id)
     if (!resolver || !targets.length) return
-    const state = await this.read(session.id)
+    const gone = state.attached.filter(item => !credentials.some(credential => credential.id === item.id))
     if (state.attached.length || state.request || state.withheld) {
       await this.change(session, latest => {
         if (latest.request?.run !== runId) delete latest.request
-        latest.attached = latest.attached.filter(item => credentials.some(credential => credential.id === item.id))
+        latest.attached = latest.attached.filter(item => !gone.some(old => old.id === item.id))
         delete latest.withheld
       }, true)
     }
@@ -92,7 +104,9 @@ export class SessionCredentials {
 
   /** Called as any other turn starts in the session: someone else's message, a scheduled wake, a task result. */
   async withhold(session: Session) {
-    if (!(await this.read(session.id)).withheld) await this.change(session, state => { state.withheld = true })
+    const state = await this.read(session.id)
+    // The sandbox is emptied again every time, since an earlier update may have reached it without being saved.
+    if (state.attached.length || !state.withheld) await this.change(session, latest => { latest.withheld = true }, true)
   }
 
   /** The agent asks for a service. An attached or single saved match is ready at once. Otherwise the owner decides. */
@@ -113,7 +127,7 @@ export class SessionCredentials {
       if (declined.some(item => item.run === runId)) return "skipped" as const
       state.request = { ...input, run: runId, id: state.request?.target === input.target ? state.request.id : randomUUID() }
       return "pending" as const
-    })
+    }, true)
   }
 
   async skip(session: Session, request: string) {

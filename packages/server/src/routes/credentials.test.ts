@@ -39,6 +39,10 @@ test("only the owner reads a session's credentials, and the agent asks with its 
   assert.deepEqual((await ask()).json(), { status: "pending" })
   const waiting = (await app.inject({ url: `${path}?pending=true` })).json()
   assert.deepEqual([waiting.request.target, waiting.request.run, waiting.attachedCount], ["models", run.id, 0])
+  await store.updateSession(session.id, { sandboxId: "box-2" })
+  assert.equal((await ask()).statusCode, 403)
+  await store.updateSession(session.id, { sandboxId: "box-1" })
+  assert.equal((await ask()).statusCode, 200)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await ask()).statusCode, 403)
   assert.equal((await app.inject({ url: `/api/sessions/${session.id}/credentials` })).json().request.id, waiting.request.id)
@@ -70,6 +74,16 @@ test("with durable execution the next turn is queued at once, behind the turn th
   assert.equal((await app.inject({ method: "POST", url: path, payload: { name: "Mine", value: "entered-by-the-owner", target: "models", request: request.id } })).statusCode, 200)
   await sleep(50)
   assert.deepEqual(turns.map(turn => [turn.sessionId, turn.operationKey]), [[session.id, `credential-${request.id}`]])
+})
+
+test("an answer does not continue a turn that failed", async t => {
+  const { app, store, turns, run, ask, path } = await fixture(t)
+  await ask()
+  const { request } = (await app.inject({ url: `${path}?pending=true` })).json()
+  assert.equal((await app.inject({ method: "POST", url: path, payload: { name: "Mine", value: "entered-by-the-owner", target: "models", request: request.id } })).statusCode, 200)
+  await store.updateRun(run.id, { status: "failed", finishedAt: new Date().toISOString() })
+  await sleep(1200)
+  assert.equal(turns.length, 0)
 })
 
 test("a question from an earlier turn can no longer be answered", async t => {

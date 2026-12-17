@@ -13,7 +13,16 @@ export const targets = [
 export function gateway(resolver: string | null = "https://gateway.example.com") {
   const rows = new Map<string, { name: string; target: string; team_id: string | null; expires: string | null; user: string; session?: string }>()
   const grants = new Map<string, { id: string; resource?: string }[]>()
+  const store = new MemoryStore()
+  const update = store.updateGatewayGrant.bind(store)
+  let locked = false
+  store.updateGatewayGrant = (key, change) => update(key, async (data, tx) => {
+    locked = true
+    return change(data, tx).finally(() => { locked = false })
+  })
   const request: UserRequest = async (user, path, init = {}) => {
+    // Signing in as the user reads the database, and the lock already holds a connection.
+    if (locked) throw new Error("LiteLLM was called inside the session lock")
     const url = new URL(path, "https://gateway.example.com")
     const [first, second] = url.pathname.split("/").slice(2)
     const body = init.body ? JSON.parse(String(init.body)) : {}
@@ -38,12 +47,13 @@ export function gateway(resolver: string | null = "https://gateway.example.com")
   }
   const synced: { sandbox: string; resolver: string; rules: ExchangeRule[] }[] = []
   const outage = { sandbox: false }
+  // An outage is the worst kind: the update reaches the sandbox and the answer is lost.
   const sandboxes = { syncCredentials: async (sandbox: string, endpoint: string, rules: ExchangeRule[]) => {
-    if (outage.sandbox) throw new Error("sandbox unavailable")
     synced.push({ sandbox, resolver: endpoint, rules })
+    if (outage.sandbox) throw new Error("sandbox unavailable")
   } }
   const client = new ScopedCredentials(request)
-  const credentials = new SessionCredentials(new MemoryStore(), client, "test session secret", sandboxes as unknown as SandboxProvider)
+  const credentials = new SessionCredentials(store, client, "test session secret", sandboxes as unknown as SandboxProvider)
   const save = async (target: string) => (await client.create("alex", { name: target, target, value: "value" })).id
-  return { rows, grants, synced, outage, client, credentials, save }
+  return { rows, grants, synced, outage, request, sandboxes, client, credentials, save }
 }

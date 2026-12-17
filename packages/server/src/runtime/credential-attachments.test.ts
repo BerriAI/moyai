@@ -1,10 +1,17 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
-import type { Session } from "@moyai/shared"
+import { setTimeout as delay } from "node:timers/promises"
+import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
 import { ScopedCredentials } from "../gateway/credentials.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
 import { gateway, targets } from "./credential-gateway.fixture.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { createSandboxProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
 
 const session = { id: "session-1", userId: "alex", teamId: "red", sandboxId: "box-1", status: "idle" } as Session
 const ask = (target: string, resource?: string) => ({ target, resource, reason: "read it" })
@@ -74,28 +81,72 @@ test("a failed sandbox update changes nothing, so the owner can try again and no
 })
 
 test("a turn that is not the owner's own empties the sandbox until the owner's next turn", async () => {
-  const { credentials, grants, synced, save } = gateway()
+  const { credentials, grants, synced, outage, save } = gateway()
+  const paths = () => synced.at(-1)?.rules.map(rule => rule.path)
   await save("models")
   await credentials.request(session, "run-1", ask("models"))
   await credentials.withhold(session)
-  assert.deepEqual([grants.get("box-1"), synced.at(-1)?.rules], [[], []])
-  const updates = synced.length
+  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
   await credentials.attach(session, { name: "Orders", target: "orders", value: "value", temporary: false, resource: "42" })
+  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
+  outage.sandbox = true
+  await assert.rejects(credentials.begin(session, "run-2"), /sandbox unavailable/)
+  assert.deepEqual(paths(), ["/v1/models", "/orders/42"])
+  outage.sandbox = false
   await credentials.withhold(session)
-  assert.equal(synced.length, updates)
+  assert.deepEqual([grants.get("box-1"), paths()], [[], []])
   await credentials.begin(session, "run-3")
-  assert.deepEqual(synced.at(-1)?.rules.map(rule => rule.path), ["/v1/models", "/orders/42"])
+  assert.deepEqual(paths(), ["/v1/models", "/orders/42"])
   const idle = gateway()
   await idle.credentials.withhold(session)
   assert.deepEqual([idle.synced, idle.grants.size], [[], 0])
 })
 
-test("two requests in the same step both end up in the sandbox", async () => {
-  const { credentials, synced, save } = gateway()
-  await save("models")
+test("changes made in the same step all reach the sandbox and LiteLLM, whichever of them is saved first", async () => {
+  const { credentials, grants, synced, save } = gateway()
+  const models = await save("models")
   await save("orders")
   assert.deepEqual(await Promise.all([credentials.request(session, "run-1", ask("models")), credentials.request(session, "run-1", ask("orders", "42"))]), ["ready", "ready"])
   assert.deepEqual(synced.at(-1)?.rules.map(rule => rule.path).sort(), ["/orders/42", "/v1/models"])
+  await Promise.all([credentials.detach(session), credentials.detach(session, models)])
+  assert.deepEqual([grants.get("box-1"), synced.at(-1)?.rules], [[], []])
+})
+
+test("a credential attached before the sandbox existed is in the sandbox by the time the agent is told it is ready", async () => {
+  const { credentials, synced, save } = gateway()
+  const saved = await save("models")
+  await credentials.attach({ ...session, sandboxId: null }, { id: saved })
+  assert.equal(synced.length, 0)
+  assert.equal(await credentials.request(session, "run-1", ask("models")), "ready")
+  assert.deepEqual(synced.at(-1)?.rules.map(rule => rule.id), [saved])
+})
+
+test("only the owner's own turn is offered credentials, and any other turn starts with the sandbox emptied", async t => {
+  const litellm = gateway()
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID(),
+    MOYAI_CREDENTIAL_EGRESS: "registry.npmjs.org" })
+  const sandboxes = Object.assign(createSandboxProvider(config), litellm.sandboxes)
+  t.after(() => sandboxes.close())
+  t.mock.method(sandboxes, "allocate", async () => ({ endpoint: "https://runner.example.test", sandboxId: "box-1", fromWarmPool: false, profile: "portable" as const }))
+  const turns: RunnerTurnRequest[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/activity")) return Response.json({ canRelease: false })
+    if (String(url).endsWith("/checkpoint") || String(url).endsWith("/reset")) return Response.json({ ok: true })
+    turns.push(JSON.parse(String(init?.body)) as RunnerTurnRequest)
+    return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+  })
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config, undefined, undefined, litellm.request))
+  const { id } = await sessions.createSession({ userId: "alex", harnessId: "codex" })
+  const turn = async (interactive: boolean) => {
+    const { run } = await sessions.startTurn({ sessionId: id, userId: "alex", prompt: "continue", interactive })
+    for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+    return [turns.at(-1)?.credentialAccess?.services.map(service => service.id), litellm.synced.at(-1)?.rules.length]
+  }
+  assert.deepEqual(await turn(true), [["orders", "models"], undefined])
+  await sessions.credentials!.attach((await store.getSession(id))!, { id: await litellm.save("models") })
+  assert.deepEqual(await turn(false), [undefined, 0])
+  assert.deepEqual(await turn(true), [["orders", "models"], 1])
 })
 
 test("a turn start drops what LiteLLM no longer offers and the question an earlier turn asked", async () => {
@@ -108,6 +159,19 @@ test("a turn start drops what LiteLLM no longer offers and the question an earli
   assert.deepEqual(await credentials.read(session.id), { attached: [], declined: [] })
   assert.deepEqual(grants.get("box-1"), [])
   assert.equal(await gateway(null).credentials.begin(session, "run-2"), undefined)
+})
+
+test("a turn start keeps a credential the owner attached while it was reading LiteLLM", async t => {
+  const { credentials, client, save } = gateway()
+  await credentials.attach(session, { id: await save("models") })
+  const list = client.list.bind(client)
+  t.mock.method(client, "list", async (user: string, within?: string) => {
+    const listing = await list(user, within)
+    await credentials.attach(session, { name: "Orders", target: "orders", value: "value", temporary: false, resource: "42" })
+    return listing
+  }, { times: 1 })
+  await credentials.begin(session, "run-2")
+  assert.deepEqual((await credentials.read(session.id)).attached.map(item => item.target), ["models", "orders"])
 })
 
 test("a route with {id} needs a resource, other routes refuse one, and an unregistered service is refused", async () => {

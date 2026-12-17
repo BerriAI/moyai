@@ -59,3 +59,10 @@ test("a new resource moves the binding, and a removed credential loses its bindi
   await syncVault(api, ["registry.npmjs.org"], resolver, [])
   assert.deepEqual([vault().bindings, [...egress]], [[], ["registry.npmjs.org"]])
 })
+
+test("a vault change the sandbox refuses takes back the host it had just allowed", async () => {
+  const { api, egress } = sandbox()
+  Object.assign(api.credentialVault, { create: async () => { throw new Error("refused") } })
+  await assert.rejects(syncVault(api, ["registry.npmjs.org"], resolver, [orders]), /refused/)
+  assert.deepEqual([...egress], ["registry.npmjs.org"])
+})
