@@ -400,7 +400,11 @@ export class OidcLogin implements DelegatedGatewayLogin {
         : null
     const teamId = extractTeamClaim(claims, this.teamClaim)
 
-    return { sub: (claims.sub as string).trim(), email, emailVerified: claims.email_verified === true, name, teamId, exp: claims.exp as number }
+    // The admin-configured organization IdP vouches for emails in its signed ID token unless it
+    // marks one unverified. Many providers (for example Microsoft Entra ID) omit the claim entirely;
+    // any value other than boolean true or an absent claim counts as unverified.
+    const emailVerified = email !== null && (claims.email_verified === undefined || claims.email_verified === true)
+    return { sub: (claims.sub as string).trim(), email, emailVerified, name, teamId, exp: claims.exp as number }
   }
 
   private buildTokenState(

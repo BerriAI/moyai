@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
-import { BotSchema } from "@moyai/shared"
+import type { SkillsHub } from "../gateway/skills.js"
+import { BotSchema, Mentions } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -22,6 +23,7 @@ const BotUpdateSchema = BotSchema.pick({
 }).partial().strict()
 
 const DelegationSchema = z.object({
+  mentions: Mentions.optional(),
   prompt: z.string().trim().min(1, "Enter a task for this bot."),
   parentSessionId: z.string().min(1).optional(),
   operationKey: z.string().min(1).max(256).optional(),
@@ -32,6 +34,7 @@ export function registerBotRoutes(
   config: AppConfig,
   store: Store,
   orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  skills: SkillsHub,
 ): void {
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -101,7 +104,9 @@ export function registerBotRoutes(
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
-    const result = await orchestrator.startTask({ ...parsed.data, bot, userId: user.id, teamId: user.teamId })
+    const { mentions, ...task } = parsed.data
+    const selection = await skills.select(user.id, task.prompt, mentions)
+    const result = await orchestrator.startTask({ ...task, ...selection, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
   })

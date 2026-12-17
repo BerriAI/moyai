@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, Link2, LogOut, Moon, Plug, Search, Settings as SettingsIcon, Slack, SquarePen, Sun, Trash2,
+  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -10,7 +10,8 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { ManagementDialog } from "./ManagementUI"
-import { SessionStatus, sessionStatus } from "./SessionStatus"
+import { filterHistoryRows, historyRows, SessionHistory } from "./SessionHistory"
+import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
 
@@ -107,7 +108,8 @@ export function Sidebar({
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
-  const results = sessions.filter(session => session.title.toLowerCase().includes(term))
+  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
+  const results = filterHistoryRows(rows, term)
 
   function open(id: string | null) {
     setSearch("")
@@ -122,6 +124,8 @@ export function Sidebar({
     finally { setBusy(false); setDeleting(undefined) }
   }
 
+  const selected = sessions.find(item => item.id === activeSessionId)
+  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
   const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
@@ -132,8 +136,16 @@ export function Sidebar({
         </div>
         <nav aria-label="Main navigation">
           {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
-            <RailButton key={id} label={label} active={activeTab === id}
-              onClick={() => id === "sessions" ? open(null) : onSelectTab(id)}>
+            <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
+              onClick={() => {
+                if (id === "sessions") return open(null)
+                const recent = id === "bots" && sessions.find(session => session.isBotChat)
+                if (recent) {
+                  if (collapsed) onToggle()
+                  return open(recent.id)
+                }
+                onSelectTab(id)
+              }}>
               <Icon size={18} />
             </RailButton>)}
           {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
@@ -147,36 +159,28 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showList && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar">
+      <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
+        collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
+    </SidebarPane>}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
-        <SquarePen size={16} />New session
+        <SquarePen size={14} />New session
       </button></div>}>
       <label className="sidebar-link sidebar-search">
-        <Search size={17} />
-        <input type="search" aria-label="Search sessions" placeholder="Search" value={search}
+        <Search size={14} />
+        <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
           onChange={event => setSearch(event.target.value)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing) return
-            if (event.key === "Enter" && results.length) open(results[0].id)
+            if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {results.map(session => (
-          <div key={session.id} className="sidebar-session">
-            <button className="sidebar-session-link" onClick={() => open(session.id)}
-              aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
-              title={`${session.title} · ${sessionStatus[session.status]}`}>
-              {slack.has(session.id) && <Slack size={15} aria-label="Slack" />}
-              <span className="session-title">{slack.has(session.id) ? session.title.replace(/^Slack · /, "") : session.title}</span>
-              {session.linkedFromSessionId && <Link2 size={13} aria-label="Linked session" />}
-              <SessionStatus status={session.status} compact />
-            </button>
-            <button className="sidebar-session-delete" aria-label={`Delete session: ${session.title}`}
-              onClick={() => setDeleting(session)}><Trash2 size={14} /></button>
-          </div>
-        ))}
+        <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
       </div>
     </SidebarPane>}
     <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}

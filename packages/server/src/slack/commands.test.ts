@@ -4,6 +4,11 @@ import { parseSlackCommand } from "./commands.js"
 
 const bot = "U1"
 
+test("command identifiers only lose surrounding code formatting", () => {
+  assert.deepEqual(parseSlackCommand("/model ```one`two```", bot), { action: "model", modelId: "one`two" })
+  assert.deepEqual(parseSlackCommand("/model ```", bot), { action: "help" })
+})
+
 test("thread mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })
@@ -47,6 +52,14 @@ test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
   })
   // Without the slash this is a prompt, matching the other keywords.
   assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
+})
+
+test("only a bot mention followed by sleep pauses a thread", () => {
+  assert.deepEqual(parseSlackCommand("<@U1> sleep", bot), { action: "sleep" })
+  assert.deepEqual(parseSlackCommand("  <@U1>  Sleep  ", bot), { action: "sleep" })
+  for (const text of ["sleep", "<@U2> sleep", "<@U1> sleep on it", "/sleep", "<@U1> /sleep", "/wake", "<@U1> /wake", "<@U1> wake"]) {
+    assert.equal(parseSlackCommand(text, bot), undefined, text)
+  }
 })
 
 test("a malformed known command asks for usage instead of starting a turn", () => {
