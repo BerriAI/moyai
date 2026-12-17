@@ -7,6 +7,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
+import { SubjectIndex } from "./subject-index.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -205,6 +206,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private readonly issuer: string
   private readonly key: Buffer
   private readonly configured?: Registration
+  private readonly subjects: SubjectIndex
   private cached?: { registration: Registration; until: number }
 
   constructor(config: AppConfig, private readonly store: Store) {
@@ -225,6 +227,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
     this.issuer = issuer
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.subjects = new SubjectIndex(store, this)
   }
 
   seal(purpose: string, value: object): string {
@@ -354,7 +357,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     })
     const prev = previous as SavedGrant | null
     if (prev && !prev.awaitingSignIn && prev.refreshToken !== grant.refreshToken) await this.revoke(prev)
-    await this.saveSubjectLink(grant.user)
+    await this.subjects.save(grant.user)
     return this.seal("session", { userId, revision })
   }
 
@@ -363,16 +366,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const current = this.open<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision, scope) || current.awaitingSignIn) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
-    // Commit the rotation attempt before spending the single-use refresh token,
-    // so a replay after a crashed commit reads as an interrupted refresh rather
-    // than a revoked account.
-    let firstAttempt = false
-    await this.store.updateGatewayGrant(userId, async (encrypted) => {
-      const saved = this.open<SavedGrant>(purpose, encrypted)
-      if (!saved || saved.awaitingSignIn || saved.revision !== current.revision || saved.renewAt > Date.now()) return encrypted
-      firstAttempt = !saved.refreshingAt
-      return firstAttempt ? this.seal(purpose, { ...saved, refreshingAt: Date.now() }) : encrypted
-    })
+    const firstAttempt = await this.claimRefresh(userId, current)
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<SavedGrant>(purpose, encrypted)
@@ -389,14 +383,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
         refreshed = { ...saved, ...token, refreshingAt: undefined }
         return this.seal(purpose, refreshed)
       } catch (error) {
-        if (error instanceof RefreshRejected) {
-          // Retain only the identity needed to resume the sender on the next sign-in.
-          const { user, revision, senderRevision, signedInAt } = saved
-          return this.seal(purpose, {
-            user, revision, senderRevision, signedInAt, expires: 0, awaitingSignIn: true,
-            parkedAt: Date.now(), parkReason: firstAttempt ? "rejected" : "interrupted",
-          } satisfies ParkedGrant)
-        }
+        if (error instanceof RefreshRejected) return this.park(saved, firstAttempt)
         if (error instanceof SignInRequired) return null
         throw new Error("LiteLLM Gateway renewal is temporarily unavailable.")
       }
@@ -405,11 +392,31 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     return refreshed
   }
 
-  /** Latest team-scoped account per person, so a link parked under an older team can heal. */
-  private async saveSubjectLink(user: AuthUser) {
-    if (!user.subject) return
-    const key = `subject-link:${user.subject}`
-    await this.store.updateGatewayGrant(key, async () => this.seal(key, { userId: user.id }))
+  /**
+   * Commits the renewal attempt before the single-use refresh token is spent,
+   * so a replay after a crashed commit reads as an interrupted refresh rather
+   * than a revoked account. Returns whether this is the first attempt; the
+   * exchange itself still runs serialized under the grant lock.
+   */
+  private async claimRefresh(userId: string, current: Grant): Promise<boolean> {
+    const purpose = `grant:${userId}`
+    let firstAttempt = false
+    await this.store.updateGatewayGrant(userId, async (encrypted) => {
+      const saved = this.open<SavedGrant>(purpose, encrypted)
+      if (!saved || saved.awaitingSignIn || saved.revision !== current.revision || saved.renewAt > Date.now()) return encrypted
+      firstAttempt = !saved.refreshingAt
+      return firstAttempt ? this.seal(purpose, { ...saved, refreshingAt: Date.now() }) : encrypted
+    })
+    return firstAttempt
+  }
+
+  /** Retains only the identity needed to resume the sender, plus when and why work stopped. */
+  private park(saved: Grant, firstAttempt: boolean): string {
+    const { user, revision, senderRevision, signedInAt } = saved
+    return this.seal(`grant:${user.id}`, {
+      user, revision, senderRevision, signedInAt, expires: 0, awaitingSignIn: true,
+      parkedAt: Date.now(), parkReason: firstAttempt ? "rejected" : "interrupted",
+    } satisfies ParkedGrant)
   }
 
   async grantStatus(userId: string): Promise<GrantStatus | undefined> {
@@ -420,13 +427,11 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async accountForSubject(subject: string) {
-    if (!subject) return
-    const key = `subject-link:${subject}`
-    const ref = this.open<{ userId: string }>(key, await this.store.getGatewayGrant(key))
-    if (!ref) return
-    const saved = this.open<SavedGrant>(`grant:${ref.userId}`, await this.store.getGatewayGrant(ref.userId))
+    const userId = await this.subjects.resolve(subject)
+    if (!userId) return
+    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved || saved.user.subject !== subject || saved.awaitingSignIn) return
-    return this.account(ref.userId, saved.senderRevision ?? saved.revision, "sender")
+    return this.account(userId, saved.senderRevision ?? saved.revision, "sender")
   }
 
   async identify(cookie?: string): Promise<AuthUser> {

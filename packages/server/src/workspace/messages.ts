@@ -6,6 +6,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { signInNotice } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -336,20 +337,9 @@ export class WorkspaceMessages {
   private async signInNotice(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
-    let detail = ""
-    if (account && this.login?.grantStatus) {
-      const status = await this.login.grantStatus(account.userId).catch(() => undefined)
-      if (status && !status.active) {
-        const day = (ms?: number) => ms && new Date(ms).toISOString().slice(0, 10)
-        const since = day(status.signedInAt)
-        const ended = day(status.parkedAt)
-        const why = status.reason === "interrupted" ? `a server restart interrupted its renewal${ended ? ` on ${ended}` : ""}`
-          : status.reason === "expired" ? `it expired${ended ? ` on ${ended}` : ""}`
-            : `the gateway ended it${ended ? ` on ${ended}` : ""}`
-        detail = ` Your sign-in${since ? ` from ${since}` : ""} stopped working because ${why}.`
-      }
-    }
-    return `Your ${this.channel.name} profile is still linked.${detail} Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
+    const status = account && this.login?.grantStatus
+      ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
+    return signInNotice(this.channel.name, this.publicUrl, status)
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
