@@ -960,13 +960,20 @@ export class SlackWorkspace {
       },
     }
     if (!verified) return this.dispatch(request, settings)
-    const linkId = await this.messages.profileId(settings.installation, userId)
+    const sender = await this.messages.senderLink(settings.installation, userId)
+    let { linkId } = sender
     if (isChannelReply) {
-      if (!linkId || !threadTs) return
-      // Leave unrelated channel traffic out of the inbox. A starting mention
-      // can still be waiting on another replica before its binding exists.
-      if (!await this.inbox.starting(settings.installation, channel, threadTs)
-        && !await this.threads.owner(settings.installation, channel, threadTs)) return
+      if (!threadTs || (!linkId && !sender.pendingMessageId)) return
+      const opening = await this.inbox.opening(request, sender)
+      // An established thread can continue while a different user signs in.
+      if (opening?.collectingReplies
+        && (opening.sender === userId || !await this.threads.owner(settings.installation, channel, threadTs))) {
+        if ((opening.needsLink || !linkId) && !this.commands.canResume(request)) return
+        if (await this.inbox.holdReply(opening.messageId, request, linkId)) return
+      }
+      // Confirmation may have completed while we waited for the opener.
+      if (!linkId) linkId = await this.messages.profileId(settings.installation, userId)
+      if (!linkId || (!opening && !await this.threads.owner(settings.installation, channel, threadTs))) return
     }
     const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)

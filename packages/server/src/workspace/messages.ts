@@ -271,9 +271,14 @@ export class WorkspaceMessages {
     return matches
   }
 
-  async profileId(installation: string, senderId: string) {
+  async senderLink(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    return this.sender(key, await this.store.getGatewayGrant(key))?.linkId ?? null
+    const sender = this.sender(key, await this.store.getGatewayGrant(key))
+    return { linkId: sender?.linkId ?? null, pendingMessageId: sender?.profileLink?.latest?.messageId }
+  }
+
+  async profileId(installation: string, senderId: string) {
+    return (await this.senderLink(installation, senderId)).linkId
   }
 
   async profile(installation: string, senderId: string): Promise<SenderProfile | undefined> {
@@ -724,7 +729,10 @@ export class WorkspaceMessages {
         if (context.followUpOnly || !await dedupe()) return
         return "Send a text prompt to start a task."
       }
-      if (await this.hasSeen(installation, message.id)) return
+      if (await this.hasSeen(installation, message.id)) {
+        await context.admitted?.()
+        return
+      }
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
@@ -789,8 +797,12 @@ export class WorkspaceMessages {
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
-          if (await this.hasSeen(installation, message.id)) return
-          if (await this.hasConversationRun(session, message.id)) return
+          // Recovery can find the opening turn committed before the inbox
+          // released its replies. Complete that admission without a second turn.
+          if (await this.hasSeen(installation, message.id) || await this.hasConversationRun(session, message.id)) {
+            await context.admitted?.()
+            return
+          }
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
             if (await route.allowed?.() === false
@@ -828,7 +840,10 @@ export class WorkspaceMessages {
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
               })
-              if (outcome === "injected") return
+              if (outcome === "injected") {
+                await context.admitted?.()
+                return
+              }
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }

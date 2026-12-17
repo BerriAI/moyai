@@ -51,7 +51,7 @@ const modelIdMax = 512
  * agent still becomes a turn; a malformed known command replies with usage
  * instead of starting one.
  */
-export function parseSlackCommand(rawText: string, botUserId: string): SlackCommand | undefined {
+export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
@@ -219,7 +219,9 @@ export class SlackSessionCommands {
 
   canResume({ command, message }: SlackRequest) {
     const text = message.text.trim()
-    if (!text || command || text.startsWith("/") || this.isChatCommand(text)) return false
+    // Top-level /flag is routed as text, but is still a Slack control. Unknown
+    // slash prompts such as /review belong to the agent.
+    if (!text || command || parseSlackCommand(text) || this.isChatCommand(text)) return false
     // A single name like "use gpt-5" can resolve to a model only after sign-in.
     const chat = chatSwitch(text)
     return !chat || !!chat.model || /\s/.test(chat.target)
