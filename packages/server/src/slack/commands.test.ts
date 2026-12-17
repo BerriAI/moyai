@@ -54,6 +54,14 @@ test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
 })
 
+test("only a bot mention followed by sleep pauses a thread", () => {
+  assert.deepEqual(parseSlackCommand("<@U1> sleep", bot), { action: "sleep" })
+  assert.deepEqual(parseSlackCommand("  <@U1>  Sleep  ", bot), { action: "sleep" })
+  for (const text of ["sleep", "<@U2> sleep", "<@U1> sleep on it", "/sleep", "<@U1> /sleep", "/wake", "<@U1> /wake", "<@U1> wake"]) {
+    assert.equal(parseSlackCommand(text, bot), undefined, text)
+  }
+})
+
 test("a malformed known command asks for usage instead of starting a turn", () => {
   assert.deepEqual(parseSlackCommand("<@U1> /model one two", bot), { action: "help" })
   assert.deepEqual(parseSlackCommand("<@U1> /agent a b c", bot), { action: "help" })
