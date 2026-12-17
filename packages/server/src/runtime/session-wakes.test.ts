@@ -81,6 +81,31 @@ it("persists timers across restart and atomically queues one durable command acr
   assert.deepEqual(await second.sessionWakes({ sessionId: session.id }), [])
 })
 
+it("lets the owner manage Slack tasks on web without exposing private tasks to Slack", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const web = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await store.appendEvent(session.id, web.id, "user_message", { userId: session.userId, text: "My timers" })
+  await store.appendEvent(session.id, run.id, "user_message", {
+    text: "Check today", source: { kind: "slack", linkId: randomUUID(), delivery: "thread", threadTs: "1.1" },
+  })
+  const { wakes } = sessions
+  const repeat = { cron: "0 9 * * *" }
+  const shared = await wakes.schedule(session, run, "Check today", repeat)
+  const personal = await wakes.schedule(session, web, "Check today", repeat)
+  assert.notEqual(personal.id, shared.id)
+  assert.deepEqual((await wakes.list(session, run)).tasks.map(t => t.id), [shared.id])
+  assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.destination), ["slack", "session"])
+  await assert.rejects(wakes.cancel(session, run, personal.id), /No such scheduled task/)
+  const worker = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await assert.rejects(wakes.cancel(session, worker, shared.id), /No such scheduled task/)
+  await store.appendEvent(session.id, worker.id, "user_message", { background: true, text: "Review timers" })
+  await assert.rejects(wakes.cancel(session, worker, shared.id), /No such scheduled task/)
+  await wakes.cancel(session, web, shared.id)
+  assert.deepEqual((await wakes.list(session, run)).tasks, [])
+  assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.id), [personal.id])
+})
+
 it("a slow batch of PR checks leaves timers free and stops claiming work on shutdown", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)

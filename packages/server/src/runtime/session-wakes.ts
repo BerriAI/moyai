@@ -46,8 +46,8 @@ function nextTime(expression: string, timezone: string, now: Date) {
   throw new Error("This schedule has no future occurrences.")
 }
 
-function summary({ id, prompt, dueAt, cron, timezone, watch }: SessionWake) {
-  return { id, prompt, dueAt, cron, timezone, watch }
+function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
+  return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
 }
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
@@ -93,12 +93,17 @@ export class SessionWakes {
       if (!live || live.sessionId !== current.id || live.finishedAt || current.status === "archived" ||
         current.userId !== caller.userId || current.teamId !== caller.teamId ||
         !["running", "waiting_approval"].includes(live.status)) throw new Error("This turn has ended.")
-      const source = (await tx.turnStart(current.id, run.id))?.source as Record<string, string> | undefined
+      const turn = await tx.turnStart(current.id, run.id)
+      const source = turn?.source as Record<string, string> | undefined
       if (source && (source.kind !== "slack" || source.ownerId || !source.linkId)) {
         throw new Error("Only the originating account can manage scheduled tasks.")
       }
       const rows = await tx.sessionWakes({ sessionId: current.id })
-      return fn(tx, rows.filter(w => w.slack === !!source && w.userId === current.userId && w.teamId === current.teamId), !!source)
+      // An owner in the web chat can also stop their Slack timers. Neither
+      // a Slack turn nor an unattended turn may reach across destinations.
+      const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
+      return fn(tx, rows.filter(w => (ownerChat || w.slack === !!source) &&
+        w.userId === current.userId && w.teamId === current.teamId), !!source)
     })
   }
 
@@ -136,7 +141,7 @@ export class SessionWakes {
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack) => {
-      const existing = rows.find(w => w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
+      const existing = rows.find(w => w.slack === slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
           !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
