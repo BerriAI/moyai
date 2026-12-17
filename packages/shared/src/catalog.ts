@@ -183,7 +183,16 @@ export function looksLikeAutoRouterModel(modelId: string) {
   return modelId.startsWith(AUTO_ROUTER_MODEL_PREFIX) || /(?:^|[/_.-])auto[-_]?router(?:$|[/_.-])/i.test(modelId)
 }
 
-export function preferredHarness(modelId: string) {
+/** Anthropic model ids as published through the gateway: claude-*, plus bare family aliases like "opus". */
+const ANTHROPIC_MODEL_PATTERN = /claude|fable|opus|sonnet/i
+
+/**
+ * The harness a session runs on when it doesn't choose one explicitly.
+ * Anthropic models — and auto-router strategies, which Moyai configures
+ * against Claude Code — run on Claude Code; every other vendor runs on Codex.
+ */
+export function preferredHarness(modelId: string): string {
   if (looksLikeAutoRouterModel(modelId)) return "claude-code"
-  return /claude|fable|opus|sonnet/i.test(modelId) ? "claude-code" : "codex"
+  if (ANTHROPIC_MODEL_PATTERN.test(modelId)) return "claude-code"
+  return "codex"
 }
