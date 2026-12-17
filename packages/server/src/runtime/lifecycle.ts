@@ -49,7 +49,7 @@ import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -856,7 +856,12 @@ export class SessionOrchestrator {
       }
       const key = operationKey ? botChildKey(parent.id, operationKey) : randomUUID()
       const prior = await tx.findTask(key)
-      if (prior) return prior
+      if (prior) {
+        if (!sameChildSettings(prior, child)) throw taskError(409, "Task key already used with different create_session parameters.")
+        const initial = await tx.findRunByOperationKey(prior.id, key)
+        if (initial && !await firstTaskMessageKey(tx, initial)) throw taskError(409, "Task key already used with a prompt.")
+        return prior
+      }
       const params = { ...child, userId: parent.userId, teamId: parent.teamId, parentSessionId: parent.id, botId: bot.id }
       return tx.createSession({ ...this.newSession(await this.resolveNewSession(params, tx)), taskKey: key })
     })
@@ -873,6 +878,9 @@ export class SessionOrchestrator {
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
       const previous = await store.findTask(key)
       if (previous) {
+        if (input.child && !sameChildSettings(previous, input.child)) {
+          throw taskError(409, "Task key already used with different create_session parameters.")
+        }
         const run = await store.findRunByOperationKey(previous.id, key)
         if (run) {
           if (run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
