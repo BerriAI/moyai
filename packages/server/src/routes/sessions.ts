@@ -39,6 +39,7 @@ const SessionGitPatchQuery = z.object({
   from: z.string().min(1).max(1024).optional(),
 })
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+const UpdateSessionInput = z.object({ pinned: z.boolean() })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
 
@@ -258,6 +259,14 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  app.patch("/api/sessions/:id", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const input = UpdateSessionInput.parse(request.body ?? {})
+    const session = await store.updateSession(id, { pinned: input.pinned })
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    return { session: { ...session, sandboxEndpoint: null } }
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {

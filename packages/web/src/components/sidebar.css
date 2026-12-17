@@ -82,9 +82,11 @@
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-session-delete { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
-.sidebar-session:is(:hover, :focus-within) .sidebar-session-delete { width: 30px; }
+.sidebar-session-delete, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
+.sidebar-session:is(:hover, :focus-within) :is(.sidebar-session-delete, .sidebar-session-pin) { width: 30px; }
 .sidebar-session-delete:hover { color: var(--ui-danger); }
+.sidebar-session-pin:hover { color: var(--ui-accent); }
+.sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
 @media (max-width: 720px) {
   .app > .sidebar, .rail-tooltip { display: none; }
   .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
@@ -110,6 +112,6 @@
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link { min-height: 44px; }
-  .sidebar-session .sidebar-session-delete { width: 44px; height: 44px; }
+  .sidebar-session :is(.sidebar-session-delete, .sidebar-session-pin) { width: 44px; height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

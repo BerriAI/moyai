@@ -549,6 +549,19 @@ function App({ account, onAccountChange }: {
         sessions={sessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
+        onTogglePinSession={async (session) => {
+          const pinned = !session.pinned
+          // Optimistic: the list re-sorts immediately; the refresh settles the server state.
+          setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned } : s))
+          try {
+            await api.setSessionPinned(session.id, pinned)
+          } catch (error) {
+            setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned: session.pinned } : s))
+            setSessionError(error instanceof Error ? error.message : "Could not update this session.")
+            return
+          }
+          await refreshSessions().catch(() => {})
+        }}
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)

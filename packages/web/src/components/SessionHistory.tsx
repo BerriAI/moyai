@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronDown, GitBranch, Link2, MessageSquare, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, GitBranch, Link2, MessageSquare, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -32,8 +32,9 @@ export function filterHistoryRows(rows: Row[], term: string) {
     [session.title, title, session.lastUserMessage?.text ?? ""].some(value => value.toLowerCase().includes(term))) : rows
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete }: {
+function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete, onTogglePin }: {
   row: Row; child?: boolean; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
+  onTogglePin(session: Session): void
 }) {
   const Source = child ? GitBranch : isSlack ? Slack : MessageSquare
   const status = sessionStatus[session.status]
@@ -53,13 +54,18 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       <span className="session-title">{title}</span>
       {preview && <span className="session-preview">{preview}</span>}
     </button>
+    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
+      aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
+      {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+    </button>
     <button className="sidebar-session-delete" aria-label={`Delete session: ${session.title}`}
       onClick={() => onDelete(session)}><Trash2 size={14} /></button>
   </div>
 }
 
-export function SessionHistory({ rows, flat = false, selected, onOpen, onDelete }: {
+export function SessionHistory({ rows, flat = false, selected, onOpen, onDelete, onTogglePin }: {
   rows: Row[]; flat?: boolean; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
+  onTogglePin(session: Session): void
 }) {
   const today = new Date()
   const yesterday = new Date(today)
@@ -70,7 +76,13 @@ export function SessionHistory({ rows, flat = false, selected, onOpen, onDelete 
   const listed = new Set(rows.map(row => row.session.id))
   const children = new Map<string, Row[]>()
   const days = new Map<string, Row[]>()
+  // Pinned sessions surface in their own group, above the day groups and outside child nesting.
+  const pinned: Row[] = []
   for (const row of rows) {
+    if (!flat && row.session.pinned) {
+      pinned.push(row)
+      continue
+    }
     const parentId = row.session.parentSessionId
     if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
       if (!children.has(parentId)) children.set(parentId, [])
@@ -86,10 +98,14 @@ export function SessionHistory({ rows, flat = false, selected, onOpen, onDelete 
     seen.add(id)
     return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
   }
-  const rowProps = { selected, onOpen, onDelete }
-  return <>{Array.from(days, ([day, items]) => (
-    <details className="session-day" key={day} open>
-      <summary>{labels.get(day) ?? day}<ChevronDown size={12} aria-hidden /></summary>
+  const rowProps = { selected, onOpen, onDelete, onTogglePin }
+  const groups: [string, Row[]][] = [
+    ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
+    ...Array.from(days, ([day, items]) => [labels.get(day) ?? day, items] as [string, Row[]]),
+  ]
+  return <>{groups.map(([label, items]) => (
+    <details className="session-day" key={label} open>
+      <summary>{label}<ChevronDown size={12} aria-hidden /></summary>
       {items.map(row => {
         const nested = descendants(row.session.id, new Set())
         return <React.Fragment key={row.session.id}>

@@ -37,6 +37,7 @@ interface SidebarProps {
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
+  onTogglePinSession: (session: Session) => Promise<void>
 }
 
 function AppearanceButton() {
@@ -101,7 +102,7 @@ export function SidebarPane({ title, className, onCollapse, header, children }: 
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  sessions, activeSessionId, onSelectSession, onDeleteSession,
+  sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const slack = React.useContext(SlackSessions)
@@ -180,7 +181,8 @@ export function Sidebar({
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
-          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
+          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
+          onTogglePin={session => void onTogglePinSession(session)} />
       </div>
     </SidebarPane>}
     <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}
