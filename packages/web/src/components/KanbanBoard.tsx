@@ -2,21 +2,26 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import {
   Activity,
+  Archive,
   Bot,
   CircleAlert,
+  CircleCheck,
+  CircleDot,
+  CircleX,
   Ellipsis,
   Folder,
   FolderInput,
   GitBranch,
   Inbox,
   Layers,
+  ListFilter,
   LoaderCircle,
   MessageSquare,
   Pencil,
   Plus,
   Slack,
   Trash2,
-  TriangleAlert,
+  X,
 } from "lucide-react"
 import type { HarnessEntry, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -37,6 +42,7 @@ import {
   summarizeBoard,
   type BoardScope,
   type BoardSummary,
+  type KanbanColumnId,
   type KanbanTask,
 } from "./kanbanState"
 import "./kanban.css"
@@ -47,6 +53,26 @@ function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): strin
   const entry = harnesses.find(h => h.id === harnessId)
   if (entry) return entry.name
   return harnessId.split("-").map(part => part ? part[0].toUpperCase() + part.slice(1) : "").join(" ")
+}
+
+function shortTaskKey(sessionId: string): string {
+  const cleaned = sessionId.replace(/^sess[-_]?/i, "").replace(/[^a-zA-Z0-9]/g, "")
+  return `MOY-${(cleaned.slice(0, 4) || sessionId.slice(0, 4)).toUpperCase()}`
+}
+
+function ColumnIcon({ id }: { id: KanbanColumnId }) {
+  switch (id) {
+    case "in_progress":
+      return <CircleDot size={14} className="kanban-col-icon" data-tone="active" aria-hidden />
+    case "needs_approval":
+      return <CircleAlert size={14} className="kanban-col-icon" data-tone="warning" aria-hidden />
+    case "ready":
+      return <CircleCheck size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
+    case "failed":
+      return <CircleX size={14} className="kanban-col-icon" data-tone="danger" aria-hidden />
+    case "archived":
+      return <Archive size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
+  }
 }
 
 export function BoardSidebarContent({
@@ -107,13 +133,13 @@ export function BoardSidebarContent({
     <div className="board-nav-section board-nav-projects" role="group" aria-label="Projects">
       <div className="board-nav-label">
         <span>Projects</span>
-        <button className="board-nav-add" onClick={() => onAction({ kind: "New folder" })}>
-          <Plus size={13} aria-hidden />New
+        <button className="board-nav-add" aria-label="New project" title="New project" onClick={() => onAction({ kind: "New folder" })}>
+          <Plus size={14} aria-hidden />
         </button>
       </div>
       {folders.length === 0 ? (
         <div className="board-projects-empty">
-          <span>Group related tasks into projects to track them together.</span>
+          <span>Organize tasks into projects to track them together.</span>
           <Button variant="secondary" size="sm" onClick={() => onAction({ kind: "New folder" })}>
             <Plus size={14} />Create project
           </Button>
@@ -125,7 +151,7 @@ export function BoardSidebarContent({
             const count = summary.counts.byFolder[folder.id] ?? 0
             return (
               <div
-                className="board-nav-item"
+                className="board-nav-item has-menu"
                 key={folder.id}
                 data-drop-target={dropTarget === folder.id || undefined}
                 onDragOver={event => handleDragOver(folder.id, event)}
@@ -143,7 +169,7 @@ export function BoardSidebarContent({
                   <small>{count}</small>
                 </button>
                 <DropdownMenu.Root>
-                  <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for project ${folder.name}`}>
+                  <DropdownMenu.Trigger className="session-actions board-project-menu" aria-label={`Actions for project ${folder.name}`}>
                     <Ellipsis size={15} />
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Portal>
@@ -188,7 +214,7 @@ export function BoardSidebarContent({
 function KanbanCard({
   task,
   harnesses,
-  showProjectChip,
+  showProjectTag,
   onOpen,
   onSelectProject,
   onAction,
@@ -196,18 +222,17 @@ function KanbanCard({
 }: {
   task: KanbanTask
   harnesses: HarnessEntry[]
-  showProjectChip: boolean
+  showProjectTag: boolean
   onOpen: (id: string) => void
   onSelectProject: (folderId: string) => void
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
 }) {
   const [dragging, setDragging] = React.useState(false)
-  const { session, title, preview, isSlack, sent, folderName } = task
+  const { session, title, isSlack, sent, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
-  const sourceLabel = isChild ? "Child" : isSlack ? "Slack" : isBotTask ? "Bot" : "Moyai"
+  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : null
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   const statusLabel = sessionStatus[session.status]
 
@@ -225,61 +250,33 @@ function KanbanCard({
       onDragEnd={() => setDragging(false)}
     >
       <div className="kanban-card-meta">
-        <span className="kanban-card-source">
-          <SourceIcon size={12} aria-hidden />
-          {sourceLabel}
+        <span className="kanban-card-key">
+          {SourceIcon && <SourceIcon size={11} aria-hidden />}
+          <span>{shortTaskKey(session.id)}</span>
         </span>
-        {task.column === "in_progress" && (
-          <span className="kanban-pill" data-tone="active">
-            <LoaderCircle size={11} className="spinning" aria-hidden />
-            {session.status === "running" ? "Working" : statusLabel}
-          </span>
-        )}
-        {task.column === "needs_approval" && (
-          <span className="kanban-pill" data-tone="warning">
-            <CircleAlert size={11} aria-hidden />
-            Needs approval
-          </span>
-        )}
-        {task.column === "failed" && (
-          <span className="kanban-pill" data-tone="danger">
-            <TriangleAlert size={11} aria-hidden />
-            Failed
-          </span>
-        )}
-        {session.status === "paused" && (
-          <span className="kanban-pill" data-tone="muted">Paused</span>
-        )}
-        <time dateTime={sent.toISOString()} title={`${task.day}, ${task.clock}`}>
-          {formatRelativeTime(sent)}
-        </time>
-      </div>
-
-      <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
-        {title}
-      </button>
-
-      {preview && <p className="kanban-card-preview" title={preview}>{preview}</p>}
-
-      <div className="kanban-card-footer">
-        <span className="kanban-card-agent" title={agentName}>
-          <HarnessLogo harnessId={session.harnessId} size={13} />
-          <span>{agentName}</span>
-        </span>
-        <div className="kanban-card-right">
-          {showProjectChip && folderName && session.folderId && (
-            <button
-              className="kanban-project-chip"
-              onClick={() => onSelectProject(session.folderId!)}
-              title={`Project: ${folderName}`}
-            >
-              <Folder size={11} aria-hidden />
-              <span>{folderName}</span>
-            </button>
+        <div className="kanban-card-meta-right">
+          {task.column === "in_progress" && (
+            <span className="kanban-status-tag" data-tone="active">
+              <LoaderCircle size={11} className="spinning" aria-hidden />
+              {session.status === "running" ? "Working" : statusLabel}
+            </span>
+          )}
+          {task.column === "needs_approval" && (
+            <span className="kanban-status-tag" data-tone="warning">
+              Approval
+            </span>
+          )}
+          {task.column === "failed" && (
+            <span className="kanban-status-tag" data-tone="danger">
+              Failed
+            </span>
+          )}
+          {session.status === "paused" && (
+            <span className="kanban-status-tag" data-tone="muted">Paused</span>
           )}
           <DropdownMenu.Root>
             <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
-              <Ellipsis size={15} />
+              <Ellipsis size={14} />
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
@@ -299,6 +296,32 @@ function KanbanCard({
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
         </div>
+      </div>
+
+      <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
+        {title}
+      </button>
+
+      <div className="kanban-card-footer">
+        <div className="kanban-card-footer-left">
+          <span className="kanban-card-agent" title={agentName}>
+            <HarnessLogo harnessId={session.harnessId} size={13} />
+            <span>{agentName}</span>
+          </span>
+          {showProjectTag && folderName && session.folderId && (
+            <button
+              className="kanban-project-link"
+              onClick={() => onSelectProject(session.folderId!)}
+              title={`Project: ${folderName}`}
+            >
+              <span>·</span>
+              <span>{folderName}</span>
+            </button>
+          )}
+        </div>
+        <time className="kanban-card-time" dateTime={sent.toISOString()} title={`${task.day}, ${task.clock}`}>
+          {formatRelativeTime(sent)}
+        </time>
       </div>
     </article>
   )
@@ -509,6 +532,7 @@ export function KanbanBoard({
   const slack = React.useContext(SlackSessions)
   const [search, setSearch] = React.useState("")
   const [harnessFilter, setHarnessFilter] = React.useState<string | null>(null)
+  const [filtersOpen, setFiltersOpen] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
   const [startedTask, setStartedTask] = React.useState<Session | null>(null)
 
@@ -530,6 +554,7 @@ export function KanbanBoard({
   }, [harnesses, summary.presentHarnessIds])
 
   const hasFilters = Boolean(search.trim() || harnessFilter)
+  const showToolbar = filtersOpen || hasFilters
 
   function scopeSelectValue(current: BoardScope): string {
     if (current.kind === "view") return `view:${current.view}`
@@ -550,9 +575,43 @@ export function KanbanBoard({
     <section className="kanban-panel" aria-label="Task board">
       <header className="kanban-header">
         <div className="kanban-heading">
-          {resolvedScope.kind === "project" ? <Folder size={18} aria-hidden /> : <Layers size={18} aria-hidden />}
+          {resolvedScope.kind === "project" ? <Folder size={15} aria-hidden /> : <Layers size={15} aria-hidden />}
           <h1>{title}</h1>
-          <span className="kanban-count-badge" aria-label={`${visibleTasks.length} tasks`}>{visibleTasks.length}</span>
+          <select
+            aria-label="Filter by view or project"
+            className={`kanban-scope-select ${sidebarCollapsed ? "visible" : ""}`}
+            value={scopeSelectValue(resolvedScope)}
+            onChange={event => handleScopeSelect(event.target.value)}
+          >
+            <optgroup label="Views">
+              <option value="view:all">All tasks ({summary.counts.all})</option>
+              <option value="view:active">Active ({summary.counts.active})</option>
+              <option value="view:attention">Needs attention ({summary.counts.attention})</option>
+            </optgroup>
+            {folders.length > 0 && (
+              <optgroup label="Projects">
+                {folders.map(folder => (
+                  <option key={folder.id} value={`project:${folder.id}`}>
+                    {folder.name} ({summary.counts.byFolder[folder.id] ?? 0})
+                  </option>
+                ))}
+                {summary.counts.unassigned > 0 && (
+                  <option value="unassigned">No project ({summary.counts.unassigned})</option>
+                )}
+              </optgroup>
+            )}
+          </select>
+          <button
+            type="button"
+            className="kanban-filter-toggle"
+            aria-label="Toggle filters"
+            aria-pressed={showToolbar}
+            data-active={hasFilters || undefined}
+            title="Filter tasks"
+            onClick={() => setFiltersOpen(open => !open)}
+          >
+            <ListFilter size={14} aria-hidden />
+          </button>
         </div>
 
         <div className="kanban-header-actions">
@@ -563,64 +622,51 @@ export function KanbanBoard({
               title="Show active tasks"
             >
               <span className="kanban-working-logos" aria-hidden>
-                {summary.workingHarnessIds.slice(0, 3).map(id => <HarnessLogo key={id} harnessId={id} size={13} />)}
+                {summary.workingHarnessIds.slice(0, 3).map(id => <HarnessLogo key={id} harnessId={id} size={12} />)}
               </span>
               <span>{summary.workingCount} {summary.workingCount === 1 ? "agent" : "agents"} working</span>
             </button>
           )}
-          <Button onClick={() => setCreating(true)}>
-            <Plus size={15} />New task
+          <Button size="sm" onClick={() => setCreating(true)}>
+            <Plus size={14} />New task
           </Button>
         </div>
       </header>
 
-      <div className="kanban-toolbar">
-        <select
-          aria-label="Filter by view or project"
-          className={`kanban-scope-select ${sidebarCollapsed ? "visible" : ""}`}
-          value={scopeSelectValue(resolvedScope)}
-          onChange={event => handleScopeSelect(event.target.value)}
-        >
-          <optgroup label="Views">
-            <option value="view:all">All tasks ({summary.counts.all})</option>
-            <option value="view:active">Active ({summary.counts.active})</option>
-            <option value="view:attention">Needs attention ({summary.counts.attention})</option>
-          </optgroup>
-          {folders.length > 0 && (
-            <optgroup label="Projects">
-              {folders.map(folder => (
-                <option key={folder.id} value={`project:${folder.id}`}>
-                  {folder.name} ({summary.counts.byFolder[folder.id] ?? 0})
-                </option>
-              ))}
-              {summary.counts.unassigned > 0 && (
-                <option value="unassigned">No project ({summary.counts.unassigned})</option>
-              )}
-            </optgroup>
-          )}
-        </select>
+      {showToolbar && (
+        <div className="kanban-toolbar">
+          <SearchField value={search} onChange={setSearch} placeholder="Search tasks" />
 
-        <SearchField value={search} onChange={setSearch} placeholder="Search tasks" />
-
-        {filterHarnessIds.length > 1 && (
-          <div className="kanban-harness-filters" role="group" aria-label="Filter by agent">
-            <button type="button" aria-pressed={harnessFilter === null} onClick={() => setHarnessFilter(null)}>
-              All agents
-            </button>
-            {filterHarnessIds.map(id => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={harnessFilter === id}
-                onClick={() => setHarnessFilter(current => current === id ? null : id)}
-              >
-                <HarnessLogo harnessId={id} size={13} />
-                <span>{harnessDisplayName(id, harnesses)}</span>
+          {filterHarnessIds.length > 1 && (
+            <div className="kanban-harness-filters" role="group" aria-label="Filter by agent">
+              <button type="button" aria-pressed={harnessFilter === null} onClick={() => setHarnessFilter(null)}>
+                All agents
               </button>
-            ))}
-          </div>
-        )}
-      </div>
+              {filterHarnessIds.map(id => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={harnessFilter === id}
+                  onClick={() => setHarnessFilter(current => current === id ? null : id)}
+                >
+                  <HarnessLogo harnessId={id} size={12} />
+                  <span>{harnessDisplayName(id, harnesses)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {hasFilters && (
+            <button
+              type="button"
+              className="kanban-clear-filters"
+              onClick={() => { setSearch(""); setHarnessFilter(null) }}
+            >
+              <X size={13} aria-hidden />Clear
+            </button>
+          )}
+        </div>
+      )}
 
       {startedTask && (
         <div className="kanban-banner" role="status">
@@ -665,7 +711,7 @@ export function KanbanBoard({
               <section className="kanban-column" key={column.id} aria-label={column.label}>
                 <header className="kanban-column-header">
                   <div className="kanban-column-title">
-                    <span className="kanban-status-dot" data-tone={column.tone} aria-hidden />
+                    <ColumnIcon id={column.id} />
                     <h2>{column.label}</h2>
                     <span className="kanban-column-count">{column.tasks.length}</span>
                   </div>
@@ -676,7 +722,7 @@ export function KanbanBoard({
                       title="New task"
                       onClick={() => setCreating(true)}
                     >
-                      <Plus size={15} />
+                      <Plus size={14} />
                     </button>
                   )}
                 </header>
@@ -689,7 +735,7 @@ export function KanbanBoard({
                         key={task.session.id}
                         task={task}
                         harnesses={harnesses}
-                        showProjectChip={resolvedScope.kind !== "project"}
+                        showProjectTag={resolvedScope.kind !== "project"}
                         onOpen={onOpenSession}
                         onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
                         onAction={onAction}
