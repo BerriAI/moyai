@@ -583,7 +583,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, Copilot, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -603,10 +603,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", copilot: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "copilot" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -662,7 +662,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, Copilot and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -689,7 +689,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "copilot" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)

@@ -457,6 +457,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
+    case "copilot": return { executable: "copilot", args: ["--acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -480,6 +481,10 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    // Copilot's documented BYOK provider mode (openai wire type by default); without
+    // these it authenticates against GitHub with COPILOT_GITHUB_TOKEN/GH_TOKEN/GITHUB_TOKEN.
+    ...(harness.command === "copilot" && moyaiGateway
+      ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_API_KEY: gatewayKey, COPILOT_MODEL: model } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT

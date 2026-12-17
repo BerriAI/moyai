@@ -136,6 +136,27 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
   },
   {
+    id: "copilot",
+    slug: "copilot",
+    name: "Copilot",
+    version: "1.0.128",
+    adapterType: "acp",
+    command: "copilot",
+    args: ["--acp"],
+    nativeStatePaths: [".copilot"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "GitHub Copilot CLI via native ACP v1 stdio mode",
+  },
+  {
     id: "custom",
     slug: "custom",
     name: "Custom ACP Harness",
@@ -206,6 +227,8 @@ export function looksLikeAutoRouterModel(modelId: string) {
 
 export function preferredHarness(modelId: string) {
   if (looksLikeAutoRouterModel(modelId)) return "claude-code"
+  // Before the claude match: a github_copilot/claude-* id is served by Copilot.
+  if (/copilot/i.test(modelId)) return "copilot"
   if (/claude|fable|opus|sonnet/i.test(modelId)) return "claude-code"
   if (/gemini|antigravity/i.test(modelId)) return "antigravity"
   return "codex"
