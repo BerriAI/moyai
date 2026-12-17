@@ -817,13 +817,13 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   }
 })
 
-async function pendingLink(t: import("node:test").TestContext) {
+async function pendingLink(t: import("node:test").TestContext, onOffer?: (text: string) => void) {
   const { store, workspace, turns, login, signIn, starts, makeWorkspace } = await setup()
   await signIn("first")
   const offers: string[] = []
   const receiver = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
     async () => assert.fail("Unexpected public delivery"),
-    async (_, _target, text) => { offers.push(text) }, async () => {})
+    async (_, _target, text) => { onOffer?.(text); offers.push(text) }, async () => {})
   const app = Fastify()
   registerSlackRoutes(app, config, receiver)
   t.after(async () => { await receiver.close(); await workspace.close(); await app.close() })
@@ -838,7 +838,7 @@ async function pendingLink(t: import("node:test").TestContext) {
     thread.push({ type: "message", user, bot_id, text, ts, thread_ts: "1700.101" })
   const send = (text: string, ts: string) => signedEvent(app, slackEvent(text, "channel", "U2", { ts }))
   const confirm = async () => {
-    const link = offers.at(-1)?.match(/<([^>]+)>/)?.[1]
+    const link = offers.findLast(text => text.includes("Link your Slack profile"))?.match(/<([^>]+)>/)?.[1]
     assert.ok(link)
     const token = new URL(link).hash.split("=")[1]
     const result = await workspace.confirmProfileLink(token, user)
@@ -949,6 +949,11 @@ for (const subtype of ["message_changed", "message_deleted"]) {
 
 test("a deletion during resumed session creation stops the turn", async t => {
   const { app, send, confirm, turns, starts } = await pendingLink(t)
+  let stopped!: () => void
+  const withdrawal = new Promise<void>(resolve => { stopped = resolve })
+  const decisions = t.mock.method(console, "info", (line: string) => {
+    if (line.includes('"slack.reason":"withdrawn"')) stopped()
+  })
   const create = turns.createSession
   turns.createSession = async params => {
     const mention = slackEvent("original", "channel", "U2", { ts: "1700.101" })
@@ -958,7 +963,54 @@ test("a deletion during resumed session creation stops the turn", async t => {
   }
   await send("original", "1700.101")
   assert.equal(await confirm(), true)
+  await Promise.race([withdrawal, new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error("No dispatch withdrawal decision")), 2_000).unref()
+  })])
   assert.deepEqual(starts, [])
+  const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"cancelled","slack.reason":"withdrawn"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
+})
+
+test("a failed profile-link notice falls back without reporting a failed dispatch", async t => {
+  const privateError = randomUUID()
+  const { send, offers } = await pendingLink(t, text => {
+    if (text.includes("Link your Slack profile")) throw new TypeError(privateError)
+  })
+  const info = t.mock.method(console, "info", () => {})
+  const warn = t.mock.method(console, "warn", () => {})
+  await send("resume", "1700.101")
+  const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"handled","slack.reason":"link_offer_fallback"'))
+  assert.ok(output.includes('"error.type":"TypeError"'))
+  assert.ok(output.includes('"slack.disposition":"notice_sent","slack.reason":"sender_unlinked"'))
+  assert.ok(!output.includes(privateError))
+  assert.ok(!warn.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"dispatch_error"')))
+  assert.equal(offers.length, 1)
+})
+
+test("profile-link decisions are discarded when the enclosing grant update fails", async t => {
+  const { send, confirm, store } = await pendingLink(t)
+  const info = t.mock.method(console, "info", () => {})
+  await send("first", "1700.101")
+  const update = store.updateGatewayGrant.bind(store)
+  let abort = true
+  t.mock.method(store, "updateGatewayGrant", async (key: string, change: Parameters<typeof update>[1]) => {
+    if (!key.startsWith("slack:sender:") || !abort) return update(key, change)
+    await update(key, async (raw, tx) => {
+      await change(raw, tx)
+      throw new Error("grant update failed")
+    })
+  })
+  await send("newer", "1700.102")
+  const output = () => info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(!output().includes('"slack.reason":"link_ticket_superseded"'))
+  assert.ok(output().includes('"slack.reason":"link_offer_fallback"'))
+  await assert.rejects(confirm(), /grant update failed/)
+  assert.ok(!output().includes('"slack.reason":"link_ticket_unavailable"'))
+  abort = false
+  assert.equal(await confirm(), false)
+  assert.ok(output().includes('"slack.reason":"link_ticket_unavailable"'))
 })
 
 test("a failed post-link turn stays in the inbox for one recovery on another replica", async t => {
@@ -2662,6 +2714,7 @@ test("help stays available when a teammate cannot check the owner's account", as
 
 test("a queued reply rechecks sleep before starting a turn", async t => {
   const { workspace, starts, reply, send } = await sharedThread(t)
+  const decisions = t.mock.method(console, "info", () => {})
   const route = workspace.steering.route.bind(workspace.steering)
   t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
     const result = await route(...args)
@@ -2670,6 +2723,9 @@ test("a queued reply rechecks sleep before starting a turn", async t => {
   })
   await send(reply("1700.102", "queued", "U2", "message"))
   assert.equal(starts.length, 1)
+  const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"admission_expired"'))
 })
 
 test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {

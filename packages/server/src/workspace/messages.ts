@@ -154,7 +154,7 @@ export interface WorkspaceContext {
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
-    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked",
+    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked" | "shutdown",
     outcome: "ignored" | "deduped" | "notice_pending" | "notice_sent" | "admitted",
     turn?: { runId?: string; sessionId: string }): undefined
   progress?(phase: WorkspaceProgress, detail?: string): void
@@ -436,12 +436,13 @@ export class WorkspaceMessages {
     offer?: {
       ts: string
       messageId?: string
-      reserve(tx: Store, link: ProfileLink): Promise<boolean>
+      reserve(tx: Store, link: ProfileLink, afterCommit: (() => void)[]): Promise<boolean>
     },
   ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     let pending: Pick<ProfileLink, "nonce" | "expiresAt"> | undefined
+    const afterCommit: (() => void)[] = []
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
       if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
@@ -450,13 +451,14 @@ export class WorkspaceMessages {
       // Commands also advance the timestamp so a slower, older task can't replace them.
       if (offer) {
         if (link.latest && Number(link.latest.ts) >= Number(offer.ts)) return raw
-        if (!await offer.reserve(tx, link)) return raw
+        if (!await offer.reserve(tx, link, afterCommit)) return raw
       }
       pending = { nonce: link.nonce, expiresAt: link.expiresAt }
       if (!offer && link === current?.profileLink) return raw
       const latest = offer && { ts: offer.ts, messageId: offer.messageId }
       return this.box.seal(key, { ...current, profileLink: { ...pending, latest } })
     })
+    for (const callback of afterCommit) callback()
     return pending
   }
 
@@ -464,7 +466,7 @@ export class WorkspaceMessages {
     installation: string, sender: string, nonce: string,
     user?: Pick<AuthUser, "id" | "teamId">,
     allowTools = false,
-    resume?: (tx: Store, messageId: string, linkId: string) => Promise<(() => void) | undefined>,
+    resume?: (tx: Store, messageId: string, linkId: string, afterCommit: (() => void)[]) => Promise<(() => void) | undefined>,
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
@@ -482,15 +484,17 @@ export class WorkspaceMessages {
     const account = await this.resolveAccount(user)
     const linkId = randomUUID()
     let dispatch: (() => void) | undefined
+    const afterCommit: (() => void)[] = []
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const { previous, messageId } = check(raw)
-      if (messageId) dispatch = await resume?.(tx, messageId, linkId)
+      if (messageId) dispatch = await resume?.(tx, messageId, linkId, afterCommit)
       const enabled = Boolean(this.login && allowTools)
       return this.box.seal(key, {
         account, linkId, allowTools: enabled, allowChannelTools: enabled,
         allowOrganization: steeringPreference(previous, account),
       })
     })
+    for (const callback of afterCommit) callback()
     // The link and the recoverable ticket must be visible before dispatch reads either.
     dispatch?.()
     return Boolean(dispatch)
@@ -674,9 +678,8 @@ export class WorkspaceMessages {
           await this.updateFollowUp(queueKey, waiting, "pause")
           return true
         })
-        if (!ready || signal.aborted || await context.isCurrentInstallation?.() === false) {
-          return context.onDecision?.("admission_expired", "ignored")
-        }
+        if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
+        if (!ready || await context.isCurrentInstallation?.() === false) return
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = `${message.metadata.ts ?? ""}:${randomBytes(16).toString("hex")}`
@@ -792,9 +795,10 @@ export class WorkspaceMessages {
       const deadline = Date.now() + turnWaitMs
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
-        if (signal.aborted) return
+        if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
         const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
-        if (signal.aborted || admission === "expired") return context.onDecision?.("admission_expired", "ignored")
+        if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
+        if (admission === "expired") return context.onDecision?.("admission_expired", "ignored")
         if (admission === "admitted") {
           const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
           if (!current || current.teamId !== teamId) return

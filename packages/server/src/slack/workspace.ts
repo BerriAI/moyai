@@ -4,7 +4,7 @@ import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLink
 import { slackifyMarkdown } from "slackify-markdown"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
-import { SlackInbox, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
+import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
@@ -770,7 +770,7 @@ export class SlackWorkspace {
     const resume = !!admission && this.commands.canResume(request)
     const pending = await this.messages.issueProfileLink(installation, userId, Date.now() + profileLinkTtlMs, admission && {
       ts, messageId: resume ? message.id : undefined,
-      reserve: (tx, link) => admission.reserve(tx, link, resume),
+      reserve: (tx, link, afterCommit) => admission.reserve(tx, link, resume, afterCommit),
     })
     if (!pending) return false
     if (resume) slackDecision(slackRequestEvent(request), "stored", "waiting_for_link")
@@ -796,7 +796,7 @@ export class SlackWorkspace {
     if (!settings?.botToken || data.installation !== settings.installation
       || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
     const resuming = await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user, allowTools,
-      (tx, messageId, linkId) => this.inbox.resume(tx, data.installation, messageId, data.nonce, linkId))
+      (tx, messageId, linkId, afterCommit) => this.inbox.resume(tx, data.installation, messageId, data.nonce, linkId, afterCommit))
     const base: SlackProfileLinkPreview = {
       slackUserId: data.slackUserId,
       workspace: settings.workspace || data.workspaceId,
@@ -994,12 +994,20 @@ export class SlackWorkspace {
     const event = slackRequestEvent(request)
     let recorded = false
     let pendingNotice: SlackReason | undefined
+    let blocker: "installation_changed" | "thread_muted" | ReturnType<Admission["invalidReason"]>
     const onDecision: NonNullable<WorkspaceContext["onDecision"]> = (reason, outcome, turn) => {
       if (outcome === "notice_pending") {
         pendingNotice = reason
         return
       }
       recorded = true
+      if (reason === "access_revoked") {
+        const invalid = admission?.invalidReason()
+        if (invalid) {
+          slackDecision(event, invalidAdmissionDisposition(invalid), invalid)
+          return
+        }
+      }
       slackDecision(event, outcome, reason, turn)
     }
     const complete = async (response: string | WorkspaceReply | undefined, reply: (value: string | WorkspaceReply) => Promise<unknown>) => {
@@ -1007,15 +1015,29 @@ export class SlackWorkspace {
         await reply(response)
         slackDecision(event, "notice_sent", pendingNotice ?? (request.command ? "command" : "no_turn"))
       } else if (!recorded) {
-        slackDecision(event, request.command ? "handled" : "ignored", request.command ? "command" : "no_turn")
+        const reason = this.abort.signal.aborted ? "shutdown" : blocker ?? admission?.invalidReason()
+        if (reason) {
+          slackDecision(event, reason === "installation_changed" || reason === "thread_muted" ? "ignored" : invalidAdmissionDisposition(reason), reason)
+        } else {
+          slackDecision(event, request.command ? "handled" : "ignored", request.command ? "command" : "no_turn")
+        }
       }
     }
     const offerProfileLink = (workspaceId: string, token?: string) =>
       this.offerProfileLink(workspaceId, request, admission, token).catch(error => {
-        slackDecision(event, "failed", "dispatch_error", { error })
+        slackDecision(event, "handled", "link_offer_fallback", { error })
         throw error
       })
     const target: SlackTarget = { channel, threadTs, senderId: userId }
+    const isCurrentInstallation = async () => {
+      const current = await this.current()
+      blocker = current?.installation !== settings.installation || (!request.managedBotId && !current.botToken)
+        ? "installation_changed"
+        : admission && !await admission.current()
+          ? admission.invalidReason() ?? "lease_lost"
+          : isChannelReply && await this.steering.ignoresReply(request) ? "thread_muted" : undefined
+      return !blocker
+    }
     const onQueued: WorkspaceContext["onQueued"] = async (tx, runId, cursor, ownerId, linkId) => {
       if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
       await this.notices.watch(tx, runId, {
@@ -1043,8 +1065,7 @@ export class SlackWorkspace {
         notifyTurn: async (runId, notice) => {
           if (notice !== "started") await this.notices.notify(runId, notice)
         },
-        isCurrentInstallation: async () => (await this.current())?.installation === installation
-          && (!admission || await admission.current()),
+        isCurrentInstallation,
         offerProfileLink: () => offerProfileLink(workspaceId, token),
       }, false)
       await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text))
@@ -1088,12 +1109,7 @@ export class SlackWorkspace {
         activity.update(phase, detail)
         if (phase === "queued" && isMention && admission?.linkId) activity.start()
       }),
-      isCurrentInstallation: async () => {
-        const current = await this.current()
-        return Boolean(current?.botToken && current.installation === settings.installation
-          && (!admission || await admission.current())
-          && (!isChannelReply || !await this.steering.ignoresReply(request)))
-      },
+      isCurrentInstallation,
       // A resumed mention starts late: its thread can hold messages sent after it.
       loadThreadContext: !direct && threadTs && (threadTs !== ts || admission?.resumed)
         ? async () => {

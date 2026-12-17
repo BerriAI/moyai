@@ -12,7 +12,7 @@ export type SlackReason = "not_configured" | "invalid_signature" | "url_verifica
   | "webhook_error" | "managed_app_unavailable" | "not_allowed_to_steer" | "turn_queued"
   | "no_turn" | "link_changed" | "command" | "admission_expired" | "inactive_conversation" | "direction_injected"
   | "unchanged_message" | "waiting_for_link" | "link_confirmed" | "link_wait_expired" | "link_ticket_unavailable"
-  | "link_ticket_superseded" | "access_revoked"
+  | "link_ticket_superseded" | "access_revoked" | "shutdown" | "link_offer_fallback"
 
 export interface SlackEventTelemetry {
   eventType?: string
@@ -61,7 +61,7 @@ export function slackDecision(
     "slack.installation.id": matches(event.installation, /^[a-f0-9-]{36}$/),
     "moyai.run_id": detail?.runId,
     "moyai.session_id": detail?.sessionId,
-    "error.type": disposition === "failed" ? errorClass(detail?.error) : undefined,
+    "error.type": disposition === "failed" || reason === "link_offer_fallback" ? errorClass(detail?.error) : undefined,
   }
   const attributes: Attributes = Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined))
   const span = getTracer().startSpan("moyai.slack.inbox.decision", { attributes })

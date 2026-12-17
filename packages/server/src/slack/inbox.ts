@@ -41,7 +41,8 @@ export interface Admission {
   linkId: string | null
   resumed?: boolean
   current(tx?: Store): Promise<boolean>
-  reserve(tx: Store, link: ProfileLink, resume: boolean): Promise<boolean>
+  invalidReason(): "withdrawn" | "lease_lost" | "shutdown" | undefined
+  reserve(tx: Store, link: ProfileLink, resume: boolean, afterCommit: (() => void)[]): Promise<boolean>
   admitted(): Promise<void>
 }
 const leaseMs = 60_000
@@ -103,21 +104,21 @@ export class SlackInbox {
     })
   }
 
-  async resume(tx: Store, installation: string, messageId: string, nonce: string, linkId: string) {
+  async resume(tx: Store, installation: string, messageId: string, nonce: string, linkId: string, afterCommit: (() => void)[]) {
     const key = `${prefix}${installation}:${messageId}`
     let dispatch: (() => void) | undefined
     await tx.updateGatewayGrant(key, async (raw, store) => {
       const held = this.box.open<Ticket>(key, raw)
       if (!held?.waitingForLink || held.owner !== nonce) {
-        slackDecision(held ? slackRequestEvent(held.request) : { installation }, "ignored", "link_ticket_unavailable")
+        afterCommit.push(() => slackDecision(held ? slackRequestEvent(held.request) : { installation }, "ignored", "link_ticket_unavailable"))
         return raw
       }
       if (held.until <= Date.now()) {
-        slackDecision(slackRequestEvent(held.request), "cancelled", "link_wait_expired")
+        afterCommit.push(() => slackDecision(slackRequestEvent(held.request), "cancelled", "link_wait_expired"))
         return null
       }
       if (await managedWithdrawal(store, held.request)) {
-        slackDecision(slackRequestEvent(held.request), "cancelled", "withdrawn")
+        afterCommit.push(() => slackDecision(slackRequestEvent(held.request), "cancelled", "withdrawn"))
         return null
       }
       const ticket: Ticket = { request: held.request, linkId, resumed: true, owner: randomUUID(), until: Date.now() + leaseMs }
@@ -184,12 +185,13 @@ export class SlackInbox {
 
   private async dispatchTicket(key: string, ticket: Ticket, event: SlackEventTelemetry) {
     let done = false
+    let reason: ReturnType<Admission["invalidReason"]>
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
     const { installation, managedBotId } = ticket.request
-    const reserve: Admission["reserve"] = async (tx, link, resume) => {
+    const reserve: Admission["reserve"] = async (tx, link, resume, afterCommit) => {
       if (this.signal.aborted || done) return false
       if (await managedWithdrawal(tx, ticket.request)) {
-        slackDecision(event, "cancelled", "withdrawn")
+        afterCommit.push(() => slackDecision(event, "cancelled", "withdrawn"))
         return false
       }
       let reserved = false
@@ -201,28 +203,31 @@ export class SlackInbox {
           ...ticket, owner: link.nonce, until: link.expiresAt, waitingForLink: true,
         }) : null
       })
-      if (!reserved) slackDecision(event, "lease_contended", "lease_lost")
+      if (!reserved) afterCommit.push(() => slackDecision(event, "lease_contended", "lease_lost"))
       const previous = link.latest?.messageId
       if (reserved && previous) {
         const priorKey = `${prefix}${installation}:${previous}`
         await tx.updateGatewayGrant(priorKey, async raw => {
           const prior = this.box.open<Ticket>(priorKey, raw)
           if (prior?.owner !== link.nonce) return raw
-          slackDecision(slackRequestEvent(prior.request), "cancelled", "link_ticket_superseded")
+          afterCommit.push(() => slackDecision(slackRequestEvent(prior.request), "cancelled", "link_ticket_superseded"))
           return null
         })
       }
       return reserved
     }
     const current: Admission["current"] = async tx => {
-      if (this.signal.aborted || done) return false
+      if (this.signal.aborted || done) {
+        reason = this.signal.aborted ? "shutdown" : "lease_lost"
+        return false
+      }
       if (await managedWithdrawal(tx ?? this.store, ticket.request)) {
-        slackDecision(event, "cancelled", "withdrawn")
+        reason = "withdrawn"
         return false
       }
       if (!tx && ticket.until - Date.now() > leaseMs / 2) {
         const owned = owns(await this.store.getGatewayGrant(key))
-        if (!owned) slackDecision(event, "lease_contended", "lease_lost")
+        reason = owned ? undefined : await lostReason(this.store)
         return owned
       }
       // A grant change must serialize with cancellation until its transaction commits.
@@ -233,17 +238,27 @@ export class SlackInbox {
         renewed = true
         return this.box.seal(key, ticket)
       })
-      if (!renewed) slackDecision(event, "lease_contended", "lease_lost")
+      reason = renewed ? undefined : await lostReason(tx ?? this.store)
       return renewed
     }
+    const lostReason = async (store: Store) =>
+      await store.hasWebhookDelivery(withdrawn(installation, ticket.request.channel, ticket.request.ts)) ? "withdrawn" : "lease_lost"
     const admitted = async () => {
       if (done) return
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
     if (!managedBotId || await current()) {
-      await this.dispatch(ticket.request, { linkId: ticket.linkId, resumed: ticket.resumed, current, reserve, admitted })
+      await this.dispatch(ticket.request, {
+        linkId: ticket.linkId, resumed: ticket.resumed, current, invalidReason: () => reason, reserve, admitted,
+      })
+    } else if (reason) {
+      slackDecision(event, invalidAdmissionDisposition(reason), reason)
     }
     if (!this.signal.aborted) await admitted()
   }
+}
+
+export function invalidAdmissionDisposition(reason: NonNullable<ReturnType<Admission["invalidReason"]>>) {
+  return reason === "withdrawn" ? "cancelled" : reason === "lease_lost" ? "lease_contended" : "ignored"
 }
