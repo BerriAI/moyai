@@ -63,7 +63,12 @@ export function chatSettings(bot: Bot) {
 
 // The same scheduled occurrence or MCP request may be delivered to another replica.
 // Scope its key to the initiating user and conversation, never to an adapter process.
+export function botChildKey(parentId: string, operationKey: string) {
+  return createHash("sha256").update(JSON.stringify(["orch-create", parentId, operationKey])).digest("hex")
+}
+
 export function taskKey(input: TaskRequest) {
+  if (input.child && input.operationKey && input.parentSessionId) return botChildKey(input.parentSessionId, input.operationKey)
   const scope = [input.userId, input.bot?.id, input.automation?.id, input.parentSessionId, input.parentRunId, input.operationKey ?? randomUUID()]
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex")
 }

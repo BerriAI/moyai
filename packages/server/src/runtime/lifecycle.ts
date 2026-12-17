@@ -49,7 +49,7 @@ import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botContext, chatSettings, firstTaskMessageKey, reportTask, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -848,14 +848,17 @@ export class SessionOrchestrator {
 
   // Promptless children reserve a session, not a running task slot. The
   // first message goes through startTask under the same bot lock as immediate work.
-  async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>) {
+  async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
       const current = await tx.getBot(bot.id)
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
       }
+      const key = operationKey ? botChildKey(parent.id, operationKey) : randomUUID()
+      const prior = await tx.findTask(key)
+      if (prior) return prior
       const params = { ...child, userId: parent.userId, teamId: parent.teamId, parentSessionId: parent.id, botId: bot.id }
-      return tx.createSession({ ...this.newSession(await this.resolveNewSession(params, tx)), taskKey: randomUUID() })
+      return tx.createSession({ ...this.newSession(await this.resolveNewSession(params, tx)), taskKey: key })
     })
   }
 
@@ -875,9 +878,9 @@ export class SessionOrchestrator {
           if (run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
           return { session: previous, run, deduplicated: true }
         }
-        if (previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
+        if (!input.child && previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
       }
-      if (input.prepared && (!previous || previous.userId !== userId || previous.teamId !== teamId ||
+      if ((input.prepared || previous) && (!previous || previous.userId !== userId || previous.teamId !== teamId ||
         previous.botId !== bot?.id || previous.parentSessionId !== input.parentSessionId || previous.automationId)) {
         throw taskError(409, "Child session changed.")
       }
