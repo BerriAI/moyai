@@ -147,6 +147,8 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
   return {
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
+    // The authenticated access proxy asserts the email itself.
+    emailVerified: true,
     name: email.split("@")[0],
     role: "member",
     teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",

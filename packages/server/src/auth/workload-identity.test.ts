@@ -339,8 +339,8 @@ describe("workload identity issuer", () => {
 
   it("never claims an email the identity provider did not vouch for", async () => {
     const store = new MemoryStore()
-    const config = testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" })
-    const identity = new WorkloadIdentity(config, store)
+    // Accounts mode: SSO rows carry the provider's email_verified state.
+    const identity = new WorkloadIdentity(testConfig({ MOYAI_AUTH_MODE: "accounts" }), store)
     await activeTurnFixture(store)
     // An SSO member whose provider reported email_verified: false.
     await store.createUser({
@@ -357,6 +357,24 @@ describe("workload identity issuer", () => {
     await store.updateUser("alex", { emailVerified: true })
     const verified = await identity.issueTurnToken(capability, "aud", ["user_email"])
     assert.equal(verified.claims.sub, "user_email:victim@example.test")
+  })
+
+  it("trusts emails whose provenance is an admin or the deployment's identity source", () => {
+    const row = {
+      email: "alex@example.test", emailVerified: undefined, passwordHash: null,
+    }
+    const accounts = new WorkloadIdentity(testConfig({ MOYAI_AUTH_MODE: "accounts" }), new MemoryStore())
+    // A pre-upgrade SSO row (no stored state) stays untrusted until the next sign-in…
+    assert.equal(accounts.emailClaim(row), undefined)
+    // …but a password account's email was assigned by an admin.
+    assert.equal(accounts.emailClaim({ ...row, passwordHash: "hash" }), "alex@example.test")
+    // The access proxy and the gateway's user records assert emails themselves.
+    const proxy = new WorkloadIdentity(
+      testConfig({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "proxy-secret-32-characters-long!" }), new MemoryStore())
+    assert.equal(proxy.emailClaim(row), "alex@example.test")
+    const litellm = new WorkloadIdentity(
+      testConfig({ MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test" }), new MemoryStore())
+    assert.equal(litellm.emailClaim(row), "alex@example.test")
   })
 
   it("claims the stable directory id when the session is keyed by a sign-in grant", async () => {

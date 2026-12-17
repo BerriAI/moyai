@@ -8,7 +8,7 @@ import {
   type WorkloadIdentitySettingsView, type WorkloadIdentityTarget, type WorkloadSubjectKey,
 } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import type { DirectoryUser, Store } from "../db/store.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { SecretBox } from "../workspace/messages.js"
@@ -192,6 +192,21 @@ export class WorkloadIdentity {
   }
 
   /**
+   * The owner's email when its provenance is trusted, so an unverified email
+   * can never impersonate its real owner in a token subject. Vouched sources:
+   * a password account's email is admin-assigned; in proxy and litellm modes
+   * the directory is fed only by the access proxy or the gateway's own user
+   * records, which assert emails themselves; SSO rows carry the provider's
+   * email_verified state (pre-upgrade rows count as unverified until the
+   * person signs in again).
+   */
+  emailClaim(owner: Pick<DirectoryUser, "email" | "emailVerified" | "passwordHash">): string | undefined {
+    const vouched = Boolean(owner.passwordHash) || owner.emailVerified
+      || this.config.authMode === "proxy" || this.config.authMode === "litellm"
+    return (vouched && owner.email) || undefined
+  }
+
+  /**
    * The owner's team as the directory sees it right now, so announced targets
    * match the team claim the token will actually carry. Deployments without a
    * directory keep the session's team.
@@ -283,11 +298,9 @@ export class WorkloadIdentity {
       if (!owner || owner.disabled) throw new WorkloadTokenDenied("Workload identity token request denied")
       // Sessions can be keyed by a sign-in grant id; claims use the stable
       // directory id so trust policies and audit logs see one id per person.
-      // Only emails the identity provider vouched for (or an admin assigned)
-      // become claims: an unverified email could impersonate its real owner.
       binding = {
         ...grant, userId: owner.id,
-        userEmail: (owner.emailVerified && owner.email) || undefined,
+        userEmail: this.emailClaim(owner),
         teamId: owner.teamId ?? undefined,
       }
     }
