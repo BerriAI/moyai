@@ -6,9 +6,11 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { signInNotice } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
+  & Partial<Pick<GatewayLogin, "grantStatus" | "accountForSubject">>
 import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
@@ -299,6 +301,49 @@ export class WorkspaceMessages {
       senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
       allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
     }
+  }
+
+  /**
+   * Re-points a link at the same person's newest sign-in when the linked
+   * account can no longer work, e.g. a sign-in under a different team created a
+   * new team-scoped account and left the linked one parked. Only the subject
+   * recorded at link time can heal; a working link is never moved.
+   */
+  private async healSenderLink(installation: string, senderId: string, link: SenderLink): Promise<SenderProfile | undefined> {
+    const account = link.account
+    if (!account || !link.linkId || !this.login?.accountForSubject) return
+    const subject = account.directoryId
+    if (!subject || subject === account.userId) return
+    const healed = await this.login.accountForSubject(subject)
+    if (!healed || healed.user.id === account.userId || healed.user.subject !== subject) return
+    if (this.isActive && !(await this.isActive(subject))) return
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const next: LinkedAccount = {
+      userId: healed.user.id, teamId: healed.user.teamId,
+      revision: healed.senderRevision ?? healed.revision, directoryId: subject,
+    }
+    let updated = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const current = this.sender(key, raw)
+      if (!current || current.linkId !== link.linkId || current.account?.userId !== account.userId) return raw
+      updated = true
+      return this.box.seal(key, { ...current, account: next })
+    })
+    if (!updated) return
+    return {
+      senderId, linkId: link.linkId, account: { ...next, revision: healed.revision },
+      allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
+      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
+    }
+  }
+
+  /** The sign-in prompt, with why the linked account stopped working when that is known. */
+  private async signInNotice(installation: string, senderId: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
+    const status = account && this.login?.grantStatus
+      ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
+    return signInNotice(this.channel.name, this.publicUrl, status)
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -646,7 +691,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const signIn = `Your ${this.channel.name} profile is still linked. Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
+    const signIn = () => this.signInNotice(installation, sender.id)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
@@ -700,7 +745,10 @@ export class WorkspaceMessages {
         return context.onDecision?.("link_changed", "ignored")
       }
       let author = await this.activeProfile(sender.id, link)
-      if (author && context.profileLinkRefresh && context.linkId !== (link?.linkId ?? null)) {
+      if (!author && link?.account && link.linkId) {
+        author = await this.healSenderLink(installation, sender.id, link).catch(() => undefined)
+        if (author) context.onDecision?.("profile_refreshed", "handled")
+      } else if (author && context.profileLinkRefresh && context.linkId !== (link?.linkId ?? null)) {
         context.onDecision?.("profile_refreshed", "handled")
       }
       if (!author) {
@@ -708,7 +756,7 @@ export class WorkspaceMessages {
         if (!await dedupe()) return context.onDecision?.("duplicate_message", "deduped")
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) {
           context.onDecision?.("needs_sign_in", "notice_pending")
-          return signIn
+          return signIn()
         }
         if (context.offerProfileLink) {
           const offer = await context.offerProfileLink().catch(() => "failed" as const)
@@ -716,7 +764,7 @@ export class WorkspaceMessages {
             author = await this.profile(installation, sender.id)
             if (!author) {
               context.onDecision?.("needs_sign_in", "notice_pending")
-              return signIn
+              return signIn()
             }
             context.onDecision?.("profile_refreshed", "handled")
           } else if (offer !== "failed") {
@@ -912,7 +960,7 @@ export class WorkspaceMessages {
         if (context.followUpOnly || context.profileLinkRefresh === "resumed") return context.onDecision?.("needs_sign_in", "ignored")
         const linked = await this.hasProfileBinding(installation, sender.id)
         context.onDecision?.(linked ? "needs_sign_in" : "sender_unlinked", "notice_pending")
-        return linked ? signIn : instruction
+        return linked ? signIn() : instruction
       }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry
