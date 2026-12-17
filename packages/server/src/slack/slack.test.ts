@@ -2444,6 +2444,44 @@ test("switching teams creates a fresh session for an existing Slack conversation
   assert.equal(switched.teamId, "team-b")
 })
 
+for (const channelType of ["im", "channel"] as const) {
+  test(`Slack ${channelType} previews survive unfurls and clear only on matching edits or deletes`, async t => {
+    const { send, signIn, link, workspace, starts, store } = await setup()
+    t.after(() => workspace.close())
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+    const settings = (await workspace.current())!
+    for (const deleted of [false, true]) {
+      const ts = deleted ? "1700.102" : "1700.101"
+      const threadTs = deleted ? "1700.100" : undefined
+      const request = slackEvent("check preview", channelType, "U2", { ts, threadTs })
+      await send(request)
+      const { sessionId, message, userAuthored } = starts.at(-1)!
+      await store.appendEvent(sessionId, null, "user_message", { ...message }, { userAuthored })
+      const preview = async () => (await store.listSessions(user.id, { sidebar: true }))
+        .find(s => s.id === sessionId)?.lastUserMessage
+      const before = await preview()
+      assert.equal(before?.text, "check preview")
+      const original = { ts, thread_ts: threadTs ?? ts, user: "U2", text: request.event.text }
+      const observe = (change: Record<string, unknown>) => workspace.observeEvent({
+        ...request, event_id: randomUUID(), event: { type: "message", channel: request.event.channel,
+          channel_type: channelType, previous_message: original, ...change },
+      }, settings)
+      const cursor = (await store.getSession(sessionId))!.latestEventSeq
+      await observe({ subtype: "message_changed", message: { ...original, attachments: [{}] } })
+      await observe({ subtype: "message_deleted", previous_message: { ...original, ts: "1700.099" } })
+      if (channelType === "im") {
+        await observe({ subtype: "message_deleted", previous_message: { ...original, user: "U3" } })
+      }
+      assert.deepEqual(await preview(), before)
+      await observe(deleted ? { subtype: "message_deleted" }
+        : { subtype: "message_changed", message: { ...original, text: "edited" } })
+      assert.deepEqual(await preview(), { at: before!.at, text: "" })
+      if (channelType === "im") assert.deepEqual(await store.listEvents(sessionId, cursor), [])
+    }
+  })
+}
+
 test("signed thread edits, deletions and bot posts survive retries and replica changes without copying text", async t => {
   const { send, signIn, link, workspace, makeWorkspace, starts, store } = await setup()
   const replica = makeWorkspace()

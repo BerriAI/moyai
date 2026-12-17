@@ -6,6 +6,7 @@ import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
 
 export interface Direction {
+  userAuthored?: boolean
   userId: string
   teamId: string | null
   sessionId: string
@@ -132,7 +133,7 @@ export async function steer(
         ...(message.files && { files: message.files }),
         userId: input.userId,
         steered: box.seal("steer:prompt", { prompt }),
-      })
+      }, { userAuthored: input.userAuthored })
     }
     const prior = box.open<Attempt>(id, raw)
     if (prior?.runId !== active.id) return raw

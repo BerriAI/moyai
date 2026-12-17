@@ -813,7 +813,7 @@ export class WorkspaceMessages {
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
-              message: authored,
+              message: authored, userAuthored: !!authored,
               prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
               interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
             }
