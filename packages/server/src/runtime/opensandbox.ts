@@ -199,8 +199,10 @@ export interface RunnerEndpoint {
 }
 
 // Leave time for the last renewal interval, idle reaping and checkpoint upload.
+const leaseMarginSeconds = 180
+
 export function leaseSeconds(blueprint: Blueprint, config: Pick<AppConfig, "blueprintIdleTimeouts">) {
-  return (config.blueprintIdleTimeouts?.[blueprint.id] ?? blueprint.idleTimeoutSeconds) + 180
+  return (config.blueprintIdleTimeouts?.[blueprint.id] ?? blueprint.idleTimeoutSeconds) + leaseMarginSeconds
 }
 
 export interface AllocatedSandbox extends RunnerEndpoint {
@@ -510,9 +512,11 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async createReady(blueprint: Blueprint, seconds: number) {
     const budget = this.sandboxBudget()
-    const sandbox = await this.create(blueprint, seconds, budget)
+    const initialSeconds = Math.max(seconds, this.config.openSandboxReadyTimeoutSeconds + leaseMarginSeconds)
+    const sandbox = await this.create(blueprint, initialSeconds, budget)
     try {
       const runner = await this.readyRunner(sandbox, budget)
+      if (initialSeconds > seconds) await this.renew(sandbox.id, seconds, AbortSignal.timeout(5000))
       return { sandbox, runner }
     } catch (error) {
       await this.manager.killSandbox(sandbox.id, AbortSignal.timeout(5000)).catch(() => {})
