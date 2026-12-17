@@ -97,12 +97,12 @@ function App({ account, onAccountChange }: {
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
-    const targetId = selected ? (selected.botId ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
+    const targetId = selected ? (selected.botId && !selected.botPersonalTools ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
     navigateSession(targetId, { pendingSkill: skill })
     setActiveTab("sessions")
   }
   React.useEffect(() => {
-    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId) {
+    if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId && !activeSession.botPersonalTools) {
       navigateSession(null, { pendingSkill })
     }
   }, [pendingSkill, activeSession, activeSessionId, navigateSession])
@@ -605,7 +605,7 @@ function App({ account, onAccountChange }: {
             onViewBots={() => setActiveTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.botId)}
+            mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
@@ -664,6 +664,7 @@ function App({ account, onAccountChange }: {
           <BotsPanel
             accountId={accountId}
             onOpenSession={(id) => {
+              setSessionsCollapsed(false)
               setActiveTab("sessions")
               navigateSession(id)
               void refreshSessions().catch(() => {})

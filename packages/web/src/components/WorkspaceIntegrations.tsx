@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, Slack, RefreshCw } from "lucide-react"
-import { reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
+import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -92,6 +92,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
   const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, interactiveUrl: status.interactiveUrl, redirectUrl: status.redirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Moyai" } }, urls).updated
+  const botRedirect = status.redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -144,6 +145,12 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
           </Field>
         </>}
       </form>
+      {!disconnect && <details className="management-details">
+        <summary>Give bots their own Slack mentions</summary>
+        <p>In your Slack app’s OAuth &amp; Permissions, add {slackManagerScopes.join(" and ")} under User Token Scopes.
+          Add this redirect URL so bot owners can authorize Slack once and install bots from chat.</p>
+        <CopyValue value={botRedirect} label="Bot redirect URL" />
+      </details>}
       {!disconnect && <details className="management-details">
         <summary>Existing app and URL verification</summary>
         <p>Add these permissions and events. After saving, retry URL verification in Slack Event Subscriptions.</p>

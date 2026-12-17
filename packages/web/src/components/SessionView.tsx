@@ -18,7 +18,7 @@ import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
-import { HomeBots, useDelegateTask } from "./BotsPanel"
+import { BotSlack, HomeBots, useDelegateTask } from "./BotsPanel"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
 
@@ -95,7 +95,7 @@ export function SessionView({
   onSendNow,
 }: SessionViewProps) {
   const harness = harnesses.find(h => h.id === session?.harnessId)
-  const computer = useComputer(harness?.capabilities.supportsComputerUse && !session?.botId ? session : null)
+  const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -156,11 +156,12 @@ export function SessionView({
     setSubmissionError("")
     setRefusal(null)
     try {
+      const leading = prompt.length - prompt.trimStart().length
+      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
       if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed) === undefined) {
-        await delegate(session.botId, trimmed, session.id)
+        await delegate(session.botId, trimmed, session.id, mentions)
       } else {
-        const leading = prompt.length - prompt.trimStart().length
-        await onSubmitPrompt(trimmed, draft.mentions.map(item => ({ ...item, start: item.start - leading })))
+        await onSubmitPrompt(trimmed, mentions)
       }
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
@@ -277,6 +278,7 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
+          {session.isBotChat && session.botId && <BotSlack key={session.id} botId={session.botId} sessionId={session.id} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
@@ -286,7 +288,7 @@ export function SessionView({
               {filesTruncated && <li>Additional files omitted.</li>}
             </ul>
           </details>}
-          {!session.isBotChat && <SessionGit key={`git-${session.id}`} session={session}
+          {(!session.isBotChat || session.botPersonalTools) && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
             busy={busy || Boolean(desktopBusy)} />}
           <ComputerButton computer={computer} />

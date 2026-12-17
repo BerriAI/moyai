@@ -11,6 +11,7 @@ export type SlackCommand =
   | { action: "help" }
 
 export interface SlackRequest {
+  managedBotId?: string
   installation: string
   channel: string
   threadTs?: string

@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+export const managerCallback = "/api/integrations/slack/bots/callback"
+export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write"]

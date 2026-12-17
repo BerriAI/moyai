@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import type { Automation, Bot, Run, Session } from "@moyai/shared"
+import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 
 export interface TaskRequest {
@@ -12,6 +12,41 @@ export interface TaskRequest {
   prompt: string
   operationKey?: string
   scheduled?: boolean
+  child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
+  prepared?: Session
+  mentions?: Mention[]
+  loginRevision?: string
+}
+
+// A public session request can supply botId and parentSessionId. Only a
+// server-created chat or task chain establishes private bot context.
+export async function botContext(store: Store, session: Session) {
+  const id = session.botId
+  if (!id || (!session.isBotChat && !session.taskKey)) return
+  const bot = await store.getBot(id)
+  if (!bot?.enabled) return
+  let root = session
+  const seen = new Set<string>()
+  while (!root.isBotChat && root.taskKey && root.parentSessionId && !root.automationId) {
+    if (seen.has(root.id)) return
+    seen.add(root.id)
+    const parent = await store.getSession(root.parentSessionId)
+    if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
+    if (parent.botId !== id) {
+      const author = await store.getBot(parent.botId)
+      if (!author?.enabled || author.ownerId !== session.userId) break
+    }
+    root = parent
+  }
+  const privateChat = root.isBotChat && !root.automationId
+  return { bot, personal: privateChat && bot.ownerId === session.userId, memory: privateChat || !!root.automationId }
+}
+
+// Prepared tasks run under their server-generated task key. The first
+// message's client key still identifies a retry, including during live steering.
+export async function firstTaskMessageKey(store: Store, run: Run) {
+  const origin = (await store.turnStart(run.sessionId, run.id))?.taskOrigin as { firstMessageKey?: string } | undefined
+  return origin?.firstMessageKey
 }
 
 export const taskFollowupPrefix = "delegation-result:"
@@ -35,11 +70,22 @@ export async function admitTask(store: Store, input: TaskRequest) {
   const { bot, automation, parentSessionId, parentRunId } = input
   if (parentSessionId) {
     const parent = await store.getSession(parentSessionId, "update")
-    if (!parent || parent.userId !== input.userId) throw taskError(404, "Parent session not found")
-    if (parent.isBotChat && parent.botId !== bot?.id) throw taskError(409, "Choose the bot for this chat.")
+    if (!parent || parent.userId !== input.userId || parent.teamId !== (input.teamId ?? null)) throw taskError(404, "Parent session not found")
+    // Only the live orchestration call may bind a result to a workspace thread.
+    if (parent.botId && !parent.isBotChat && !parent.taskKey && !parentRunId) {
+      throw taskError(403, "Delegation requires the originating turn.")
+    }
+    if (parent.botId && parent.botId !== bot?.id) {
+      // Explicit delegation to a specialist is allowed from an owner's
+      // active chat. A shared bot or an automation cannot route private work.
+      const context = await botContext(store, parent)
+      if (!parentRunId || !context?.personal || !context.bot.maxChildSessions) {
+        throw taskError(409, "Choose the bot for this chat.")
+      }
+    }
     if (parentRunId) {
       const run = await store.getRun(parentRunId)
-      if (!parent.isBotChat || run?.sessionId !== parent.id || run.finishedAt ||
+      if (run?.sessionId !== parent.id || run.finishedAt ||
           run.operationKey.startsWith(taskFollowupPrefix)) {
         throw taskError(403, "The delegating turn has ended.")
       }

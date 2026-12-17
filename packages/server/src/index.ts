@@ -236,7 +236,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerBotRoutes(app, config, store, orchestrator)
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   registerDelegation(app, config, store, orchestrator)
   registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)

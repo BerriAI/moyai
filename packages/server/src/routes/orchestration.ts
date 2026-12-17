@@ -7,6 +7,7 @@ import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
+import { botContext, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
 const MAX_LIST_LIMIT = 50
@@ -18,7 +19,7 @@ const MAX_TOTAL_CHARS = 24000
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
 
 const ORCHESTRATION_INSTRUCTIONS = [
-  "Every Moyai session is an orchestrator with full parity.",
+  "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
@@ -104,7 +105,7 @@ export function registerOrchestration(
 
     server.registerTool("create_session", {
       title: "Create child session",
-      description: "Create a new child session with full parity to this session, and optionally start its first turn immediately.",
+      description: "Create an isolated child session. Include a self-contained prompt to start it immediately.",
       inputSchema: {
         title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
         prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
@@ -113,17 +114,38 @@ export function registerOrchestration(
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
       },
     }, async ({ title, prompt, harnessId, blueprintId, modelId }) => {
+      const settings = {
+        title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
+        harnessId: harnessId ?? caller.harnessId,
+        blueprintId: blueprintId ?? caller.blueprintId,
+        modelId: modelId ?? caller.modelId,
+      }
       let child: Session | undefined
       try {
+        if (caller.botId) {
+          const bot = await store.getBot(caller.botId)
+          if (!bot?.enabled || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
+            return textResult({ error: "This turn cannot start background tasks." }, true)
+          }
+          if (!prompt) {
+            const prepared = await orchestrator.prepareBotChild(caller, bot, settings)
+            return textResult({ session: summarizeSession(prepared), run: null })
+          }
+          const started = await orchestrator.startTask({
+            userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
+            bot, child: settings, prompt,
+          })
+          if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
+          return textResult({
+            session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
+          })
+        }
         child = await orchestrator.createSession({
           userId: caller.userId,
           teamId: caller.teamId,
           parentSessionId: caller.id,
           botId: caller.botId,
-          title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
-          harnessId: harnessId ?? caller.harnessId,
-          blueprintId: blueprintId ?? caller.blueprintId,
-          modelId: modelId ?? caller.modelId,
+          ...settings,
         })
         let initialRun: { id: string; status: string } | null = null
         if (prompt) {
@@ -226,7 +248,8 @@ export function registerOrchestration(
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        if (steerIfRunning && !target.botId) {
+        const interactive = !target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true)
+        if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
             userId: caller.userId,
@@ -245,12 +268,13 @@ export function registerOrchestration(
         }
         const started = await orchestrator.startWebTurn({
           sessionId: target.id,
+          parentRunId: target.parentSessionId === caller.id ? run.id : undefined,
           prompt,
           modelId: target.modelId,
           operationKey: key,
           userId: caller.userId,
           teamId: caller.teamId,
-          interactive: !target.botId,
+          interactive,
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)
@@ -386,7 +410,7 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           bot,
-          parentSessionId: caller.id,
+          parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
         })

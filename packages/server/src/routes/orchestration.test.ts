@@ -5,6 +5,7 @@ import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
 import { createServer } from "../index.js"
 import { acpPeerToken, orchestrationAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
@@ -253,5 +254,106 @@ describe("control plane orchestration MCP", () => {
     assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
 
     releaseChildTurn?.()
+  })
+})
+
+describe("bot child sessions", () => {
+  for (const mode of ["immediate", "prepared", "delegated", "specialist"] as const) {
+    it(`keeps instructions, private tools, steering and parent wake-up for ${mode} work`, async t => {
+      const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+      t.after(close)
+      const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
+      const userId = "user-dev"
+      const created = await app.inject({ method: "POST", url: "/api/bots", payload: {
+        name: "Reviewer", systemPrompt: "Check the migration order.", harnessId: "codex", maxChildSessions: 1,
+      } })
+      const bot = created.json().bot
+      const target = mode !== "specialist" ? bot : (await app.inject({ method: "POST", url: "/api/bots",
+        payload: { name: "Schema expert", systemPrompt: "Check rollback steps.", harnessId: "codex", maxChildSessions: 1 } })).json().bot
+      const memory = { url: "https://memory.example.test/mcp/reviewer", token: randomBytes(32).toString("hex") }
+      config.hindsightMcp = { [userId]: { [bot.id]: memory, [target.id]: memory } }
+      const chat = await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })
+      const parent = chat.json().session
+      const detail = await app.inject({ method: "GET", url: "/api/sessions/" + parent.id })
+      assert.equal(detail.json().session.botPersonalTools, true)
+      const turns: RunnerTurnRequest[] = []
+      const pending = new Map<string, () => void>()
+      t.after(() => { for (const finish of pending.values()) finish() })
+      t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+        if (String(url).endsWith("/steer")) return Response.json({ outcome: "injected" })
+        if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+        const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+        turns.push(turn)
+        await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+        return new Response(JSON.stringify({ type: "complete", text: "Migration checked." }) + "\n")
+      })
+      const wait = async (condition: () => boolean | Promise<boolean>) => {
+        for (let i = 0; i < 250; i++) {
+          if (await condition()) return
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+        assert.fail("Expected bot turn did not arrive")
+      }
+      const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true, prompt: "Check schema" })
+      await wait(() => pending.has(run.id))
+      const call = toolCaller(app, config)
+      const invoke = (name: string, args: Record<string, unknown>) => call(run.id, undefined, name, args)
+      const prompt = "Check constraints"
+      const create = () => mode === "prepared"
+        ? invoke("create_session", { title: "Migration" })
+        : mode === "delegated" || mode === "specialist"
+          ? invoke("delegate_to_bot", { botId: target.id, prompt, operationKey: "example" })
+          : invoke("create_session", { prompt })
+      const createdChild = await create()
+      assert.ok(!createdChild.result?.isError)
+      const child = parseJson(createdChild.result)
+      const sessionId = child.session?.id ?? child.sessionId
+      if (mode === "prepared") {
+        assert.equal(child.run, null)
+        const sent = await invoke("send_message", { sessionId, prompt, operationKey: "first" })
+        assert.equal(parseJson(sent.result).delivery, "started")
+      } else if (mode !== "immediate") {
+        const retry = parseJson((await create()).result)
+        assert.equal(retry.session?.id ?? retry.sessionId, sessionId)
+      }
+      await wait(() => turns.length === 2)
+      assert.equal(turns[1].sessionId, sessionId)
+      if (mode === "prepared") {
+        const retry = parseJson((await invoke("send_message", { sessionId, prompt, operationKey: "first" })).result)
+        assert.equal(retry.delivery, "started")
+        assert.equal(retry.run.id, turns[1].runId)
+      }
+      assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, true])
+      assert.ok(turns[0].prompt.includes(bot.systemPrompt))
+      assert.ok(turns[1].prompt.includes(target.systemPrompt))
+      for (const turn of turns) {
+        assert.ok(turn.hindsight && turn.computerKey && turn.sessionLookup && turn.orchestration && turn.steeringKey)
+      }
+      assert.equal((await invoke("delegate_to_bot", { botId: target.id, prompt: "Over limit" })).result?.isError, true)
+      const steer = await invoke("send_message", { sessionId, prompt: "Check rollback" })
+      assert.equal(parseJson(steer.result).delivery, "steered")
+      pending.get(run.id)!()
+      await wait(async () => !!(await store.getRun(run.id))?.finishedAt)
+      pending.get(turns[1].runId)!()
+      await wait(() => turns.length === 3)
+      assert.equal(turns[2].sessionId, parent.id)
+      assert.ok(turns[2].prompt.includes("Migration checked."))
+      assert.equal((await store.listEvents(parent.id)).filter(event => event.kind === "task_result").length, 1)
+      pending.get(turns[2].runId)!()
+      await wait(async () => !!(await store.getRun(turns[2].runId))?.finishedAt)
+    })
+  }
+
+  it("respects chat-only settings for both immediate and prepared work", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Chat", maxChildSessions: 0 } })).json().bot
+    const chat = await orchestrator.createSession({ userId: bot.ownerId, isBotChat: true, botId: bot.id })
+    await activeRun(store, chat.id, "parent")
+    const call = toolCaller(app, config)
+    for (const args of [{ title: "Deferred" }, { prompt: "Now" }]) {
+      assert.equal((await call("parent", undefined, "create_session", args)).result?.isError, true)
+    }
+    assert.equal((await store.listSessions()).length, 1)
   })
 })

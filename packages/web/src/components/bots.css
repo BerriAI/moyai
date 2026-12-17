@@ -9,14 +9,6 @@
   --shade: color-mix(in srgb, var(--tint), #232438 35%);
   --highlight: color-mix(in srgb, var(--tint), white 50%);
 }
-.bot-template-picker { display: grid; gap: 16px; }
-.bot-template-picker .management-search { width: 100%; }
-.bot-template {
-  display: flex; align-items: center; gap: 14px; width: 100%; min-height: 54px;
-  padding: 12px 10px; border-radius: var(--ui-radius); text-align: left;
-}
-.bot-template:hover { background: var(--ui-secondary); }
-.bot-template > .lucide { color: var(--ui-muted); margin-left: auto; }
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bot-identity { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }
 .bot-identity .bot-avatar { width: 64px; height: 64px; }
@@ -62,3 +54,15 @@
   .bot-row .management-actions { width: 100%; padding-left: 34px; }
   .bot-row .management-actions > :last-child { margin-left: auto; }
 }
+
+.bot-sidebar-list { flex: 1; min-height: 0; overflow-y: auto; }
+.bot-sidebar-list .sidebar-link { min-height: 46px; margin-bottom: 2px; }
+.bot-sidebar-list .bot-avatar { flex-shrink: 0; }
+.bot-sidebar-list h3 { color: var(--ui-muted); padding: 20px 10px 6px; font-size: 13px; font-weight: 500; }
+.bot-sidebar-list h3 ~ button { font-size: 13px; min-height: 36px; }
+.bot-sidebar > .sidebar-link { color: var(--ui-muted); font-size: 13px; }
+.bot-welcome { text-align: center; margin: clamp(36px, 21vh, 240px) auto 0; max-width: 390px; overflow-wrap: anywhere; }
+.bot-welcome h2 { font-size: 22px; font-weight: 550; letter-spacing: -.02em; }
+.bot-welcome p { margin-top: 10px; color: var(--ui-muted); line-height: 1.5; }
+.bot-slack-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.bot-welcome h2 { text-wrap: balance; }

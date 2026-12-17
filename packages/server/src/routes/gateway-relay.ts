@@ -1,6 +1,7 @@
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { withModelRenewal } from "./model-renewal.js"
+import { botContext } from "../runtime/tasks.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -255,7 +256,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           }))
           if (path === imagesPath) {
             reply.header("cache-control", "private, no-store")
-            if (session.botId || access.teamId !== session.teamId) {
+            if (access.teamId !== session.teamId || (session.botId && !(await botContext(store, session))?.personal)) {
               endSpan()
               return reply.code(403).send({ error: "This run cannot generate images." })
             }
