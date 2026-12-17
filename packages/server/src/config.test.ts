@@ -2,6 +2,13 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { loadConfig } from "./config.js"
 
+it("uses the default for blank gateway request tagging settings", () => {
+  for (const value of ["", "   "]) {
+    assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: value }).gatewayRequestTagsEnabled, true)
+  }
+  assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).gatewayRequestTagsEnabled, false)
+})
+
 it("requires explicit blueprint and QA bot opt-ins and a dedicated database for sandbox test services", () => {
   const url = "postgres://qa-db.example.test:5432/moyai_test"
   const address = "qa-temporal.example.test:7233"
