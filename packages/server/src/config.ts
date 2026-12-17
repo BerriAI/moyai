@@ -1,7 +1,7 @@
 import pg from "pg"
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
-import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
+import { endpoint, gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
 const CpuQuantity = z.union([z.number(), z.string()])
@@ -97,6 +97,15 @@ const HindsightEndpoint = McpEndpointSchema.extend({
     .transform(url => `${url}/`),
 })
 
+function hindsightService(env: NodeJS.ProcessEnv) {
+  const url = env.MOYAI_HINDSIGHT_URL?.trim()
+  const token = env.MOYAI_HINDSIGHT_API_KEY?.trim()
+  if (!url && !token) return undefined
+  if (!url || !token) throw new Error("Set MOYAI_HINDSIGHT_URL and MOYAI_HINDSIGHT_API_KEY together.")
+  const internal = URL.canParse(url) && new URL(url).hostname.endsWith(".svc.cluster.local")
+  return { url: endpoint(url, "MOYAI_HINDSIGHT_URL", internal), token }
+}
+
 function parseJsonSetting(raw: string | undefined, setting: string): unknown {
   if (raw === undefined) return undefined
   try {
@@ -143,6 +152,7 @@ const ConfigSchema = z.object({
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
+  hindsightService: McpEndpointSchema.optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
@@ -291,6 +301,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
     sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
+    hindsightService: hindsightService(env),
     blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,

@@ -79,7 +79,13 @@ With Temporal enabled, Moyai reconciles cron automations into Temporal Schedules
 
 #### Optional Hindsight memory
 
-To share decisions across a bot's chat, background tasks and automations, connect Hindsight's HTTP MCP server. Set `MOYAI_HINDSIGHT_MCP` on the Moyai server to a JSON object keyed by session user ID and then bot ID. In Helm, set `hindsight.existingSecret` to a Secret containing that key.
+To give every bot persistent memory, connect Moyai to an authenticated Hindsight service. Set `MOYAI_HINDSIGHT_URL` to its base URL and `MOYAI_HINDSIGHT_API_KEY` to its tenant key. In Helm, set `hindsight.url` and `hindsight.apiKeyExistingSecret` to the URL and the name of a Secret containing `HINDSIGHT_API_TENANT_API_KEY`.
+
+Enable stateless HTTP MCP on Hindsight with `HINDSIGHT_API_MCP_STATELESS=true` and limit tools with `HINDSIGHT_API_MCP_ENABLED_TOOLS=retain,recall,reflect`. Use a dedicated tenant for each deployment. Moyai selects a separate bank for each user and bot. The user's private chat, tasks and automations share that bank. The runner gets a token for the active run. The tenant key stays on the server.
+
+An ACP adapter with HTTP MCP support exposes the tools to the agent. Use `HINDSIGHT_API_MCP_INSTRUCTIONS` or bot instructions to guide when to call them, for example “Recall relevant decisions before starting work. Retain confirmed decisions and final outcomes. Omit secrets.” Hindsight creates banks on demand and indexes retained content asynchronously. Manage retention and deletion in Hindsight.
+
+To override the service for specific bots or connect individual banks independently, set `MOYAI_HINDSIGHT_MCP` on the Moyai server to a JSON object keyed by session user ID and then bot ID. In Helm, set `hindsight.existingSecret` to a Secret containing that key.
 
 ```json
 {
@@ -89,9 +95,7 @@ To share decisions across a bot's chat, background tasks and automations, connec
 }
 ```
 
-Only matching sessions receive the configured endpoint. Use a separate bank per user and bot. The `/mcp/<bank>/` path selects the bank. Enforce access with an isolated tenant or a credential restricted to that bank. The runner receives this credential directly. For self-hosted Hindsight, limit tools with `HINDSIGHT_API_MCP_ENABLED_TOOLS=retain,recall,reflect`. If runners use `MOYAI_ALLOWED_GATEWAY_HOSTS`, include the Hindsight hostname.
-
-An ACP adapter with HTTP MCP support exposes these tools to the agent. Memory is agent-driven. For example, add “Recall relevant decisions from Hindsight before starting work. Retain confirmed decisions and final outcomes. Omit secrets.” to the bot's instructions. Hindsight indexes retained content asynchronously.
+For these overrides, the runner receives the credential directly. Use a separate `/mcp/<bank>/` path per user and bot and enforce access with an isolated tenant or a credential restricted to that bank. If runners use `MOYAI_ALLOWED_GATEWAY_HOSTS`, include the Hindsight hostname.
 
 ### Kubernetes
 
