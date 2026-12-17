@@ -151,7 +151,9 @@ export class GatewaySettings {
       throw new AccountError("The AI gateway URL is not valid.", 503)
     }
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(target, { ...init, headers, signal, redirect: "error" })
+    // Only "manual" callers (the connector OAuth hand-off) may observe a redirect; never follow one.
+    const redirect = init.redirect === "manual" ? "manual" : "error"
+    return fetch(target, { ...init, headers, signal, redirect })
   }
 
   /** Resolves a relative request path under the validated gateway root, keeping any configured path prefix and never leaving it. */

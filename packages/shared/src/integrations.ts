@@ -9,8 +9,17 @@ export const GatewayMcpServerSchema = z.object({
   url: z.string().optional(),
   transport: z.string().optional(),
   description: z.string().optional(),
+  /** The gateway's auth scheme for this server, e.g. "oauth2", when it reports one. */
+  authType: z.string().optional(),
+  /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
+  authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
+
+/** Gateway auth schemes that need a per-user OAuth sign-in before the server's tools work. */
+export function mcpAuthTypeNeedsUserOAuth(authType?: string): boolean {
+  return authType === "oauth2" || authType === "oauth"
+}
 
 export const GitHubRepositorySchema = z.object({
   id: z.string(),

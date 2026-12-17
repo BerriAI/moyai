@@ -458,7 +458,9 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
+    // Only "manual" callers (the connector OAuth hand-off) may observe a redirect; never follow one.
+    const redirect = init.redirect === "manual" ? "manual" : "error"
+    return fetch(this.root + path, { ...init, headers, signal, redirect })
   }
 
   private async revoke(grant: Grant) {

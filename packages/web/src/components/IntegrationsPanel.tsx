@@ -92,6 +92,13 @@ export function IntegrationsPanel({
     return () => { toolsRequest.current++; triggersRequest.current++ }
   }, [refreshTools, refreshTriggers])
 
+  // A connector sign-in finishes in another tab; returning here should show the new state.
+  React.useEffect(() => {
+    const onFocus = () => { void refreshTools() }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [refreshTools])
+
   const search = query.trim().toLowerCase()
   const visibleServers = mcps.filter(server => [server.name, server.description, server.transport, endpointHost(server.url)]
     .some(value => value?.toLowerCase().includes(search)))
@@ -138,6 +145,9 @@ export function IntegrationsPanel({
             <span className="management-row-copy"><strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </span>
+            {server.authStatus && <span className={server.authStatus === "connected" ? "management-status active" : "management-status"}>
+              {server.authStatus === "connected" ? "Connected" : server.authStatus === "expired" ? "Sign-in expired" : "Connect your account"}
+            </span>}
             <ChevronRight size={16} />
           </button>)}
           {!visibleServers.length && !problem && <p className="management-muted" role="status">
@@ -173,9 +183,20 @@ export function IntegrationsPanel({
 
       <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedServer(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
-        footer={<Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
-          {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}>
+        footer={<>
+          <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+            {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
+          {selectedServer?.authStatus && selectedServer.authStatus !== "connected" &&
+            <Button asChild><a href={`/api/integrations/connectors/${encodeURIComponent(selectedServer.id)}/oauth/start`}
+              target="_blank" rel="noreferrer">Connect {selectedServer.name}<ExternalLink /></a></Button>}
+        </>}>
         {selectedServer && <div className="integration-details">
+          {selectedServer.authStatus === "connected" &&
+            <span className="management-status active"><Check size={16} />Connected to your account</span>}
+          {selectedServer.authStatus && selectedServer.authStatus !== "connected" &&
+            <p className="management-muted">{selectedServer.authStatus === "expired"
+              ? "Your sign-in for this connector expired. Connect again to keep using its tools."
+              : "This connector needs a one-time sign-in before its tools work in your sessions."}</p>}
           <dl>
             <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>

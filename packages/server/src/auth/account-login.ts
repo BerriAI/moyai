@@ -160,7 +160,9 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    // Only "manual" callers (the connector OAuth hand-off) may observe a redirect; never follow one.
+    const redirect = init.redirect === "manual" ? "manual" : "error"
+    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect })
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */

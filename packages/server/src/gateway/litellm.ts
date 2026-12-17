@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
+import { z } from "zod"
 import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
@@ -23,6 +24,24 @@ export interface ModelEntry {
 interface ModelCapabilities extends ModelPolicy {
   chat: boolean | undefined
 }
+
+export const McpAuthStatusSchema = z.object({
+  has_credential: z.boolean(),
+  is_expired: z.boolean().default(false),
+  expires_at: z.string().nullish(),
+  connected_at: z.string().nullish(),
+})
+export type McpAuthStatus = z.infer<typeof McpAuthStatusSchema>
+
+export const McpOAuthTokenSchema = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().nullish(),
+  expires_in: z.number().int().positive().nullish(),
+  scope: z.string().nullish(),
+  /** The gateway sets this when its own callback already stored the credential. */
+  litellm_credential_stored: z.boolean().nullish(),
+})
+export type McpOAuthToken = z.infer<typeof McpOAuthTokenSchema>
 
 const chatModes = new Set(["chat", "responses"])
 const chatEndpoints = new Set(["chat/completions", "responses", "messages"])
@@ -339,6 +358,7 @@ export class LiteLLMGateway {
                   ...(rec.url ? { url: String(rec.url) } : {}),
                   ...(rec.transport ? { transport: String(rec.transport) } : {}),
                   ...(rec.description ? { description: String(rec.description) } : {}),
+                  ...(typeof rec.auth_type === "string" && rec.auth_type ? { authType: rec.auth_type } : {}),
                 } satisfies GatewayMcpServer
               })
               .filter((x): x is GatewayMcpServer => x !== null)
@@ -353,6 +373,114 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /** Delegated per-user requests only. Static-key deployments have no per-user connector auth. */
+  private userLogin(): DelegatedGatewayLogin {
+    if (!this.login) throw new SignInRequired()
+    return this.login
+  }
+
+  /**
+   * This account's stored OAuth credential for a gateway MCP server.
+   * Null when the gateway does not expose per-user credential status.
+   */
+  async mcpAuthStatus(userId: string, serverId: string): Promise<McpAuthStatus | null> {
+    const path = `/v1/mcp/server/${encodeURIComponent(serverId)}/oauth-user-credential/status`
+    const response = await this.userLogin().request(userId, path, { signal: AbortSignal.timeout(6000) })
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      await response.body?.cancel()
+      return null
+    }
+    const parsed = McpAuthStatusSchema.safeParse(await response.json().catch(() => null))
+    return parsed.success ? parsed.data : null
+  }
+
+  /**
+   * Begins the gateway's OAuth hand-off for an MCP server and returns the
+   * upstream authorization URL the person's browser should visit. The gateway
+   * handles the provider callback itself, then sends the browser to
+   * `redirectUri` with `code` and the caller's `state`.
+   */
+  async mcpAuthorizeLocation(userId: string, serverId: string, params: {
+    redirectUri: string
+    state: string
+    codeChallenge: string
+  }): Promise<string> {
+    const query = new URLSearchParams({
+      redirect_uri: params.redirectUri,
+      state: params.state,
+      code_challenge: params.codeChallenge,
+      code_challenge_method: "S256",
+      response_type: "code",
+    })
+    const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    const response = await this.userLogin().request(userId, path, {
+      redirect: "manual", signal: AbortSignal.timeout(10_000),
+    })
+    await response.body?.cancel()
+    if (response.status === 401) throw new SignInRequired()
+    const location = response.headers.get("location")
+    if (response.status < 300 || response.status >= 400 || !location) {
+      throw Object.assign(new Error("The gateway could not start authorization for this connector."), { statusCode: 502 })
+    }
+    const url = URL.parse(location)
+    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+      throw Object.assign(new Error("The gateway returned an unusable authorization address."), { statusCode: 502 })
+    }
+    return url.toString()
+  }
+
+  /** Exchanges the authorization code at the gateway's MCP token endpoint. */
+  async mcpExchangeCode(userId: string, serverId: string, params: {
+    code: string
+    redirectUri: string
+    codeVerifier: string
+  }): Promise<McpOAuthToken> {
+    const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/token`
+    const response = await this.userLogin().request(userId, path, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: params.code,
+        redirect_uri: params.redirectUri,
+        code_verifier: params.codeVerifier,
+      }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw Object.assign(new Error("The gateway rejected the connector authorization code."), { statusCode: 502 })
+    }
+    const parsed = McpOAuthTokenSchema.safeParse(await response.json().catch(() => null))
+    if (!parsed.success) {
+      throw Object.assign(new Error("The gateway returned an unusable connector token response."), { statusCode: 502 })
+    }
+    return parsed.data
+  }
+
+  /** Stores this account's OAuth credential on the gateway. The token never persists in Moyai. */
+  async mcpStoreCredential(userId: string, serverId: string, token: McpOAuthToken): Promise<void> {
+    const path = `/v1/mcp/server/${encodeURIComponent(serverId)}/oauth-user-credential`
+    const response = await this.userLogin().request(userId, path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        access_token: token.access_token,
+        ...(token.refresh_token ? { refresh_token: token.refresh_token } : {}),
+        ...(typeof token.expires_in === "number" ? { expires_in: token.expires_in } : {}),
+        ...(token.scope ? { scopes: token.scope.split(" ").filter(Boolean) } : {}),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    await response.body?.cancel()
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      throw Object.assign(new Error("The gateway could not store the connector credential."), { statusCode: 502 })
+    }
   }
 
   private fallbackModels(): ModelEntry[] {

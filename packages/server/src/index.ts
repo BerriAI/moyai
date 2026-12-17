@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
@@ -24,8 +25,10 @@ import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { stripTrailingSlashes } from "./gateway/url.js"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -143,6 +146,28 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     )
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
+  const connectorOAuth = gatewayLogin
+    ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
+    : undefined
+  if (connectorOAuth) {
+    connectorOAuth.onConnected(async ({ userId, server, pending }) => {
+      for (const card of pending) {
+        if (slack) {
+          await slack.updateMessage(card.installation, card.channel, card.ts,
+            `✅ Connected to ${server.name}. Picking up its tools when the session resumes.`,
+          ).catch(() => console.warn("Could not update a Slack connector card."))
+        }
+        // Resume the waiting session through the ordinary wake pipeline, which
+        // rechecks ownership and delivery rules before any turn starts.
+        await store.saveWake({
+          id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId,
+          originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
+          prompt: `The person authorized the "${server.name}" connector on the AI gateway. Its tools attach automatically from the next turn. Continue the task that was waiting for it.`,
+          dueAt: new Date().toISOString(),
+        }).catch(() => console.warn("Could not wake a session after connector authorization."))
+      }
+    })
+  }
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
@@ -250,11 +275,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorOAuth)
   registerSlackRoutes(app, config, slack)
   if (slack) {
     if (tools) {
-      registerSlackTools(app, tools)
+      registerSlackTools(app, tools, connectorOAuth)
       registerSlackFiles(app, tools)
     }
     app.addHook("onReady", async () => slack.start())

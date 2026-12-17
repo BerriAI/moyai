@@ -1,0 +1,155 @@
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { describe, it } from "node:test"
+import type { GatewayMcpServer } from "@moyai/shared"
+import { MemoryStore } from "../db/store.js"
+import { ConnectorOAuth, type ConnectorConnected, type PendingConnectorCard } from "./connector-oauth.js"
+import type { LiteLLMGateway, McpAuthStatus, McpOAuthToken } from "./litellm.js"
+import type { DelegatedGatewayLogin } from "./login.js"
+
+const publicUrl = "https://moyai.example"
+
+// Sealing is already covered by login tests; here a reversible stand-in keeps assertions readable.
+const login = {
+  seal: (purpose: string, value: object) => Buffer.from(JSON.stringify([purpose, value])).toString("base64url"),
+  open: <T,>(purpose: string, sealed?: string | null): T | null => {
+    if (!sealed) return null
+    try {
+      const [boundPurpose, value] = JSON.parse(Buffer.from(sealed, "base64url").toString()) as [string, T]
+      return boundPurpose === purpose ? value : null
+    } catch {
+      return null
+    }
+  },
+} as unknown as DelegatedGatewayLogin
+
+interface FakeGatewayCalls {
+  authorize: Array<{ userId: string; serverId: string; redirectUri: string; state: string; codeChallenge: string }>
+  exchange: Array<{ userId: string; serverId: string; code: string; redirectUri: string; codeVerifier: string }>
+  stored: Array<{ userId: string; serverId: string; token: McpOAuthToken }>
+}
+
+function fakeGateway(options: {
+  servers?: GatewayMcpServer[]
+  status?: (serverId: string) => McpAuthStatus | null
+  token?: McpOAuthToken
+} = {}) {
+  const calls: FakeGatewayCalls = { authorize: [], exchange: [], stored: [] }
+  const gateway = {
+    listMcpServers: async () => options.servers ?? [{ id: "linear-1", name: "Linear", authType: "oauth2" }],
+    mcpAuthStatus: async (_userId: string, serverId: string) => options.status?.(serverId) ?? null,
+    mcpAuthorizeLocation: async (userId: string, serverId: string, params: { redirectUri: string; state: string; codeChallenge: string }) => {
+      calls.authorize.push({ userId, serverId, ...params })
+      return `https://provider.example/authorize?state=${encodeURIComponent(params.state)}`
+    },
+    mcpExchangeCode: async (userId: string, serverId: string, params: { code: string; redirectUri: string; codeVerifier: string }) => {
+      calls.exchange.push({ userId, serverId, ...params })
+      return options.token ?? { access_token: "token-1" }
+    },
+    mcpStoreCredential: async (userId: string, serverId: string, token: McpOAuthToken) => {
+      calls.stored.push({ userId, serverId, token })
+    },
+  } as unknown as LiteLLMGateway
+  return { gateway, calls }
+}
+
+function card(overrides: Partial<PendingConnectorCard> = {}): PendingConnectorCard {
+  return {
+    installation: "install-1", channel: "C1", ts: "100.1", threadTs: "99.1",
+    sessionId: "session-1", originRunId: "run-1", teamId: null, linkId: "link-1", senderId: "U1",
+    expiresAt: Date.now() + 60_000, ...overrides,
+  }
+}
+
+describe("connector OAuth", () => {
+  it("begins only for visible OAuth servers and binds the state to the account", async () => {
+    const { gateway, calls } = fakeGateway({ servers: [
+      { id: "linear-1", name: "Linear", authType: "oauth2" },
+      { id: "keys-1", name: "ApiKeyServer", authType: "api_key" },
+    ] })
+    const flow = new ConnectorOAuth(new MemoryStore(), gateway, login, publicUrl)
+    await assert.rejects(flow.begin("user-1", "missing"), { statusCode: 404 })
+    await assert.rejects(flow.begin("user-1", "keys-1"), /does not use a per-user OAuth/)
+    const location = await flow.begin("user-1", "linear-1")
+    assert.match(location, /^https:\/\/provider\.example\/authorize/)
+    const request = calls.authorize[0]!
+    assert.equal(request.redirectUri, publicUrl + flow.callbackPath)
+    const state = login.open<{ userId: string; serverId: string; verifier: string }>("mcp-oauth", request.state)
+    assert.equal(state?.userId, "user-1")
+    assert.equal(state?.serverId, "linear-1")
+    assert.equal(request.codeChallenge, createHash("sha256").update(state!.verifier).digest("base64url"))
+  })
+
+  it("completes once per state, for the signed-in account only, and stores the credential", async () => {
+    const { gateway, calls } = fakeGateway()
+    const store = new MemoryStore()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    const events: ConnectorConnected[] = []
+    flow.onConnected(async event => { events.push(event) })
+    await flow.begin("user-1", "linear-1")
+    const state = calls.authorize[0]!.state
+    await assert.rejects(flow.complete("user-2", "code-1", state), { statusCode: 403 })
+    await flow.notePending("user-1", "linear-1", card())
+    const { server } = await flow.complete("user-1", "code-1", state)
+    assert.equal(server.name, "Linear")
+    assert.deepEqual(calls.exchange[0], {
+      userId: "user-1", serverId: "linear-1", code: "code-1",
+      redirectUri: publicUrl + flow.callbackPath,
+      codeVerifier: login.open<{ verifier: string }>("mcp-oauth", state)!.verifier,
+    })
+    assert.equal(calls.stored.length, 1)
+    assert.equal(events.length, 1)
+    assert.equal(events[0]!.pending.length, 1)
+    assert.equal(events[0]!.pending[0]!.sessionId, "session-1")
+    // The state and the pending card are both single-use.
+    await assert.rejects(flow.complete("user-1", "code-1", state), /already used/)
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code-2", calls.authorize[1]!.state)
+    assert.equal(events[1]!.pending.length, 0)
+  })
+
+  it("rejects expired or foreign state and skips storing when the gateway already stored it", async (t) => {
+    const token: McpOAuthToken = { access_token: "token-2", litellm_credential_stored: true }
+    const { gateway, calls } = fakeGateway({ token })
+    const flow = new ConnectorOAuth(new MemoryStore(), gateway, login, publicUrl)
+    await assert.rejects(flow.complete("user-1", "code", "not-a-state"), /expired/)
+    await flow.begin("user-1", "linear-1")
+    const state = calls.authorize[0]!.state
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 11 * 60_000 })
+    await assert.rejects(flow.complete("user-1", "code", state), /expired/)
+    t.mock.timers.reset()
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[1]!.state)
+    assert.equal(calls.stored.length, 0)
+  })
+
+  it("decorates only OAuth servers with this account's credential state", async () => {
+    const { gateway } = fakeGateway({
+      servers: [
+        { id: "a", name: "A", authType: "oauth2" },
+        { id: "b", name: "B", authType: "oauth2" },
+        { id: "c", name: "C", authType: "oauth2" },
+        { id: "d", name: "D", authType: "api_key" },
+        { id: "e", name: "E" },
+      ],
+      status: serverId => serverId === "a" ? { has_credential: true, is_expired: false }
+        : serverId === "b" ? { has_credential: true, is_expired: true }
+          : serverId === "c" ? { has_credential: false, is_expired: false } : null,
+    })
+    const flow = new ConnectorOAuth(new MemoryStore(), gateway, login, publicUrl)
+    const servers = await flow.serversFor("user-1")
+    assert.deepEqual(servers.map(server => server.authStatus), ["connected", "expired", "needs_auth", undefined, undefined])
+  })
+
+  it("drops expired pending cards and keeps at most five", async () => {
+    const { gateway } = fakeGateway()
+    const store = new MemoryStore()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    await flow.notePending("user-1", "linear-1", card({ ts: "1.0", expiresAt: Date.now() - 1 }))
+    for (let i = 2; i <= 8; i++) await flow.notePending("user-1", "linear-1", card({ ts: `${i}.0` }))
+    const stored = await store.getSetting("connector-oauth:pending:user-1:linear-1")
+    const cards = (stored?.value as { cards: PendingConnectorCard[] }).cards
+    assert.equal(cards.length, 5)
+    assert.deepEqual(cards.map(item => item.ts), ["4.0", "5.0", "6.0", "7.0", "8.0"])
+  })
+})

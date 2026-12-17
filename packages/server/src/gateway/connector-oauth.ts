@@ -1,0 +1,180 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { mcpAuthTypeNeedsUserOAuth, type GatewayMcpServer } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway, McpAuthStatus } from "./litellm.js"
+import type { DelegatedGatewayLogin } from "./login.js"
+
+const statePurpose = "mcp-oauth"
+const stateTtlMs = 10 * 60_000
+const pendingTtlMs = 30 * 60_000
+const pendingLimit = 5
+const statusConcurrency = 4
+
+const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
+const pendingKey = (userId: string, serverId: string) => `connector-oauth:pending:${userId}:${serverId}`
+
+export class ConnectorOAuthError extends Error {
+  constructor(message: string, readonly statusCode = 400) { super(message) }
+}
+
+/** A posted Slack card to flip, and the session to wake, once this person's OAuth completes. */
+export interface PendingConnectorCard {
+  installation: string
+  channel: string
+  ts: string
+  threadTs?: string
+  sessionId: string
+  originRunId: string
+  teamId: string | null
+  linkId: string
+  senderId: string
+  expiresAt: number
+}
+
+export interface ConnectorConnected {
+  userId: string
+  server: Pick<GatewayMcpServer, "id" | "name">
+  pending: PendingConnectorCard[]
+}
+
+interface OAuthState {
+  userId: string
+  serverId: string
+  verifier: string
+  nonce: string
+  expires: number
+}
+
+/**
+ * Per-user OAuth for gateway MCP connectors. Moyai only brokers the browser
+ * hand-off and reads boolean status: tokens live on the LiteLLM gateway,
+ * stored there via its own credential endpoints, never in Moyai's database.
+ */
+export class ConnectorOAuth {
+  readonly callbackPath = "/api/integrations/connectors/oauth/callback"
+  private readonly handlers: Array<(event: ConnectorConnected) => Promise<void>> = []
+
+  constructor(
+    private readonly store: Store,
+    private readonly gateway: LiteLLMGateway,
+    private readonly login: DelegatedGatewayLogin,
+    private readonly publicUrl: string,
+  ) {}
+
+  /** Runs after a person completes a connector's OAuth, e.g. to flip Slack cards and wake sessions. */
+  onConnected(handler: (event: ConnectorConnected) => Promise<void>) {
+    this.handlers.push(handler)
+  }
+
+  startPath(serverId: string): string {
+    return `/api/integrations/connectors/${encodeURIComponent(serverId)}/oauth/start`
+  }
+
+  connectUrl(serverId: string): string {
+    return this.publicUrl + this.startPath(serverId)
+  }
+
+  /** The servers this account can see, so a connect request can never probe foreign server IDs. */
+  async visibleServer(userId: string, serverId: string): Promise<GatewayMcpServer | undefined> {
+    const servers = await this.gateway.listMcpServers(userId)
+    return servers.find(server => server.id === serverId)
+  }
+
+  /** This account's connectors with per-user auth state filled in. */
+  async serversFor(userId: string): Promise<GatewayMcpServer[]> {
+    return this.decorateAuthStatus(userId, await this.gateway.listMcpServers(userId))
+  }
+
+  authStatusOf(status: McpAuthStatus | null): GatewayMcpServer["authStatus"] {
+    if (!status) return undefined
+    if (!status.has_credential) return "needs_auth"
+    return status.is_expired ? "expired" : "connected"
+  }
+
+  /** Adds this account's per-user auth state to every OAuth-style server, best effort. */
+  async decorateAuthStatus(userId: string, servers: GatewayMcpServer[]): Promise<GatewayMcpServer[]> {
+    const queue = servers.filter(server => mcpAuthTypeNeedsUserOAuth(server.authType)).values()
+    const worker = async () => {
+      for (const server of queue) {
+        const status = await this.gateway.mcpAuthStatus(userId, server.id).catch(() => null)
+        server.authStatus = this.authStatusOf(status)
+      }
+    }
+    await Promise.all(Array.from({ length: statusConcurrency }, worker))
+    return servers
+  }
+
+  /**
+   * Starts the OAuth hand-off and returns the upstream authorization URL for
+   * the person's browser. The state is sealed server-side and single-use.
+   */
+  async begin(userId: string, serverId: string): Promise<string> {
+    const server = await this.visibleServer(userId, serverId)
+    if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
+    if (server.authType && !mcpAuthTypeNeedsUserOAuth(server.authType)) {
+      throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
+    }
+    const verifier = randomBytes(32).toString("base64url")
+    const state: OAuthState = {
+      userId, serverId, verifier, nonce: randomUUID(), expires: Date.now() + stateTtlMs,
+    }
+    return this.gateway.mcpAuthorizeLocation(userId, serverId, {
+      redirectUri: this.publicUrl + this.callbackPath,
+      state: this.login.seal(statePurpose, state),
+      codeChallenge: digest(verifier),
+    })
+  }
+
+  /**
+   * Finishes the hand-off for the signed-in person: exchanges the code,
+   * stores the credential on the gateway, then notifies completion handlers.
+   */
+  async complete(userId: string, code: string, sealedState: string): Promise<{ server: Pick<GatewayMcpServer, "id" | "name"> }> {
+    const state = this.login.open<OAuthState>(statePurpose, sealedState)
+    if (!state || typeof state.expires !== "number" || state.expires <= Date.now()) {
+      throw new ConnectorOAuthError("This connector sign-in link expired. Start again from the Connect button.")
+    }
+    if (state.userId !== userId) {
+      throw new ConnectorOAuthError("This connector sign-in belongs to a different Moyai account.", 403)
+    }
+    if (!await this.store.recordWebhookDelivery(`connector-oauth:${state.nonce}`, "connector-oauth")) {
+      throw new ConnectorOAuthError("This connector sign-in link was already used. Start again from the Connect button.")
+    }
+    const token = await this.gateway.mcpExchangeCode(userId, state.serverId, {
+      code, redirectUri: this.publicUrl + this.callbackPath, codeVerifier: state.verifier,
+    })
+    if (token.litellm_credential_stored !== true) {
+      await this.gateway.mcpStoreCredential(userId, state.serverId, token)
+    }
+    const server = await this.visibleServer(userId, state.serverId).catch(() => undefined)
+      ?? { id: state.serverId, name: state.serverId }
+    const pending = await this.takePending(userId, state.serverId)
+    const event: ConnectorConnected = { userId, server: { id: server.id, name: server.name }, pending }
+    for (const handler of this.handlers) {
+      await handler(event).catch(() => console.warn("A connector-connected handler failed."))
+    }
+    return { server: event.server }
+  }
+
+  /** Remembers a posted Connect card so completion can flip it and wake its session. */
+  async notePending(userId: string, serverId: string, card: PendingConnectorCard): Promise<void> {
+    const key = pendingKey(userId, serverId)
+    const current = await this.readPending(key)
+    const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
+    await this.store.putSetting(key, { cards: [...kept.slice(-(pendingLimit - 1)), card] })
+  }
+
+  private async readPending(key: string): Promise<PendingConnectorCard[]> {
+    const stored = await this.store.getSetting(key)
+    const cards = (stored?.value as { cards?: PendingConnectorCard[] } | null)?.cards
+    const now = Date.now()
+    return Array.isArray(cards) ? cards.filter(card => card && typeof card.expiresAt === "number" && card.expiresAt > now) : []
+  }
+
+  private async takePending(userId: string, serverId: string): Promise<PendingConnectorCard[]> {
+    const key = pendingKey(userId, serverId)
+    const cards = await this.readPending(key)
+    if (cards.length) await this.store.putSetting(key, null)
+    return cards
+  }
+}
