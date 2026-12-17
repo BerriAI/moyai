@@ -689,6 +689,10 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={openSettings}
               harnesses={harnesses} models={models} modelsError={modelError}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({

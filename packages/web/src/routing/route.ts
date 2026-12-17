@@ -2,6 +2,7 @@ import { matchPath } from "react-router"
 
 export const SETTINGS_SECTIONS = [
   "profile",
+  "usage",
   "team",
   "roles",
   "members",
