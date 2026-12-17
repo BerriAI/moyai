@@ -4,7 +4,8 @@ import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
@@ -37,7 +38,7 @@ import {
 } from "./schema.js"
 
 // A pre-execution claim from an older server has no execution trace yet.
-const unstartedTaskFollowup = sql`starts_with(r.operation_key, ${taskFollowupPrefix}) AND
+const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPrefix}) OR starts_with(r.operation_key, ${wakePrefix})) AND
   (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
@@ -157,6 +158,11 @@ export interface Store {
   init(): Promise<void>
   close(): Promise<void>
 
+  // Mutations are serialized with the owning session, including queue admission.
+  sessionWakes(query: WakeQuery): Promise<SessionWake[]>
+  saveWake(wake: SessionWake): Promise<void>
+  removeWake(sessionId: string, id: string): Promise<void>
+
   // Sessions
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
@@ -204,7 +210,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
@@ -602,7 +608,7 @@ export class PostgresStore implements Store {
   async abandonedQueuedTaskFollowups() {
     const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
-      .where(sql`runs.finished_at IS NULL AND starts_with(runs.operation_key, ${taskFollowupPrefix})
+      .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
     return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
@@ -960,6 +966,28 @@ export class PostgresStore implements Store {
     })
   }
 
+  async sessionWakes(query: WakeQuery) {
+    const where = "sessionId" in query ? sql`session_id = ${query.sessionId}`
+      : "pullRequest" in query ? sql`pull_request = ${query.pullRequest}`
+      : "ciRepository" in query ? sql`split_part(pull_request, '#', 1) = ${query.ciRepository} AND payload->'watch'->>'event' = 'ci_completed'`
+      : sql`due_at <= ${query.due}`
+    const { rows } = await this.db.execute<{ payload: SessionWake }>(
+      sql`SELECT payload FROM session_wakeups WHERE ${where} ORDER BY due_at, id`)
+    return rows.map(row => row.payload)
+  }
+
+  async saveWake(wake: SessionWake) {
+    const pr = wake.watch ? `${wake.watch.repository}#${wake.watch.prNumber}` : null
+    await this.db.execute(sql`INSERT INTO session_wakeups(id, session_id, due_at, pull_request, payload)
+      VALUES (${wake.id}, ${wake.sessionId}, ${wake.dueAt}, ${pr}, ${JSON.stringify(wake)}::jsonb)
+      ON CONFLICT (id) DO UPDATE SET due_at = excluded.due_at, payload = excluded.payload
+      WHERE session_wakeups.session_id = excluded.session_id`)
+  }
+
+  async removeWake(sessionId: string, id: string) {
+    await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
+  }
+
   async createSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
@@ -1248,9 +1276,9 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
-        payload->'taskOrigin' AS "taskOrigin" FROM session_events
+        payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -1932,6 +1960,21 @@ export class MemoryStore implements Store {
     }
   }
 
+  private wakes = new Map<string, SessionWake>()
+
+  async sessionWakes(query: WakeQuery) {
+    return [...this.wakes.values()].filter(w => "sessionId" in query ? w.sessionId === query.sessionId
+      : "ciRepository" in query ? w.watch?.event === "ci_completed" && w.watch.repository === query.ciRepository
+      : "pullRequest" in query ? w.watch && `${w.watch.repository}#${w.watch.prNumber}` === query.pullRequest
+      : w.dueAt && w.dueAt <= query.due).map(w => structuredClone(w))
+  }
+
+  async saveWake(wake: SessionWake) { this.wakes.set(wake.id, structuredClone(wake)) }
+
+  async removeWake(sessionId: string, id: string) {
+    if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
+  }
+
   async createSession(s: Session): Promise<Session> {
     if (s.isBotChat) {
       const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === s.userId && row.botId === s.botId)
@@ -1990,6 +2033,7 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
+    for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.events.delete(id)
     this.images.delete(id)
     this.attachments.delete(id)
@@ -2128,7 +2172,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {

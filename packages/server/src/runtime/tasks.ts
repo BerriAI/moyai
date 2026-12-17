@@ -15,6 +15,7 @@ export interface TaskRequest {
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
   modelId?: string
+  background?: boolean
   mentions?: Mention[]
   loginRevision?: string
 }
@@ -50,6 +51,7 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
   return origin?.firstMessageKey
 }
 
+export const wakePrefix = "session-wake:"
 export const taskFollowupPrefix = "delegation-result:"
 
 export function taskError(statusCode: number, message: string) {

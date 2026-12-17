@@ -1960,6 +1960,28 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+test("a Slack timer waits for its destination and sends no personal Slack tools", async t => {
+  const { store, sessions, turns, complete, start, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Checked." }]
+  const first = await start()
+  const session = (await store.getSession(first.sessionId))!
+  await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Check CI", { delaySeconds: 30 })
+  await complete()
+  const settings = await store.getGatewayGrant("slack:workspace")
+  await store.updateGatewayGrant("slack:workspace", async () => null)
+  const due = new Date(Date.now() + 60_000)
+  await sessions.wakes.tick(due)
+  assert.equal((await store.sessionWakes({ sessionId: first.sessionId })).length, 1)
+  assert.equal(turns.length, 1)
+  await store.updateGatewayGrant("slack:workspace", async () => settings)
+  await sessions.wakes.tick(due)
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  assert.equal(turns[1].sessionId, session.id)
+  assert.equal(turns[1].slackToken, undefined)
+  assert.ok(turns[1].prompt.includes("shared thread"))
+  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+})
+
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {
   const { app, store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -2019,6 +2041,9 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.ok(turn.prompt.includes("Check the docs"))
   assert.equal(turn.slackToken, undefined)
   assert.equal(turn.hindsight, undefined)
+  const thread = (await store.getSession(turn.sessionId))!
+  const original = (await store.getRun(turn.runId))!
+  await sessions.wakes.schedule(thread, original, "Check again in this thread.", { delaySeconds: 60 })
   // A web request cannot piggyback on the open Slack turn to publish a task result.
   await assert.rejects(sessions.startTask({
     ...actor, bot, parentSessionId: turn.sessionId, prompt: "Private web request",
@@ -2063,4 +2088,19 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(turns[3]?.sessionId, turn.sessionId)
   assert.ok(turns[3].prompt.endsWith("<@U42>"))
   assert.equal(turns[3].slackToken, undefined)
+  for (let i = 0; i < 100 && !(await store.getRun(turns[3].runId))?.finishedAt; i++) await delay(5)
+  await workspace.recover()
+  const before = notices.length
+  await sessions.wakes.tick(new Date(Date.now() + 90_000))
+  for (let i = 0; i < 100 && turns.length < 5; i++) await delay(5)
+  const scheduled = turns[4]
+  assert.equal(scheduled.sessionId, thread.id)
+  assert.ok(scheduled.prompt.includes("Check again in this thread."))
+  assert.ok(scheduled.prompt.includes("shared thread"))
+  assert.equal(scheduled.hindsight, undefined)
+  assert.equal(scheduled.slackToken, undefined)
+  for (let i = 0; i < 100 && !(await store.getRun(scheduled.runId))?.finishedAt; i++) await delay(5)
+  await workspace.recover()
+  await workspace.recover()
+  assert.deepEqual(notices.slice(before), ["Done."])
 })
