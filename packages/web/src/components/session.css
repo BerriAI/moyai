@@ -240,6 +240,22 @@
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
+  /* Stack the heading above a single scrollable row of controls instead of wrapping into several rows. */
+  .session-heading { flex-basis: 100%; }
+  .header-controls {
+    flex: 1 1 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    margin-inline: -16px; padding-inline: 16px;
+  }
+  .header-controls::-webkit-scrollbar { display: none; }
+  .header-controls > * { flex: none; }
+  /* Keep the branch; the repository, commit and worktree details live in the tooltip and Workspace panel. */
+  .session-git-summary .session-git-detail { display: none; }
+  .session-git-summary > span { max-width: 45vw; }
+  .session-git-summary[data-dirty]::after {
+    content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-warning);
+  }
+  /* Fixed with auto insets keeps the static position while escaping the scroll strip's clipping. */
+  .changed-files ul { position: fixed; inset: auto; max-width: calc(100vw - 32px); }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
