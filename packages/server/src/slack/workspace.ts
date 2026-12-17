@@ -8,7 +8,7 @@ import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { SlackPendingMentions } from "./pending.js"
-import { harnessLogoUrl, parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
@@ -274,7 +274,7 @@ async function respondToInteraction(responseUrl: string, text: string) {
 }
 
 function stripBotMention(text: string, botUserId: string): string {
-  return text.replaceAll(`<@${botUserId}>`, "").trim()
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
 }
 
 // Only the Slack error code is safe to log. Never log the message or response
@@ -412,7 +412,7 @@ export class SlackWorkspace {
     this.profiles = new SlackProfiles(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      id => harnessLogoUrl(this.publicUrl, id), listModels, this.profiles)
+      listModels, this.profiles)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -993,12 +993,15 @@ export class SlackWorkspace {
     const ts = typeof event.ts === "string" ? event.ts : ""
     const rawText = typeof event.text === "string" ? event.text : ""
     if (!userId || userId === botUserId || !channel || !ts) return
-    if (isChannelReply && rawText.includes(`<@${botUserId}>`)) return
+    if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
-    const text = stripBotMention(rawText, botUserId) || (files.length ? "Shared a file" : "")
+    // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
+    const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
+    const text = stripBotMention(rawText, botUserId)
+      || (files.length ? "Shared a file" : isMention && rawText.trim() ? greeting : "")
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
@@ -1078,6 +1081,7 @@ export class SlackWorkspace {
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
+        ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,

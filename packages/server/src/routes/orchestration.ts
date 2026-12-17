@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
-import type { Session, SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
+import { hookVerificationRequired } from "./integrations.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
@@ -22,6 +23,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
+  "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -67,9 +69,9 @@ function collectDescendantIds(rootId: string, sessions: Session[]): Set<string> 
   return descendants
 }
 
-function canAccessTarget(caller: Session, target: Session, allOwned: Session[]): boolean {
+function canAccessTarget(caller: Session, target: Session, allOwned: Session[], restricted: boolean): boolean {
   if (target.userId !== caller.userId) return false
-  if (caller.botId) {
+  if (restricted) {
     return target.id === caller.id || collectDescendantIds(caller.id, allOwned).has(target.id)
   }
   return true
@@ -98,10 +100,57 @@ export function registerOrchestration(
     const caller = await store.getSession(run.sessionId)
     if (!caller) return reply.code(403).send()
 
+    // A background turn can delegate, but cannot borrow another session's
+    // interactive permissions through steering, peer ACP or a nested child.
+    const background = (await store.turnStart(caller.id, run.id))?.background === true
+    const restricted = background || !!caller.botId
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: ORCHESTRATION_INSTRUCTIONS },
     )
+
+    const wakes = orchestrator.wakes
+    const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
+    async function scheduled(action: () => Promise<unknown>) {
+      try { return textResult(await action()) }
+      catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
+    }
+
+    server.registerTool("schedule_task", {
+      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
+      inputSchema: {
+        prompt: wakePrompt,
+        delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
+        at: z.string().datetime({ offset: true }).optional().describe("One-time ISO 8601 timestamp with UTC offset."),
+        cron: z.string().trim().min(1).optional().describe("Recurring five-field cron, e.g. 0 9 * * 1-5 for weekdays at 9am."),
+        timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron. Defaults to UTC."),
+      },
+    }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
+
+    server.registerTool("watch", {
+      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
+      inputSchema: {
+        repository: GitHubRepoName,
+        prNumber: z.number().int().positive(),
+        event: z.enum(["pr_comment", "ci_completed"]),
+        checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
+        once: z.boolean().optional().describe("Stop after the first matching wake. Otherwise watch until PR close or cancellation."),
+        prompt: wakePrompt,
+      },
+    }, async ({ prompt, ...watch }) => scheduled(async () => {
+      if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
+      return wakes.watch(caller, run, prompt, watch)
+    }))
+
+    server.registerTool("list_scheduled_tasks", {
+      description: "List pending timers, recurring tasks and GitHub watches for this session.",
+      inputSchema: {},
+    }, async () => scheduled(() => wakes.list(caller, run)))
+
+    server.registerTool("cancel_scheduled_task", {
+      description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
+      inputSchema: { id: z.string().uuid() },
+    }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
 
     server.registerTool("create_session", {
       title: "Create child session",
@@ -175,7 +224,7 @@ export function registerOrchestration(
             operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
             userId: caller.userId,
             teamId: caller.teamId,
-            interactive: !caller.botId,
+            interactive: !restricted, background,
           })
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
@@ -215,7 +264,7 @@ export function registerOrchestration(
     }, async ({ scope = "children", query, limit = DEFAULT_LIST_LIMIT }) => {
       const owned = await store.listSessions(caller.userId)
       const descendants = collectDescendantIds(caller.id, owned)
-      const effectiveScope = caller.botId && scope === "all" ? "descendants" : scope
+      const effectiveScope = restricted && scope === "all" ? "descendants" : scope
       const needle = query?.toLowerCase()
       const filtered = owned
         .filter((s) => {
@@ -241,13 +290,13 @@ export function registerOrchestration(
     }, async ({ sessionId }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
-      const acp = endpoint && target.writerEpoch > 0
+      const acp = !background && endpoint && target.writerEpoch > 0
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
@@ -277,12 +326,12 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true)
+        const interactive = !background && (!target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true))
         if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
@@ -308,7 +357,7 @@ export function registerOrchestration(
           operationKey: key,
           userId: caller.userId,
           teamId: caller.teamId,
-          interactive,
+          interactive, background,
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)
@@ -334,7 +383,7 @@ export function registerOrchestration(
     }, async ({ sessionId, limit = DEFAULT_MESSAGE_LIMIT, beforeSeq }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const events = (await store.listEvents(target.id)).filter(
@@ -378,7 +427,7 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       const interrupted = await orchestrator.interruptSession(target.id)
@@ -397,7 +446,7 @@ export function registerOrchestration(
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
-      if (!target || !canAccessTarget(caller, target, owned)) {
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
         return textResult({ error: "Session not found." }, true)
       }
       try {

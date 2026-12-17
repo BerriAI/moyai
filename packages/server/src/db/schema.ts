@@ -278,6 +278,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_automation ON sessions(automation_id) WHERE automation_id IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS session_wakeups (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  due_at TIMESTAMPTZ,
+  pull_request TEXT,
+  payload JSONB NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_due ON session_wakeups(due_at) WHERE due_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_session ON session_wakeups(session_id)`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_pr ON session_wakeups(pull_request) WHERE pull_request IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_wakeups_ci ON session_wakeups(split_part(pull_request, '#', 1)) WHERE payload->'watch'->>'event' = 'ci_completed'`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
