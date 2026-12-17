@@ -2,6 +2,7 @@ import { DEFAULT_HARNESSES, preferredHarness } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"
+import { firstEnabledHarnessId, readDisabledHarnesses } from "./harness-policy.js"
 
 export const SESSION_DEFAULTS_KEY = "session_defaults"
 
@@ -26,7 +27,8 @@ export function deploymentSessionDefaults(config: Pick<AppConfig, "defaultModel"
 }
 
 export async function resolveSessionDefaults(store: Store, config: Pick<AppConfig, "defaultModel">) {
-  const saved = await readSessionDefaults(store)
+  const [saved, disabled] = await Promise.all([readSessionDefaults(store), readDisabledHarnesses(store)])
   const modelId = saved.modelId ?? config.defaultModel
-  return { harnessId: saved.harnessId ?? preferredHarness(modelId), modelId }
+  const harnessId = saved.harnessId ?? preferredHarness(modelId)
+  return { harnessId: disabled.has(harnessId) ? firstEnabledHarnessId(disabled) : harnessId, modelId }
 }

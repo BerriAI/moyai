@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Blocks, Check, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamView, UserRole } from "@moyai/shared"
 import { preferredHarness } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -16,12 +16,12 @@ import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "team" | "roles" | "members" | "sso" | "slack" | "github" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onSessionDefaultsChange }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onSessionDefaultsChange, onHarnessesChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -29,6 +29,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   models: ModelItem[]
   modelsError: string
   onSessionDefaultsChange: (defaults: SessionDefaults) => void
+  onHarnessesChange: () => void
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -43,6 +44,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
+    ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
@@ -75,6 +77,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
           <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
+        {active === "harnesses" && admin && <HarnessSettings onChanged={onHarnessesChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onSessionDefaultsChange} />}
         {active === "feedback" && admin && <FeedbackSettings />}
@@ -367,6 +370,51 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
     footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Removing…" : "Remove user"}</Button></>}>
     {error ? <ErrorNotice>{error}</ErrorNotice> : <Person user={user} />}
   </ManagementDialog>
+}
+
+function HarnessSettings({ onChanged }: { onChanged: () => void }) {
+  const { data, setData, error } = useLoad(api.harnessSettings)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+  const [saved, setSaved] = React.useState(false)
+  const rows = data?.harnesses ?? []
+  const enabledCount = rows.filter(harness => !harness.disabled).length
+
+  async function toggle(id: string, disabled: boolean) {
+    const next = rows.map(harness => harness.id === id ? { ...harness, disabled } : harness)
+    setBusy(true); setSaveError(""); setSaved(false)
+    try {
+      setData(await api.saveHarnessSettings(next.filter(harness => harness.disabled).map(harness => harness.id)))
+      setSaved(true)
+      onChanged()
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Harnesses"
+      description="Choose which coding agents people can use. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading harnesses…</p>}
+    {data && <div className="settings-card">
+      <table className="settings-table">
+        <thead><tr><th>Agent</th><th>Status</th></tr></thead>
+        <tbody>{rows.map(harness => {
+          const lastEnabled = !harness.disabled && enabledCount === 1
+          return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
+            <td><div className="settings-person"><span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
+            <td>
+              <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
+                <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
+                  aria-label={`Enable ${harness.name}`} onChange={event => void toggle(harness.id, !event.target.checked)} />
+                {harness.disabled ? "Disabled" : "Enabled"}
+              </label>
+            </td>
+          </tr>
+        })}</tbody>
+      </table>
+    </div>}
+    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled agent can no longer run turns." : ""}</span>
+  </section>
 }
 
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {

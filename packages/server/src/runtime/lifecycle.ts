@@ -52,6 +52,7 @@ import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskReque
 import { delegationAccess, sessionLookupAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { assertHarnessEnabled, enabledHarnesses, readDisabledHarnesses } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
@@ -383,6 +384,11 @@ export class SessionOrchestrator {
 
   listHarnesses(): HarnessEntry[] {
     return [...this.harnesses.values()]
+  }
+
+  /** The harness catalog without entries an admin disabled; what pickers should offer. */
+  async listEnabledHarnesses(): Promise<HarnessEntry[]> {
+    return enabledHarnesses(this.listHarnesses(), await readDisabledHarnesses(this.store))
   }
 
   getHarness(id: string): HarnessEntry {
@@ -810,6 +816,7 @@ export class SessionOrchestrator {
 
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
+    if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
     if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
     const defaults = await resolveSessionDefaults(store, this.config)
     return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
@@ -927,6 +934,7 @@ export class SessionOrchestrator {
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
     if (session.botId && params.mentions?.length) throw taskError(400, "Mentions require a chat session.")
+    await assertHarnessEnabled(store, session.harnessId)
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -2573,6 +2581,7 @@ export class SessionOrchestrator {
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
+    await assertHarnessEnabled(this.store, params.harnessId)
 
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()

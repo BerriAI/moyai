@@ -18,7 +18,7 @@ export function registerCatalogRoutes(
   store: Store,
 ): void {
   app.get("/api/harnesses", async () => ({
-    harnesses: orchestrator.listHarnesses(),
+    harnesses: await orchestrator.listEnabledHarnesses(),
     defaults: await resolveSessionDefaults(store, config),
     queuesFollowUps: orchestrator.queuesFollowUps,
   }))

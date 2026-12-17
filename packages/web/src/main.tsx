@@ -694,6 +694,12 @@ function App({ account, onAccountChange }: {
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError} onSessionDefaultsChange={setDefaults}
+              onHarnessesChange={() => {
+                void api.harnesses().then(r => {
+                  setHarnesses(r.harnesses)
+                  setDefaults(r.defaults)
+                }).catch(() => {})
+              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
