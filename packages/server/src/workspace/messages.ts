@@ -153,9 +153,13 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   linkId?: string | null
   admitted?(): Promise<void>
+  onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
+    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation",
+    outcome: "ignored" | "deduped" | "notice_pending" | "notice_sent" | "admitted",
+    turn?: { runId?: string; sessionId: string }): undefined
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
-  offerProfileLink?(): Promise<void>
+  offerProfileLink?(): Promise<boolean | void>
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
   notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
@@ -645,8 +649,9 @@ export class WorkspaceMessages {
           await this.updateFollowUp(queueKey, waiting, "pause")
           return true
         })
-        if (!ready) return
-        if (signal.aborted || await context.isCurrentInstallation?.() === false) return
+        if (!ready || signal.aborted || await context.isCurrentInstallation?.() === false) {
+          return context.onDecision?.("admission_expired", "ignored")
+        }
       } else if (!direct && prompt) {
         // Publish before reading the sender link so a reply on another replica can wait for admission.
         claim = `${message.metadata.ts ?? ""}:${randomBytes(16).toString("hex")}`
@@ -659,12 +664,20 @@ export class WorkspaceMessages {
       }
       // A replaced link must never inherit queued input.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
+      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return context.onDecision?.("link_changed", "ignored")
       const author = await this.activeProfile(sender.id, link)
       if (!author) {
-        if (context.followUpOnly || !await dedupe()) return
-        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
-        if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
+        if (context.followUpOnly) return context.onDecision?.("sender_unlinked", "ignored")
+        if (!await dedupe()) return context.onDecision?.("duplicate_message", "deduped")
+        if (link?.account && await this.hasProfileBinding(installation, sender.id)) {
+          context.onDecision?.("needs_sign_in", "notice_pending")
+          return signIn
+        }
+        if (context.offerProfileLink) {
+          const offered = await context.offerProfileLink().then(sent => ({ sent }), () => null)
+          if (offered) return context.onDecision?.("sender_unlinked", offered.sent === false ? "ignored" : "notice_sent")
+        }
+        context.onDecision?.("sender_unlinked", "notice_pending")
         return instruction
       }
       const route = context.route ? await context.route(author) : { owner: author }
@@ -694,12 +707,14 @@ export class WorkspaceMessages {
         const response = await route.configure()
         if (response !== undefined) return response ?? undefined
       }
-      if ((context.followUpOnly || owner.senderId !== sender.id) && !existing) return
+      if ((context.followUpOnly || owner.senderId !== sender.id) && !existing) {
+        return context.onDecision?.("inactive_conversation", "ignored")
+      }
       if (!prompt) {
         if (context.followUpOnly || !await dedupe()) return
         return "Send a text prompt to start a task."
       }
-      if (await this.hasSeen(installation, message.id)) return
+      if (await this.hasSeen(installation, message.id)) return context.onDecision?.("duplicate_message", "deduped")
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
@@ -754,7 +769,7 @@ export class WorkspaceMessages {
       for (;;) {
         if (signal.aborted) return
         const admission = waiter ? await this.updateFollowUp(queueKey, waiter, "claim") : "admitted"
-        if (signal.aborted || admission === "expired") return
+        if (signal.aborted || admission === "expired") return context.onDecision?.("admission_expired", "ignored")
         if (admission === "admitted") {
           const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
           if (!current || current.teamId !== teamId) return
@@ -764,12 +779,13 @@ export class WorkspaceMessages {
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
-          if (await this.hasSeen(installation, message.id)) return
-          if (await this.hasConversationRun(session, message.id)) return
+          if (await this.hasSeen(installation, message.id) || await this.hasConversationRun(session, message.id)) {
+            return context.onDecision?.("duplicate_message", "deduped")
+          }
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
-            if (await route.allowed?.() === false
-              || await this.profileId(installation, owner.senderId) !== owner.linkId
+            if (await route.allowed?.() === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
+            if (await this.profileId(installation, owner.senderId) !== owner.linkId
               || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
               || await context.isCurrentInstallation?.() === false || signal.aborted) return
             if (configure) {
@@ -803,7 +819,7 @@ export class WorkspaceMessages {
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
               })
-              if (outcome === "injected") return
+              if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }
@@ -826,6 +842,8 @@ export class WorkspaceMessages {
       await releaseAdmission()
       await release()
       const { run, deduplicated } = started
+      context.onDecision?.(deduplicated ? "duplicate_message" : "turn_queued", deduplicated ? "deduped" : "admitted",
+        { runId: run.id, sessionId: session.id })
       await context.admitted?.()
       if (deduplicated) return
       if (!signal.aborted) await context.notifyTurn?.(run.id, "started").catch(() => {})
@@ -835,8 +853,10 @@ export class WorkspaceMessages {
     } catch (error) {
       if (error instanceof WatchError) return
       if (error instanceof SignInRequired) {
-        if (context.followUpOnly) return
-        return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
+        if (context.followUpOnly) return context.onDecision?.("needs_sign_in", "ignored")
+        const linked = await this.hasProfileBinding(installation, sender.id)
+        context.onDecision?.(linked ? "needs_sign_in" : "sender_unlinked", "notice_pending")
+        return linked ? signIn : instruction
       }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry

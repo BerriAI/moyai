@@ -1,10 +1,13 @@
 import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
+import { request } from "node:http"
 import { Readable } from "node:stream"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -14,6 +17,7 @@ import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
+import { registerHttpTelemetry } from "../telemetry.js"
 import { SecretBox } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
@@ -87,6 +91,7 @@ async function fixture(
   )
   const tools: SlackTools = new SlackTools(store, config.sessionSecret, workspace)
   const app = Fastify()
+  registerHttpTelemetry(app)
   registerSlackRoutes(app, config, workspace)
   registerSlackTools(app, tools)
   registerSlackFiles(app, tools)
@@ -229,6 +234,94 @@ async function fixture(
   }
   return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns }
 }
+
+test("signed Slack callbacks emit private-safe decision spans and matching logs", async t => {
+  const { app, complete, turns, workspace, sessions, store } = await fixture(t)
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    context.disable()
+    trace.disable()
+    await provider.shutdown()
+  })
+  const info = t.mock.method(console, "info", () => {})
+  const warn = t.mock.method(console, "warn", () => {})
+  const address = await app.listen({ host: "127.0.0.1", port: 0 })
+  const privateText = "this Slack message must stay private"
+  const mention = { type: "app_mention", channel: "C1", channel_type: "channel", user: "U2", ts: "1777.123", text: "<@U1> " + privateText }
+  const callback = (event: object, event_id = "Ev1") => ({ type: "event_callback", team_id: "T1", event_id, event })
+  const send = async (body: object, retry?: number, valid = true) => {
+    const payload = JSON.stringify(body)
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const signature = createHmac("sha256", valid ? appCredentials.signingSecret : "wrong").update(`v0:${timestamp}:${payload}`).digest("hex")
+    return new Promise<number | undefined>((resolve, reject) => {
+      const req = request(address + "/hooks/slack/events", { method: "POST", headers: {
+        "content-type": "application/json", "content-length": Buffer.byteLength(payload),
+        "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + signature,
+        ...(retry === undefined ? {} : { "x-slack-retry-num": retry }),
+      } }, res => {
+        res.resume()
+        res.on("end", () => resolve(res.statusCode))
+      })
+      req.on("error", reject)
+      req.end(payload)
+    })
+  }
+  assert.equal(await send(callback(mention), undefined, false), 401)
+  assert.equal(await send({ type: "url_verification", challenge: privateText }), 200)
+  assert.equal(await send(callback({ ...mention, type: "reaction_added" }, "Ev2")), 200)
+  assert.equal(await send(callback({ ...mention, type: "message" }, "Ev3")), 200)
+  assert.equal(await send(callback({ ...mention, bot_id: "B1" }, "Ev4")), 200)
+  assert.equal(await send(callback(mention)), 200)
+  assert.equal(await send(callback(mention), 1), 200)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  assert.equal(turns.length, 1)
+  await complete()
+  assert.equal(await send(callback({ ...mention, user: "U3", ts: "1777.124" }, "Ev5")), 200)
+  assert.equal(await send(callback({ ...mention, type: "message", user: "U4", ts: "1777.125", thread_ts: mention.ts, text: privateText }, "Ev6")), 200)
+  assert.equal(await send(callback({ ...mention, type: "message", subtype: "message_changed",
+    ts: "1777.126", message: { ts: mention.ts } }, "Ev7")), 200)
+  t.mock.method(sessions, "startTurn", async () => { throw new TypeError(privateText + appCredentials.signingSecret) })
+  assert.equal(await send(callback({ ...mention, ts: "1777.127" }, "Ev8")), 200)
+  const decisions = () => exporter.getFinishedSpans().filter(span => span.name === "moyai.slack.inbox.decision")
+  for (let i = 0; i < 100 && !decisions().some(span => span.attributes["slack.reason"] === "dispatch_error"); i++) await delay(5)
+  t.mock.method(store, "listGatewayGrants", async () => { throw new TypeError(privateText) })
+  workspace.start()
+  for (let i = 0; i < 100 && !decisions().some(span => span.attributes["slack.reason"] === "recovery_error"); i++) await delay(5)
+  const attrs = decisions().map(span => span.attributes)
+  const logs = [...info.mock.calls, ...warn.mock.calls].map(({ arguments: args }) => String(args[0]))
+    .filter(line => line.startsWith('{"message":"Slack inbox decision"')).map(line => JSON.parse(line))
+  const expectDecision = (disposition: string, reason: string) => {
+    const attributes = attrs.find(a => a["slack.disposition"] === disposition && a["slack.reason"] === reason)
+    assert.ok(attributes, `${disposition}: ${reason}`)
+    assert.deepEqual(logs.find(line => Object.entries(attributes).every(([key, value]) => line[key] === value)),
+      { message: "Slack inbox decision", ...attributes })
+    return attributes
+  }
+  for (const [disposition, reason] of [
+    ["rejected", "invalid_signature"], ["filtered", "url_verification"], ["filtered", "unsupported_event_type"],
+    ["filtered", "not_mention_or_dm"], ["filtered", "bot_author"], ["stored", "received"], ["lease_acquired", "received"],
+    ["notice_sent", "sender_unlinked"], ["ignored", "sender_unlinked"], ["cancelled", "edit_or_delete"],
+  ]) expectDecision(disposition, reason)
+  assert.equal(expectDecision("deduped", "duplicate_message")["slack.retry_num"], 1)
+  const admitted = expectDecision("admitted", "turn_queued")
+  assert.equal(admitted["moyai.run_id"], turns[0].runId)
+  assert.equal(admitted["moyai.session_id"], turns[0].sessionId)
+  assert.equal(expectDecision("failed", "dispatch_error")["error.type"], "TypeError")
+  assert.equal(expectDecision("failed", "recovery_error")["error.type"], "TypeError")
+  const spans = exporter.getFinishedSpans()
+  for (const decision of decisions().filter(s => ["stored", "deduped", "admitted", "filtered"].includes(String(s.attributes["slack.disposition"])))) {
+    assert.ok(spans.some(span => span.name === "POST /hooks/slack/events" && span.spanContext().traceId === decision.spanContext().traceId))
+  }
+  const output = JSON.stringify({ attrs, logs })
+  assert.ok(!output.includes(privateText))
+  assert.ok(!output.includes(appCredentials.signingSecret))
+  if (process.env.MOYAI_SHOW_SLACK_DECISIONS === "1") {
+    for (const attributes of attrs) t.diagnostic(JSON.stringify({ span: "moyai.slack.inbox.decision", ...attributes }))
+    for (const log of logs) t.diagnostic(JSON.stringify(log))
+  }
+})
 
 test("file-only history retains visible names even when Slack omits a file ID", () => {
   const file = { name: "R&amp;D.txt", preview: "private snippet" }

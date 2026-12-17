@@ -862,8 +862,11 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
 
   rejected = true
   now += 86400 * 1000
+  const decisions = t.mock.method(console, "info", () => {})
   await mention("provider rejected renewal")
   assert.match(delivered.at(-1)!.text, /still linked.*sign in to Moyai/i)
+  assert.ok(decisions.mock.calls.some(({ arguments: args }) =>
+    String(args[0]).includes('"slack.disposition":"notice_sent","slack.reason":"needs_sign_in"')))
   assert.equal(await replica.messages.isLinked(installation, account.id), true)
   assert.equal(await replica.messages.profile(installation, "U2"), undefined)
   assert.equal(await replica.messages.issueProfileLink(installation, "U2", now + 60_000), undefined)
@@ -2394,8 +2397,12 @@ test("only the owner can grant steering, and a grant never transfers the session
   const initial = starts[0]
   assert.equal(initial.interactive, false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  const decisions = t.mock.method(console, "info", () => {})
   assert.equal(await send(reply("1700.101", "hello", "U3", "message")), undefined)
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
+  const output = decisions.mock.calls.map(({ arguments: args }) => String(args[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"not_allowed_to_steer"'))
+  assert.ok(output.includes('"slack.disposition":"notice_sent","slack.reason":"not_allowed_to_steer"'))
   assert.match((await send(reply("1700.103", "allow <@U3>")))!, /Only the session owner/)
   assert.match((await send(reply("1700.104", "allow <@U3>", "U2")))!, /can now steer/)
   await send(reply("1700.1031", "delayed old instruction", "U3", "message"))
@@ -3412,9 +3419,18 @@ for (const [stage, prompt] of [["createSession", "start"], ["startTurn", "start"
     assert.equal((await post()).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(failure.mock.callCount(), 1)
-    assert.deepEqual(warning.mock.calls.map(call => call.arguments), [
-      ["Slack inbox dispatch failed", { kind: "mention", admitted: false }],
-    ])
+    assert.equal(warning.mock.callCount(), 1)
+    assert.deepEqual(JSON.parse(String(warning.mock.calls[0].arguments[0])), {
+      message: "Slack inbox decision",
+      "slack.disposition": "failed",
+      "slack.reason": "dispatch_error",
+      "slack.event.type": "app_mention",
+      "slack.team.id": "T1",
+      "slack.channel.id": "C1",
+      "slack.message.ts": "1700.101",
+      "slack.installation.id": (await workspace.current())!.installation,
+      "error.type": "Error",
+    })
     failure.mock.restore()
     assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
     assert.equal(starts.length, 0)

@@ -3,7 +3,7 @@ import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
+import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceContext, type WorkspaceMessages } from "../workspace/messages.js"
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
@@ -206,7 +206,8 @@ export class SlackSteering {
     return allowed
   }
 
-  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
+  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"],
+    onDecision?: WorkspaceContext["onDecision"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
@@ -269,7 +270,10 @@ export class SlackSteering {
       }
       return "The owner needs to reconnect this session."
     }
-    if (!permissionId) return isMention ? denied : undefined
+    if (!permissionId) {
+      onDecision?.("not_allowed_to_steer", isMention ? "notice_pending" : "ignored")
+      return isMention ? denied : undefined
+    }
     const source = { ownerId: owner.senderId, participantLinkId: sender.linkId, permissionId, threadTs }
     const participant = { ...source, channel, ts, senderId: sender.senderId, linkId: owner.linkId }
     return {

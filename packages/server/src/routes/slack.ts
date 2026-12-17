@@ -1,9 +1,10 @@
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { serveAttachment } from "../slack/files.js"
+import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
 import { managerCallback } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
@@ -57,32 +58,54 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       rawBodies.set(request, body)
       parseJson(request, body.toString("utf8"), done)
     })
-    events.post("/hooks/slack/events", { bodyLimit: 131_072 }, async (request, reply) => {
-      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const verified = await slack.verifySignature(request.headers, rawBodies.get(request))
-      if (!verified) return reply.code(401).send({ error: "Invalid Slack signature." })
-      const body = request.body
-      if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
-        return { challenge: body.challenge }
+    async function receiveEvent(request: FastifyRequest, reply: FastifyReply, managedBotId?: string) {
+      const telemetry: SlackEventTelemetry = {}
+      const retry = request.headers["x-slack-retry-num"]
+      if (typeof retry === "string" && /^\d{1,3}$/.test(retry)) telemetry.retryNum = Number(retry)
+      try {
+        if (!slack || (managedBotId !== undefined && !/^bot-[a-f0-9-]+$/.test(managedBotId))) {
+          slackDecision(telemetry, "rejected", "not_configured")
+          return reply.code(401).send(managedBotId ? undefined : { error: "Slack integration is not configured." })
+        }
+        const verified = await slack.verifySignature(request.headers, rawBodies.get(request), managedBotId)
+        if (!verified || (managedBotId && !verified.settings)) {
+          slackDecision(telemetry, "rejected", "invalid_signature")
+          return reply.code(401).send(managedBotId ? undefined : { error: "Invalid Slack signature." })
+        }
+        const body = request.body
+        const settings = verified.settings
+        telemetry.installation = settings?.installation
+        if (isRecord(body)) {
+          const event = isRecord(body.event) ? body.event : {}
+          if (typeof body.team_id === "string") telemetry.teamId = body.team_id
+          if (typeof body.event_id === "string") telemetry.eventId = body.event_id
+          if (typeof event.type === "string") telemetry.eventType = event.type
+          else if (typeof body.type === "string") telemetry.eventType = body.type
+          if (typeof event.subtype === "string") telemetry.subtype = event.subtype
+          if (typeof event.channel === "string") telemetry.channel = event.channel
+          if (typeof event.ts === "string") telemetry.ts = event.ts
+        }
+        if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
+          slackDecision({ ...telemetry, eventType: "url_verification" }, "filtered", "url_verification")
+          return { challenge: body.challenge }
+        }
+        if ((!managedBotId && !settings?.botToken) || !settings) {
+          slackDecision(telemetry, "filtered", "not_configured")
+        } else {
+          if (!managedBotId && isRecord(body) && body.type === "event_callback") {
+            await slack.observeEvent(body, settings, telemetry)
+          }
+          await slack.handleEvent(body, settings, managedBotId, telemetry)
+        }
+        return { ok: true }
+      } catch (error) {
+        slackDecision(telemetry, "failed", "webhook_error", { error })
+        return reply.code(500).send({ error: "Could not process Slack event." })
       }
-      if (verified.settings?.botToken && isRecord(body) && body.type === "event_callback") {
-        await slack.observeEvent(body, verified.settings)
-        await slack.handleEvent(body, verified.settings)
-      }
-      return { ok: true }
-    })
-    events.post<{ Params: { id: string } }>("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, async (request, reply) => {
-      const { id } = request.params
-      if (!slack || !/^bot-[a-f0-9-]+$/.test(id)) return reply.code(401).send()
-      const verified = await slack.verifySignature(request.headers, rawBodies.get(request), id)
-      if (!verified?.settings) return reply.code(401).send()
-      const body = request.body
-      if (isRecord(body) && body.type === "url_verification" && typeof body.challenge === "string") {
-        return { challenge: body.challenge }
-      }
-      await slack.handleEvent(body, verified.settings, id)
-      return { ok: true }
-    })
+    }
+    events.post("/hooks/slack/events", { bodyLimit: 131_072 }, (request, reply) => receiveEvent(request, reply))
+    events.post<{ Params: { id: string } }>("/hooks/slack/bots/:id", { bodyLimit: 131_072 },
+      (request, reply) => receiveEvent(request, reply, request.params.id))
     // Signed interactivity webhook (block_actions and block_suggestion). Slack posts a form whose
     // `payload` field is JSON and expects an acknowledgement within 3s.
     events.addContentTypeParser<Buffer>("application/x-www-form-urlencoded", { parseAs: "buffer" }, (request, body, done) => {

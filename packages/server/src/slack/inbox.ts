@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
 import type { Store } from "../db/store.js"
+import { getTracer } from "../telemetry.js"
 import type { SecretBox, WorkspaceContext } from "../workspace/messages.js"
+import { slackDecision, type SlackEventTelemetry } from "./telemetry.js"
 
 export type SlackCommand =
   | { action: "allow" | "revoke"; target: string }
@@ -23,6 +25,7 @@ export interface SlackRequest {
   isChannelReply: boolean
   command?: SlackCommand
   message: WorkspaceContext["message"]
+  telemetry?: SlackEventTelemetry
 }
 
 interface Ticket {
@@ -44,6 +47,11 @@ const prefix = "slack:incoming:"
 const withdrawn = (installation: string, channel: string, ts: string) =>
   `slack:withdrawn:${installation}:${channel}:${ts}`
 
+export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
+  return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
+    eventType: request.isMention ? "app_mention" : "message" }
+}
+
 // This inbox spans only the gap between acknowledging Slack and committing
 // the session turn. The run's operation key covers a crash at that boundary.
 export class SlackInbox {
@@ -59,15 +67,23 @@ export class SlackInbox {
     const until = Date.now() + (waitingForMention ? mentionReorderMs : leaseMs)
     const ticket: Ticket = { request, linkId, waitingForMention, owner: randomUUID(), until }
     let received = false
+    let cancelled = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) return raw
+      if (request.managedBotId && await tx.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))) {
+        cancelled = true
+        return raw
+      }
       if (raw || !await tx.recordWebhookDelivery(key, "slack")) return raw
       received = true
       return this.box.seal(key, ticket)
     })
     // A resume mention may arrive after a newer reply. Keep that reply in
     // the inbox through the retry window without blocking the mention itself.
-    if (received && !waitingForMention) this.process(key, ticket)
+    const event = slackRequestEvent(request)
+    if (cancelled) return slackDecision(event, "cancelled", "withdrawn")
+    if (!received) return slackDecision(event, "deduped", "duplicate_message")
+    slackDecision(event, "stored", waitingForMention ? "waiting_for_mention" : "received")
+    if (!waitingForMention) this.process(key, ticket, "received")
   }
 
   async starting(installation: string, channel: string, threadTs: string) {
@@ -102,28 +118,51 @@ export class SlackInbox {
       // Release only replies whose own timestamp is past the resume cutoff.
       const muted = ticket.waitingForMention && await ignoresReply(ticket.request)
       if (ticket.until > Date.now() && (!ticket.waitingForMention || muted)) continue
-      let claimed = false
+      let matched = false
       await this.store.updateGatewayGrant(key, async raw => {
         if (raw !== encrypted) return raw
+        matched = true
         if (muted) return null
         delete ticket.waitingForMention
         ticket.owner = randomUUID()
         ticket.until = Date.now() + leaseMs
-        claimed = true
         return this.box.seal(key, ticket)
       })
-      if (claimed) this.process(key, ticket)
+      if (!matched) slackDecision(slackRequestEvent(ticket.request), "lease_contended", "lease_lost")
+      else if (muted) slackDecision(slackRequestEvent(ticket.request), "cancelled", "thread_muted")
+      else this.process(key, ticket, "recovered")
     }
   }
 
-  private process(key: string, ticket: Ticket) {
+  private process(key: string, ticket: Ticket, reason: "received" | "recovered") {
+    void getTracer().startActiveSpan("moyai.slack.inbox.dispatch", async span => {
+      const event = slackRequestEvent(ticket.request)
+      slackDecision(event, "lease_acquired", reason)
+      try {
+        await this.dispatchTicket(key, ticket, event)
+      } catch (error) {
+        slackDecision(event, "failed", "dispatch_error", { error })
+      } finally {
+        span.end()
+      }
+    })
+  }
+
+  private async dispatchTicket(key: string, ticket: Ticket, event: SlackEventTelemetry) {
     let done = false
     const owns = (raw: string | null) => this.box.open<Ticket>(key, raw)?.owner === ticket.owner
     const { installation, channel, ts, managedBotId } = ticket.request
     const current: Admission["current"] = async tx => {
       if (this.signal.aborted || done) return false
-      if (managedBotId && await this.store.hasWebhookDelivery(withdrawn(installation, channel, ts))) return false
-      if (!tx && ticket.until - Date.now() > leaseMs / 2) return owns(await this.store.getGatewayGrant(key))
+      if (managedBotId && await this.store.hasWebhookDelivery(withdrawn(installation, channel, ts))) {
+        slackDecision(event, "cancelled", "withdrawn")
+        return false
+      }
+      if (!tx && ticket.until - Date.now() > leaseMs / 2) {
+        const owned = owns(await this.store.getGatewayGrant(key))
+        if (!owned) slackDecision(event, "lease_contended", "lease_lost")
+        return owned
+      }
       // A grant change must serialize with cancellation until its transaction commits.
       let renewed = false
       await (tx ?? this.store).updateGatewayGrant(key, async raw => {
@@ -132,6 +171,7 @@ export class SlackInbox {
         renewed = true
         return this.box.seal(key, ticket)
       })
+      if (!renewed) slackDecision(event, "lease_contended", "lease_lost")
       return renewed
     }
     const admitted = async () => {
@@ -139,16 +179,7 @@ export class SlackInbox {
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
       done = true
     }
-    const dispatch = async () => {
-      if (managedBotId && !await current()) return
-      await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
-    }
-    void dispatch()
-      .then(() => this.signal.aborted ? undefined : admitted())
-      .catch(() => {
-        // Errors can include private message text or Slack credentials.
-        const kind = ticket.request.direct ? "dm" : ticket.request.isMention ? "mention" : "reply"
-        console.warn("Slack inbox dispatch failed", { kind, admitted: done })
-      })
+    if (!managedBotId || await current()) await this.dispatch(ticket.request, { linkId: ticket.linkId, current, admitted })
+    if (!this.signal.aborted) await admitted()
   }
 }
