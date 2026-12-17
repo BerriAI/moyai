@@ -22,6 +22,7 @@
 .topbar { justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 24px; }
 .session-heading { min-width: 0; flex: 1 1 180px; }
 .session-heading h1 { font-size: 16px; line-height: 1.5; font-weight: 550; letter-spacing: -.022em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.session-heading h1 svg { margin-right: 7px; color: var(--ui-muted); vertical-align: -2px; }
 .session-heading .session-status { flex: none; }
 .session-heading [data-status=idle] { display: none; }
 .stream-status {

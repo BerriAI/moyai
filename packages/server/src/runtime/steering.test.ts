@@ -210,7 +210,7 @@ async function webFixture() {
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: "owner" })
   const webInput: Direction = {
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "follow-up",
-    prompt: "web follow-up", message: { text: "web follow-up" }, webFollowup: true,
+    prompt: "web follow-up", message: { text: "web follow-up" }, webFollowup: true, userAuthored: true,
   }
   const send = (change: Partial<Direction> = {}) => steer(store, box, { ...webInput, ...change },
     async () => ({ endpoint: session.sandboxEndpoint! }), () => {})
@@ -218,7 +218,7 @@ async function webFixture() {
 }
 
 test("interactive web follow-up injects into a running turn without a source check", async t => {
-  const { store, run, send } = await webFixture()
+  const { store, run, send, session } = await webFixture()
   t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
   assert.equal(await send(), "injected")
   // Event is recorded without a source field.
@@ -227,6 +227,8 @@ test("interactive web follow-up injects into a running turn without a source che
   assert.ok(steered)
   assert.equal(steered.payload.source, undefined)
   assert.equal(steered.payload.text, "web follow-up")
+  const [listed] = await store.listSessions(session.userId, { sidebar: true })
+  assert.equal(listed.lastUserMessage?.text, "web follow-up")
 })
 
 test("interactive steer returns uncertain on lost acknowledgement and pins to that run", async t => {

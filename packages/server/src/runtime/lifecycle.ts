@@ -79,6 +79,8 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
+  // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
+  userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
@@ -518,7 +520,7 @@ export class SessionOrchestrator {
     try {
       while (state.dirty && !state.closed && state.viewers.size) {
         state.dirty = false
-        const sessions = (await this.store.listSessions(state.userId)).map(s => ({ ...s, sandboxEndpoint: null }))
+        const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
         const json = JSON.stringify(sessions)
         for (const watcher of [...state.viewers]) {
@@ -943,7 +945,7 @@ export class SessionOrchestrator {
       const interactive = !background && (await botContext(store, session))?.personal === true
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
-        modelId: input.prepared ? input.modelId : undefined,
+        modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
         interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
@@ -1005,7 +1007,7 @@ export class SessionOrchestrator {
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
       ...((params.message || params.followup) && { contextRunId: run.id }),
-    })
+    }, { userAuthored: params.userAuthored })
     await params.onQueued?.(store, run.id, event.seq)
     const actor: TurnActor = {
       userId: params.userId, teamId: params.teamId ?? session.teamId,
@@ -1286,6 +1288,7 @@ export class SessionOrchestrator {
   }
 
   async steerWebTurn(params: {
+    userAuthored?: boolean
     sessionId: string; userId: string; teamId: string | null;
     operationKey: string; prompt: string; modelId?: string;
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {

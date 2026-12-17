@@ -1664,6 +1664,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
     assert.equal(explicit.run?.prompt, splitPrompt)
+    const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
+    const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
+    assert.equal(row.lastUserMessage.text, splitPrompt)
+    assert.equal(row.title, explicitTitle)
   })
 
   it("reinjects the handoff when the first target turn fails before starting a native session", async t => {

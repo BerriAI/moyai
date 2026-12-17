@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -10,6 +10,7 @@ import { SearchSelect } from "./SearchSelect"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
+import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
@@ -94,6 +95,7 @@ export function SessionView({
   onDecideApproval,
   onSendNow,
 }: SessionViewProps) {
+  const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
@@ -256,11 +258,15 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
+  const isSlack = slack.has(session.id)
   return (
     <div className="conversation">
       <header className="topbar">
         <div className="session-heading">
-          <h1 title={session.title}>{session.title}</h1>
+          <h1 title={session.title}>
+            {isSlack && <Slack size={15} aria-label="Slack" />}
+            {isSlack ? session.title.replace(/^Slack · /, "") : session.title}
+          </h1>
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (

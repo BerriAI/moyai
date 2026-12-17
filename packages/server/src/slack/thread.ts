@@ -91,7 +91,9 @@ export class SlackThreadEvents {
       for (const id of ids) {
         const session = await tx.getSession(id, "update")
         if (!session || session.status === "archived") continue
-        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) }, {
+          invalidatePreview: deleted || event.subtype === "message_changed",
+        })
       }
       return raw
     })
