@@ -474,15 +474,49 @@ test("a blank reply after a tool does not replay earlier narration after recover
   assert.deepEqual(notices, [])
 })
 
+function mention(workspace: SlackWorkspace, ts: string, text: string) {
+  return workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "app_mention", channel_type: "channel", channel: "C1", user: "U2",
+      thread_ts: "1700.123", ts, text: "<@U1> " + text },
+  })
+}
+
+test("sleep blocks tool posts only to the paused thread until a new tag", async t => {
+  const { workspace, start, sends, call } = await fixture(t)
+  await start(false)
+  await mention(workspace, "1700.124", "/model")
+  await mention(workspace, "1700.125", "sleep")
+  const post = (id: number, threadTs: string) => call(id, "send_message", { channel: "C1", threadTs, text: "Update" })
+  assert.ok((await post(1, "1700.123")).isError)
+  assert.equal((await post(2, "1700.999")).isError, undefined)
+  await mention(workspace, "1700.126", "/help")
+  assert.equal((await post(1, "1700.123")).isError, undefined)
+  assert.deepEqual(sends.map(sent => sent.thread_ts), ["1700.999", "1700.123"])
+})
+
+test("sleep defers a pending approval until resume and delivers it once", async t => {
+  const { workspace, start, store, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await mention(workspace, "1700.124", "sleep")
+  await store.createApproval(ApprovalSchema.parse({
+    id: "approval", runId, sessionId, toolName: "test", summary: "test", createdAt: new Date().toISOString(),
+  }))
+  const { worker, other, privateNotices } = recovery(t, store, sessions)
+  await worker.recover()
+  assert.equal(privateNotices.length, 0)
+  await mention(workspace, "1700.125", "/help")
+  await other.recover()
+  await worker.recover()
+  assert.equal(privateNotices.length, 1)
+  assert.match(privateNotices[0], /pending approval/)
+})
+
 test("sleep suppresses a running turn's replies during live delivery and recovery", async t => {
   const { workspace, start, complete, controls, notices, store } = await fixture(t)
   controls.stream = [{ type: "complete", text: "Done" }]
   await start()
-  await workspace.handleEvent({
-    type: "event_callback", team_id: "T1",
-    event: { type: "app_mention", channel_type: "channel", channel: "C1", user: "U2",
-      thread_ts: "1700.123", ts: "1700.124", text: "<@U1> sleep" },
-  })
+  await mention(workspace, "1700.124", "sleep")
   await complete()
   await workspace.recover()
   await workspace.recover()

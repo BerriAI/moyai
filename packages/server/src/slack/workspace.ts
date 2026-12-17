@@ -805,7 +805,7 @@ export class SlackWorkspace {
 
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
-    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return
+    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)

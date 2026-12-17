@@ -2458,6 +2458,22 @@ test("the inbox retries only follow-ups sent after a delayed resume mention", as
   assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
 })
 
+test("a delayed earlier tag can move the resume cutoff only within the latest sleep", async t => {
+  const { starts, send, reply } = await sharedThread(t)
+  await send(reply("1700.101", "sleep", "U2"))
+  await send(reply("1700.104", "second tag", "U2"))
+  await send(reply("1700.102", "first tag", "U3"))
+  await send(reply("1700.103", "between tags", "U2", "message"))
+  assert.equal(starts.at(-1)?.message?.text, "between tags")
+
+  await send(reply("1700.106", "sleep", "U2"))
+  await send(reply("1700.108", "resume again", "U2"))
+  await send(reply("1700.105", "old tag", "U3"))
+  const count = starts.length
+  await send(reply("1700.107", "during second pause", "U2", "message"))
+  assert.equal(starts.length, count)
+})
+
 test("a teammate losing steering during membership lookup cannot change sleep", async t => {
   const { workspace, installation, starts, controls, reply, send } = await sharedThread(t)
   controls.lookup = async () => {

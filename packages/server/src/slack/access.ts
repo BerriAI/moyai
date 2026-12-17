@@ -320,15 +320,22 @@ export class SlackToolAccess {
     return { bot, channel, threadTs, sessionLink }
   }
 
+  async checkThread({ channel, threadTs }: Target) {
+    if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
+      throw new WorkspaceError("Replies are paused in this Slack thread.", 403)
+    }
+  }
+
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
-  async once(
-    requestId: string | number, payload: object, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
+  async once<T extends Target>(
+    requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
   ): Promise<Receipt> {
     const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
     return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
       await checkTarget?.()
+      await this.checkThread(payload)
     })
   }
 }

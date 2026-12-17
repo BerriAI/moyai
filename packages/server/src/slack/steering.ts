@@ -13,7 +13,7 @@ type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; 
 interface Thread {
   owner: Owner
   access: Record<string, Access>
-  lastMention?: { ts: string; asleep: boolean; resumedAt?: string }
+  lastMention?: { ts: string; asleep: boolean; sleptAt?: string; resumedAt?: string }
 }
 
 function key(installation: string, channel: string, ts: string) {
@@ -180,12 +180,18 @@ export class SlackSteering {
       }
       allowed = true
       const previous = thread.lastMention
-      if (previous && Number(previous.ts) >= Number(ts)) return raw
       const asleep = command?.action === "sleep"
-      // Retain the first tag after sleep so later tags cannot move the cutoff
-      // for out-of-order follow-ups held by the inbox.
-      const resumedAt = asleep ? undefined : previous?.asleep ? ts : previous?.resumedAt
-      thread.lastMention = { ts, asleep, resumedAt }
+      if (previous && Number(previous.ts) >= Number(ts)) {
+        // An older tag cannot toggle sleep. It can establish that replies
+        // resumed earlier within the most recent pause.
+        if (asleep || !previous.sleptAt || !previous.resumedAt
+          || Number(ts) <= Number(previous.sleptAt) || Number(ts) >= Number(previous.resumedAt)) return raw
+        previous.resumedAt = ts
+      } else {
+        const sleptAt = asleep ? ts : previous?.sleptAt
+        const resumedAt = asleep ? undefined : previous?.asleep ? ts : previous?.resumedAt
+        thread.lastMention = { ts, asleep, sleptAt, resumedAt }
+      }
       return this.box.seal(id, thread)
     })
     return allowed
