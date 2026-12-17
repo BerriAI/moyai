@@ -6,7 +6,16 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import {
+  SkillName,
+  SkillPublishFileSchema,
+  SkillScope,
+  type RunnerTurnRequest,
+  type SkillPage,
+  type SkillPublishInput,
+  type SkillPublishResult,
+  type SkillRef,
+} from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import {
@@ -23,7 +32,7 @@ const BUILTIN_SKILLS = [
   },
 ] as const
 
-const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
+const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have skills in LiteLLM Skills Hub. Use search_skills to discover skills, load_skill to read one, and save_skill to publish a new or updated skill to LiteLLM with scope personal, team, or org (default personal; confirm with the user before publishing team or org skills). Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
   readonly token = randomBytes(32).toString("hex")
@@ -113,6 +122,21 @@ class TurnSkills {
     return `Skill /${name}\nDirectory: ${directory}\nFiles: ${files.join(", ")}\n\n${instructions}`
   }
 
+  async publish(input: SkillPublishInput) {
+    const response = await this.request({ action: "publish", input })
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({})) as Record<string, unknown>
+      const detail = typeof body.message === "string" ? body.message
+        : typeof body.error === "string" ? body.error
+        : "Couldn’t publish that skill to LiteLLM."
+      throw new Error(detail)
+    }
+    const published = await response.json() as SkillPublishResult
+    // Clear any cached copy so subsequent load_skill calls fetch the published version.
+    this.loaded.delete(published.name)
+    return JSON.stringify(published)
+  }
+
   async close() {
     this.done.abort()
     await Promise.allSettled(this.loaded.values())
@@ -120,10 +144,13 @@ class TurnSkills {
   }
 }
 
-async function result(call: () => Promise<string>) {
+async function result(call: () => Promise<string>, exposeError = false) {
   try { return { content: [{ type: "text" as const, text: await call() }] } }
-  catch {
-    return { isError: true, content: [{ type: "text" as const, text: "Couldn’t load that skill from LiteLLM. Check access or retry." }] }
+  catch (error) {
+    const message = exposeError && error instanceof Error && error.message
+      ? error.message
+      : "Couldn’t load that skill from LiteLLM. Check access or retry."
+    return { isError: true, content: [{ type: "text" as const, text: message }] }
   }
 }
 
@@ -139,6 +166,19 @@ function skillsMcp(turn: TurnSkills) {
     description: "Read a LiteLLM skill and make its supporting files available in the sandbox for this turn.",
     inputSchema: { name: SkillName },
   }, ({ name }) => result(() => turn.load(name)))
+  server.registerTool("save_skill", {
+    description: "Publish a new or updated skill to LiteLLM Skills Hub under the current user's account. Scope can be 'personal' (private to caller, immediate), 'team' (private to caller's team), or 'org' (public; admins publish immediately, members submit for review).",
+    inputSchema: {
+      name: SkillName,
+      description: z.string().trim().min(1).max(1024),
+      instructions: z.string().trim().min(1),
+      scope: SkillScope.optional(),
+      teamId: z.string().trim().min(1).optional(),
+      version: z.string().trim().min(1).optional(),
+      files: z.array(SkillPublishFileSchema).max(100).optional(),
+    },
+  }, ({ name, description, instructions: body, scope = "personal", teamId, version, files }) =>
+    result(() => turn.publish({ name, description, instructions: body, scope, teamId, version, files }), true))
   return server
 }
 

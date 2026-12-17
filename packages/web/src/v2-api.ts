@@ -34,6 +34,8 @@ import type {
   Mention,
   SkillDetail,
   SkillPage,
+  SkillPublishInput,
+  SkillPublishResult,
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
@@ -173,6 +175,8 @@ export const api = {
     req<SkillPage>(`/api/skills?${new URLSearchParams({ query, offset: String(offset) })}`, { signal }),
   skill: (name: string, signal: AbortSignal) =>
     req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
+  publishSkill: (input: SkillPublishInput) =>
+    req<SkillPublishResult>("/api/skills", { method: "POST", body: JSON.stringify(input) }),
 
   listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>

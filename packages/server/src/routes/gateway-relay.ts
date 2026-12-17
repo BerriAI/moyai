@@ -5,7 +5,7 @@ import { botContext } from "../runtime/tasks.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillPublishInputSchema, SkillRefSchema } from "@moyai/shared"
 import { generateImage, ImageError } from "../gateway/images.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -87,6 +87,7 @@ function sanitizeGatewayError(raw: string): { type?: string; message?: string } 
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
+  z.object({ action: z.literal("publish"), input: SkillPublishInputSchema }),
 ])
 
 function relayPurpose(path: string) {
@@ -151,6 +152,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           const input = skillRequest.parse(request.body)
           if (input.action === "search") {
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
+          }
+          if (input.action === "publish") {
+            const published = await gateway.skills.publish(access, {
+              ...input.input,
+              teamId: input.input.teamId ?? access.teamId ?? undefined,
+            })
+            return reply.status(published.status === "pending_review" ? 202 : 201).send(published)
           }
           const archive = await gateway.skills.archive(access, input.skill)
           return reply.type("application/zip").send(archive)

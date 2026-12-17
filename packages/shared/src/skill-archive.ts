@@ -57,3 +57,87 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
     zip.close()
   }
 }
+
+export interface SkillArchiveEntry {
+  path: string
+  content: Buffer | string
+  executable?: boolean
+}
+
+function isSafeArchivePath(path: string): boolean {
+  const parts = path.split("/")
+  return parts.length > 0 && parts.every(part => Boolean(part) && part !== "." && part !== ".." && !/[\\:\0]/.test(part))
+}
+
+export function packSkillArchive(entries: ReadonlyArray<SkillArchiveEntry>): Buffer {
+  if (entries.length === 0 || entries.length > 1000) throw new Error("Invalid skill archive entry count.")
+  const seen = new Set<string>()
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  let total = 0
+
+  for (const entry of entries) {
+    if (!isSafeArchivePath(entry.path) || seen.has(entry.path)) throw new Error(`Invalid skill file path: ${entry.path}`)
+    seen.add(entry.path)
+    const nameBytes = Buffer.from(entry.path, "utf8")
+    const data = typeof entry.content === "string" ? Buffer.from(entry.content, "utf8") : entry.content
+    total += data.byteLength
+    if (total > unpackedLimit || data.byteLength > (entry.path === "SKILL.md" ? 1 : 10) * MiB) {
+      throw new Error("Skill exceeds LiteLLM’s archive size limit.")
+    }
+    const checksum = crc32.buf(data) >>> 0
+    const mode = ((entry.executable ? 0o100755 : 0o100644) << 16) >>> 0
+
+    const local = Buffer.alloc(30 + nameBytes.byteLength)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0x5821, 12)
+    local.writeUInt32LE(checksum, 14)
+    local.writeUInt32LE(data.byteLength, 18)
+    local.writeUInt32LE(data.byteLength, 22)
+    local.writeUInt16LE(nameBytes.byteLength, 26)
+    local.writeUInt16LE(0, 28)
+    nameBytes.copy(local, 30)
+
+    const central = Buffer.alloc(46 + nameBytes.byteLength)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE((3 << 8) | 20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt16LE(0, 10)
+    central.writeUInt16LE(0, 12)
+    central.writeUInt16LE(0x5821, 14)
+    central.writeUInt32LE(checksum, 16)
+    central.writeUInt32LE(data.byteLength, 20)
+    central.writeUInt32LE(data.byteLength, 24)
+    central.writeUInt16LE(nameBytes.byteLength, 28)
+    central.writeUInt16LE(0, 30)
+    central.writeUInt16LE(0, 32)
+    central.writeUInt16LE(0, 34)
+    central.writeUInt16LE(0, 36)
+    central.writeUInt32LE(mode, 38)
+    central.writeUInt32LE(offset, 42)
+    nameBytes.copy(central, 46)
+
+    locals.push(local, data)
+    centrals.push(central)
+    offset += local.byteLength + data.byteLength
+  }
+
+  if (!seen.has("SKILL.md")) throw new Error("Missing SKILL.md.")
+  const centralDir = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralDir.byteLength, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+  return Buffer.concat([...locals, centralDir, eocd])
+}

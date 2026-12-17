@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { zipSync, strToU8, type Zippable } from "fflate"
-import { readSkillArchive, readSkillZip } from "./skill-archive.js"
+import { packSkillArchive, readSkillArchive, readSkillZip } from "./skill-archive.js"
 
 const manifest = "# Release notes\n\nRead references/format.txt."
 const archive = (extra: Zippable = {}) => Buffer.from(zipSync({ "SKILL.md": strToU8(manifest), ...extra }, { level: 0 }))
@@ -42,4 +42,21 @@ it("enforces LiteLLM's unpacked archive limits before saving the oversized entry
   await assert.rejects(readSkillArchive(archive({ other: new Uint8Array(10 * MiB + 1) })))
   const tooMany = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [String(i), new Uint8Array()]))
   await assert.rejects(readSkillArchive(archive(tooMany)), /Too many/)
+})
+
+it("packs a valid skill ZIP archive that round-trips through readSkillArchive", async () => {
+  const bytes = packSkillArchive([
+    { path: "SKILL.md", content: manifest },
+    { path: "references/guide.md", content: "Guide body\n" },
+    { path: "scripts/run.sh", content: "#!/bin/sh\necho ok\n", executable: true },
+  ])
+  const preview = await readSkillArchive(bytes)
+  assert.equal(preview.instructions, manifest)
+  assert.deepEqual(preview.files, ["SKILL.md", "references/guide.md", "scripts/run.sh"])
+  const saved = new Map<string, { data: Buffer; executable: boolean }>()
+  await readSkillArchive(bytes, async (path, data, executable) => { saved.set(path, { data, executable }) })
+  assert.equal(saved.get("scripts/run.sh")?.executable, true)
+  assert.equal(saved.get("references/guide.md")?.executable, false)
+  assert.throws(() => packSkillArchive([{ path: "../escape.md", content: "x" }, { path: "SKILL.md", content: "x" }]))
+  assert.throws(() => packSkillArchive([{ path: "other.md", content: "x" }]), /Missing SKILL\.md/)
 })
