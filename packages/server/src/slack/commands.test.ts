@@ -9,6 +9,18 @@ test("command identifiers only lose surrounding code formatting", () => {
   assert.deepEqual(parseSlackCommand("/model ```", bot), { action: "help" })
 })
 
+test("goal controls parse as commands while a goal objective stays a prompt", () => {
+  assert.deepEqual(parseSlackCommand("/goal", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("<@U1> /goal STATUS", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("/goal pause", bot), { action: "goal", op: "pause" })
+  assert.deepEqual(parseSlackCommand("/goal resume", bot), { action: "goal", op: "resume" })
+  assert.deepEqual(parseSlackCommand("<@U1> /goal cancel", bot), { action: "goal", op: "cancel" })
+  // The objective form flows to the agent, which creates the goal with goal_create.
+  assert.equal(parseSlackCommand("/goal get the build green until CI passes", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> /goal pause the deploys", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> goal status", bot), undefined)
+})
+
 test("thread mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })

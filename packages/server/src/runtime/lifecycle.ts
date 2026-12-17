@@ -52,6 +52,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { GoalManager } from "./goals.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
@@ -347,6 +348,7 @@ export class SessionOrchestrator {
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestReviews: PullRequestReviewLoop
   readonly wakes: SessionWakes
+  readonly goals: GoalManager
 
   constructor(
     private readonly config: AppConfig,
@@ -363,6 +365,7 @@ export class SessionOrchestrator {
     }
     this.box = new SecretBox(config.sessionSecret)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.goals = new GoalManager(store)
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
     })

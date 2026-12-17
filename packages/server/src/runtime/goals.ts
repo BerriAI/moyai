@@ -1,0 +1,299 @@
+import type { Run, Session } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import type { SessionWake } from "./session-wakes.js"
+
+export type GoalState = "active" | "paused" | "blocked" | "done" | "cancelled" | "expired"
+
+/** One persistent goal per session; the session is its executor, the server its ledger. */
+export type Goal = {
+  sessionId: string
+  userId: string
+  teamId: string | null
+  /** The run that created the goal; its Slack thread binding carries every later tick. */
+  originRunId: string
+  slack: SessionWake["slack"]
+  objective: string
+  criteria: string[]
+  state: GoalState
+  /** Latest progress, blocker or completion evidence, written by goal_update. */
+  note: string
+  ticks: number
+  maxTicks: number
+  expiresAt: string
+  intervalSeconds: number
+  lastTickAt: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type GoalUpdate = {
+  status: "continue" | "blocked" | "done"
+  note: string
+  nextCheckSeconds?: number
+}
+
+const LIVE_STATES: GoalState[] = ["active", "paused", "blocked"]
+const DEFAULT_INTERVAL_SECONDS = 900
+const MIN_INTERVAL_SECONDS = 60
+const MAX_INTERVAL_SECONDS = 24 * 60 * 60
+const DEFAULT_MAX_TICKS = 200
+const MAX_MAX_TICKS = 1000
+const DEFAULT_MAX_AGE_DAYS = 14
+const MAX_MAX_AGE_DAYS = 60
+const BLOCKED_RECHECK_MS = 24 * 60 * 60 * 1000
+const SWEEP_INTERVAL_MS = 60_000
+/** A tick that ended without goal_update and left no wake is re-armed after this. */
+const MIN_GRACE_MS = 10 * 60_000
+
+export const goalWakeId = (sessionId: string) => `goal:${sessionId}`
+
+function clampInterval(seconds: number | undefined, fallback: number) {
+  if (seconds === undefined) return fallback
+  return Math.min(Math.max(Math.trunc(seconds), MIN_INTERVAL_SECONDS), MAX_INTERVAL_SECONDS)
+}
+
+export function goalTickPrompt(goal: Goal): string {
+  return [
+    "Persistent goal check for this session.",
+    `Objective: ${goal.objective}`,
+    `Acceptance criteria:\n${goal.criteria.map(criterion => `- ${criterion}`).join("\n")}`,
+    goal.note ? `Last note: ${goal.note}` : "",
+    goal.state === "blocked"
+      ? "This goal is blocked. Re-check whether the blocker cleared (an owner reply, a merged PR, finished CI). If it cleared, continue the work; if not, call goal_update with status \"blocked\" again without repeating the escalation."
+      : "First re-verify every acceptance criterion against external evidence (files, tests, PR state), never against your own notes. If all pass, call goal_update with status \"done\" and the evidence in note.",
+    "Otherwise do the single next most useful unit of work. Before ending your turn, call goal_update with status \"continue\" (or \"blocked\" and what you need from the owner) and a fresh note. goal_update schedules the next check; do not use schedule_task for this goal.",
+  ].filter(Boolean).join("\n\n")
+}
+
+function wrapUpPrompt(goal: Goal): string {
+  return [
+    "This session's persistent goal ran out of budget and is now expired.",
+    `Objective: ${goal.objective}`,
+    "Do not schedule more work. Verify the acceptance criteria one final time, then report to the owner what is done, what is not, and what they should do next. You may call goal_update with status \"done\" only if every criterion verifiably passes.",
+  ].join("\n\n")
+}
+
+/** Mirrors SessionWakes.edit: a participant-steered Slack turn may not manage the owner's goal. */
+async function goalCaller(tx: Store, sessionId: string, runId: string): Promise<Goal["slack"]> {
+  const source = (await tx.turnStart(sessionId, runId))?.source as Record<string, string> | undefined
+  if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
+    throw new Error("Only the originating account can manage this session's goal.")
+  }
+  return source ? { linkId: source.linkId, senderId: source.senderId } : false
+}
+
+function summary(goal: Goal) {
+  const { sessionId, objective, criteria, state, note, ticks, maxTicks, expiresAt, intervalSeconds } = goal
+  return { sessionId, objective, criteria, state, note, ticks, maxTicks, expiresAt, intervalSeconds }
+}
+
+/**
+ * Owns persistent goals: a durable record per session, owner controls, budgets,
+ * and a watchdog that re-arms a tick whose turn died before scheduling the next
+ * one. Ticks ride the existing session wake machinery, so delivery inherits its
+ * session locks, Slack thread continuation and archived-session cleanup.
+ */
+export class GoalManager {
+  private timer?: NodeJS.Timeout
+  private sweeping?: Promise<void>
+
+  constructor(
+    private readonly store: Store,
+    private readonly options: { sweepMs?: number; now?: () => Date } = {},
+  ) {}
+
+  private now() {
+    return this.options.now?.() ?? new Date()
+  }
+
+  start() {
+    if (this.timer) return
+    const sweep = () => {
+      if (!this.sweeping) this.sweeping = this.sweep().catch(() => {
+        console.warn("Could not sweep persistent goals.")
+      }).finally(() => { this.sweeping = undefined })
+    }
+    this.timer = setInterval(sweep, this.options.sweepMs ?? SWEEP_INTERVAL_MS)
+    this.timer.unref()
+    sweep()
+  }
+
+  async stop() {
+    clearInterval(this.timer)
+    this.timer = undefined
+    await this.sweeping
+  }
+
+  /** Creates this session's goal from inside the turn that starts working it. */
+  async create(caller: Session, run: Run, params: {
+    objective: string
+    criteria: string[]
+    intervalSeconds?: number
+    maxTicks?: number
+    maxAgeDays?: number
+  }) {
+    return this.store.withSession(caller.id, async (tx, current) => {
+      const existing = await tx.sessionGoal(current.id)
+      if (existing && LIVE_STATES.includes(existing.state)) {
+        throw new Error(`This session already has a ${existing.state} goal. The owner can close it with /goal cancel.`)
+      }
+      const slack = await goalCaller(tx, current.id, run.id)
+      const now = this.now()
+      const ageDays = Math.min(Math.max(Math.trunc(params.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS), 1), MAX_MAX_AGE_DAYS)
+      const goal: Goal = {
+        sessionId: current.id, userId: current.userId, teamId: current.teamId, originRunId: run.id, slack,
+        objective: params.objective.trim(),
+        criteria: params.criteria.map(criterion => criterion.trim()).filter(Boolean),
+        state: "active", note: "", ticks: 1,
+        maxTicks: Math.min(Math.max(Math.trunc(params.maxTicks ?? DEFAULT_MAX_TICKS), 1), MAX_MAX_TICKS),
+        expiresAt: new Date(now.getTime() + ageDays * 24 * 60 * 60 * 1000).toISOString(),
+        intervalSeconds: clampInterval(params.intervalSeconds, DEFAULT_INTERVAL_SECONDS),
+        lastTickAt: now.toISOString(), createdAt: now.toISOString(), updatedAt: now.toISOString(),
+      }
+      if (!goal.objective || !goal.criteria.length) throw new Error("Give the goal an objective and at least one acceptance criterion.")
+      // A closed predecessor may still have a pending wrap-up wake; this goal replaces it.
+      await tx.removeWake(current.id, goalWakeId(current.id))
+      await tx.saveGoal(goal)
+      return {
+        ...summary(goal),
+        reminder: "You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.",
+      }
+    })
+  }
+
+  /** The end-of-turn contract: the working session reports and the server schedules. */
+  async update(caller: Session, run: Run, params: GoalUpdate) {
+    return this.store.withSession(caller.id, async (tx, current) => {
+      const goal = await tx.sessionGoal(current.id)
+      if (!goal) throw new Error("This session has no goal. Create one first with goal_create.")
+      if (goal.state === "done" || goal.state === "cancelled") {
+        throw new Error(`This goal is already ${goal.state}.`)
+      }
+      await goalCaller(tx, current.id, run.id)
+      const now = this.now()
+      const note = params.note.trim().slice(0, 4000)
+      const base: Goal = { ...goal, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      if (params.status === "done") {
+        await tx.removeWake(current.id, goalWakeId(current.id))
+        await tx.saveGoal({ ...base, state: "done" })
+        return { ...summary({ ...base, state: "done" }), reminder: "Goal completed. Report the evidence to the owner in your reply." }
+      }
+      if (goal.state === "expired") {
+        return { ...summary(base), reminder: "This goal is expired. Report the final state to the owner; no further checks will run." }
+      }
+      if (params.status === "blocked") {
+        // A pause always wins: record the blocker, but never re-arm a paused goal.
+        const next: Goal = { ...base, state: goal.state === "paused" ? "paused" : "blocked" }
+        await tx.saveGoal(next)
+        if (next.state === "blocked") await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
+        return { ...summary(next), reminder: next.state === "blocked" ? "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send /goal resume." : "Blocker recorded; the goal stays paused by the owner." }
+      }
+      const interval = clampInterval(params.nextCheckSeconds, goal.intervalSeconds)
+      if (base.ticks + 1 > goal.maxTicks || now.toISOString() >= goal.expiresAt) {
+        await tx.removeWake(current.id, goalWakeId(current.id))
+        await tx.saveGoal({ ...base, state: "expired" })
+        return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
+      }
+      const next: Goal = { ...base, state: goal.state === "paused" ? "paused" : "active", ticks: base.ticks + 1, intervalSeconds: interval }
+      await tx.saveGoal(next)
+      if (next.state === "active") await this.arm(tx, next, new Date(now.getTime() + interval * 1000))
+      return {
+        ...summary(next),
+        nextCheckAt: next.state === "active" ? new Date(now.getTime() + interval * 1000).toISOString() : null,
+        reminder: next.state === "active" ? "Next check scheduled. Finish your turn." : "Goal is paused by the owner; no check was scheduled.",
+      }
+    })
+  }
+
+  status(sessionId: string) {
+    return this.store.sessionGoal(sessionId)
+  }
+
+  async pause(session: Session) {
+    return this.transition(session, goal => {
+      if (goal.state !== "active" && goal.state !== "blocked") return `This goal is ${goal.state}; only an active or blocked goal can be paused.`
+      return { ...goal, state: "paused" as const }
+    }, { removeWake: true })
+  }
+
+  async resume(session: Session) {
+    return this.transition(session, goal => {
+      if (goal.state !== "paused" && goal.state !== "blocked") return `This goal is ${goal.state}; only a paused or blocked goal can be resumed.`
+      return { ...goal, state: "active" as const }
+    }, { armNow: true })
+  }
+
+  async cancel(session: Session) {
+    return this.transition(session, goal => {
+      if (!LIVE_STATES.includes(goal.state)) return `This goal is already ${goal.state}.`
+      return { ...goal, state: "cancelled" as const }
+    }, { removeWake: true })
+  }
+
+  private async transition(
+    session: Session,
+    apply: (goal: Goal) => Goal | string,
+    effect: { removeWake?: boolean; armNow?: boolean },
+  ): Promise<Goal | string | null> {
+    return this.store.withSession(session.id, async (tx, current) => {
+      const goal = await tx.sessionGoal(current.id)
+      if (!goal) return null
+      const next = apply(goal)
+      if (typeof next === "string") return next
+      const now = this.now()
+      const saved = { ...next, updatedAt: now.toISOString() }
+      await tx.saveGoal(saved)
+      if (effect.removeWake) await tx.removeWake(current.id, goalWakeId(current.id))
+      if (effect.armNow) await this.arm(tx, saved, now)
+      return saved
+    })
+  }
+
+  private async arm(tx: Store, goal: Goal, dueAt: Date) {
+    const wake: SessionWake = {
+      id: goalWakeId(goal.sessionId), sessionId: goal.sessionId, userId: goal.userId, teamId: goal.teamId,
+      originRunId: goal.originRunId, slack: goal.slack, goalId: goal.sessionId,
+      prompt: goalTickPrompt(goal), dueAt: dueAt.toISOString(),
+    }
+    await tx.saveWake(wake)
+  }
+
+  /**
+   * The persistence guarantee: a goal whose tick turn died without calling
+   * goal_update (and so left no pending wake) is re-armed after a grace
+   * period; a goal past its budget gets one wrap-up turn and expires.
+   */
+  async sweep(now = this.now()) {
+    for (const goal of await this.store.listGoals(["active", "blocked"])) {
+      try {
+        await this.store.withSession(goal.sessionId, async (tx, current) => {
+          const live = await tx.sessionGoal(current.id)
+          if (!live || (live.state !== "active" && live.state !== "blocked") || current.status === "archived") return
+          // A blocked goal the owner never unblocks ages out too; it must not ping forever.
+          if (now.toISOString() >= live.expiresAt) {
+            const expired: Goal = { ...live, state: "expired", updatedAt: now.toISOString() }
+            await tx.saveGoal(expired)
+            await tx.saveWake({
+              id: goalWakeId(expired.sessionId), sessionId: expired.sessionId, userId: expired.userId,
+              teamId: expired.teamId, originRunId: expired.originRunId, slack: expired.slack,
+              goalId: expired.sessionId, prompt: wrapUpPrompt(expired), dueAt: now.toISOString(),
+            })
+            return
+          }
+          const pending = (await tx.sessionWakes({ sessionId: current.id }))
+            .some(wake => wake.goalId === current.id)
+          if (pending || await tx.hasUnfinishedRun(current.id)) return
+          if (live.state === "blocked") {
+            await this.arm(tx, live, new Date(now.getTime() + BLOCKED_RECHECK_MS))
+            return
+          }
+          const grace = Math.max(2 * live.intervalSeconds * 1000, MIN_GRACE_MS)
+          if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
+          await this.arm(tx, live, now)
+        })
+      } catch {
+        console.warn("Could not reconcile a persistent goal.")
+      }
+    }
+  }
+}

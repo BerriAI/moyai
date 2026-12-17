@@ -24,6 +24,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "When the user asks you to pursue an objective persistently until completion (for example a /goal message), call goal_create once with the objective and externally checkable acceptance criteria, then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, or out of budget. The owner controls it with /goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -151,6 +152,36 @@ export function registerOrchestration(
       description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
       inputSchema: { id: z.string().uuid() },
     }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
+
+    const goals = orchestrator.goals
+    server.registerTool("goal_create", {
+      description: "Create this session's persistent goal: the user's objective plus acceptance criteria you can verify against external evidence (tests, PR state, files). Keep working it this turn, and end this and every later working turn with goal_update. One goal per session.",
+      inputSchema: {
+        objective: z.string().trim().min(1).max(2000).describe("The outcome the user asked for, in one or two sentences."),
+        criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(10)
+          .describe("Externally checkable completion conditions. The goal is done only when every one verifiably passes."),
+        intervalSeconds: z.number().int().positive().optional()
+          .describe("Default seconds between checks (60..86400). Default 900."),
+        maxTicks: z.number().int().positive().optional().describe("Budget: maximum working turns (default 200)."),
+        maxAgeDays: z.number().int().positive().optional().describe("Budget: days before the goal expires (default 14)."),
+      },
+    }, async (params) => scheduled(() => goals.create(caller, run, params)))
+
+    server.registerTool("goal_update", {
+      description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" with verification evidence. Finish your turn after calling it.",
+      inputSchema: {
+        status: z.enum(["continue", "blocked", "done"]),
+        note: z.string().trim().min(1).max(4000)
+          .describe("Progress made, the blocker, or the evidence each acceptance criterion passes."),
+        nextCheckSeconds: z.number().int().positive().optional()
+          .describe("Seconds until the next check when continuing (60..86400). Pick what the work actually needs."),
+      },
+    }, async (params) => scheduled(() => goals.update(caller, run, params)))
+
+    server.registerTool("goal_status", {
+      description: "Read this session's persistent goal, if any.",
+      inputSchema: {},
+    }, async () => scheduled(async () => await goals.status(caller.id) ?? { goal: null }))
 
     server.registerTool("create_session", {
       title: "Create child session",

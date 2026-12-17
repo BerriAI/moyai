@@ -256,6 +256,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
+    orchestrator.goals.start()
     void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
   })
 
@@ -320,6 +321,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
+    await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()
