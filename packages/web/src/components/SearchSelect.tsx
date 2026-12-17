@@ -10,13 +10,14 @@ interface SearchSelectProps<T extends string> {
   options: Choice<T>[]
   value: T
   onChange: (value: T) => void
+  allowReselect?: boolean
   disabled?: boolean
   title?: string
   compact?: boolean
 }
 
 export function SearchSelect<T extends string>({
-  label, options, value, onChange, disabled, title, compact,
+  label, options, value, onChange, allowReselect, disabled, title, compact,
 }: SearchSelectProps<T>) {
   const [open, setOpen] = React.useState(false)
   const [query, setQuery] = React.useState("")
@@ -35,7 +36,7 @@ export function SearchSelect<T extends string>({
   function choose(option: Choice<T>) {
     if (option.disabled) return
     setOpen(false)
-    if (option.value !== value) onChange(option.value)
+    if (allowReselect || option.value !== value) onChange(option.value)
   }
 
   function handleKey(event: React.KeyboardEvent<HTMLInputElement>) {

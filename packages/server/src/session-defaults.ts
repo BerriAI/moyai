@@ -9,6 +9,12 @@ export const SESSION_DEFAULTS_KEY = "session_defaults"
 const HarnessId = z.string().trim().refine(id => !id || DEFAULT_HARNESSES.some(harness => harness.id === id))
 const ModelId = z.string().trim().max(512)
 
+export const ModelPreferenceInput = z.object({ modelId: ModelId.min(1) }).strict()
+
+export function modelPreferenceKey(directoryId: string) {
+  return `session_model:${directoryId}`
+}
+
 export const SessionDefaultsInput = z.object({
   harnessId: HarnessId.nullable().optional(),
   modelId: ModelId.nullable().optional(),

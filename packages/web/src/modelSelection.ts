@@ -60,6 +60,31 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   return undefined
 }
 
+export function resolveDraftChoice(
+  models: readonly { id: string }[], preferredModelId?: string, override?: Partial<SessionDefaults>,
+): Partial<SessionDefaults> | undefined {
+  if (override) return override
+  if (preferredModelId && models.some(model => model.id === preferredModelId)) return { modelId: preferredModelId }
+}
+
+// Serialize picker writes so a slow earlier request can't replace the latest pick.
+export function createModelPreferenceSaver(save: (modelId: string) => Promise<unknown>, onError: () => void) {
+  let pending = Promise.resolve()
+  let latest = 0
+  return (modelId: string) => {
+    const request = ++latest
+    pending = pending.then(async () => {
+      if (request !== latest) return
+      try {
+        await save(modelId)
+      } catch {
+        if (request === latest) onError()
+      }
+    })
+    return pending
+  }
+}
+
 export function selectDraftDefaults(
   models: readonly { id: string }[], defaults: SessionDefaults, choice?: Partial<SessionDefaults>,
 ): SessionDefaults {

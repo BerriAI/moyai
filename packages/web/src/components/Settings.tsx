@@ -521,7 +521,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Model availability depends on each user's AI Gateway access.</p>
+        <p className="management-muted">Choose the starting harness and model for new sessions. The web app remembers each user’s last model selection while they have access to it through the AI Gateway.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">

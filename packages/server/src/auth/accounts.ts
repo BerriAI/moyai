@@ -4,6 +4,7 @@ import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
+import { modelPreferenceKey } from "../session-defaults.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
 
@@ -200,6 +201,7 @@ export class Accounts {
       if (!current) throw new AccountError("User not found.", 404)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
+      await store.putSetting(modelPreferenceKey(id), null)
       return current
     })
     await this.revokeGrants(removed)

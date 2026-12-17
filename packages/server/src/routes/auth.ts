@@ -4,10 +4,11 @@ import type { AuthOptions } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
-import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
+import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { ModelPreferenceInput, modelPreferenceKey } from "../session-defaults.js"
 import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
@@ -23,7 +24,7 @@ export interface AuthRouteOptions {
   sso?: SsoConfiguration
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
-  store?: Pick<Store, "getSetting">
+  store?: Pick<Store, "getSetting" | "putSetting">
 }
 
 export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
@@ -43,11 +44,16 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   app.get("/api/me", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const account = await accounts?.me(user)
-    const gateway = await gatewaySettings?.current()
+    const [account, gateway, alias, preference] = await Promise.all([
+      accounts?.me(user),
+      gatewaySettings?.current(),
+      store && teamAlias(store, user.teamId),
+      store?.getSetting(modelPreferenceKey(directoryId(user))),
+    ])
     return {
       user,
-      teamAlias: store ? await teamAlias(store, user.teamId) : null,
+      teamAlias: alias ?? null,
+      preferredModelId: ModelPreferenceInput.safeParse(preference?.value).data?.modelId,
       signIn: account?.signIn ?? null,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -56,6 +62,14 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
+  })
+
+  if (store) app.put("/api/me/model-preference", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const preference = ModelPreferenceInput.parse(request.body)
+    await store.putSetting(modelPreferenceKey(directoryId(user)), preference)
+    return preference
   })
 
   app.post("/api/auth/login", async (request, reply) => {

@@ -254,6 +254,29 @@ describe("accounts, roles and settings", () => {
     assert.equal(renamed.json().user.name, "Ada Lovelace")
   })
 
+  it("remembers the signed-in member's model across logins without changing the workspace default", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/me/model-preference"
+    const modelId = "anthropic/claude-fable-5-2"
+    assert.equal((await call("PUT", path, {}, { modelId })).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    const login = { email: "grace@example.test", password: memberPassword }
+    await call("POST", "/api/admin/users", admin, { name: "Grace", role: "member", ...login })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
+    assert.equal((await call("GET", "/api/me", member)).json().preferredModelId, undefined)
+    assert.equal((await call("PUT", path, member, { modelId })).statusCode, 200)
+    for (const invalid of [{ modelId: " " }, { modelId: "x".repeat(513) }, { modelId, userId: "other" }]) {
+      assert.equal((await call("PUT", path, member, invalid)).statusCode, 400)
+    }
+    const replica = await moyai(t, config, store)
+    const fresh = cookieFrom(await replica.call("POST", "/api/auth/password", {}, login), "__Host-moyai_account")
+    assert.equal((await replica.call("GET", "/api/me", fresh)).json().preferredModelId, modelId)
+    assert.equal((await replica.call("GET", "/api/me", admin)).json().preferredModelId, undefined)
+    assert.equal((await resolveSessionDefaults(store, config)).modelId, config.defaultModel)
+  })
+
   it("lets only admins save or clear session defaults and exposes effective defaults to members", async t => {
     const { call, cookieFrom, store } = await moyai(t)
     const path = "/api/admin/settings/session-defaults"

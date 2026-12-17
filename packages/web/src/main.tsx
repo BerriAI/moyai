@@ -29,7 +29,10 @@ import {
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import {
+  createModelPreferenceSaver, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice,
+  selectDraftDefaults, selectDraftHarness, sortModels,
+} from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -133,12 +136,13 @@ function App({ account, onAccountChange }: {
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
-  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const [draftOverride, setDraftOverride] = React.useState<Partial<SessionDefaults>>()
+  const draftChoice = resolveDraftChoice(models, account?.preferredModelId, draftOverride)
   const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
     setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
     setDefaults(result.defaults)
-    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
+    setDraftOverride(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
@@ -153,14 +157,25 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const saveModelPreference = React.useMemo(() => createModelPreferenceSaver(api.saveModelPreference, () => {
+    setSessionError("Couldn’t save your model choice for future sessions.")
+  }), [])
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
-    else setDraftChoice(previous => selectDraftHarness(models, harness, previous))
+    else setDraftOverride(selectDraftHarness(models, harness, draftChoice))
   }
   const setSelectedModel = (modelId: string) => {
-    if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
-    else setDraftChoice(current => ({ ...current, modelId }))
+    if (activeSessionId) {
+      setSessionChoice({ harnessId: selectedHarness, modelId })
+      setDraftOverride(undefined)
+    } else if (draftOverride || !account) {
+      setDraftOverride({ ...draftOverride, modelId })
+    }
+    if (account) {
+      onAccountChange({ preferredModelId: modelId })
+      void saveModelPreference(modelId)
+    }
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -507,7 +522,7 @@ function App({ account, onAccountChange }: {
           setTimeline(createSessionTimeline(detail.events).snapshot())
           setApprovals([])
         }
-        setDraftChoice(undefined)
+        setDraftOverride(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)

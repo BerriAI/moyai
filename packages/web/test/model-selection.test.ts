@@ -1,6 +1,50 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import {
+  createModelPreferenceSaver, draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice,
+  retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels,
+} from "../src/modelSelection.js"
+
+test("uses an available personal model for both the new session picker and the submitted first prompt", () => {
+  const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
+  const preferred = "anthropic/claude-fable-5-2"
+  const models = [{ id: defaults.modelId }, { id: preferred }, { id: "openai/gpt-5.5" }]
+  const draft = (catalog: typeof models, override?: Partial<typeof defaults>) => {
+    const choice = resolveDraftChoice(catalog, preferred, override)
+    const selected = selectDraftDefaults(catalog, defaults, choice)
+    assert.deepEqual(draftSessionOptions(catalog, selected.modelId, choice, defaults, true, ""), selected)
+    return selected
+  }
+  assert.deepEqual(draft(models), { ...defaults, modelId: preferred })
+  assert.deepEqual(draft(models.filter(model => model.id !== preferred)), defaults)
+  const switched = selectDraftHarness(models, "codex")
+  assert.deepEqual(draft(models, switched), switched)
+})
+
+test("a slow or failed preference save cannot supersede a newer pick", async () => {
+  const writes: string[] = []
+  let errors = 0
+  let rejectFirst!: () => void
+  const first = new Promise<void>((_, reject) => { rejectFirst = () => reject(new Error("offline")) })
+  const save = createModelPreferenceSaver(async modelId => {
+    writes.push(modelId)
+    if (modelId === "first") await first
+    if (modelId === "failed") throw new Error("offline")
+  }, () => { errors++ })
+  void save("first")
+  await Promise.resolve()
+  void save("middle")
+  const last = save("last")
+  assert.deepEqual(writes, ["first"])
+  rejectFirst()
+  await last
+  assert.deepEqual(writes, ["first", "last"])
+  assert.equal(errors, 0)
+  await save("failed")
+  await save("retry")
+  assert.equal(errors, 1)
+  assert.equal(writes.at(-1), "retry")
+})
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
   const models = [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }]
