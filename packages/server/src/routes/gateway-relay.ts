@@ -148,6 +148,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           return reply.code(403).send({ error: "This run is no longer active." })
         }
 
+        const abort = new AbortController()
+        if (!closing) {
+          reply.raw.once("close", () => abort.abort())
+          if (reply.raw.destroyed) abort.abort()
+        }
+
         if (mcp && !closing && targetsMemory(request.body)) {
           reply.header("cache-control", "private, no-store")
           const knowledge = new Knowledge(login.exchange ? { exchange: login.exchange.bind(login) } : undefined)
@@ -156,7 +162,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             return !reply.raw.destroyed && expires > Date.now() && live?.status === "running" &&
               owner?.userId === access.userId && live.writerEpoch === owner.writerEpoch &&
               live.sandboxId === owner.sandboxId && canUseMemory(store, session.id, run.id)
-          })
+          }, abort.signal)
         }
 
         if (path === skillsPath) {
@@ -222,11 +228,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           relaySpan.end()
         }
 
-        const abort = new AbortController()
-        if (!closing) {
-          reply.raw.once("close", () => abort.abort())
-          if (reply.raw.destroyed) abort.abort()
-        }
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {

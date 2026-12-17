@@ -39,12 +39,20 @@ export async function canUseMemory(store: Store, sessionId: string, runId: strin
   return !(await store.listGatewayGrants(`slack:turn:${runId}:participant:`)).length
 }
 
+const memoryName = z.string()
+  .transform(name => name.replace(/^(?:litellm_memory|memory)[._-]+/, ""))
+  .pipe(z.enum(["litellm_remember", "litellm_search_memory", "litellm_update_memory", "litellm_forget_memory"]))
+const memoryArgs = z.object({ litellm_tool_target: z.literal(target) }).passthrough()
 const toolRequest = z.object({
   id: z.union([z.number(), z.string()]), method: z.literal("tools/call"),
-  params: z.object({
-    name: z.enum(["litellm_remember", "litellm_search_memory", "litellm_update_memory", "litellm_forget_memory"]),
-    arguments: z.object({ litellm_tool_target: z.literal(target) }).passthrough(),
-  }),
+  params: z.union([
+    z.object({ name: memoryName, arguments: memoryArgs }),
+    // LiteLLM's virtual tool when MCP tool search is enabled.
+    z.object({
+      name: z.literal("mcp_tool_call"),
+      arguments: z.object({ tool_name: memoryName, arguments: memoryArgs }),
+    }).transform(({ arguments: call }) => ({ name: call.tool_name, arguments: call.arguments })),
+  ]),
 })
 
 export class KnowledgeError extends Error {
@@ -55,22 +63,27 @@ export class Knowledge {
   constructor(private readonly login?: Pick<AccountLogin, "exchange">) {}
 
   // Use the stateless MCP endpoint. The runner's MCP session can belong to a deployment account.
-  async relay(access: LoginRef, body: unknown, allowed: () => Promise<boolean>) {
+  async relay(access: LoginRef, body: unknown, allowed: () => Promise<boolean>, signal?: AbortSignal) {
     const { id, params } = toolRequest.parse(body)
     if (!await allowed()) throw new KnowledgeError(403, "This turn cannot access the owner’s memory.")
-    const result = await this.invoke(access.userId, params.name, params.arguments, access.revision, allowed)
-    if (!await allowed()) throw new KnowledgeError(403, "This turn can no longer access the owner’s memory.")
+    const stillAllowed = async () => {
+      if (!await allowed()) throw new KnowledgeError(403, "This turn can no longer access the owner’s memory.")
+      return true
+    }
+    const result = await this.invoke(access.userId, params.name, params.arguments, access.revision, stillAllowed, signal)
+    await stillAllowed()
     return { jsonrpc: "2.0", id, result }
   }
 
-  private async invoke(userId: string, name: string, args: object, revision?: string, allowed?: () => Promise<boolean>) {
+  private async invoke(userId: string, name: string, args: object, revision?: string, allowed?: () => Promise<boolean>, signal?: AbortSignal) {
     const link = "Sign in with your LiteLLM account to use Knowledge."
     if (!this.login) throw new KnowledgeError(403, link)
     try {
+      const timeout = AbortSignal.timeout(10_000)
       const result = await this.login.exchange(userId, "/mcp-rest/tools/call", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ server_id: serverId, name, arguments: { ...args, litellm_tool_target: target } }),
-        signal: AbortSignal.timeout(10_000),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       }, revision, allowed)
       if (!result.ok) {
         await result.body?.cancel()

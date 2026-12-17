@@ -81,3 +81,50 @@ it("uses the run's delegated revision without the service account session and wi
   assert.equal(rpc.id, 7)
   assert.deepEqual(JSON.parse(rpc.result.content[0].text), { entries: [] })
 })
+
+it("normalizes direct, prefixed and virtual memory calls and rejects unrelated tools", async () => {
+  const access = { userId: "owner", revision: "current" }
+  const args = { litellm_tool_target: "litellm_memory", query: "recaps" }
+  const call = (params: object) => knowledge.relay(access, { method: "tools/call", id: 1, params }, async () => true)
+  const knowledge = new Knowledge({ exchange: async (_user, _path, init) => {
+    const payload = JSON.parse(String(init?.body))
+    assert.equal(payload.name, "litellm_search_memory")
+    assert.deepEqual(payload.arguments, args)
+    return result({ entries: [] })
+  } })
+  for (const prefix of ["", "memory-", "litellm_memory-", "memory__"]) {
+    const name = prefix + "litellm_search_memory"
+    await call({ name, arguments: args })
+    await call({ name: "mcp_tool_call", arguments: { tool_name: name, arguments: args } })
+  }
+  for (const name of ["other-litellm_search_memory", "memory-unknown"]) {
+    await assert.rejects(call({ name, arguments: args }))
+    await assert.rejects(call({ name: "mcp_tool_call", arguments: { tool_name: name, arguments: args } }))
+  }
+  await assert.rejects(call({ name: "litellm_search_memory", arguments: {} }))
+})
+
+it("distinguishes revoked access during account exchange and propagates disconnects to writes", async () => {
+  const access = { userId: "owner", revision: "current" }
+  const body = {
+    id: 2, method: "tools/call",
+    params: { name: "litellm_remember", arguments: { litellm_tool_target: "litellm_memory", content: "Brief summaries" } },
+  }
+  let permitted = true
+  const revoked = new Knowledge({ exchange: async (_user, _path, _init, _revision, allowed) => {
+    permitted = false
+    await allowed!()
+    assert.fail("must not send after revocation")
+  } })
+  await assert.rejects(revoked.relay(access, body, async () => permitted), /no longer access/)
+  const client = new AbortController()
+  let aborted = false
+  const disconnected = new Knowledge({ exchange: async (_user, _path, init) => {
+    client.abort()
+    aborted = init?.signal?.aborted === true
+    init?.signal?.throwIfAborted()
+    assert.fail("must not finish after disconnect")
+  } })
+  await assert.rejects(disconnected.relay(access, body, async () => true, client.signal))
+  assert.equal(aborted, true)
+})
