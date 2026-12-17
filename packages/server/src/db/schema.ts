@@ -6,6 +6,7 @@ export const sessionsTable = pgTable("sessions", {
   title: text("title").notNull(),
   userId: text("user_id").notNull(),
   teamId: text("team_id"),
+  titleEdited: boolean("title_edited").notNull().default(false),
   folderId: text("folder_id"),
   parentSessionId: text("parent_session_id"),
   linkedFromSessionId: text("linked_from_session_id"),
@@ -270,6 +271,13 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS session_folders (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (user_id, name)
+)`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
