@@ -724,10 +724,7 @@ export class WorkspaceMessages {
         if (context.followUpOnly || !await dedupe()) return
         return "Send a text prompt to start a task."
       }
-      if (await this.hasSeen(installation, message.id)) {
-        await context.admitted?.()
-        return
-      }
+      if (await this.hasSeen(installation, message.id)) return
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
@@ -792,11 +789,8 @@ export class WorkspaceMessages {
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
-          // A restart can find this turn committed with its inbox ticket still open.
-          if (await this.hasSeen(installation, message.id) || await this.hasConversationRun(session, message.id)) {
-            await context.admitted?.()
-            return
-          }
+          if (await this.hasSeen(installation, message.id)) return
+          if (await this.hasConversationRun(session, message.id)) return
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
             if (await route.allowed?.() === false
@@ -834,10 +828,7 @@ export class WorkspaceMessages {
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
               })
-              if (outcome === "injected") {
-                await context.admitted?.()
-                return
-              }
+              if (outcome === "injected") return
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }

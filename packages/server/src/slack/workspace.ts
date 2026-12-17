@@ -799,21 +799,6 @@ export class SlackWorkspace {
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
-  // Slack is the record of what the sender added while linking, so an edit,
-  // a deletion or a link preview needs no handling here. Each reply then takes
-  // the same path as a live one, and its receipt keeps a repeat to one turn.
-  private async replayReplies({ installation, channel, threadTs, ts, userId }: SlackRequest, settings: SlackSettings) {
-    const token = await this.activeBotToken(installation)
-    if (!token || !threadTs) return
-    const client = new WebClient(token, { ...slackClientOptions, timeout: 2_000 })
-    const { messages = [] } = await client.conversations.replies({ channel, ts: threadTs, oldest: ts, limit: 200 })
-    for (const reply of messages) {
-      if (reply.user !== userId || Number(reply.ts) <= Number(ts)) continue
-      const event = { ...reply, channel, channel_type: "channel" }
-      await this.handleEvent({ type: "event_callback", team_id: settings.workspaceId, event }, settings)
-    }
-  }
-
   sessionLink(sessionId: string) {
     const url = URL.parse(this.publicUrl)
     if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
@@ -1038,11 +1023,7 @@ export class SlackWorkspace {
         ...(isChannelReply && { intent: "reply" }),
       },
       linkId: admission?.linkId,
-      // The ticket stays until the replies are in the inbox, so a restart repeats this.
-      admitted: admission?.resumed ? async () => {
-        await this.replayReplies(request, settings).catch(() => {})
-        await admission.admitted()
-      } : admission?.admitted,
+      admitted: admission?.admitted,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
       onQueued,
       notifyTurn: async (runId, notice) => {
@@ -1071,12 +1052,13 @@ export class SlackWorkspace {
           && (!admission || await admission.current())
           && (!isChannelReply || !await this.steering.ignoresReply(request)))
       },
-      loadThreadContext: !direct && threadTs && threadTs !== ts
+      // A resumed mention starts late: its thread can hold messages sent after it.
+      loadThreadContext: !direct && threadTs && (threadTs !== ts || admission?.resumed)
         ? async () => {
           const botToken = await this.activeBotToken(settings.installation)
           if (botToken) {
             const client = new WebClient(botToken, { ...slackClientOptions, timeout: 2_000 })
-            return slackThreadContext(client, channel, threadTs, ts, settings.botUserId!)
+            return slackThreadContext(client, channel, threadTs, ts, settings.botUserId!, admission?.resumed ? userId : undefined)
           }
         }
         : undefined,

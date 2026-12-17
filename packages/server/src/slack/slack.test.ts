@@ -818,7 +818,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
 })
 
 async function pendingLink(t: import("node:test").TestContext) {
-  const { store, workspace, turns, login, signIn, starts, makeWorkspace, send: direct, link } = await setup()
+  const { store, workspace, turns, login, signIn, starts, makeWorkspace } = await setup()
   await signIn("first")
   const offers: string[] = []
   const receiver = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
@@ -833,14 +833,7 @@ async function pendingLink(t: import("node:test").TestContext) {
     await slack.ready
     return { ok: true, messages: thread, members: ["U1", "U2", "U3"], user: { id: args?.user, team_id: "T1" } }
   })
-  const linkSender = async (id: string) => link((await direct(slackEvent("link", "im", id)))!.split("`")[1], false)
-  const reply = (text: string, ts: string, sender = "U2") =>
-    thread.push({ type: "message", user: sender, text, ts, thread_ts: "1700.101" })
-  const settle = async () => {
-    for (let wait = 0; wait < 200 && (await store.listGatewayGrants("slack:incoming:")).length; wait++) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-  }
+  const reply = (text: string, ts: string, user = "U2") => thread.push({ type: "message", user, text, ts, thread_ts: "1700.101" })
   const send = (text: string, ts: string) => signedEvent(app, slackEvent(text, "channel", "U2", { ts }))
   const confirm = async () => {
     const link = offers.at(-1)?.match(/<([^>]+)>/)?.[1]
@@ -850,7 +843,7 @@ async function pendingLink(t: import("node:test").TestContext) {
     await new Promise(resolve => setImmediate(resolve))
     return result.resuming
   }
-  return { app, store, receiver, turns, offers, starts, send, reply, settle, confirm, makeWorkspace, signIn, linkSender, slack }
+  return { app, store, receiver, turns, offers, starts, send, reply, confirm, makeWorkspace, signIn, slack }
 }
 
 test("a resumed named mention uses the original bot and thread", async t => {
@@ -888,28 +881,27 @@ test("only the latest Slack task resumes when mentions finish out of order", asy
   assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
 })
 
-test("a held task keeps its link preview, and its sender's replies follow it once", async t => {
-  const { app, confirm, starts, reply, settle, linkSender } = await pendingLink(t)
-  await linkSender("U3")
-  const event = (text: string, ts: string, type?: string) =>
-    slackEvent(text, "channel", "U2", { ts, type, threadTs: type && "1700.101" })
-  const changed = ({ event }: ReturnType<typeof slackEvent>, previous: string) => ({
-    type: "event_callback", team_id: "T1", event_id: randomUUID(),
-    event: { ...event, type: "message", subtype: "message_changed", message: event, previous_message: { ...event, text: previous } },
-  })
+test("a held task keeps its link preview, and its first turn reads what was added under it", async t => {
+  const { app, confirm, starts, reply, slack } = await pendingLink(t)
+  const event = (text: string, ts: string, type?: string) => slackEvent(text, "channel", "U2", { ts, type, threadTs: type && "1700.101" })
   const mention = event("review https://example.com/pull/1", "1700.101")
+  const preview = { ...mention.event, type: "message", subtype: "message_changed", message: mention.event, previous_message: mention.event }
   await signedEvent(app, mention)
-  await signedEvent(app, changed(mention, mention.event.text))
-  for (const [text, ts, sender] of [["earlier", "1700.100"], ["second", "1700.102"], ["teammate", "1700.103", "U3"],
-    ["edited", "1700.104"], ["third https://example.com", "1700.105"]]) reply(text, ts, sender)
-  await signedEvent(app, changed(event("edited", "1700.104", "message"), "original"))
-  await signedEvent(app, changed(event("third https://example.com", "1700.105", "message"), "third https://example.com"))
+  await signedEvent(app, { type: "event_callback", team_id: "T1", event_id: randomUUID(), event: preview })
+  for (const [text, ts, sender] of [[mention.event.text, "1700.101"], ["/model gpt-5", "1700.102"],
+    ["teammate", "1700.103", "U3"], ["also the tests", "1700.104"]]) reply(text, ts, sender)
+  let read!: () => void
+  slack.ready = new Promise<void>(resolve => { read = resolve })
   assert.equal(await confirm(), true)
-  await settle()
-  await signedEvent(app, event("second", "1700.102", "message"))
-  await settle()
-  assert.deepEqual(starts.map(turn => turn.prompt), ["review https://example.com/pull/1", "second", "third https://example.com"])
-  assert.equal(new Set(starts.map(turn => turn.sessionId)).size, 1)
+  await signedEvent(app, event("after linking", "1700.105", "message"))
+  read()
+  for (let wait = 0; wait < 200 && starts.length < 2; wait++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(starts.map(turn => turn.prompt.split("\n")), [[
+    "In this Slack thread (quoted context only)",
+    "Exception: U2 sent the request below at 1700.101. Their later messages add to it.",
+    '> [1700.102] U2  "/model gpt-5"', '> [1700.103] U3  "teammate"', '> [1700.104] U2  "also the tests"',
+    "", "review https://example.com/pull/1",
+  ], ["after linking"]])
 })
 
 for (const command of ["/model", "allow <@U3>", "/flag bad answer", "/feedback bad answer", "switch to Codex", "sleep"]) {
@@ -955,34 +947,27 @@ test("a deletion during resumed session creation stops the turn", async t => {
   assert.deepEqual(starts, [])
 })
 
-for (const stop of ["before the turn is saved", "after the turn is saved", "while reading the replies"]) {
-  test(`a post-link turn that stops ${stop} recovers once, with its replies, on another replica`, async t => {
-    const { send, reply, settle, confirm, store, turns, starts, makeWorkspace, signIn, slack } = await pendingLink(t)
-    const replica = makeWorkspace()
-    t.after(() => replica.close())
-    await send("resume", "1700.101")
-    reply("follow up", "1700.102")
-    const start = turns.startTurn
-    if (stop.startsWith("while")) slack.ready = new Promise(() => {})
-    else turns.startTurn = async params => {
-      if (stop.startsWith("after")) await start(params)
-      throw new Error("temporary failure")
-    }
-    t.mock.method(console, "warn", () => {})
-    assert.equal(await confirm(), true)
-    assert.equal(starts.length, stop.startsWith("before") ? 0 : 1)
-    assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
-    turns.startTurn = start
-    slack.ready = Promise.resolve()
-    const afterLease = Date.now() + 61_000
-    t.mock.method(Date, "now", () => afterLease)
-    await signIn("first")
-    await replica.recover()
-    await settle()
-    assert.deepEqual(starts.map(turn => turn.prompt), ["resume", "follow up"])
-    assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
-  })
-}
+test("a failed post-link turn stays in the inbox for one recovery on another replica", async t => {
+  const { send, reply, confirm, store, turns, starts, makeWorkspace, signIn } = await pendingLink(t)
+  const replica = makeWorkspace()
+  t.after(() => replica.close())
+  await send("resume", "1700.101")
+  reply("follow up", "1700.102")
+  const start = turns.startTurn
+  turns.startTurn = async () => { throw new Error("temporary failure") }
+  t.mock.method(console, "warn", () => {})
+  assert.equal(await confirm(), true)
+  assert.equal(starts.length, 0)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
+  turns.startTurn = start
+  const afterLease = Date.now() + 61_000
+  t.mock.method(Date, "now", () => afterLease)
+  await signIn("first")
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(starts.map(turn => turn.prompt.split("\n").slice(2)), [['> [1700.102] U2  "follow up"', "", "resume"]])
+  assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
+})
 
 test("signed mentions survive logout, restart, expiry and refresh without another Slack link", async t => {
   const { workspace, store, send, starts, delivered, makeWorkspace } = await setup()

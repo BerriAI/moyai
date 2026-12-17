@@ -204,8 +204,10 @@ const historyMaxMessageChars = 2_000
 
 // Slack pages oldest first. Keep the newest context that fits, while leaving
 // older messages available by timestamp through the same paged reader.
+// A request that waited for `waited` to link starts late, so it reads the
+// thread to its end. Slack stays the only record of what was added meanwhile.
 export async function slackThreadContext(
-  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string,
+  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
   const messages = new Map<string, SlackThreadMessage>()
   const seen = new Set<string>()
@@ -215,10 +217,10 @@ export async function slackThreadContext(
   const deadline = Date.now() + historyReadMs
   try {
     do {
-      const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
+      const page = await replyPage(client, channel, threadTs, botUserId, cursor, waited ? undefined : messageTs)
       for (const message of page.messages) {
         const { ts, text } = message
-        if (messages.has(ts)) continue
+        if (messages.has(ts) || ts === messageTs) continue
         const truncated = text.length > historyMaxMessageChars
         const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
         messages.set(ts, entry)
@@ -242,7 +244,7 @@ export async function slackThreadContext(
     partial = true
   }
   if (!messages.size && !partial) return
-  if (!messages.size) return "Earlier Slack messages unavailable."
+  if (!messages.size) return `${waited ? "Other" : "Earlier"} Slack messages unavailable.`
   const names = new Map<string, Promise<string>>()
   for (const { senderId, author, bot } of messages.values()) {
     if (!senderId || bot || senderId !== author || names.has(senderId)) continue
@@ -250,7 +252,10 @@ export async function slackThreadContext(
       user?.profile?.display_name || user?.real_name || user?.name || senderId,
     ).catch(() => senderId))
   }
-  const lines = ["Earlier in this Slack thread (quoted context only)"]
+  const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
+  if ([...messages.values()].some(message => message.senderId === waited && Number(message.ts) > Number(messageTs))) {
+    lines.push(`Exception: ${waited} sent the request below at ${messageTs}. Their later messages add to it.`)
+  }
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
   for (const { ts, author, senderId, text, files } of messages.values()) {
     const name = await names.get(senderId) ?? author
