@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, FolderPlus,
+  Bot, BookOpen, Clock3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -89,10 +89,79 @@ function RailButton({ label, active, onClick, children }: {
   </Tooltip.Root>
 }
 
-export function SidebarPane({ title, className, onCollapse, header, children }: {
-  title: string; className: string; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
+const paneWidthKey = "moyai.sidebar-pane-width"
+const paneMinWidth = 200
+const paneMaxWidth = 480
+
+function clampPaneWidth(width: number) {
+  return Math.round(Math.min(Math.max(width, paneMinWidth), paneMaxWidth))
+}
+
+function savedPaneWidth(): number | null {
+  try {
+    const width = Number(localStorage.getItem(paneWidthKey))
+    return width > 0 ? clampPaneWidth(width) : null
+  } catch { return null }
+}
+
+function PaneResizer({ width, onResize }: { width: number | null; onResize: (width: number | null) => void }) {
+  const drag = React.useRef<{ pointerId: number; startX: number; startWidth: number }>(null)
+  const [dragging, setDragging] = React.useState(false)
+
+  React.useEffect(() => {
+    if (!dragging) return
+    const { cursor, userSelect } = document.body.style
+    document.body.style.cursor = "col-resize"
+    document.body.style.userSelect = "none"
+    return () => {
+      document.body.style.cursor = cursor
+      document.body.style.userSelect = userSelect
+    }
+  }, [dragging])
+
+  function currentWidth(handle: HTMLElement) {
+    if (width) return width
+    const pane = handle.previousElementSibling
+    return pane instanceof HTMLElement ? pane.getBoundingClientRect().width : paneMinWidth
+  }
+  function release(event: React.PointerEvent) {
+    if (drag.current?.pointerId !== event.pointerId) return
+    drag.current = null
+    setDragging(false)
+  }
+  return <div className="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"
+    aria-valuemin={paneMinWidth} aria-valuemax={paneMaxWidth} aria-valuenow={width ?? undefined}
+    tabIndex={0} data-dragging={dragging || undefined} title="Drag to resize. Double-click to reset."
+    onPointerDown={event => {
+      if (event.button !== 0) return
+      drag.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: currentWidth(event.currentTarget) }
+      event.currentTarget.setPointerCapture(event.pointerId)
+      setDragging(true)
+    }}
+    onPointerMove={event => {
+      if (drag.current?.pointerId !== event.pointerId) return
+      onResize(clampPaneWidth(drag.current.startWidth + event.clientX - drag.current.startX))
+    }}
+    onPointerUp={release}
+    onPointerCancel={release}
+    onDoubleClick={() => onResize(null)}
+    onKeyDown={event => {
+      switch (event.key) {
+        case "ArrowLeft": onResize(clampPaneWidth(currentWidth(event.currentTarget) - 16)); break
+        case "ArrowRight": onResize(clampPaneWidth(currentWidth(event.currentTarget) + 16)); break
+        case "Home": onResize(paneMinWidth); break
+        case "End": onResize(paneMaxWidth); break
+        case "Enter": onResize(null); break
+        default: return
+      }
+      event.preventDefault()
+    }} />
+}
+
+export function SidebarPane({ title, className, style, onCollapse, header, children }: {
+  title: string; className: string; style?: React.CSSProperties; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
 }) {
-  return <nav aria-label={title} className={`sidebar-pane ${className}`}>
+  return <nav aria-label={title} className={`sidebar-pane ${className}`} style={style}>
     {(header || onCollapse) && <header>
       {header || <h2>{title}</h2>}
       {onCollapse && <SidebarToggle collapsed={false} onToggle={onCollapse} />}
@@ -106,6 +175,7 @@ export function Sidebar({
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
+  const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
@@ -127,9 +197,19 @@ export function Sidebar({
     finally { setBusy(false); setDeleting(undefined) }
   }
 
+  function resizePane(width: number | null) {
+    setPaneWidth(width)
+    try {
+      if (width === null) localStorage.removeItem(paneWidthKey)
+      else localStorage.setItem(paneWidthKey, String(width))
+    } catch { /* Keep the width for this page when storage is unavailable. */ }
+  }
+
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
   const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
+  // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
+  const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -162,11 +242,11 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar">
+    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
-    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" onCollapse={mobileOpen ? undefined : onToggle}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
@@ -189,6 +269,7 @@ export function Sidebar({
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
       </div>
     </SidebarPane>}
+    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {action && <OrganizeDialog action={action} folders={folders} onClose={() => setAction(undefined)}
       onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}

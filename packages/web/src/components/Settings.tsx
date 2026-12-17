@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -19,13 +19,14 @@ import { saveAndRefreshCatalog } from "../catalogRefresh"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
+const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
-export type SettingsSection = "profile" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "sandboxes" | "feedback"
+export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "sandboxes" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -33,6 +34,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   models: ModelItem[]
   modelsError: string
   onCatalogChange: () => Promise<void>
+  onOpenSession: (sessionId: string) => void
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
@@ -46,6 +48,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
+    ["usage", "Usage", BarChart3],
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
@@ -58,7 +61,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github],
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -75,8 +78,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>)}
     </SidebarPane>
     <div className="management-panel" key={active}>
-      <div className="panel-content settings-content">
+      <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "usage" && (
+          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
+            <UsageAnalyticsPanel onOpenSession={onOpenSession} />
+          </React.Suspense>
+        )}
         {active === "team" && <TeamSettings />}
         {active === "roles" && <RolesSettings />}
         {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
