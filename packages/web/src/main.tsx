@@ -476,11 +476,12 @@ function App({ account, onAccountChange }: {
     transcriptRef.current?.present(project)
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploadIds?: string[]) => {
     // /feedback files a report about this session instead of starting a turn.
     const expectations = feedbackCommand(prompt)
     if (expectations !== undefined) {
       setFeedbackNotice("")
+      if (uploadIds) throw new Error("Remove attachments before sending /feedback.")
       if (!activeSessionId) throw new Error("Open the session that went wrong, then send /feedback there.")
       if (!expectations) throw new Error("Tell us what you expected after /feedback.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {
@@ -493,9 +494,9 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
-        prompt, mentions,
+        prompt, mentions, uploadIds,
         ...options,
-        operationKey: `op-${crypto.randomUUID()}`,
+        operationKey: `op-${uploadIds?.[0] ?? crypto.randomUUID()}`,
       }), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
         if (detail.events.length) {
@@ -513,7 +514,7 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await applySubmittedRun(
-        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)).run,
+        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploadIds)).run,
         sessionRefreshRef,
         appliedSessionRevision,
         () => activeSessionIdRef.current === sessionId,

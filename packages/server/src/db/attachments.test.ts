@@ -80,3 +80,39 @@ for (const backend of ["memory", "postgres"] as const) {
     }
   })
 }
+
+for (const backend of ["memory", "postgres"] as const) {
+  test(`${backend} claims a complete batch of draft files once, in sender order, and keeps the fork independent`, async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const store = backend === "postgres" ? new PostgresStore(database!) : new MemoryStore()
+    const now = new Date().toISOString()
+    const owner = { id: randomUUID(), teamId: randomUUID() }
+    const session = SessionSchema.parse({
+      id: randomUUID(), userId: owner.id, teamId: owner.teamId, title: "Files", harnessId: "codex", modelId: "test",
+      blueprintId: "test", writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+    })
+    const fork = { ...session, id: randomUUID() }
+    t.after(async () => {
+      try { await store.deleteSession(session.id); await store.deleteSession(fork.id) }
+      finally { await store.close() }
+    })
+    await store.init()
+    await store.createSession(session)
+    await store.createSession(fork)
+    const uploads = ["notes.txt", "guide.md"].map(name => ({ id: randomUUID(), name, size: name.length }))
+    for (const upload of uploads) await store.uploads.save(owner, upload, Buffer.from(upload.name))
+    const ids = uploads.map(file => file.id).reverse()
+    const claim = (batch: string[], actor = session) => store.withSession(session.id, tx => tx.uploads.claim(actor, "run", batch))
+    await assert.rejects(claim(ids, { ...session, teamId: null }), /unavailable/)
+    await assert.rejects(claim(ids, { ...session, userId: "other" }), /unavailable/)
+    await assert.rejects(claim([...ids, randomUUID()]), /unavailable/)
+    const results = await Promise.allSettled([claim(ids), claim(ids)])
+    assert.deepEqual(results.flatMap(result => result.status === "fulfilled" ? result.value : []), uploads.reverse())
+    assert.equal(await store.uploads.read(session.id, ids[0], "another-run"), undefined)
+    await store.uploads.copy(session.id, fork.id)
+    await store.deleteSession(session.id)
+    assert.equal(await store.uploads.read(session.id, ids[0]), undefined)
+    assert.equal((await store.uploads.read(fork.id, ids[0]))?.bytes.toString(), "guide.md")
+  })
+}

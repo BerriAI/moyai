@@ -26,6 +26,7 @@ import {
   type SessionEvent,
   type SessionEventKind,
   Mentions,
+  Upload,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
@@ -35,7 +36,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -49,7 +50,7 @@ import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs 
 import { workspaceReply } from "../workspace/reply.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, chatSettings, reportTask, taskError, taskKey, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
@@ -76,6 +77,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
+  uploadIds?: string[]
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null }
@@ -810,6 +812,48 @@ export class SessionOrchestrator {
     )
   }
 
+  // Bind the drafts and enqueue their first turn atomically. A retry after a lost
+  // response must reopen the session that consumed the files.
+  async openUploadSession(params: NewSession, input: { prompt: string; uploadIds: string[]; mentions?: Mention[]; operationKey?: string }) {
+    const account = await this.gateway.login?.account(params.userId)
+    const resolved = await this.resolveNewSession(params)
+    const draft = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
+    const key = `web-upload-session:${input.uploadIds[0]}`
+    const operationKey = input.operationKey ?? key
+    let result: { session: Session; run: Run; event?: SessionEvent } | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const prior = this.box.open<{ id: string }>(key, raw)
+      if (prior) {
+        const session = await tx.getSession(prior.id)
+        const run = session && await tx.findRunByOperationKey(session.id, operationKey)
+        if (!session || !run || session.userId !== draft.userId || session.teamId !== draft.teamId) {
+          throw taskError(409, "Attachment unavailable. Attach the file again.")
+        }
+        result = { session, run }
+        return raw
+      }
+      const session = await tx.createSession(draft)
+      try {
+        const { run, event } = await this.enqueueTurn(tx, session, {
+          ...input, sessionId: session.id, operationKey, userId: session.userId, teamId: session.teamId,
+          interactive: true, loginRevision: account?.revision,
+        })
+        result = { session, run, event }
+        return this.box.seal(key, { id: session.id })
+      } catch (error) {
+        // MemoryStore has no transaction rollback.
+        if (tx instanceof MemoryStore) await tx.deleteSession(session.id)
+        throw error
+      }
+    })
+    const { session, run, event } = result!
+    if (event && !this.durable) {
+      this.bus.emit(`session:${session.id}`, event)
+      void this.executeRun(run, { userId: session.userId, teamId: session.teamId, interactive: true, loginRevision: account?.revision })
+    }
+    return { session, run, event: event ?? null }
+  }
+
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
     if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
@@ -893,7 +937,7 @@ export class SessionOrchestrator {
         () => store.createSession(sessionDraft),
       )
       const { run, event } = await this.enqueueTurn(store, session, {
-        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
+        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploadIds: input.uploadIds,
         ...(input.parentSessionId && { taskOrigin: {
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
@@ -936,9 +980,11 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
+    const runId = `run-${randomUUID()}`
+    const uploads = params.uploadIds && await store.uploads.claim(session, runId, params.uploadIds)
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
     const run = await store.createRun({
-      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
+      id: runId, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -948,6 +994,7 @@ export class SessionOrchestrator {
       ...(params.followup ? { automatic: true } : { userId: params.userId }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
+      ...(uploads && { uploads }),
       ...((params.message || params.followup) && { contextRunId: run.id }),
     })
     await params.onQueued?.(store, run.id, event.seq)
@@ -1495,7 +1542,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const steeringKey = (source || interactive) && !session.botId ? this.steeringKey(session, run.id) : undefined
@@ -1574,6 +1621,8 @@ export class SessionOrchestrator {
     secrets.push(delegation.token)
     const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
+    const files = uploads && uploadAccess(this.config, run.id)
+    if (files) secrets.push(files.token)
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
@@ -1601,7 +1650,8 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
+      slackToken: workspace?.slackToken, steeringKey, uploadAccess: files,
+      inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gitHubRefresh,
@@ -2186,7 +2236,8 @@ export class SessionOrchestrator {
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
-    return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined }
+    const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined }
   }
 
   async deleteSession(sessionId: string) {

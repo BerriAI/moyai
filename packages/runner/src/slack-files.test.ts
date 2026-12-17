@@ -291,3 +291,20 @@ test("only successfully staged images count against one prompt's inline allowanc
   assert.deepEqual([result.inputImages.length, followUp.inputImages.length], [1, 1])
   assert.equal((await readdir(root)).length, 2)
 })
+
+test("oversize inline images get a smaller preview while the staged original stays intact", async t => {
+  const { default: sharp } = await import("sharp")
+  const root = await mkdtemp(join(tmpdir(), "moyai-large-preview-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const original = await sharp({ create: { width: 1850, height: 1300, channels: 3, background: "green" } })
+    .png({ compressionLevel: 0 }).toBuffer()
+  assert.ok(original.length > 6 * 1024 * 1024)
+  const prepare = prepareInputs(root, new AbortController().signal, async () => new Response(original, {
+    headers: { "content-type": "image/png", "content-length": String(original.length), "x-moyai-extension": ".png" },
+  }))
+  const { inputImages } = await prepare("read", { messageId: "msg", files: [{ id: "screenshot" }] })
+  assert.equal(inputImages[0]?.mimeType, "image/jpeg")
+  assert.ok(inputImages[0].data.length < 8 * 1024 * 1024)
+  const [path] = await readdir(root)
+  assert.deepEqual(await readFile(join(root, path)), original)
+})

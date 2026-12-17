@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { UploadIds } from "./uploads.js"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
 
@@ -127,6 +128,7 @@ export const ApprovalSchema = z.object({
 export type Approval = z.infer<typeof ApprovalSchema>
 
 export const CreateSessionInputSchema = z.object({
+  uploadIds: UploadIds.optional(),
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
   mentions: Mentions.optional(),
@@ -141,6 +143,7 @@ export const CreateSessionInputSchema = z.object({
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 
 export const SendMessageInputSchema = z.object({
+  uploadIds: UploadIds.optional(),
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),

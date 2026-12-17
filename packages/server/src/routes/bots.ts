@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
-import { BotSchema } from "@moyai/shared"
+import { BotSchema, UploadIds } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -22,6 +22,7 @@ const BotUpdateSchema = BotSchema.pick({
 }).partial().strict()
 
 const DelegationSchema = z.object({
+  uploadIds: UploadIds.optional(),
   prompt: z.string().trim().min(1, "Enter a task for this bot."),
   parentSessionId: z.string().min(1).optional(),
   operationKey: z.string().min(1).max(256).optional(),

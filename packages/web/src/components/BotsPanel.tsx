@@ -81,9 +81,10 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
 // A lost response can be retried from either composer without starting a second task.
 export function useDelegateTask() {
   const pending = React.useRef<{ prompt: string; key: string } | null>(null)
-  return async (botId: string, prompt: string, parentSessionId?: string) => {
-    if (pending.current?.prompt !== prompt) pending.current = { prompt, key: crypto.randomUUID() }
-    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId)
+  return async (botId: string, prompt: string, parentSessionId?: string, uploadIds?: string[]) => {
+    const draft = JSON.stringify([prompt, uploadIds])
+    if (pending.current?.prompt !== draft) pending.current = { prompt: draft, key: crypto.randomUUID() }
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, uploadIds)
     pending.current = null
     return task.session
   }

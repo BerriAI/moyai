@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
+  ATTACHMENT_PROMPT,
   CreateSessionInputSchema,
   GeneratedImageName,
   OpenSessionPullRequest,
@@ -193,7 +194,7 @@ export function registerSessionRoutes(
     if (input.operationKey?.startsWith(taskFollowupPrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
-    const session = await orchestrator.createSession({
+    const settings = {
       userId: user.id,
       teamId: user.teamId,
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
@@ -203,8 +204,15 @@ export function registerSessionRoutes(
       folderId: input.folderId,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
-    })
-
+    }
+    if (input.uploadIds) {
+      const opened = await orchestrator.openUploadSession(settings, {
+        ...selection, prompt: input.prompt?.trim() ? input.prompt : ATTACHMENT_PROMPT,
+        uploadIds: input.uploadIds, operationKey: input.operationKey,
+      })
+      return reply.status(201).send(opened)
+    }
+    const session = await orchestrator.createSession(settings)
     const started = input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true,
@@ -298,7 +306,8 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
+    // Uploads are bound to their own run and must use its file access token.
+    const steered = !input.uploadIds && !input.mentions?.length && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content,
       modelId: input.modelId,
     })
@@ -308,6 +317,7 @@ export function registerSessionRoutes(
     }
 
     const result = await orchestrator.startWebTurn({
+      uploadIds: input.uploadIds,
       interactive: true,
       sessionId: id,
       prompt: input.content,

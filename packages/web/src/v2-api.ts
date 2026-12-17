@@ -177,7 +177,9 @@ export const api = {
   },
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
+  discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
   createSession: (body: {
+    uploadIds?: string[]
     title?: string
     prompt?: string
     mentions?: Mention[]
@@ -189,10 +191,10 @@ export const api = {
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[]) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploadIds?: string[]) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}` }),
+      body: JSON.stringify({ content, modelId, mentions, uploadIds, operationKey: `op-${uploadIds?.[0] ?? crypto.randomUUID()}` }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
@@ -236,10 +238,10 @@ export const api = {
     req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
-  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string) =>
+  delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, uploadIds?: string[]) =>
     req<{ session: Session; run: Run }>(`/api/bots/${botId}/delegate`, {
       method: "POST",
-      body: JSON.stringify({ prompt, operationKey, parentSessionId }),
+      body: JSON.stringify({ prompt, operationKey, parentSessionId, uploadIds }),
     }),
 
   listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),

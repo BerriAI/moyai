@@ -293,6 +293,19 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
+`CREATE TABLE IF NOT EXISTS web_uploads (
+  id UUID NOT NULL,
+  owner_id TEXT NOT NULL,
+  team_id TEXT,
+  name TEXT NOT NULL,
+  bytes BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  run_id TEXT
+)`,
+`CREATE UNIQUE INDEX IF NOT EXISTS web_upload_session ON web_uploads(session_id, id)`,
+`CREATE UNIQUE INDEX IF NOT EXISTS web_upload_draft ON web_uploads(id) WHERE session_id IS NULL`,
+`CREATE INDEX IF NOT EXISTS web_upload_expiry ON web_uploads(created_at) WHERE session_id IS NULL`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

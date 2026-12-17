@@ -1,4 +1,4 @@
-import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
+import { MAX_UPLOAD_BYTES, GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
@@ -73,6 +73,14 @@ export async function saveAttachment(
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
+export function uploadReader({ url, token }: { url: string; token: string }): ReadInput {
+  return (_messageId, id, signal) => fetch(url, {
+    method: "POST", redirect: "error", signal,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ id }),
+  })
+}
+
 export type InputImage = { type: "image"; data: string; mimeType: string }
 type Prepared = { prompt: string; inputImages: InputImage[] }
 export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>
@@ -85,20 +93,33 @@ type Preview = { path: string; mimeType: string; digest: Buffer }
 async function inlineImages(workspace: string, candidates: Preview[], signal: AbortSignal) {
   const images: InputImage[] = []
   let remaining = GATEWAY_REQUEST_BYTES / 2
+  let count = candidates.filter(Boolean).length
   for (const candidate of candidates) {
     if (signal.aborted) break
     if (!candidate) continue
+    const allowance = Math.floor(remaining / count--)
     try {
       const { handle, size } = await openAttachment(workspace, candidate.path)
       try {
-        const encoded = 4 * Math.ceil(size / 3)
-        if (!size || encoded > remaining) continue
+        if (!size || size > MAX_UPLOAD_BYTES) continue
         const bytes = Buffer.alloc(size)
         const { bytesRead } = await handle.read(bytes)
         // A running agent can change a workspace path between staging and delivery.
         if (bytesRead !== size || !createHash("sha256").update(bytes).digest().equals(candidate.digest)) continue
-        images.push({ type: "image", mimeType: candidate.mimeType, data: bytes.toString("base64") })
-        remaining -= encoded
+        let preview = bytes, mimeType = candidate.mimeType
+        if (4 * Math.ceil(size / 3) > allowance) {
+          // Only shrink the model's copy. Keep the verified original in the workspace.
+          const { default: sharp } = await import("sharp")
+          const edge = Math.min(2048, Math.floor(Math.sqrt(allowance)))
+          preview = await sharp(bytes, { limitInputPixels: 50_000_000 })
+            .rotate().resize(edge, edge, { fit: "inside", withoutEnlargement: true })
+            .flatten({ background: "white" }).jpeg({ quality: 82 }).toBuffer()
+          mimeType = "image/jpeg"
+        }
+        const data = preview.toString("base64")
+        if (data.length > remaining) continue
+        images.push({ type: "image", mimeType, data })
+        remaining -= data.length
       } finally { await handle.close() }
     } catch {
       // Missing or replaced previews never invalidate the rest of the prompt.

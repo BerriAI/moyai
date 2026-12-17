@@ -31,7 +31,7 @@ import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
-import { prepareInputs, type ReadCapture } from "./attachments.js"
+import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
@@ -100,6 +100,7 @@ function collectTurnSecrets(req: {
   steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
+  uploadAccess?: { token?: string }
   sessionLookup?: { token?: string }
   orchestration?: { token?: string }
   hindsight?: { token?: string }
@@ -117,6 +118,7 @@ function collectTurnSecrets(req: {
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
+  if (req.uploadAccess?.token) secrets.push(req.uploadAccess.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
@@ -642,7 +644,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
-    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
+    const readInput = parsed.uploadAccess ? uploadReader(parsed.uploadAccess) : slack && slackInputs(slack)
+    const prepare = prepareInputs(wsRoot, controller.signal, readInput)
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
     }, prepare)
@@ -661,6 +664,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
+    delete parsed.uploadAccess
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
