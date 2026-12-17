@@ -12,18 +12,18 @@ function isCurrentRecentSessionsRequest(
   return accept() && generation === recentSessionsGeneration.current
 }
 
-export async function refreshRecentSessions<T>(
-  listSessions: () => Promise<{ sessions: T }>,
+export async function refreshRecentSessions<T, F = never>(
+  listSessions: () => Promise<{ sessions: T; folders?: F[] }>,
   recentSessionsGeneration: { current: number },
   accept: () => boolean,
-  setSessions: (sessions: T) => void,
+  setSessions: (sessions: T, folders: F[]) => void,
   setRecentSessionsError: (message: string) => void,
 ) {
   const generation = ++recentSessionsGeneration.current
   try {
-    const { sessions } = await listSessions()
+    const { sessions, folders } = await listSessions()
     if (!isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) return
-    setSessions(sessions)
+    setSessions(sessions, folders ?? [])
     setRecentSessionsError("")
   } catch (error) {
     if (isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) {

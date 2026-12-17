@@ -1,16 +1,16 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  BarChart3, Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
+  BarChart3, Bot, BookOpen, Clock3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
-import type { Session } from "@moyai/shared"
+import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
-import { ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory } from "./SessionHistory"
+import { Field, ManagementDialog } from "./ManagementUI"
+import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
@@ -34,6 +34,8 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  folders: SessionFolder[]
+  onOrganized(): Promise<void>
   sessions: Session[]
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
@@ -102,10 +104,11 @@ export function SidebarPane({ title, className, onCollapse, header, children }: 
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  sessions, activeSessionId, onSelectSession, onDeleteSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const slack = React.useContext(SlackSessions)
+  const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
@@ -168,6 +171,9 @@ export function Sidebar({
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
+      </button>
+      <button className="new-folder" title="New folder" aria-label="New folder" onClick={() => setAction({ kind: "New folder" })}>
+        <FolderPlus size={16} />
       </button></div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={14} />
@@ -180,10 +186,12 @@ export function Sidebar({
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
       </div>
     </SidebarPane>}
+    {action && <OrganizeDialog action={action} folders={folders} onClose={() => setAction(undefined)}
+      onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}
       title="Delete session?" footer={<>
         <Button autoFocus variant="ghost" onClick={() => setDeleting(undefined)} disabled={busy}>Cancel</Button>
@@ -206,4 +214,79 @@ export function Sidebar({
   return <aside className="sidebar" aria-label="Sidebar">
     {navigation}
   </aside>
+}
+
+function OrganizeDialog({ action, folders, onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; onClose(): void; onSaved(): Promise<void>
+}) {
+  const [name, setName] = React.useState("folder" in action ? action.folder.name :
+    action.kind === "Rename session" ? action.session.title : "")
+  const current = action.kind === "Move to folder" ? action.session.folderId : null
+  const [destination, setDestination] = React.useState(current ?? (folders.length ? "" : "new"))
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const deleting = action.kind === "Delete folder"
+  const moving = action.kind === "Move to folder"
+  const needsName = !deleting && (!moving || destination === "new")
+  const disabled = busy || (needsName ? !name.trim() : moving && destination === (current ?? ""))
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault()
+    if (disabled) return
+    setBusy(true)
+    setError("")
+    try {
+      switch (action.kind) {
+        case "New folder":
+        case "Rename folder":
+          await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined)
+          break
+        case "Delete folder":
+          await api.deleteFolder(action.folder.id)
+          break
+        case "Rename session":
+          await api.editSession(action.session.id, { title: name.trim() })
+          break
+        case "Move to folder": {
+          let folderId = destination || null
+          if (destination === "new") {
+            folderId = (await api.saveFolder(name.trim())).folder.id
+            setDestination(folderId)
+            await onSaved()
+          }
+          await api.editSession(action.session.id, { folderId })
+          break
+        }
+      }
+      await onSaved()
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn’t save changes. Try again.")
+      setBusy(false)
+    }
+  }
+
+  return <ManagementDialog open title={action.kind} onOpenChange={open => { if (!open && !busy) onClose() }}
+    footer={<>
+      <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
+      <Button form="organize-session" type="submit" variant={deleting ? "destructive" : "default"} disabled={disabled}>
+        {busy ? "Saving…" : deleting ? "Delete folder" : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
+      </Button>
+    </>}>
+    <form id="organize-session" onSubmit={save}>
+      {deleting && <p>Delete “{action.folder.name}”? Its sessions will return to the main list.</p>}
+      {moving && <Field label="Destination">
+        <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
+          <option value="">No folder</option>
+          {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+          <option value="new">New folder…</option>
+        </select>
+      </Field>}
+      {needsName && <Field label={action.kind === "Rename session" ? "Session name" : "Folder name"}>
+        <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
+          maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
+      </Field>}
+      {error && <p role="alert">{error}</p>}
+    </form>
+  </ManagementDialog>
 }

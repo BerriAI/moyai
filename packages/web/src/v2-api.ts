@@ -14,6 +14,7 @@ import type {
   HarnessEntry,
   Run,
   Session,
+  SessionFolder,
   OpenSessionPullRequest,
   SessionGitChanges,
   SessionGitStatus,
@@ -178,7 +179,13 @@ export const api = {
   skill: (name: string, signal: AbortSignal) =>
     req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
 
-  listSessions: () => req<{ sessions: Session[] }>("/api/sessions"),
+  saveFolder: (name: string, id?: string) => req<{ folder: SessionFolder }>(
+    id ? `/api/session-folders/${encodeURIComponent(id)}` : "/api/session-folders",
+    { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
+  deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  editSession: (id: string, change: { title: string } | { folderId: string | null }) =>
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
@@ -314,7 +321,9 @@ export const api = {
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>
-    req("/api/integrations/slack/profile-link", { method: "POST", body: JSON.stringify({ token, allowTools }) }).then(slackChanged),
+    req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
+      method: "POST", body: JSON.stringify({ token, allowTools }),
+    }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
