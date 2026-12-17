@@ -215,7 +215,7 @@
   .composer-actions { flex-wrap: wrap; }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }
-  .composer-tools span { display: inline; }
+  .composer-actions:has(.composer-selects) .composer-tools span { display: inline; }
 }
 @container chat (max-width: 560px) {
   .transcript { padding-inline: 18px; }

@@ -1,6 +1,6 @@
 import React from "react"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, ChevronLeft, MessageSquare, Pencil, Plus, Search, Trash2 } from "lucide-react"
-import type { Bot } from "@moyai/shared"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
+import type { Bot, Mention, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
@@ -18,15 +18,11 @@ const TEMPLATES: Array<BotDraft & { id: string }> = [
 ]
 
 function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
-  const [step, setStep] = React.useState(bot ? 1 : 0)
-  const [templateId, setTemplateId] = React.useState(TEMPLATES[0].id)
-  const [search, setSearch] = React.useState("")
   const [draft, setDraft] = React.useState<BotDraft>(bot ?? TEMPLATES[0])
   const [busy, setBusy] = React.useState(false)
   const [limit, setLimit] = React.useState(String(bot?.maxChildSessions ?? 5))
   const [enabled, setEnabled] = React.useState(bot?.enabled ?? true)
   const [error, setError] = React.useState("")
-  const templates = TEMPLATES.filter(t => `${t.name || "Start from scratch"} ${t.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!draft.name.trim() || !limit.trim() || busy) return
@@ -38,53 +34,45 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
-    title={bot ? "Edit bot" : step === 0 ? "Choose a template" : "New bot"}
-    footer={step === 1 && <>
-      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setStep(0)}><ChevronLeft />Back</Button>}
-      <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
-        {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
-      </Button>
-    </>}>
-    {step === 0 ? <div className="bot-template-picker">
-      <SearchField value={search} onChange={setSearch} placeholder="Search templates" />
-      <div role="group" aria-label="Bot templates">
-        {templates.map(t => <button key={t.id} type="button" className="bot-template" onClick={() => {
-          if (templateId !== t.id) { setTemplateId(t.id); setDraft(t) }
-          setStep(1)
-        }}>
-          <BotAvatar bot={t} />
-          <span><strong>{t.name || "Start from scratch"}</strong>{t.description && <small>{t.description}</small>}</span>
-          <ArrowRight size={15} />
-        </button>)}
-        {!templates.length && <p className="management-muted">No matching templates.</p>}
+    title={bot ? "Edit bot" : "New bot"}
+    footer={<Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
+      {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
+    </Button>}>
+    <form id="bot-editor" className="management-form" onSubmit={save}>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+      <div className="bot-identity">
+        <BotAvatar bot={draft} />
+        <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
-    </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
-        {error && <ErrorNotice>{error}</ErrorNotice>}
-        <div className="bot-identity">
-          <BotAvatar bot={draft} />
-          <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
-        </div>
-        <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
+      <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
+      <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
+        <summary>Instructions and settings</summary>
+        {!bot && <Field label="Template">
+          <select defaultValue="custom" onChange={event => {
+            const template = TEMPLATES.find(item => item.id === event.target.value)
+            if (template) setDraft(current => ({ ...template, name: current.name || template.name }))
+          }}>
+            {TEMPLATES.map(item => <option key={item.id} value={item.id}>{item.name || "Custom"}</option>)}
+          </select>
+        </Field>}
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
-        <details className="management-details" onInvalid={event => { event.currentTarget.open = true }}>
-          <summary>Background tasks</summary>
-          <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
-            <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
-          </Field>
-        </details>
-        {bot && <label className="management-check"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />Enabled</label>}
-      </form>}
+        <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
+          <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
+        </Field>
+      </details>
+      {bot && <label className="management-check"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />Enabled</label>}
+    </form>
   </ManagementDialog>
 }
 
 // A lost response can be retried from either composer without starting a second task.
 export function useDelegateTask() {
-  const pending = React.useRef<{ prompt: string; key: string } | null>(null)
-  return async (botId: string, prompt: string, parentSessionId?: string, uploadIds?: string[]) => {
-    const draft = JSON.stringify([prompt, uploadIds])
-    if (pending.current?.prompt !== draft) pending.current = { prompt: draft, key: crypto.randomUUID() }
-    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, uploadIds)
+  const pending = React.useRef<{ draft: string; key: string } | null>(null)
+  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[], uploadIds?: string[]) => {
+    const draft = JSON.stringify([prompt, mentions, uploadIds])
+    if (pending.current?.draft !== draft) pending.current = { draft, key: crypto.randomUUID() }
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions, uploadIds)
     pending.current = null
     return task.session
   }
@@ -171,7 +159,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
     {chat.error && <ErrorNotice>{chat.error}</ErrorNotice>}
     {loading ? <p className="management-muted" role="status">Loading bots…</p>
       : error && bots.length === 0 ? null
-      : bots.length === 0 ? <EmptyState icon={BotIcon} title="No bots yet" description="Give a bot instructions you can reuse in chat or automations." />
+      : bots.length === 0 ? <EmptyState icon={BotIcon} title="No bots yet" description="Choose a name and an icon to start chatting." />
       : <>
         <div className="management-toolbar">
           <SearchField value={search} onChange={setSearch} placeholder="Search bots" />
@@ -201,6 +189,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
     {editing && <BotEditor open onClose={() => setEditing(null)} bot={editing === "new" ? undefined : editing}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
+        if (editing === "new") void chat.open(saved)
         window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
     <BotTaskDialog bot={active} onClose={() => setActive(null)} onOpenSession={onOpenSession} />
@@ -250,4 +239,87 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
     </button>)}
     {chat.error && <ErrorNotice>{chat.error}</ErrorNotice>}
   </section>
+}
+
+export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse }: {
+  collapse?: React.ReactNode
+  current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
+}) {
+  const [bots, setBots] = React.useState<Bot[]>([])
+  const [creating, setCreating] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const chat = useBotChat(onOpenSession)
+  React.useEffect(() => {
+    let active = true
+    void api.listBots().then(({ bots }) => {
+      if (active) setBots(bots.filter(bot => bot.enabled))
+    }).catch(e => { if (active) setError(errorMessage(e)) })
+    return () => { active = false }
+  }, [current.botId])
+  const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
+  return <>
+    <header>
+      <h2>Bots</h2>
+      <Button variant="ghost" size="icon" aria-label="New bot" title="New bot" onClick={() => setCreating(true)}><Plus size={17} /></Button>
+      {collapse}
+    </header>
+    {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
+    <div className="bot-sidebar-list">
+      {bots.map(bot => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
+        aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
+        onClick={() => void chat.open(bot)}>
+        <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+      </button>)}
+      {tasks.length > 0 && <>
+        <h3>Sessions</h3>
+        {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}
+          aria-current={task.id === current.id ? "page" : undefined}>
+          <span className="session-title">{task.title}</span>
+        </button>)}
+      </>}
+    </div>
+    <button className="sidebar-link" onClick={onManage}>Manage bots</button>
+    {creating && <BotEditor open onClose={() => setCreating(false)} onSaved={saved => {
+      setBots(old => [saved, ...old])
+      window.dispatchEvent(new Event("moyai:bots-updated"))
+      void chat.open(saved)
+    }} />}
+  </>
+}
+
+export function BotSlack({ botId, sessionId }: { botId: string; sessionId: string }) {
+  const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState(() => new URLSearchParams(window.location.search).get("bot_slack_error") || "")
+  React.useEffect(() => {
+    let active = true
+    const url = new URL(window.location.href)
+    if (url.searchParams.has("bot_slack_error")) {
+      url.searchParams.delete("bot_slack_error")
+      window.history.replaceState(window.history.state, "", url)
+    }
+    void api.botSlack(botId).then(result => { if (active) setStatus(result) })
+      .catch(e => { if (active) setError(errorMessage(e)) })
+    return () => { active = false }
+  }, [botId])
+  async function add() {
+    setBusy(true)
+    try {
+      if (!status?.available) return setError("Ask an admin to connect Slack to Moyai first.")
+      const result = await api.addBotToSlack(botId, sessionId)
+      if ("url" in result) window.location.assign(result.url)
+      else setStatus({ ...status, name: result.name })
+    } catch (e) { setError(errorMessage(e)) }
+    finally { setBusy(false) }
+  }
+  return <>
+    {status?.name ? <span className="bot-slack-name" title="Mention this bot in a channel to start a thread. Editing or deleting a mention may still leave the original task running.">
+      <Slack size={15} />@{status.name}
+    </span> : status && status.owner !== false && <Button variant="outline" size="sm" disabled={busy} onClick={() => void add()}>
+      <Slack size={15} />{busy ? "Connecting…" : "Add to Slack"}
+    </Button>}
+    <ManagementDialog open={!!error} title="Add to Slack" onOpenChange={open => { if (!open) setError("") }}>
+      <p>{error}</p>
+    </ManagementDialog>
+  </>
 }

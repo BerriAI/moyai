@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { INPUT_TRANSFER_TIMEOUT_MS, SteeringOutcome, type Session } from "@moyai/shared"
+import { botContext, firstTaskMessageKey } from "./tasks.js"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
@@ -47,8 +48,8 @@ export async function steer(
   const id = steeringOperationId(sessionId, operationKey)
   const previous = box.open<Attempt>(id, await store.getGatewayGrant(id))
   if (await store.hasWebhookDelivery(id)) return "injected"
-  if (session.teamId !== input.teamId || session.status === "archived" || session.taskKey || session.automationId
-    || session.botId || session.isBotChat) return input.webFollowup && !previous ? "pending" : "uncertain"
+  if (session.teamId !== input.teamId || session.status === "archived" || session.automationId
+    || ((session.botId || session.isBotChat || session.taskKey) && (!input.webFollowup || !(await botContext(store, session))?.personal))) return input.webFollowup && !previous ? "pending" : "uncertain"
   const turn = await store.openTurn(sessionId)
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
@@ -80,6 +81,10 @@ export async function steer(
     if (input.webFollowup) {
       alreadyInjected = await tx.hasWebhookDelivery(id)
       alreadyQueued = Boolean(await tx.findRunByOperationKey(sessionId, operationKey))
+      if (!alreadyQueued && session.botId && session.taskKey) {
+        const first = active.operationKey === session.taskKey ? active : await tx.findRunByOperationKey(session.id, session.taskKey)
+        alreadyQueued = !!first && await firstTaskMessageKey(tx, first) === operationKey
+      }
       if (alreadyInjected || alreadyQueued) return raw
     }
     const prior = box.open<Attempt>(id, raw)
