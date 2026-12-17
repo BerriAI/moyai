@@ -238,3 +238,11 @@ resources:
 
 networkPolicy:
   enabled: false
+  sandbox:
+    # Allow sandbox-to-sandbox ACP (TCP 8788) and sandbox-to-control-plane MCP (TCP 8787).
+    enabled: false
+    # Namespace where sandbox pods run (defaults to the chart release namespace when empty).
+    namespace: ""
+    # Pod selector matching sandbox runner pods.
+    podSelector: {}
+    acpPort: 8788

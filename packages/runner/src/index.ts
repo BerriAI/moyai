@@ -35,6 +35,7 @@ import { prepareInputs, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import {
@@ -100,7 +101,9 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   sessionLookup?: { token?: string }
+  orchestration?: { token?: string }
   hindsight?: { token?: string }
+  acpPeerToken?: string
   env?: Record<string, string>
   gitHubRefresh?: { capability: string }
 }): string[] {
@@ -115,7 +118,9 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
+  if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
+  if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
   }
@@ -164,6 +169,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
+  const acpPeer = registerAcpServer(app, {
+    activity,
+    currentTurn: () => turn,
+    currentSteering: () => steering,
+  })
   let turnAdmissionScope = randomUUID()
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
@@ -440,6 +450,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await computer?.reset()
       turn = undefined
       steering = undefined
+      acpPeer.clear()
       restorePending = false
       await rm(restoreMarker, { force: true })
       admissions.clear()
@@ -637,6 +648,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }, prepare)
     steering = input
     turn = stream
+    if (parsed.acpPeerToken) {
+      acpPeer.bind({
+        sessionId: parsed.sessionId,
+        writerEpoch: parsed.writerEpoch,
+        token: parsed.acpPeerToken,
+        harnessId: parsed.harness.id,
+        nativeSessionId: parsed.nativeSessionId ?? null,
+        activeRunId: parsed.runId,
+      })
+    }
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
@@ -786,6 +807,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
           stream.finish()
         } finally {
+          acpPeer.finishRun(parsed.runId)
           activity.finishRun(parsed.runId)
         }
       })

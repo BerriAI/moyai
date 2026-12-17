@@ -16,7 +16,77 @@ spec:
   ingress:
     - ports:
         - protocol: TCP
-          port: 8787
+          port: {{ .Values.service.port | default 8787 }}
   egress:
     - {}
+{{- if .Values.networkPolicy.sandbox.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "moyai.fullname" . }}-sandbox-acp
+  namespace: {{ .Values.networkPolicy.sandbox.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "moyai.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    {{- with .Values.networkPolicy.sandbox.podSelector }}
+    matchLabels:
+      {{- toYaml . | nindent 6 }}
+    {{- else }}
+    {}
+    {{- end }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Peer sandbox-to-sandbox ACP traffic
+    - from:
+        - podSelector:
+            {{- with .Values.networkPolicy.sandbox.podSelector }}
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+    # Moyai control plane to sandbox runner traffic
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+  egress:
+    - to:
+        - podSelector:
+            {{- with .Values.networkPolicy.sandbox.podSelector }}
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.sandbox.acpPort | default 8788 }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "moyai.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port | default 8787 }}
+    - {}
+{{- end }}
 {{- end }}
