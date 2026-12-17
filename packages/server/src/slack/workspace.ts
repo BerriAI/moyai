@@ -6,6 +6,7 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { SlackPendingMentions } from "./pending.js"
 import { harnessLogoUrl, parseSlackClick, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, type SlackThread } from "./thread.js"
@@ -266,6 +267,19 @@ function stripBotMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").trim()
 }
 
+// Only the Slack error code is safe to log. Never log the message or response
+// body, which can carry request details, and never tokens or headers.
+function slackErrorCode(error: unknown): string {
+  if (error && typeof error === "object") {
+    const data = (error as { data?: unknown }).data
+    if (data && typeof data === "object" && typeof (data as { error?: unknown }).error === "string") {
+      return (data as { error: string }).error
+    }
+    if (typeof (error as { code?: unknown }).code === "string") return (error as { code: string }).code
+  }
+  return "unknown_error"
+}
+
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
   const client = new WebClient(botToken, { ...slackClientOptions, timeout: 3_000 })
   await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
@@ -344,6 +358,7 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly commands: SlackSessionCommands
   private readonly profiles: SlackProfiles
+  private readonly pendingMentions: SlackPendingMentions
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
@@ -375,6 +390,11 @@ export class SlackWorkspace {
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.pendingMentions = new SlackPendingMentions(store, this.box)
+    this.messages.onSenderLinked = (installation, senderId) => {
+      void this.resumePendingMentions(installation, senderId)
+        .catch(() => console.warn("Slack pending mention resume failed"))
+    }
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     this.profiles = new SlackProfiles(store, this.box)
@@ -432,6 +452,9 @@ export class SlackWorkspace {
       const changed = subtype === "message_deleted" ? previous : subtype === "message_changed" ? message : null
       if (typeof channel === "string" && isRecord(changed) && typeof changed.ts === "string") {
         await this.inbox.cancel(settings.installation, channel, changed.ts)
+        if (typeof changed.user === "string") {
+          await this.pendingMentions.remove(settings.installation, changed.user, channel, changed.ts)
+        }
       }
       await this.threads.record(settings.installation, payload.event, payload.event_id)
     }
@@ -748,7 +771,7 @@ export class SlackWorkspace {
     return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
   }
 
-  private async offerProfileLink(installation: string, workspaceId: string, target: SlackTarget) {
+  private async offerProfileLink(installation: string, workspaceId: string, target: SlackTarget, request: SlackRequest) {
     const botToken = await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
     const pending = await this.messages.issueProfileLink(installation, target.senderId, Date.now() + profileLinkTtlMs)
@@ -757,8 +780,33 @@ export class SlackWorkspace {
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
-    await this.deliverEphemeral(botToken, target,
-      `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted, confirm the link, then mention me again. This link expires shortly.`)
+    // Park plain prompts only. A command run long after it was typed would
+    // change a session or record feedback the sender no longer expects.
+    const park = !request.command && Boolean(request.message.text.trim())
+    const followUp = park ? "I’ll pick up this request once you’re linked." : "Then send your request again."
+    try {
+      await this.deliverEphemeral(botToken, target,
+        `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${followUp} This link expires shortly.`)
+    } catch (error) {
+      console.warn("Slack link notice delivery failed",
+        { channel: request.channel, ts: request.ts, error: slackErrorCode(error) })
+      throw error
+    }
+    console.info("Slack link notice delivered", { channel: request.channel, ts: request.ts })
+    // The notice promises to pick the request up, so park it only once the
+    // notice is out. Completing the link starts it through the normal flow.
+    if (park) await this.pendingMentions.save(request)
+  }
+
+  // Starts the sender's parked mentions as if each had just arrived, then
+  // drops them. Expired entries never run.
+  private async resumePendingMentions(installation: string, senderId: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || settings.installation !== installation) return
+    for (const request of await this.pendingMentions.take(installation, senderId)) {
+      await this.dispatch(request, settings).catch(() =>
+        console.warn("Slack pending mention dispatch failed", { channel: request.channel, ts: request.ts }))
+    }
   }
 
   async confirmProfileLink(token: string, user?: Pick<AuthUser, "id" | "teamId">, allowTools = false): Promise<SlackProfileLinkPreview> {
@@ -796,8 +844,15 @@ export class SlackWorkspace {
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)
-    else await this.deliverEphemeral(token, target, text, link, blocks)
+    try {
+      if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)
+      else await this.deliverEphemeral(token, target, text, link, blocks)
+    } catch (error) {
+      console.warn("Slack requester notice delivery failed",
+        { channel: target.channel, ts: target.threadTs ?? "", error: slackErrorCode(error) })
+      throw error
+    }
+    console.info("Slack requester notice delivered", { channel: target.channel, ts: target.threadTs ?? "" })
   }
 
   /**
@@ -973,7 +1028,7 @@ export class SlackWorkspace {
       offerProfileLink: isMention && !direct
         ? () => this.offerProfileLink(settings.installation, settings.workspaceId!, {
           ...target, threadTs: threadTs !== ts ? threadTs : undefined,
-        })
+        }, request)
         : undefined,
     }
     try {

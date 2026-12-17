@@ -699,12 +699,23 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       assert.ok(body && !Object.hasOwn(body, "thread_ts"))
     }
     const text = String(body?.text)
-    assert.match(text, /confirm the link, then mention me again/)
+    assert.match(text, /confirm the link/)
+    assert.match(text, /pick up this request/)
     assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
     const url = new URL(text.match(/^<([^|]+)\|/)![1])
     assert.equal(url.origin, devConfig.publicUrl)
     assert.equal(url.search, "")
     return new URLSearchParams(url.hash.slice(1)).get("slack_profile_link")!
+  }
+  const waitFor = async (condition: () => boolean) => {
+    for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(condition())
+    // Let trailing thread-status updates land before counting Slack calls again.
+    let count
+    do {
+      count = calls.mock.callCount()
+      await new Promise(resolve => setTimeout(resolve, 25))
+    } while (calls.mock.callCount() !== count)
   }
   try {
     await workspace.saveApp(null, appCreds)
@@ -743,27 +754,34 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(starts.length, 0)
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
+    // Completing the link starts the parked mention in its original thread.
+    await waitFor(() => starts.length === 1)
+    assert.equal(starts[0].prompt, "first prompt")
+    assert.equal(starts[0].userId, "user-dev")
+    assert.equal(starts[0].interactive, false)
     assert.equal(calls.mock.calls.filter(call => call.arguments[0] === "users.info").length, usersInfoCountBeforeRedeem)
     const used = await post(app, preview, token)
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)
     await workspace.handleEvent(slackEvent("mention again", "channel"))
-    assert.equal(starts.length, 1)
-    assert.equal(starts[0].userId, "user-dev")
-    assert.equal(starts[0].interactive, false)
+    await waitFor(() => starts.length === 2)
+    assert.equal(starts[1].prompt, "mention again")
 
     active = false
     await offer("U2", "1700.300", "1700.300")
-    assert.equal(starts.length, 1)
+    assert.equal(starts.length, 2)
     active = true
 
     revision = "password:1:team-default"
     const replacement = await offer("U2", "1700.400", "1700.400")
-    assert.equal(starts.length, 1)
-    assert.equal((await post(app, redeem, replacement)).statusCode, 200)
-    await signedEvent(app, slackEvent("hi", "channel", "U2", { ts: "1700.410" }))
     assert.equal(starts.length, 2)
-    assert.equal(starts[1].loginRevision, revision)
+    assert.equal((await post(app, redeem, replacement)).statusCode, 200)
+    // Relinking resumes every parked mention once, oldest first.
+    await waitFor(() => starts.length === 4)
+    assert.deepEqual(starts.slice(2).map(start => start.operationKey), ["C1:1700.300", "C1:1700.400"])
+    await signedEvent(app, slackEvent("hi", "channel", "U2", { ts: "1700.410" }))
+    await waitFor(() => starts.length === 5)
+    assert.equal(starts.at(-1)?.loginRevision, revision)
 
     const preferences = await app.inject({ method: "PATCH", url: "/api/integrations/slack/preferences",
       payload: { allowOrganization: false } })
@@ -797,6 +815,95 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
   } finally {
     await workspace.close()
     await Promise.all([app.close(), unauthenticated.close()])
+  }
+})
+
+test("an unlinked mention parks once, resumes after linking, and never runs after its TTL", async t => {
+  const devConfig = { ...config, authMode: "dev" as const }
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(
+    devConfig, store, createSandboxProvider(devConfig), createCheckpointStorage(devConfig), new LiteLLMGateway(devConfig),
+  )
+  const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
+  const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
+  const ephemerals: Array<{ target: SlackTarget; text: string }> = []
+  const dms: Array<{ target: SlackTarget; text: string }> = []
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const workspace = new SlackWorkspace(
+    store, devConfig, {
+      createSession: sessions.createSession.bind(sessions),
+      watchEvents: sessions.watchEvents.bind(sessions),
+      async startTurn(params) {
+        const existing = params.operationKey ? runsByOp.get(`${params.sessionId}:${params.operationKey}`) : undefined
+        if (existing) return { run: existing, deduplicated: true }
+        starts.push(params)
+        const run = RunSchema.parse({
+          ...params, id: randomUUID(), status: "completed", modelId: devConfig.defaultModel,
+          harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+        })
+        if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
+        await store.createRun(run)
+        await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
+        return { run, deduplicated: false }
+      },
+    },
+    {
+      account: async userId => ({
+        user: { id: userId, email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default" }, revision: "r1",
+      }),
+      hasActiveGrant: async (_userId, expected) => expected === "r1",
+    },
+    async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
+    async () => ({ botToken: "oauth-bot-token" }),
+    undefined,
+    async (_botToken, target, text) => { dms.push({ target, text }) },
+    async (_botToken, target, text) => { ephemerals.push({ target, text }) },
+    async () => {},
+  )
+  try {
+    await workspace.saveApp(null, appCreds)
+    await installOAuth(workspace)
+    const { installation } = (await workspace.current())!
+    const box = new SecretBox(devConfig.sessionSecret)
+    const pendingKey = (sender: string) => `slack:pending-mention:${installation}:${sender}`
+
+    // A duplicate delivery of an unlinked mention sends one notice and parks one request, without a run.
+    const mention = slackEvent("ship the fix", "channel", "U2", { ts: "1700.100" })
+    await workspace.handleEvent(mention)
+    await workspace.handleEvent(mention)
+    assert.equal(starts.length, 0)
+    assert.equal(ephemerals.length, 1)
+    assert.match(ephemerals[0].text, /Link your Slack profile to Moyai/)
+    const parked = box.open<Record<string, unknown>>(pendingKey("U2"), await store.getGatewayGrant(pendingKey("U2")))
+    assert.deepEqual(Object.keys(parked ?? {}), ["C1:1700.100"])
+
+    // Completing the link starts the parked mention in its original thread, then clears it.
+    const token = ephemerals[0].text.match(/slack_profile_link=([^>)]+)/)![1]
+    await workspace.confirmProfileLink(token, { id: "user-dev", teamId: "team-default" })
+    for (let i = 0; i < 200 && !starts.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].prompt, "ship the fix")
+    assert.equal(starts[0].operationKey, "C1:1700.100")
+    const session = await store.getSession(starts[0].sessionId)
+    const thread = session && await workspace.threadFor(session)
+    assert.equal(thread?.channel, "C1")
+    assert.equal(thread?.threadTs, "1700.100")
+    assert.equal(await store.getGatewayGrant(pendingKey("U2")), null)
+
+    // A parked mention past its TTL is dropped when the sender links later.
+    await workspace.handleEvent(slackEvent("stale request", "channel", "U3", { ts: "1700.200" }))
+    assert.equal(ephemerals.length, 2)
+    assert.ok(box.open(pendingKey("U3"), await store.getGatewayGrant(pendingKey("U3"))))
+    now += 61 * 60_000
+    await workspace.handleEvent(slackEvent("link", "im", "U3", { ts: "1700.300" }))
+    const code = dms.at(-1)!.text.split("`")[1]
+    await workspace.messages.link(installation, code, { id: "user-two", subject: "user-two", teamId: "team-default" }, false)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(starts.length, 1)
+    assert.equal(await store.getGatewayGrant(pendingKey("U3")), null)
+  } finally {
+    await workspace.close()
   }
 })
 

@@ -202,6 +202,8 @@ export class WorkspaceMessages {
   private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
+  /** Invoked after a sender completes account linking, so the channel can resume parked requests. */
+  onSenderLinked?: (installation: string, senderId: string) => void
 
   constructor(
     private readonly channel: { id: string; name: string },
@@ -239,6 +241,7 @@ export class WorkspaceMessages {
         allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
+    this.onSenderLinked?.(installation, sender)
     return { allowOrganization: allowOrganization !== false }
   }
 
@@ -449,6 +452,7 @@ export class WorkspaceMessages {
         allowOrganization: steeringPreference(previous, account),
       })
     })
+    this.onSenderLinked?.(installation, sender)
   }
 
   private seenKey(installation: string) {
