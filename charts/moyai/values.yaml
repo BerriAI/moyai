@@ -150,6 +150,8 @@ gateway:
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""
   defaultModel: "anthropic/claude-fable-5"
+  requestTagsEnabled: true
+  extraRequestTags: []
   # Existing Kubernetes Secret with key LITELLM_API_KEY
   existingSecret: ""
 
