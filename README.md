@@ -1,0 +1,1 @@
+Demo media for PR #1280 (harness logos). This branch holds PR media only - do not merge.
