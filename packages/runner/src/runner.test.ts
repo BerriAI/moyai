@@ -35,7 +35,15 @@ describe("@moyai/runner", () => {
       if (previous.fence === undefined) delete process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID
       else process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID = previous.fence
     })
-    for (const target of [undefined, randomUUID(), sandboxId]) {
+    for (const target of [undefined, randomUUID()]) {
+      const result = await app.inject({
+        method: "GET", url: "/activity",
+        headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},
+      })
+      assert.equal(result.statusCode, 409)
+      assert.equal(result.json().code, "STALE_WRITER")
+    }
+    for (const target of [undefined, randomUUID()]) {
       const result = await app.inject({
         method: "POST", url: "/checkpoint",
         headers: target ? { [RUNNER_SANDBOX_ID_HEADER]: target } : {},

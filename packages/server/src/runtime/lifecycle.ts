@@ -1791,7 +1791,7 @@ export class SessionOrchestrator {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
               activity = await withPreSubmitSpan("activity_probe", () =>
                 checkAdmission && !recovery ? probe().catch(probe) : probe()).catch(error => {
-                if (checkAdmission && !isUnusableSandbox(error)) throw new RunnerBusy()
+                if (checkAdmission && !(error instanceof StaleRunnerIdentity)) throw new RunnerBusy()
                 throw error
               })
               if (openSandbox) {

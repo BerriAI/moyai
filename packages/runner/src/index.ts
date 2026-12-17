@@ -508,9 +508,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (isRestorePending()) {
       throw new StaleWriterError("Workspace restore did not complete")
     }
-    if (requireSandboxId && activity.getActivity().sessionId !== parsed.sessionId) {
-      throw new StaleWriterError("Checkpoint requires an existing session binding")
-    }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
     resetting = true
     try {
