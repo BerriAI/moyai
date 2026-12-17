@@ -1988,7 +1988,8 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
+                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
+                      ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,

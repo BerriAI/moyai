@@ -10,7 +10,7 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Never monitor a background shell command with fixed sleeps or repeated polling commands. " +
   "Use the shell's background mode with fresh workspace paths for the log and atomic exit-status file, for example: " +
   "(cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. " +
-  "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
+  "Then call wait_for_task with the absolute workspace paths of the status and log files, " +
   "to pause until the command exits, the pattern appears, or the bounded timeout lapses."
 
 // Observed on Codex: jobs detached with a bare '&' or under setsid did not
@@ -31,7 +31,7 @@ export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
   CODEX_BACKGROUND_WAIT_EXAMPLE + ". " +
   "Run that wrapper with your exec tool's managed background mode when it offers one, so the call yields while the " +
   "wrapper keeps running; otherwise run it in the foreground and let the call return when the job ends. " +
-  "Then call wait_for_task with the absolute status and log paths under that shell's working directory, " +
+  "Then call wait_for_task with the absolute workspace paths of the status and log files, " +
   "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " +
   "A healthy quiet job writes no status until it exits, so a missing status file or an empty log is not a failure " +
   "by itself, and an exec call that yielded with the wrapper still running has not ended. Suspect a broken launch " +
@@ -39,8 +39,13 @@ export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
   "the log and the job's own effects first: the job may have run with only the status write lost, so never " +
   "automatically rerun a command whose outcome you have not verified, and never blindly retry the wait."
 
-export function backgroundWaitInstructions(harnessCommand: string) {
-  return harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+function waitFileLocation(workspace: string) {
+  return `Create the log and status files inside the Moyai workspace (${workspace}), not in /tmp or a hidden directory.`
+}
+
+export function backgroundWaitInstructions(harnessCommand: string, workspace?: string) {
+  const instructions = harnessCommand === "codex-acp" ? CODEX_BACKGROUND_WAIT_INSTRUCTIONS : BACKGROUND_WAIT_INSTRUCTIONS
+  return workspace === undefined ? instructions : `${waitFileLocation(workspace)} ${instructions}`
 }
 
 const POLL_MS = 250
@@ -93,9 +98,10 @@ function waitMcp(workspace: string, signal: AbortSignal) {
   server.registerTool("wait_for_task", {
     description: "Wait for a background shell command instead of fixed sleeps. Watches a workspace log and the " +
       "atomic exit-status file its wrapper writes, for example: (cmd) > task.log 2>&1; " +
-      "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Pass absolute paths under the shell's " +
-      "working directory. Returns when the status file appears, " +
-      "a literal pattern shows up in the log, or the bounded timeout lapses. Regular, non-hidden workspace files only.",
+      "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Pass absolute workspace paths. " +
+      "Returns when the status file appears, " +
+      "a literal pattern shows up in the log, or the bounded timeout lapses. Regular files only. " +
+      waitFileLocation(workspace),
     inputSchema: WaitInput,
     // Approval routers (Codex MCP Auto mode) treat an absent hint as writable
     // and hold the call for review, which defeats an unattended wait. The tool
@@ -132,7 +138,8 @@ function waitMcp(workspace: string, signal: AbortSignal) {
       }
     } catch {
       if (active.aborted) return failure("The wait ended with the turn. The background task may still be running.")
-      return failure("Watch regular, non-hidden files inside the workspace.")
+      return failure("Watch regular, non-hidden files inside the workspace. " + waitFileLocation(workspace) +
+        " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it.")
     }
   })
   return server
