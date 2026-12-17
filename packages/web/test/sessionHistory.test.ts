@@ -24,6 +24,31 @@ test("background activity cannot reorder history or take the place of a preview"
   assert.equal(rows[2].preview, "")
 })
 
+test("nests child sessions under their parent; orphans stay top-level", () => {
+  const parent = { ...first, id: "parent", title: "Build the dashboard" }
+  const child = { ...first, id: "child", title: "Write the API layer", parentSessionId: "parent",
+    status: "running" as const, lastUserMessage: { at: later, text: "Write the API layer" } }
+  const orphan = { ...first, id: "orphan", title: "Stray child", parentSessionId: "missing" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {},
+  }))
+  // The child renders inside the parent's group, under the parent's day, labelled as a child.
+  assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
+  assert.match(markup, /session-children[^>]*>.*Write the API layer/s)
+  assert.match(markup, /Child</)
+  // Only the parent and the orphan appear as top-level rows (child is newer but must not lead).
+  const topLevel = markup.split('class="session-children"')[0]
+  assert.match(topLevel, /Build the dashboard/)
+  assert.doesNotMatch(topLevel, /Write the API layer</)
+  assert.match(markup, /Stray child/)
+  // Search results stay flat so the first visible row is the one Enter opens (results[0]).
+  const flatMarkup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, child, orphan], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {},
+  }))
+  assert.doesNotMatch(flatMarkup, /class="session-children"/)
+  assert.ok(flatMarkup.indexOf("Write the API layer") < flatMarkup.indexOf("Build the dashboard"))
+})
+
 test("keeps Slack formatting out of the title and avoids repeating an automatic title", () => {
   const session = { ...first, title: "Slack · *Example* [5:42 PM] Fix preview", status: "waiting_approval" as const,
     lastUserMessage: { at: later, text: "Fix preview on mobile" } }

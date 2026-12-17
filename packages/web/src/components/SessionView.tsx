@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, FileCode, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -7,7 +7,7 @@ import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
-import { SessionStatus } from "./SessionStatus"
+import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
@@ -258,11 +258,19 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
+  const childSessions = sessions
+    .filter(item => item.parentSessionId === session.id)
+    .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const isSlack = slack.has(session.id)
   return (
     <div className="conversation">
       <header className="topbar">
         <div className="session-heading">
+          {parent && !session.taskKey && <>
+            <button type="button" className="parent-crumb" title={`Open parent session: ${parent.title}`}
+              onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
+            <ChevronRight size={13} className="crumb-separator" aria-hidden />
+          </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {isSlack ? session.title.replace(/^Slack · /, "") : session.title}
@@ -287,6 +295,18 @@ export function SessionView({
           {session.isBotChat && session.botId && <BotSlack key={session.id} botId={session.botId} sessionId={session.id} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
+          {childSessions.length > 0 && <details key={`children-${session.id}`} className="changed-files child-sessions session-activity">
+            <summary><GitBranch size={15} aria-hidden />{childSessions.length} child session{childSessions.length === 1 ? "" : "s"}</summary>
+            <ul aria-label="Child sessions">
+              {childSessions.map(child => <li key={child.id}>
+                <button type="button" onClick={() => onSelectSession(child.id)}>
+                  <span className="session-state" data-status={child.status} aria-hidden />
+                  <span className="session-title">{child.title}</span>
+                  <small>{sessionStatus[child.status]}</small>
+                </button>
+              </li>)}
+            </ul>
+          </details>}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
             <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
             <ul aria-label="Changed files">
