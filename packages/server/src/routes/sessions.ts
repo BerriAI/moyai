@@ -198,7 +198,7 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
     const uploads = input.uploadIds
-    // A file belongs to the first chat it is sent in. A retry needs the key that finds that chat again.
+    // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
     if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
 
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
@@ -229,8 +229,8 @@ export function registerSessionRoutes(
           userId: user.id,
           teamId: user.teamId,
         }).catch(async error => {
-          // A refused first message leaves no empty chat behind. Any other failure keeps the chat for the retry.
-          if (error.statusCode < 500) await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          // A refused first message leaves no empty chat behind.
+          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
           throw error
         })
       : null

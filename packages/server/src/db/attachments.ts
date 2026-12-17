@@ -173,24 +173,20 @@ type Import = Promise<Buffer[] | undefined>
 export class MemoryAttachments implements AttachmentStore {
   private sessions = new Map<string, Map<string, Import>>()
 
-  // Keyed like the table: a file by its id, a fork's copy by a new one.
-  private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; sessionId?: string }>()
+  private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; chats: Set<string> }>()
 
+  // Nothing here can undo a failed send. A file is never deleted with a chat: it goes back to its uploader's unsent files and expires there.
   delete(sessionId: string) {
     this.sessions.delete(sessionId)
-    for (const [key, held] of this.uploads) if (held.sessionId === sessionId) this.uploads.delete(key)
+    for (const held of this.uploads.values()) held.chats.delete(sessionId)
   }
 
   copyUploads(sessionId: string, targetId: string) {
-    for (const held of [...this.uploads.values()]) if (held.sessionId === sessionId) this.uploads.set(randomUUID(), { ...held, sessionId: targetId })
-  }
-
-  private find(id: string, sessionId?: string) {
-    return [...this.uploads.values()].find(held => held.file.id === id && held.sessionId === sessionId)
+    for (const held of this.uploads.values()) if (held.chats.has(sessionId)) held.chats.add(targetId)
   }
 
   private trim(owner: Owner) {
-    const drafts = [...this.uploads].filter(([, held]) => !held.sessionId)
+    const drafts = [...this.uploads].filter(([, held]) => !held.chats.size)
     for (const [id, held] of drafts) if (held.created < Date.now() - draftLifetime) this.uploads.delete(id)
     // The map lists files in the order they started or finished loading.
     for (const loaded of [true, false]) {
@@ -200,7 +196,7 @@ export class MemoryAttachments implements AttachmentStore {
   }
 
   async draft(owner: Owner, file: Upload, bytes: Bytes) {
-    const draft = { owner, file, created: Date.now() }
+    const draft = { owner, file, created: Date.now(), chats: new Set<string>() }
     this.uploads.set(file.id, draft)
     this.trim(owner)
     try {
@@ -217,24 +213,24 @@ export class MemoryAttachments implements AttachmentStore {
   }
 
   async discard(owner: Owner, id: string) {
-    const draft = this.find(id)
-    if (draft?.owner.id === owner.id && draft.owner.teamId === owner.teamId) this.uploads.delete(id)
+    const draft = this.uploads.get(id)
+    if (draft && !draft.chats.size && draft.owner.id === owner.id && draft.owner.teamId === owner.teamId) this.uploads.delete(id)
   }
 
   // Checks the whole batch before taking any of it, and takes it without yielding.
   async claim(session: Session, ids: string[]) {
     const files = ids.map(id => {
-      const held = this.find(id, session.id) ?? this.find(id)
-      if (!held?.parts || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
+      const held = this.uploads.get(id)
+      if (!held?.parts || (held.chats.size && !held.chats.has(session.id)) || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
       return held
     })
-    for (const held of files) held.sessionId = session.id
+    for (const held of files) held.chats.add(session.id)
     return files.map(held => held.file)
   }
 
   async read(sessionId: string, id: string) {
-    const parts = this.find(id, sessionId)?.parts
-    if (parts) return { head: parts[0], body: Readable.from(parts, { objectMode: false }) }
+    const held = this.uploads.get(id)
+    if (held?.parts && held.chats.has(sessionId)) return { head: held.parts[0], body: Readable.from(held.parts, { objectMode: false }) }
   }
 
   async open(source: Source): Promise<File> {

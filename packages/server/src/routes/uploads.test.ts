@@ -48,7 +48,7 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.equal((await send([id, id])).statusCode, 400)
   assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
   if (backend === "memory") {
-    // No transaction undoes a failed write here. The retry finds the chat, and the files it already holds.
+    // No transaction undoes a failed write here. The new chat is removed, and its files go back to being unsent.
     t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
     assert.equal((await send([id])).statusCode, 500)
   }
@@ -65,10 +65,14 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.equal((await upload("a.png", Buffer.from("a"), crowd)).statusCode, 400)
   assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
   assert.equal((await send([left[1], left[24]], "read", crowd)).statusCode, 201)
-  // A bot task refused for one of its files can be sent again under the same key.
+  // A bot task refused for one of its files, or whose write failed, can be sent again under the same key.
   const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
   const delegate = (uploadIds: string[]) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { operationKey, prompt: "read", uploadIds }, headers: crowd })
   assert.equal((await delegate([left[2], left[0]])).statusCode, 409)
+  if (backend === "memory") {
+    t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
+    assert.equal((await delegate([left[2]])).statusCode, 500)
+  }
   assert.equal((await delegate([left[2]])).statusCode, 201)
   const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`
   assert.equal((await app.inject({ url, headers: auth("other") })).statusCode, 404)
