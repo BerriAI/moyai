@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { historyRows, SessionHistory } from "../src/components/SessionHistory"
+import { filterHistoryRows, historyRows, SessionHistory } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -30,6 +30,8 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
   const rows = historyRows([session], new Set([session.id]))
   assert.equal(rows[0].title, "Fix preview")
   assert.equal(rows[0].preview, "")
+  assert.deepEqual(filterHistoryRows(rows, "mobile"), rows)
+  assert.deepEqual(filterHistoryRows(rows, "missing"), [])
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows, selected: session.id, onOpen() {}, onDelete() {},
   }))

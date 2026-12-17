@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { ManagementDialog } from "./ManagementUI"
-import { historyRows, SessionHistory } from "./SessionHistory"
+import { filterHistoryRows, historyRows, SessionHistory } from "./SessionHistory"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
@@ -109,8 +109,7 @@ export function Sidebar({
   const [busy, setBusy] = React.useState(false)
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
-  const results = term ? rows.filter(({ session, preview, title }) =>
-    [session.title, title, preview].some(value => value.toLowerCase().includes(term))) : rows
+  const results = filterHistoryRows(rows, term)
 
   function open(id: string | null) {
     setSearch("")

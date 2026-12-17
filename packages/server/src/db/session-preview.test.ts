@@ -37,11 +37,11 @@ for (const backend of ["memory", "postgres"]) {
     await store.appendEvent(id, null, "assistant_message", { text: "Done" })
     await store.appendEvent(id, null, "user_message", { userId, text: "Review wake" })
     await store.appendEvent(id, null, "user_message", { automatic: true, text: "Auto" })
-    await store.appendEvent(id, null, "conversation_changed", { ts: "12.35" }, { invalidatePreview: true })
+    await store.clearSlackPreview(id, "12.35")
     await store.updateSession(id, { status: "paused" })
     assert.deepEqual(await preview(), message)
 
-    await store.appendEvent(id, null, "conversation_changed", { ts: "12.34" }, { invalidatePreview: true })
+    await store.clearSlackPreview(id, "12.34")
     assert.deepEqual(await preview(), { at: message!.at, text: "" })
     const prefix = "a".repeat(95)
     await store.appendEvent(id, null, "user_message", { text: prefix + "\u{1F600} extra" }, { userAuthored: true })

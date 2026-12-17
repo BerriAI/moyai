@@ -27,6 +27,11 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
 
 type Row = ReturnType<typeof historyRows>[number]
 
+export function filterHistoryRows(rows: Row[], term: string) {
+  return term ? rows.filter(({ session, title }) =>
+    [session.title, title, session.lastUserMessage?.text ?? ""].some(value => value.toLowerCase().includes(term))) : rows
+}
+
 export function SessionHistory({ rows, selected, onOpen, onDelete }: {
   rows: Row[]; selected: string | null; onOpen(id: string): void; onDelete(session: Session): void
 }) {

@@ -15,6 +15,14 @@ function threadKey(installation: string, channel: string, threadTs: string) {
   return `slack:thread:${installation}:${channel}:${threadTs}`
 }
 
+// Slack also sends message_changed when it unfurls a link.
+function textChanged(message: object, previous: unknown) {
+  if (previous && typeof previous === "object" && "text" in previous && "text" in message) {
+    return message.text !== previous.text
+  }
+  return "edited" in message && Boolean(message.edited)
+}
+
 // A reverse index only. The encrypted sender and conversation grants still decide
 // access. No message text from other participants is copied into session events.
 export class SlackThreadEvents {
@@ -81,6 +89,17 @@ export class SlackThreadEvents {
     const ts = message.ts
     const threadTs = "thread_ts" in message ? message.thread_ts : ts
     if (typeof threadTs !== "string") return
+    const invalidate = deleted || (event.subtype === "message_changed" && textChanged(message, event.previous_message))
+    if (event.channel_type === "im" || event.channel.startsWith("D")) {
+      // DMs have a sender binding but no thread subscribers. Never copy DM activity into the timeline.
+      if (!invalidate || !("user" in message) || typeof message.user !== "string") return
+      const sender = await this.messages.profile(installation, message.user)
+      if (!sender) return
+      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
+      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      return
+    }
     const key = threadKey(installation, event.channel, threadTs)
     const ids = await this.subscribers(installation, event.channel, threadTs)
     if (!ids.size) return
@@ -91,9 +110,8 @@ export class SlackThreadEvents {
       for (const id of ids) {
         const session = await tx.getSession(id, "update")
         if (!session || session.status === "archived") continue
-        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) }, {
-          invalidatePreview: deleted || event.subtype === "message_changed",
-        })
+        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+        if (invalidate) await tx.clearSlackPreview(id, ts)
       }
       return raw
     })
