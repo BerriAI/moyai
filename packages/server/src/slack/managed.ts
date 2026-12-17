@@ -21,6 +21,8 @@ interface ManagedApp {
   name: string
 }
 
+type Installation = { claim: string; expires: number; app: ManagedApp | null }
+
 const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
 const purpose = "slack:manager-oauth"
 
@@ -35,7 +37,8 @@ export class ManagedApps {
 
   async get(installation: string, botId: string) {
     const key = this.key(installation, botId)
-    return this.box.open<ManagedApp>(key, await this.store.getGatewayGrant(key))
+    const state = this.box.open<ManagedApp | Installation>(key, await this.store.getGatewayGrant(key))
+    return state && "claim" in state ? state.app : state
   }
 
   // Managed apps reuse the workspace's account link. Only this sender's
@@ -130,11 +133,29 @@ export class ManagedApps {
   private async install({ settings, bot, managerKey }: Awaited<ReturnType<ManagedApps["context"]>>, token: string) {
     const key = this.key(settings.installation, bot.id)
     const client = new WebClient(token, options)
-    // Commit the app identity before installation. Approval and install retries
-    // must reuse it, and Slack can verify the callback before issuing a bot token.
+    // Reserve across replicas, but never hold a database transaction during Slack calls.
+    const pending: Installation = { claim: randomUUID(), expires: 0, app: null }
+    await this.store.updateGatewayGrant(key, async raw => {
+      const current = this.box.open<ManagedApp | Installation>(key, raw)
+      if (raw && !current) throw new WorkspaceError("Couldn’t read this bot’s Slack setup.")
+      if (current && "claim" in current && current.expires > Date.now()) {
+        throw new WorkspaceError("This bot is already being added to Slack. Try again shortly.", 409)
+      }
+      pending.app = current && "claim" in current ? current.app : current
+      if (pending.app?.botToken) return raw
+      pending.expires = Date.now() + 6 * options.timeout
+      return this.box.seal(key, pending)
+    })
+    if (pending.app?.botToken) return { name: pending.app.name }
+    const save = (done: boolean) => this.store.updateGatewayGrant(key, async raw => {
+      if (this.box.open<Installation>(key, raw)?.claim !== pending.claim) {
+        throw new WorkspaceError("Slack setup changed. Try again.")
+      }
+      if (!done) return this.box.seal(key, pending)
+      return pending.app ? this.box.seal(key, pending.app) : null
+    })
     try {
-      await this.store.updateGatewayGrant(key, async raw => {
-        if (raw) return raw
+      if (!pending.app) {
         const name = Array.from(bot.name).slice(0, 35).join("").trim()
         const created = await client.apps.manifest.create({ manifest: {
           display_information: { name },
@@ -145,23 +166,23 @@ export class ManagedApps {
           } },
         } })
         if (!created.app_id || !created.credentials?.signing_secret) throw new Error()
-        return this.box.seal(key, { appId: created.app_id, signingSecret: created.credentials.signing_secret, name })
-      })
-      await this.store.updateGatewayGrant(key, async raw => {
-        const app = this.box.open<ManagedApp>(key, raw)
-        if (!app) throw new Error()
-        if (app.botToken) return raw
-        const result = z.object({
-          team_id: z.literal(settings.workspaceId!),
-          api_access_tokens: z.object({ bot_access_token: z.string().min(1) }),
-        }).parse(await client.apiCall("apps.managedInstall", { app_id: app.appId, team_id: settings.workspaceId }))
-        const botToken = result.api_access_tokens.bot_access_token
-        const identity = await new WebClient(botToken, options).auth.test()
-        if (!identity.user_id || identity.team_id !== settings.workspaceId) throw new Error()
-        return this.box.seal(key, { ...app, botToken, botUserId: identity.user_id })
-      })
-      return { name: (await this.get(settings.installation, bot.id))!.name }
+        pending.app = { appId: created.app_id, signingSecret: created.credentials.signing_secret, name }
+        // Persist the app before approval and make the callback signing key available.
+        await save(false)
+      }
+      const result = z.object({
+        team_id: z.literal(settings.workspaceId!),
+        api_access_tokens: z.object({ bot_access_token: z.string().min(1) }),
+      }).parse(await client.apiCall("apps.managedInstall", { app_id: pending.app.appId, team_id: settings.workspaceId }))
+      const botToken = result.api_access_tokens.bot_access_token
+      const identity = await new WebClient(botToken, options).auth.test()
+      if (!identity.user_id || identity.team_id !== settings.workspaceId) throw new Error()
+      pending.app = { ...pending.app, botToken, botUserId: identity.user_id }
+      await save(true)
+      return { name: pending.app.name }
     } catch (error) {
+      // Keep any created app for retries, even if the first database write failed.
+      await save(true).catch(() => {})
       const reason = (error as { data?: { error?: string } })?.data?.error
       if (reason?.startsWith("app_approval_request_")) {
         throw new WorkspaceError("Slack requires admin approval. Ask your admin to approve this app, then try again.")
