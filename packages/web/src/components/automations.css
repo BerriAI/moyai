@@ -4,11 +4,18 @@
 .automation-row summary:hover { color: var(--ui-foreground); }
 .automation-row details p { white-space: pre-wrap; }
 .automation-row .management-actions [data-size=icon] { color: var(--ui-muted); }
-.automation-starters { display: grid; justify-items: start; }
+.automation-describe { font-size: 15px; }
+.automation-examples { display: flex; flex-wrap: wrap; gap: 8px; margin-top: -8px; }
+.automation-examples button {
+  font-size: 13px; color: var(--ui-muted); border: 1px solid var(--ui-border);
+  border-radius: 999px; padding: 4px 12px; min-height: 28px;
+}
+.automation-examples button:hover { color: var(--ui-foreground); background: var(--ui-hover); }
+.automation-preview { display: flex; align-items: center; gap: 8px; margin-top: -6px; font-size: 13px; color: var(--ui-muted); }
+.automation-preview svg { flex: none; }
 .automation-schedule > div { display: flex; gap: 12px; flex-wrap: wrap; }
 .automation-schedule .management-field { flex: 1 1 126px; }
 .automation-schedule .management-field :is(input, button) { height: 42px; }
-.automation-schedule small { margin-top: 8px; }
 .automation-trigger-help { font-size: 13px; color: var(--ui-muted); }
 .automation-trigger-help button { color: var(--ui-accent); margin-left: 6px; }
 @container management-panel (max-width: 620px) {

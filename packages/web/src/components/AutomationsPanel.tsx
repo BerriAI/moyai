@@ -11,10 +11,10 @@ type Trigger = "schedule" | "slack" | "webhook"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
 type Filter = "all" | "active" | "paused"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-const STARTERS = [
-  { name: "Daily project update", frequency: "weekdays" as Frequency, prompt: "Review recent work in the project. Summarize completed changes, open pull requests, blockers, and the most useful next steps. Include links to the source material." },
-  { name: "Weekly code health", frequency: "weekly" as Frequency, prompt: "Review the project for outdated dependencies, flaky tests, and small maintenance opportunities. Prioritize a short list of actionable findings and explain the evidence for each." },
-  { name: "CI check-in", frequency: "daily" as Frequency, prompt: "Review the latest CI results for the project. Investigate any failures, identify likely causes, and report concrete next steps with links to failing checks." },
+const EXAMPLES = [
+  { label: "Daily project update", text: "Every weekday at 9am, review recent work in the project. Summarize completed changes, open pull requests, blockers, and the most useful next steps. Include links to the source material." },
+  { label: "Weekly code health", text: "Every Monday at 9am, review the project for outdated dependencies, flaky tests, and small maintenance opportunities. Prioritize a short list of actionable findings and explain the evidence for each." },
+  { label: "Answer Slack mentions", text: "When mentioned in Slack, read the thread, investigate the request, and reply with findings and links." },
 ]
 
 function timeLabel(hour: string, minute: string) {
@@ -47,6 +47,31 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
+// Client-side stand-in for server-side natural-language parsing of the description.
+export function parseDescription(text: string) {
+  const lower = text.toLowerCase()
+  const trigger: Trigger = /\bslack\b/.test(lower) ? "slack" : /\bwebhooks?\b/.test(lower) ? "webhook" : "schedule"
+  const weekly = lower.match(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)s?\b/)
+  const frequency: Frequency = /\bweekdays?\b/.test(lower) ? "weekdays"
+    : /\b(every day|daily|each day|every (morning|evening|night))\b/.test(lower) ? "daily"
+    : weekly ? "weekly" : "weekdays"
+  const day = String(Math.max(DAYS.findIndex((name) => name.toLowerCase() === weekly?.[1]), 0))
+  const clock = lower.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) ?? lower.match(/\bat\s+(\d{1,2})(?::(\d{2}))?\b/)
+  let hour = clock ? Number(clock[1]) : 9
+  if (clock?.[3] === "pm" && hour < 12) hour += 12
+  else if (clock?.[3] === "am" && hour === 12) hour = 0
+  const time = hour > 23 ? "09:00" : `${String(hour).padStart(2, "0")}:${clock?.[2] ?? "00"}`
+  const clauses = text.split(/[,.\n]/).map((clause) => clause.trim()).filter(Boolean)
+  const core = clauses.find((clause) => !/^(every|each|daily|weekly|weekdays?|when(ever)?|on|at|after)\b/i.test(clause)) ?? clauses[0] ?? ""
+  const words = core.split(/\s+/).slice(0, 7).join(" ")
+  return { trigger, frequency, day, time, name: words && (words[0].toUpperCase() + words.slice(1)).slice(0, 160) }
+}
+
+function TriggerIcon({ trigger, size }: { trigger: Trigger; size?: number }) {
+  const Icon = trigger === "schedule" ? CalendarClock : trigger === "slack" ? Slack : Webhook
+  return <Icon size={size} aria-hidden />
+}
+
 export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations }: {
   onOpenSession: (id: string) => void
   initialTrigger?: "slack" | "webhook"
@@ -73,6 +98,8 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
   const [time, setTime] = React.useState("09:00")
   const [day, setDay] = React.useState("1")
   const [cron, setCron] = React.useState("0 9 * * 1-5")
+  const [tuned, setTuned] = React.useState(false)
+  const [triggerLocked, setTriggerLocked] = React.useState(false)
   const [saving, setSaving] = React.useState(false)
   const [formError, setFormError] = React.useState("")
   const [botsError, setBotsError] = React.useState("")
@@ -112,10 +139,22 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
     setTime(schedule.time)
     setDay(schedule.day)
     setCron(auto?.cronExpression ?? "0 9 * * 1-5")
+    setTuned(Boolean(auto))
+    setTriggerLocked(Boolean(preset))
     setFormError("")
     setNotice("")
     setOpen(true)
   }, [])
+  const describe = React.useCallback((text: string) => {
+    setPrompt(text)
+    if (tuned) return
+    const parsed = parseDescription(text)
+    setName(parsed.name)
+    if (!triggerLocked) setTrigger(parsed.trigger)
+    setFrequency(parsed.frequency)
+    setTime(parsed.time)
+    setDay(parsed.day)
+  }, [tuned, triggerLocked])
   React.useEffect(() => {
     if (initialTrigger) { openEditor(undefined, initialTrigger); onInitialTriggerConsumed?.() }
   }, [initialTrigger, onInitialTriggerConsumed, openEditor])
@@ -134,7 +173,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
   async function save(event: React.FormEvent) {
     event.preventDefault()
     if (saving) return
-    if (!name.trim() || !prompt.trim()) { setFormError("Add a name and instructions for this automation."); return }
+    if (!prompt.trim() || !name.trim()) { setFormError(!prompt.trim() ? "Describe what this automation should do." : "Add a name under Adjust details."); return }
     if (trigger === "schedule" && (frequency !== "custom" && !/^\d{2}:\d{2}$/.test(time) || frequency === "custom" && !cron.trim())) {
       setFormError("Choose a time or enter a custom cron expression."); return
     }
@@ -208,7 +247,9 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
       </div>}
       {loading ? <p className="management-muted" role="status">Loading automations…</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
-          description="Run a task on a schedule, Slack mention, or webhook." />
+          description="Describe a task in plain words. Moyai runs it on a schedule, Slack mention, or webhook.">
+            <Button variant="outline" onClick={() => openEditor()}><Plus />New automation</Button>
+          </EmptyState>
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
             <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
           </EmptyState>
@@ -246,6 +287,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
     </div>
     <ManagementDialog open={open} onOpenChange={value => { if (!saving) setOpen(value) }}
       title={editing ? "Edit automation" : "New automation"}
+      description={editing ? undefined : "Say what should run and when. Moyai fills in the rest."}
       footer={<>
         <Button type="button" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>Cancel</Button>
         <Button type="submit" form={formId} disabled={saving}>
@@ -253,50 +295,60 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
         </Button>
       </>}>
       <form id={formId} className="management-form" onSubmit={save}>
-        {!editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
-          <summary>Use a template</summary>
-          <div className="automation-starters">{STARTERS.map(starter =>
-            <Button variant="ghost" type="button" key={starter.name} onClick={() => {
-              setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency)
-            }}>{starter.name}</Button>)}</div>
-        </details>}
-        <Field label="Name"><input required maxLength={160} autoComplete="off" placeholder="Daily project update"
-          value={name} onChange={event => setName(event.target.value)} /></Field>
-        <Field label="Trigger">
-          <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
-            { value: "schedule", label: "Schedule" }, { value: "slack", label: "Slack mention" },
-            { value: "webhook", label: "Webhook" },
-          ]} />
+        <Field label={editing ? "Instructions" : "What should run, and when?"}>
+          <textarea required rows={4} className="automation-describe" autoFocus={!editing}
+            placeholder="Every weekday at 9am, summarize open pull requests, blockers, and next steps"
+            value={prompt} onChange={event => describe(event.target.value)} />
         </Field>
-        {trigger === "schedule" ? <div className="automation-schedule">
-          <div>
-            <Field label="Repeat">
-              <SearchSelect<Frequency> label="Repeat" value={frequency} onChange={setFrequency} options={[
-                { value: "daily", label: "Every day" }, { value: "weekdays", label: "Weekdays" },
-                { value: "weekly", label: "Weekly" }, { value: "custom", label: "Custom cron" },
+        {!editing && !prompt && <div className="automation-examples" aria-label="Examples">
+          {EXAMPLES.map(example => <button type="button" key={example.label}
+            onClick={() => describe(example.text)}>{example.label}</button>)}
+        </div>}
+        {Boolean(prompt.trim()) && <p className="automation-preview" role="status">
+          <TriggerIcon trigger={trigger} size={15} />
+          {[schedulePreview, trigger === "schedule" ? timezone || "Server time" : "",
+            bots.find(bot => bot.id === botId)?.name ?? "Default agent"].filter(Boolean).join(" · ")}
+        </p>}
+        <details className="management-details" open={editing ? true : undefined}
+          onInvalid={event => { event.currentTarget.open = true }}>
+          <summary>Adjust details</summary>
+          <div className="management-form">
+            <Field label="Name"><input required maxLength={160} autoComplete="off" placeholder="Daily project update"
+              value={name} onChange={event => { setTuned(true); setName(event.target.value) }} /></Field>
+            <Field label="Trigger">
+              <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={value => { setTuned(true); setTrigger(value) }} options={[
+                { value: "schedule", label: "Schedule" }, { value: "slack", label: "Slack mention" },
+                { value: "webhook", label: "Webhook" },
               ]} />
             </Field>
-            {frequency === "weekly" && <Field label="Day">
-              <SearchSelect label="Day" value={day} onChange={setDay}
-                options={DAYS.map((label, index) => ({ value: String(index), label }))} />
-            </Field>}
-            {frequency === "custom"
-              ? <Field label="Cron expression"><input required placeholder="0 9 * * 1-5" value={cron} onChange={e => setCron(e.target.value)} /></Field>
-              : <Field label="Time"><input type="time" required value={time} onChange={e => setTime(e.target.value)} /></Field>}
+            {trigger === "schedule" ? <div className="automation-schedule">
+              <div>
+                <Field label="Repeat">
+                  <SearchSelect<Frequency> label="Repeat" value={frequency} onChange={value => { setTuned(true); setFrequency(value) }} options={[
+                    { value: "daily", label: "Every day" }, { value: "weekdays", label: "Weekdays" },
+                    { value: "weekly", label: "Weekly" }, { value: "custom", label: "Custom cron" },
+                  ]} />
+                </Field>
+                {frequency === "weekly" && <Field label="Day">
+                  <SearchSelect label="Day" value={day} onChange={value => { setTuned(true); setDay(value) }}
+                    options={DAYS.map((label, index) => ({ value: String(index), label }))} />
+                </Field>}
+                {frequency === "custom"
+                  ? <Field label="Cron expression"><input required placeholder="0 9 * * 1-5" value={cron} onChange={e => { setTuned(true); setCron(e.target.value) }} /></Field>
+                  : <Field label="Time"><input type="time" required value={time} onChange={e => { setTuned(true); setTime(e.target.value) }} /></Field>}
+              </div>
+            </div> : <div className="automation-trigger-help">
+              Each {trigger === "slack" ? "mention" : "event"} runs all active {trigger === "slack" ? "Slack" : "webhook"} automations.
+              {onNavigateIntegrations && <button type="button" onClick={() => { setOpen(false); onNavigateIntegrations() }}>
+                View setup
+              </button>}
+            </div>}
+            <Field label="Run with">
+              <SearchSelect label="Run with" value={botId} onChange={setBotId}
+                options={[{ value: "", label: "Default agent" }, ...botOptions]} />
+            </Field>
           </div>
-          <small role="status">{schedulePreview} · {timezone || "Server time"}</small>
-        </div> : <div className="automation-trigger-help">
-          Each {trigger === "slack" ? "mention" : "event"} runs all active {trigger === "slack" ? "Slack" : "webhook"} automations.
-          {onNavigateIntegrations && <button type="button" onClick={() => { setOpen(false); onNavigateIntegrations() }}>
-            View setup
-          </button>}
-        </div>}
-        <Field label="Instructions"><textarea required rows={4} placeholder="What should run?"
-          value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
-        <Field label="Run with">
-          <SearchSelect label="Run with" value={botId} onChange={setBotId}
-            options={[{ value: "", label: "Default agent" }, ...botOptions]} />
-        </Field>
+        </details>
         {botsError && <small role="status">{botsError}</small>}
         {formError && <div ref={errorRef}><ErrorNotice>{formError}</ErrorNotice></div>}
         {editing && !editing.enabled && <small>Saving keeps this automation paused.</small>}
