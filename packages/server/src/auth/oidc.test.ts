@@ -1405,7 +1405,7 @@ it("rejects unusable or different OIDC grants at queued dispatch with bounded di
 
 describe("OIDC recovery during a running turn", () => {
   for (const mode of [
-    "silent", "expired", "gemini-expired", "rejected", "opaque", "outage", "new-login",
+    "silent", "expired", "gemini-expired", "pending-approval", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
@@ -1472,6 +1472,13 @@ describe("OIDC recovery during a running turn", () => {
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
       const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      if (mode === "pending-approval") {
+        await store.createApproval({
+          id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
+          input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+        })
+        assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
+      }
       const post = () => app.inject({
         method: "POST", url: "/api/internal/gateway" + (gemini ? geminiOperation : "/v1/messages"),
         headers: { "x-api-key": access.gatewayApiKey },
@@ -1488,8 +1495,8 @@ describe("OIDC recovery during a running turn", () => {
         return event
       })
       const result = post().then(response => response)
-      if (["expired", "gemini-expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
-        await waiting
+      if (["expired", "gemini-expired", "pending-approval", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+        await Promise.race([waiting, result.then(response => assert.fail(`Expected sign-in pause, got HTTP ${response.statusCode}`))])
         assert.equal(requests, 0)
         await assert.rejects(oidc.identify(cookie), SignInRequired)
         if (mode === "logout") await oidc.logout(cookie)
@@ -1522,6 +1529,7 @@ describe("OIDC recovery during a running turn", () => {
       if (gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
       else assert.match(response.body, /data: done/)
       assert.equal(requests, 1)
+      if (mode === "pending-approval") assert.equal((await store.getApproval("pending-edit"))?.status, "pending")
       if (mode !== "new-login" && mode !== "silent") {
         const events = await store.listEvents(session.id)
         assert.deepEqual(events.map(event => event.payload.code).filter(Boolean),

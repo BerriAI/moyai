@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { withModelRenewal } from "./model-renewal.js"
+import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
@@ -194,6 +194,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
     const gemini = path === geminiPath
+    const modelRelay = !mcp && path !== skillsPath && path !== imagesPath
     app.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
@@ -218,10 +219,19 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         const session = run && await store.getSession(run.sessionId)
         // An adapter may close its own MCP session just after the turn completes.
         const closing = mcp && request.method === "DELETE"
-        if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
-          || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
+        const refuseInactive = (reason: string) => {
+          trace.getActiveSpan()?.setAttribute("moyai.gateway.rejection_reason", reason)
+          console.warn(`[moyai-gateway] inactive run refused run=${access.runId} path=${path} reason=${reason}`)
           return reply.code(403).send({ error: "This run is no longer active." })
         }
+        if (!run) return refuseInactive("run_missing")
+        if (!session) return refuseInactive("session_missing")
+        if (!closing && !(modelRelay ? isActiveRelayRun(run) : run.status === "running")) {
+          return refuseInactive("run_not_active")
+        }
+        if (session.userId !== access.userId) return refuseInactive("user_mismatch")
+        if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
+        if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
