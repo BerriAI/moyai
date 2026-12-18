@@ -847,11 +847,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const response = await send(grant.tokens.bearerToken)
     if (response.status !== 401 || !grant.tokens.refreshToken ||
-        init.method !== "POST" || typeof init.body !== "string" ||
-        !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
+        init.method !== "POST" || typeof init.body !== "string") return response
 
-    const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
-    if (error.message !== "Token Expired") return response
+    if (path !== "/mcp") {
+      if (!(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
+      const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
+      if (error.message !== "Token Expired") return response
+    }
 
     void response.body?.cancel().catch(() => {})
     signal?.throwIfAborted()
