@@ -162,6 +162,36 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(retried.browser.status, { code: SpanStatusCode.OK })
 })
 
+it("retries timed-out browser readback without repeating a successful click", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  let clicks = 0
+  let snapshots = 0
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    getByRef: () => ({ click: async () => { clicks++ } }),
+    ariaSnapshot: async () => {
+      assert.equal(clicks, 1)
+      if (++snapshots === 1) throw new errors.TimeoutError("snapshot timed out")
+      return "- heading Done"
+    },
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+
+  const result = await client.callTool({ name: "browser", arguments: { action: "click", ref: "e1" } })
+  assert.equal(clicks, 1)
+  assert.deepEqual(result, { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Done" }] })
+  assert.equal(snapshots, 2)
+})
+
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {
   const computer = new Computer()
   const server = computerMcp(computer, new AbortController().signal)

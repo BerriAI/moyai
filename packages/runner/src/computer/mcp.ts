@@ -79,7 +79,7 @@ async function browser(display: Display, input: z.infer<typeof browserInput>, si
   try {
     return await snapshot()
   } catch (error) {
-    if (action !== "snapshot" || signal.aborted || !(error instanceof errors.TimeoutError)) throw error
+    if (signal.aborted || !(error instanceof errors.TimeoutError)) throw error
     return snapshot()
   }
 }
