@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { constants } from "node:fs"
-import { mkdir, mkdtemp, open, rename, rm, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, open, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { StringDecoder } from "node:string_decoder"
@@ -9,6 +9,7 @@ import { stripVTControlCharacters } from "node:util"
 import type { RunnerStreamEvent, RunnerTurnRequest } from "@moyai/shared"
 import { withGitHubCredentialFile, withGitHubCredentials } from "./github-credentials.js"
 import { redactRunnerText, withRedactedSecrets } from "./telemetry.js"
+import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 
 export const workspacePreparationState = ".moyai-preparation.json"
 const logLimit = 4096
@@ -72,11 +73,13 @@ function capture(stream: NodeJS.ReadableStream) {
 function runScript(script: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number) {
   return new Promise<{ failure?: string; output: string }>(resolve => {
     signal.throwIfAborted()
-    const child = spawn("/bin/bash", ["-e", "-o", "pipefail", script], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
+    const shell = isolatedHarness("/bin/bash", ["-e", "-o", "pipefail", script])
+    const child = spawn(shell.executable, shell.args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
     const stdout = capture(child.stdout)
     const stderr = capture(child.stderr)
     const stop = () => {
       if (!child.pid) return
+      if (agentIsolation) return signalIsolatedHarness(child.pid, "SIGKILL")
       try { process.kill(-child.pid, "SIGKILL") } catch { /* Already exited. */ }
     }
     const abort = () => { stop(); finish("interrupted", true) }
@@ -122,8 +125,9 @@ export async function prepareWorkspace(
     })
     const scratch = await mkdtemp(join(tmpdir(), "moyai-prepare-"))
     try {
+      await chmod(scratch, agentDirectoryMode)
       const script = join(scratch, "prepare.sh")
-      await writeFile(script, commands.join("\n") + "\n", { mode: 0o600 })
+      await writeFile(script, commands.join("\n") + "\n", { mode: agentFileMode })
       const env = preparationEnvironment(turn.env)
       outcome = await withRedactedSecrets(proxyCredentials(env), () => withGitHubCredentialFile(turn.env, file =>
         runScript(script, directory, withGitHubCredentials(env, turn.env, file), signal, timeoutMs)))

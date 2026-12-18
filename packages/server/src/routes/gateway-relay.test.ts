@@ -179,7 +179,9 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
   const session = await server.orchestrator.createSession({ userId: user.id })
+  Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
   const run = await store.createRun({
+    initiatorUserId: user.id, initiatorSource: "web",
     id: "gemini-run", sessionId: session.id, operationKey: "gemini-op", status: "running", prompt: "stream",
     harnessId: "antigravity", modelId: "gemini-4-neon", sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
     traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -254,7 +256,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-1", sessionId: session.id, operationKey: "sse-op-1", status: "running", prompt: "stream",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -313,7 +317,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-2", sessionId: session.id, operationKey: "sse-op-2", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -355,7 +361,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-3", sessionId: session.id, operationKey: "sse-op-3", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -395,7 +403,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-4", sessionId: session.id, operationKey: "sse-op-4", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -452,7 +462,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-5", sessionId: session.id, operationKey: "sse-op-5", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,

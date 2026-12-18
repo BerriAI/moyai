@@ -33,7 +33,7 @@ async function historyFixture(t: TestContext) {
     turns.push(turn)
     if (turns.length === 1) {
       await sessions.steerTurn({
-        sessionId: turn.sessionId, userId, teamId: null, operationKey: "reply",
+        sessionId: turn.sessionId, userId, teamId: null, operationKey: "reply", initiatorUserId: userId,
         message: { text: "review it", source }, prompt: "attachment F123\nreview it",
       })
     }
@@ -51,7 +51,8 @@ async function historyFixture(t: TestContext) {
   const session = await sessions.createSession({ userId, harnessId: "codex" })
   const source = { kind: "slack", senderId: "U1" }
   async function run(sessionId: string, prompt: string, status: string) {
-    const { run } = await sessions.startTurn({ sessionId, userId, prompt, message: { text: prompt, source } })
+    const { run } = await sessions.startTurn({ sessionId, userId, prompt, message: { text: prompt, source },
+      initiator: { source: "slack", userId } })
     for (let i = 0; i < 100 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     assert.equal((await store.getRun(run.id))?.status, status)
   }
@@ -113,10 +114,12 @@ async function fixture(privateTurn = false) {
   }))
   const run = await store.createRun(RunSchema.parse({
     ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "before", startedAt: now,
+    initiatorUserId: session.userId, initiatorSource: "slack",
   }))
   const source = { kind: "slack", channel: "C1", linkId: "link", senderId: "U1" }
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, source: privateTurn ? undefined : source })
   const input: Direction = {
+    initiatorUserId: session.userId,
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "correction",
     prompt: "updated request", message: { text: "correction", source },
   }
@@ -205,10 +208,12 @@ async function webFixture() {
   }))
   const run = await store.createRun(RunSchema.parse({
     ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "begin", startedAt: now,
+    initiatorUserId: session.userId, initiatorSource: "web",
   }))
   // Web UI turn has no source in the user_message event.
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: "owner" })
   const webInput: Direction = {
+    initiatorUserId: session.userId,
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "follow-up",
     prompt: "web follow-up", message: { text: "web follow-up" }, webFollowup: true, userAuthored: true,
   }
@@ -340,7 +345,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   })
   t.after(() => stopWatching())
   const params = { sessionId: session.id, userId: session.userId, teamId: null }
-  const first = await sessions.startWebTurn({ ...params, interactive: true, operationKey: "start", prompt: "begin" })
+  const first = await sessions.startWebTurn({ ...params, interactive: true, operationKey: "start", prompt: "begin",
+    initiator: { source: "web", userId: params.userId } })
   assert.ok(first)
   const { run } = first
   let injected = false

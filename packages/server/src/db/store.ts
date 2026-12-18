@@ -213,7 +213,7 @@ export interface Store {
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   hasCompletedRun(sessionId: string): Promise<boolean>
-  updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
+  updateRun(id: string, patch: Partial<Omit<Run, "initiatorUserId" | "initiatorSource">>): Promise<Run | null>
 
   clearSlackPreview(sessionId: string, ts: string): Promise<void>
 
@@ -1272,6 +1272,8 @@ export class PostgresStore implements Store {
 
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const values: Record<string, unknown> = { ...patch }
+    delete values.initiatorUserId
+    delete values.initiatorSource
     if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
     if (patch.startedAt) delete values.startedAt
     const [row] = await this.db
@@ -2281,7 +2283,7 @@ export class MemoryStore implements Store {
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
     if (!existing) return null
-    const next: Run = { ...existing, ...patch }
+    const next: Run = { ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource }
     this.runs.set(id, next)
     return { ...next }
   }

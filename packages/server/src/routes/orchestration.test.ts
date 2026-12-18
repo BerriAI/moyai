@@ -26,6 +26,7 @@ function fixture(mode = "dev", endpoints: string[] = []) {
 }
 
 async function activeRun(store: Store, sessionId: string, id: string) {
+  const session = (await store.getSession(sessionId))!
   await store.createRun({
     id,
     sessionId,
@@ -34,8 +35,10 @@ async function activeRun(store: Store, sessionId: string, id: string) {
     prompt: "orchestrate",
     harnessId: "claude-code",
     modelId: "example",
-    sandboxId: null,
-    writerEpoch: 1,
+    sandboxId: session.sandboxId,
+    writerEpoch: session.writerEpoch,
+    initiatorUserId: session.userId,
+    initiatorSource: "web",
     traceId: null,
     error: null,
     startedAt: new Date().toISOString(),
@@ -112,11 +115,15 @@ describe("control plane orchestration MCP", () => {
     assert.equal(foreignRead.result?.isError, true)
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
-    await store.updateSession(childId, { sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
+    await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
+    const idle = parseJson((await call("run-parent", undefined, "get_session", { sessionId: childId })).result)
+    assert.equal(idle.acp, null)
+    await activeRun(store, childId, "run-child-acp")
     const details = parseJson((await call("run-parent", undefined, "get_session", { sessionId: childId })).result)
     assert.equal(details.acp.url, "http://10.0.0.42:8788/acp")
     assert.equal(details.acp.eventsUrl, "http://10.0.0.42:8788/acp/events")
-    assert.equal(details.acp.token, acpPeerToken(config, childId, 3))
+    assert.equal(details.acp.token, acpPeerToken(config, childId, 3, "run-child-acp", "alex"))
+    await store.updateRun("run-child-acp", { status: "completed", finishedAt: new Date().toISOString() })
 
     // read_session reads messages
     await store.appendEvent(childId, null, "user_message", { text: "Do task A" })

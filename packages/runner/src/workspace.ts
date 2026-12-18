@@ -11,6 +11,7 @@ import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
+import { agentIsolation } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -77,6 +78,7 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }
   const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  if (agentIsolation && !handle) config.push("-c", `safe.directory=${cwd}`)
   try {
     let files: Buffer
     try {
@@ -230,7 +232,9 @@ export async function extractWorkspaceBundle(
   bundle: WorkspaceBundle,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
-  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
+  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir,
+    ...(agentIsolation ? ["--no-same-permissions", "--mode=g+rwX"] : []),
+  ])
 }
 
 export function checkpointOrigins(values: string[]): ReadonlySet<string> {

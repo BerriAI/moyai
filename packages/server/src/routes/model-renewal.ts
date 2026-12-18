@@ -26,8 +26,8 @@ export async function withModelRenewal<T>(
     signal.throwIfAborted()
     const [live, owner] = await Promise.all([store.getRun(run.id), store.getSession(session.id)])
     if (expires <= Date.now() || live?.status !== "running" || live.sessionId !== session.id ||
-        owner?.userId !== access.userId || owner.teamId !== session.teamId || owner.status === "archived" ||
-        live.writerEpoch !== run.writerEpoch || owner.writerEpoch !== run.writerEpoch ||
+        live.initiatorUserId !== access.userId || owner?.teamId !== session.teamId || owner?.status === "archived" ||
+        live.writerEpoch !== run.writerEpoch || owner?.writerEpoch !== run.writerEpoch ||
         live.sandboxId !== run.sandboxId || owner.sandboxId !== run.sandboxId) {
       throw Object.assign(new Error("This run is no longer active."), { statusCode: 403 })
     }

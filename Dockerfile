@@ -109,7 +109,15 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     > /etc/chromium/policies/managed/moyai.json
 
 WORKDIR /app
-RUN mkdir -p /workspace && chown 1000:1000 /workspace
+COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
+RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
+    chmod 0700 /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
+    cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/agent-isolation.c -o /usr/local/bin/moyai-agent-isolation && \
+    chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
+    rm /tmp/agent-isolation.c
+ENV MOYAI_ISOLATE_HARNESS=true
+RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
+    python3 /tmp/agent-isolation.py && rm /workspace/child.pid
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/

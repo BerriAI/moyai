@@ -98,7 +98,8 @@ export function registerOrchestration(
     const run = await store.getRun(runId)
     if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
     const caller = await store.getSession(run.sessionId)
-    if (!caller) return reply.code(403).send()
+    const principal = run.initiatorUserId
+    if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -296,11 +297,13 @@ export function registerOrchestration(
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
-      const acp = !background && endpoint && target.writerEpoch > 0
+      const peer = open?.run
+      const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
-            token: acpPeerToken(config, target.id, target.writerEpoch),
+            token: acpPeerToken(config, target.id, target.writerEpoch, peer.id, principal),
           }
         : null
       return textResult({

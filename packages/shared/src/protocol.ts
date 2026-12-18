@@ -88,6 +88,7 @@ export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
+  initiatorUserId: z.string().nullable().optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
   workspacePreparation: z.object({
@@ -126,6 +127,7 @@ export const RunnerTurnRequestSchema = z.object({
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
+  personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),

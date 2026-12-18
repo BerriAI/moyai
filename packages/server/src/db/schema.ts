@@ -38,6 +38,8 @@ export const runsTable = pgTable(
     id: text("id").primaryKey(),
     sessionId: text("session_id").notNull(),
     operationKey: text("operation_key").notNull(),
+    initiatorUserId: text("initiator_user_id"),
+    initiatorSource: text("initiator_source").$type<"web" | "slack" | "system">().notNull().default("system"),
     status: text("status").notNull(),
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),
@@ -340,6 +342,8 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   UNIQUE(session_id, operation_key)
 )`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,

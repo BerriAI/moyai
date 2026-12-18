@@ -14,8 +14,10 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
+import { activeCredentialGrant } from "../credentials/broker.js"
 
 interface RunAccess extends LoginRef {
+  service?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -216,10 +218,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         }
         const run = await store.getRun(access.runId)
         const session = run && await store.getSession(run.sessionId)
-        // An adapter may close its own MCP session just after the turn completes.
         const closing = mcp && request.method === "DELETE"
-        if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
-          || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
+        const principal = access.service ? null : access.userId
+        if (run?.status !== "running" || !session || (access.service && (mcp || path === skillsPath || path === imagesPath))
+          || !await activeCredentialGrant(store, {
+            runId: run.id, sessionId: session.id, userId: principal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
+          })) {
           return reply.code(403).send({ error: "This run is no longer active." })
         }
         if (gemini && run.harnessId !== "antigravity") {
@@ -262,7 +266,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             attributes: {
               "moyai.session_id": session.id,
               "moyai.run_id": run.id,
-              "moyai.user_id": session.userId,
+              "moyai.user_id": principal ?? undefined,
               ...(session.teamId ? { "moyai.team_id": session.teamId } : {}),
               "moyai.harness_id": run.harnessId,
               "gen_ai.request.model": run.modelId,
@@ -314,8 +318,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         try {
           if (catalog) {
             // codex-acp lists the gateway before setting its active provider.
-            const models = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive,
-              revision => context.with(relayCtx, () => gateway.listModels(access.userId, revision)))
+            const response = access.service ? await gateway.serviceModelRequest("/v1/models", { signal: abort.signal }) : undefined
+            const models = response ? ((await response.json()) as { data: { id: string; owned_by?: string }[] }).data
+              .map(model => ({ id: model.id, ownedBy: model.owned_by }))
+              : await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive,
+                revision => context.with(relayCtx, () => gateway.listModels(access.userId, revision)))
             const selected = models.filter((model) => model.id === run.modelId)
             reply.header("cache-control", "no-store")
             relaySpan.setAttribute("http.response.status_code", 200)
@@ -326,7 +333,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
 
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
-            userId: session.userId,
+            userId: principal ?? "moyai-system",
             teamId: session.teamId,
             sessionId: session.id,
             runId: run.id,
@@ -349,7 +356,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             const owner = await store.getSession(session.id)
             if (abort.signal.aborted || expires <= Date.now() || live?.status !== "running" ||
                 owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
-                owner.userId !== access.userId || owner.teamId !== access.teamId ||
+                live.initiatorUserId !== access.userId || owner.teamId !== access.teamId ||
                 !(await login.hasActiveGrant(access.userId, access.revision))) {
               endSpan()
               return reply.code(403).send({ error: "This run is no longer active." })
@@ -385,19 +392,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
           if (!closing) headers.set("content-type", "application/json")
           const send = (revision: string) => context.with(relayCtx, async () => {
             // Recompute policy with the restored login. MCP messages are JSON-RPC.
-            const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
+            const policy = access.service || mcp || path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(run.modelId, access.userId, revision)
             abort.signal.throwIfAborted()
             const upstream = gemini ? `/v1beta/models/${encodeURIComponent(run.modelId)}:streamGenerateContent?alt=sse` : path
             const body = closing ? undefined : JSON.stringify(mcp ? request.body
               : gemini ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
                 : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
-            return login.request(access.userId, upstream, {
+            const init = {
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-            }, revision)
+            }
+            return access.service ? gateway.serviceModelRequest(upstream, init) : login.request(access.userId, upstream, init, revision)
           })
-          const response = mcp ? await send(access.revision)
+          const response = access.service || mcp ? await send(access.revision)
             : await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, send)
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {

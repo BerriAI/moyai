@@ -102,27 +102,45 @@ export class LiteLLMGateway {
     return connection ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers" } : {}
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
-    if (this.settings && !(await this.settings.current())) {
+  async runnerAccess(userId: string | null, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
     }
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
+    const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
+    if (userId === null) {
+      return {
+        gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
+        gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
+      }
+    }
     const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
-    const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
+    const personal = allowMcp && !!user.subject && connection?.method !== "service-account"
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
-      skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
+      gatewayImageToken: personal ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayMcpToken: personal ? login.seal("run-mcp", access) : undefined,
+      skills: personal ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
+  }
+
+  async serviceModelRequest(path: string, init: RequestInit) {
+    const connection = await this.settings?.current()
+    if (connection?.token) return this.settings!.request(connection, path, init)
+    if (!this.config.litellmApiKey) throw new AccountError("No model service credential is configured for turns without a linked account.", 503)
+    const base = stripTrailingSlashes(this.baseUrl).replace(/\/v1$/, "")
+    const headers = new Headers(init.headers)
+    headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {

@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
+import { activeCredentialGrant, CredentialBroker } from "../credentials/broker.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
@@ -83,6 +84,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
+  initiator?: { source: "web" | "slack"; userId: string | null }
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
@@ -348,6 +350,7 @@ export class SessionOrchestrator {
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestReviews: PullRequestReviewLoop
   readonly wakes: SessionWakes
+  readonly credentials: CredentialBroker
 
   constructor(
     private readonly config: AppConfig,
@@ -364,6 +367,7 @@ export class SessionOrchestrator {
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
+    this.credentials = new CredentialBroker(config, store, github, gateway)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
@@ -1000,15 +1004,18 @@ export class SessionOrchestrator {
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const initiator = !params.background && !params.followup && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
+      initiatorUserId: initiator ? initiator.userId : null,
+      initiatorSource: initiator ? initiator.source : "system",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const event = await store.appendEvent(session.id, run.id, "user_message", {
       ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
-      ...(params.followup ? { automatic: true } : { userId: params.userId }),
+      ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
       ...((params.background || params.followup) && { background: true }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
@@ -1063,7 +1070,7 @@ export class SessionOrchestrator {
   private async admitTurn(params: TurnInput, steeringId?: string): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent } | undefined> {
     // A queued interactive turn must never pick up a replacement sign-in.
     if (this.durable && this.gateway.login && params.interactive && !params.loginRevision) {
-      const { revision } = await this.gateway.login.account(params.userId)
+      const { revision } = await this.gateway.login.account(params.initiator?.userId ?? params.userId)
       params = { ...params, loginRevision: revision }
     }
     const recoveredFollowups: QueuedFollowup[] = []
@@ -1304,7 +1311,7 @@ export class SessionOrchestrator {
     if (modelId !== turn.run.modelId) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
+      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
@@ -1409,7 +1416,7 @@ export class SessionOrchestrator {
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
-    const opened = await this.github.openSessionPullRequest(session.userId, input, async token => {
+    const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
           !canUseSessionGit(current.status)) {
@@ -1419,7 +1426,7 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, token,
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.gitPushRelay(session, input),
         }),
       })
     })
@@ -1433,7 +1440,9 @@ export class SessionOrchestrator {
    * Does not require idle/failed session status — the agent IS the running turn.
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string }> {
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest) {
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
       throw new GitHubAccessError("Session workspace is not active.", 409)
@@ -1441,7 +1450,34 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
-    const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+    if (!run.initiatorUserId) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
+    const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
+      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
+    const assertActive = async () => {
+      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
+    }
+    await assertActive()
+    if (input.asOriginalRequester) {
+      const original = await this.credentials.originalRequester(session.id)
+      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
+      if (original.initiatorUserId !== run.initiatorUserId) {
+        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
+        const action = await this.credentials.requestPullRequestHandoff(run, original, input)
+        if (action.created) {
+          const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
+          await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
+          await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
+        }
+        return { code: "credential_handoff_required" as const, actionId: action.id }
+      }
+    }
+    if (input.handoffId) {
+      const consumed = await this.credentials.consumePullRequest(run, input.handoffId, input)
+      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
+      input = consumed
+    }
+    const opened = await this.credentials.openPullRequest(run, { ...input, updateExisting: true }, async () => {
+      await assertActive()
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1450,14 +1486,16 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, token,
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.gitPushRelay(session, input, run),
           runId: run.id,
         }),
       })
-    })
-    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    }, assertActive)
+    if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
+
+  notifyCredentialHandoff?: (session: Session, original: Run, message: string) => Promise<void>
 
   private async assertTurnOwnership(
     store: PostgresStore, runId: string, recovery: Recovery, allowCancelledAllocationFailure = false,
@@ -1580,10 +1618,10 @@ export class SessionOrchestrator {
     })
   }
 
-  private prepareGitHubContext(session: Session, actor: TurnActor) {
+  private prepareGitHubContext(session: Session, run: Run) {
     const context = withSpan("moyai.github.workspace_context",
-      { "moyai.session_id": session.id, "moyai.user_id": actor.userId },
-      () => this.github.workspaceContext(session.userId))
+      { "moyai.session_id": session.id, "moyai.user_id": run.initiatorUserId ?? undefined },
+      () => this.credentials.githubContext(run))
     void context.catch(() => {})
     return context
   }
@@ -1605,14 +1643,15 @@ export class SessionOrchestrator {
     attachMcp?: (grants: { slackToken: string; gatewayBaseUrl: string; gatewayMcpToken?: string }) => void,
   ) {
     const { sessionId } = run
-    const { userId, teamId, interactive } = actor
+    const userId = run.initiatorUserId ?? null
+    const { teamId, interactive } = actor
     const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
-    const allowTools = interactive && (!session.botId || context?.personal === true)
+    const allowTools = !!userId && interactive && (!session.botId || context?.personal === true)
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     // Workspace tools, gateway access, and handoff are mutually independent after
@@ -1626,8 +1665,8 @@ export class SessionOrchestrator {
           return undefined
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
-        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
-          userId, run.id, traceparent, allowTools, actor.loginRevision ?? undefined,
+        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gatewayAccess(
+          run, traceparent, allowTools, actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
@@ -1643,7 +1682,7 @@ export class SessionOrchestrator {
     const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
-      userId, teamId: this.gateway.login ? access.teamId : teamId,
+      userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
@@ -1679,33 +1718,29 @@ export class SessionOrchestrator {
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.skills) secrets.push(access.skills.token)
-    // Always provide delegation so the open_pull_request tool is available to all coding sessions.
-    // The endpoint still gates delegate_task behind the bot-chat check.
-    const delegation = delegationAccess(this.config, run.id)
-    secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
-    // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
+    const delegationPayload = userId && ((session.isBotChat && bot?.maxChildSessions && userId === session.userId) || repositories.promptPrefix)
+      ? delegationAccess(this.config, run.id) : undefined
+    if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
-    // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
-    const orchestration = orchestrationAccess(this.config, run.id)
-    secrets.push(orchestration.token)
-    const peerAcp = acpPeerToken(this.config, sessionId, session.writerEpoch)
-    secrets.push(peerAcp)
-    const hindsight = context?.memory ? this.config.hindsightMcp?.[session.userId]?.[context.bot.id] : undefined
+    const orchestration = userId && userId === session.userId ? orchestrationAccess(this.config, run.id) : undefined
+    if (orchestration) secrets.push(orchestration.token)
+    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    if (peerAcp) secrets.push(peerAcp)
+    const hindsight = userId === session.userId && context?.memory ? this.config.hindsightMcp?.[userId]?.[context.bot.id] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    const testServices = this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, session.userId)
+    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const credentials = repositories.credentialsForRunner ? await repositories.credentialsForRunner() : repositories
-    const { env: githubEnv, scopedSecrets } = credentials
-    const gitHubRefresh = "refreshGrant" in credentials && credentials.refreshGrant && session.sandboxId
-      ? this.github.turnRefresh({ sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId }, credentials.refreshGrant)
-      : undefined
-    secrets.push(githubEnv.GH_TOKEN ?? "", ...(scopedSecrets ?? []))
-    if (gitHubRefresh) secrets.push(gitHubRefresh.capability)
+    const gitRelay = repositories.promptPrefix ? this.credentials.gitRelay(session, run) : undefined
+    const gitIdentity = repositories.env["MOYAI_GIT_COMMITTER"]
+    const personalSecrets = userId ? await this.credentials.secrets(userId) : {}
+    const pending = await this.credentials.pendingPullRequests(run)
+    const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
+    secrets.push(...Object.values(personalSecrets))
+    if (gitRelay) secrets.push(gitRelay.token)
     let workloadIdentity
     let cloudAccessHint
-    if (this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
+    if (userId === session.userId && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       const owner = await this.store.getUser(session.userId).catch(() => null)
       // Directory deployments resolve the owner's current team so announced
       // targets match the team claim minted tokens will actually carry.
@@ -1719,30 +1754,32 @@ export class SessionOrchestrator {
       cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
     }
     const body = JSON.stringify({
-      sessionId, runId: run.id, writerEpoch: session.writerEpoch,
+      sessionId, runId: run.id, writerEpoch: session.writerEpoch, initiatorUserId: userId,
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, pendingHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
-      gitHubRefresh,
+      personalSecrets,
       workloadIdentity,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
-        ...blueprint.env, ...githubEnv,
+        ...blueprint.env,
+        ...(gitIdentity ? { MOYAI_GIT_COMMITTER: gitIdentity } : {}),
+        ...(gitRelay ? { MOYAI_GIT_READ_RELAY: JSON.stringify(gitRelay) } : {}),
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
       },
     })
-    return { body, admissionScope, restoreUrl }
+    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(personalSecrets).length > 0 }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -1838,7 +1875,9 @@ export class SessionOrchestrator {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
-      const secrets: string[] = []
+      const secrets: string[] = recovery?.submitted && run.initiatorUserId
+        ? Object.values(await this.credentials.secrets(run.initiatorUserId)) : []
+      let hasPersonalSecrets = !!(recovery?.submitted && run.initiatorUserId)
       let renewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
@@ -1904,7 +1943,7 @@ export class SessionOrchestrator {
         const blueprint = this.getBlueprint(current.blueprintId)
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         recovery?.signal.throwIfAborted()
-        const githubContext = !submitted ? this.prepareGitHubContext(current, actor) : undefined
+        const githubContext = !submitted ? this.prepareGitHubContext(current, run) : undefined
         const openSandbox = Boolean(this.config.openSandboxDomain)
         const checkAdmission = !submitted && Boolean(recovery || openSandbox)
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
@@ -2006,6 +2045,7 @@ export class SessionOrchestrator {
             }))
           turnBody = request.body
           admissionScope = request.admissionScope
+          hasPersonalSecrets = request.hasPersonalSecrets
           if (recovery) {
             // A Stop can also be delivered after the claim while the request is being built.
             // Check again in the same transaction that would mark the turn submitted.
@@ -2069,7 +2109,7 @@ export class SessionOrchestrator {
                   ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
                   : null
                 const { body } = await withPreSubmitSpan("build_request",
-                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, this.prepareGitHubContext(session, actor), {
+                  () => this.runnerRequest(session, run, blueprint, actor, traceparent, download, secrets, this.prepareGitHubContext(session, run), {
                     scope: admissionScope, activity, probe: async () => ({ activity: await probeAdmission(), restoreUrl: download }),
                   }, recovery))
                 try {
@@ -2199,7 +2239,7 @@ export class SessionOrchestrator {
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })
                   }
-                } else {
+                } else if (!hasPersonalSecrets || (type !== "delta" && type !== "thought_delta")) {
                   if (event.type === "approval_request") {
                     await store.createApproval({
                       id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,
@@ -3072,6 +3112,14 @@ function redactTokens(value: string, ...tokens: string[]): string {
   return value
 }
 
+function redactEventValue(value: unknown, secrets: string[]): unknown {
+  if (typeof value === "string") return redactTokens(value, ...secrets)
+  if (Array.isArray(value)) return value.map(item => redactEventValue(item, secrets))
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
+    .map(([key, item]) => [redactTokens(key, ...secrets), redactEventValue(item, secrets)]))
+  return value
+}
+
 async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
   const decoder = new TextDecoder()
   let buffer = ""
@@ -3079,7 +3127,9 @@ async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]
     const lines = (buffer + decoder.decode(bytes, { stream: true })).split("\n")
     buffer = lines.pop() ?? ""
     for (const line of lines) {
-      if (line.trim()) yield JSON.parse(redactTokens(line, ...secrets)) as RunnerStreamEvent
+      if (!line.trim()) continue
+      const { type, ...payload } = JSON.parse(line)
+      yield { ...Object.fromEntries(Object.entries(payload).map(([key, value]) => [key, redactEventValue(value, secrets)])), type } as RunnerStreamEvent
     }
   }
 }

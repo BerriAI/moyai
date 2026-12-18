@@ -79,8 +79,8 @@ export class TurnStream {
   }
 
   emit(event: RunnerStreamEvent, secrets: string[]) {
-    const line = JSON.stringify(event, (_key, value) => {
-      if (typeof value !== "string") return value
+    const line = JSON.stringify(event, function (key, value) {
+      if (typeof value !== "string" || (this === event && key === "type")) return value
       for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]")
       return value
     }) + "\n"

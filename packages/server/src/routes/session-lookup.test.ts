@@ -20,6 +20,7 @@ function fixture(mode = "dev") {
 
 async function activeRun(store: Store, sessionId: string, id: string) {
   await store.createRun({
+    initiatorUserId: (await store.getSession(sessionId))!.userId, initiatorSource: "web",
     id, sessionId, operationKey: `op-${id}`, status: "running", prompt: "inspect", harnessId: "claude-code",
     modelId: "example", sandboxId: null, writerEpoch: 1, traceId: null, error: null,
     startedAt: new Date().toISOString(), finishedAt: null,

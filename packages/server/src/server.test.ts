@@ -3243,20 +3243,21 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
   t.after(() => store.deleteSession(session.id))
   const actor = { userId: "u-test", teamId: null, interactive: false }
   const internal = orchestrator as unknown as {
-    prepareGitHubContext(session: unknown, actor: unknown): Promise<unknown>
+    prepareGitHubContext(session: unknown, run: unknown): Promise<unknown>
     runnerRequest(...a: unknown[]): Promise<unknown>
   }
 
+  const run = { id: "run-test", sessionId: session.id, initiatorUserId: actor.userId, initiatorSource: "web" }
   await assert.rejects(
     () => internal.runnerRequest(
       session,
-      { id: "run-test", sessionId: session.id },
+      run,
       {},
       actor,
       "00-0000000000000000000000000000000-0000000000000000-00",
       null,
       [],
-      internal.prepareGitHubContext(session, actor),
+      internal.prepareGitHubContext(session, run),
     ),
     /db-down/,
   )

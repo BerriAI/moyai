@@ -20,7 +20,7 @@ import "./settings.css"
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
-export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "secrets" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -58,8 +58,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    { label: "Account", items: [
+      ["profile", "Profile", UserRound], ["secrets", "Secrets", KeyRound],
+      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -78,6 +79,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "secrets" && <PersonalSecrets />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
@@ -112,6 +114,51 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>
     </div>
   </div>
+}
+
+function PersonalSecrets() {
+  const [names, setNames] = React.useState<string[]>([])
+  const [error, setError] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  React.useEffect(() => {
+    let active = true
+    api.secretNames().then(result => { if (active) setNames(result.names) }, () => {
+      if (active) setError("Could not load secrets.")
+    })
+    return () => { active = false }
+  }, [])
+  async function save(name: string, value: string | null) {
+    setError("")
+    setBusy(true)
+    try {
+      await api.changeSecret(name, value)
+      setNames((await api.secretNames()).names)
+    } catch {
+      setError("Could not update the secret.")
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section className="settings-section">
+    <PanelHeader title="Secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
+    {error && <p role="alert">{error}</p>}
+    {names.length > 0 && <div className="settings-card"><table className="settings-table">
+      <thead><tr><th>Name</th><th>Action</th></tr></thead>
+      <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
+      </td></tr>)}</tbody>
+    </table></div>}
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      const data = new FormData(event.currentTarget)
+      event.currentTarget.reset()
+      void save(String(data.get("name")), String(data.get("value")))
+    }}>
+      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" /></Field>
+      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" /></Field>
+      <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
+    </form>
+  </section>
 }
 
 function Person({ user, you }: { user: Pick<MoyaiUser, "name" | "email">; you?: boolean }) {

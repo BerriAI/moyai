@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
-import { withGitHubCredentials } from "./github-credentials.js"
+import { agentIsolation } from "./agent-isolation.js"
 
 const exec = promisify(execFile)
 const gitEnv = {
@@ -18,8 +18,15 @@ const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 }
 
+async function gitArgs(cwd: string, args: string[]) {
+  return [
+    ...(agentIsolation ? ["-c", `safe.directory=${await realpath(cwd)}`] : []),
+    "-c", "core.fsmonitor=false", "--no-optional-locks", ...args,
+  ]
+}
+
 async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = SESSION_GIT_TIMEOUTS.commandMs, signal?: AbortSignal) {
-  const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
+  const { stdout } = await exec("git", await gitArgs(cwd, args), {
     cwd, env, timeout, signal, maxBuffer: 2 * 1024 * 1024,
   })
   return stdout
@@ -289,7 +296,7 @@ const RENAME_DIFF_FLAGS = [...PATCH_DIFF_FLAGS.filter(flag => flag !== "--no-ren
 async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: string): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
     try {
-      const { stdout } = await exec("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args], {
+      const { stdout } = await exec("git", await gitArgs(cwd, args), {
         cwd, env, timeout: SESSION_GIT_TIMEOUTS.commandMs, signal,
         maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
       })
@@ -386,12 +393,16 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
     throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
   }
-  // Keep credentials away from workspace Git config, remotes, helpers and hooks.
+  const url = new URL(input.relay.url)
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+    url.pathname !== `/api/internal/git/${input.repository}.git`) throw new GitPushError("Invalid Git relay.", 409)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const env = withGitHubCredentials({ ...isolatedEnv, GIT_ALLOW_PROTOCOL: "https" }, { GITHUB_TOKEN: input.token })
+    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader",
+      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
-      `https://github.com/${input.repository}.git`, `${input.commit}:refs/heads/${input.branch}`,
+      url.href, `${input.commit}:refs/heads/${input.branch}`,
     ], env, SESSION_GIT_TIMEOUTS.pushMs).catch((error: { stderr?: string; stdout?: string }) => {
       const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
       if (/non-fast-forward|fetch first/i.test(output)) {

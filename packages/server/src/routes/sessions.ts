@@ -21,6 +21,7 @@ import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
+import { pullRequestApprovalId } from "../credentials/broker.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -268,6 +269,7 @@ export function registerSessionRoutes(
           interactive: true,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
+          initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
@@ -384,7 +386,7 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
+    const steered = !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId,
     })
@@ -397,6 +399,7 @@ export function registerSessionRoutes(
       interactive: true,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      initiator: { source: "web", userId: user.id },
       ...selection,
       modelId: input.modelId,
       operationKey,

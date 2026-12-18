@@ -47,7 +47,7 @@ export function validOrchestration(config: AppConfig, runId: string, authorizati
 }
 
 /** Peer bearer token for direct sandbox-to-sandbox ACP calls, fenced by session and writerEpoch. */
-export function acpPeerToken(config: AppConfig, sessionId: string, writerEpoch: number): string {
+export function acpPeerToken(config: AppConfig, sessionId: string, writerEpoch: number, runId: string, principal: string): string {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
-  return createHmac("sha256", secret).update(`moyai-acp-peer-v1:${sessionId}:${writerEpoch}`).digest("base64url")
+  return createHmac("sha256", secret).update(JSON.stringify(["moyai-acp-peer-v2", sessionId, writerEpoch, runId, principal])).digest("base64url")
 }

@@ -31,6 +31,7 @@ import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerCredentialRoutes } from "./routes/credentials.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
@@ -143,7 +144,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       (userId, revision) => gateway.listModels(userId, revision, "sender"),
     )
     : undefined
-  if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
+  if (slack) {
+    tools = new SlackTools(store, config.sessionSecret, slack)
+    orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+  }
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
@@ -244,6 +248,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerCredentialRoutes(app, config, orchestrator.credentials)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
