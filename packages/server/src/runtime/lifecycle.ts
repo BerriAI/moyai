@@ -3173,7 +3173,7 @@ export class SessionOrchestrator {
         : (await store.listRuns(current.id)).some(run => !run.finishedAt)) return false
       await store.updateSession(current.id, {
         ...lostWorkspace(current),
-        status: current.latestCheckpointKey ? "paused" : "failed",
+        status: current.latestCheckpointKey ? "paused" : current.status,
       })
       return true
     }
