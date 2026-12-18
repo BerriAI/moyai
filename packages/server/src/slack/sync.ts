@@ -2,6 +2,13 @@ import type { UsersConversationsResponse, WebClient } from "@slack/web-api"
 import { slackMessageUrl } from "@moyai/shared"
 import { WorkspaceError } from "../workspace/messages.js"
 import { localRoom, memberRoom } from "./access.js"
+import type { Destination } from "./reply.js"
+import type { SlackTarget } from "./workspace.js"
+
+// Saved with the bind when a session is synced from the web. A thread that
+// started in Slack has none, so that session's web messages stay private.
+export type WebSync = Pick<Destination, "installation" | "linkId" | "target">
+export const webSyncKey = (sessionId: string) => `slack:web-sync:${sessionId}`
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
   if (threadTs) return slackMessageUrl(channel, threadTs)
@@ -48,4 +55,19 @@ export async function postSessionThread(bot: WebClient, channel: string, senderI
     throw new Error("Missing Slack thread receipt")
   }
   return { channel: sent.channel, ts: sent.ts }
+}
+
+// plain_text keeps what the owner typed as typed: Slack parses no mention, broadcast or link in it.
+export async function postWebMessage(bot: WebClient, { channel, threadTs }: SlackTarget, text: string) {
+  const author = `${channel.startsWith("D") ? "You" : "Session owner"} · Moyai web`
+  const sent = await bot.chat.postMessage({
+    channel, thread_ts: threadTs, text: author,
+    blocks: [
+      { type: "context", elements: [{ type: "plain_text", text: author }] },
+      // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
+      ...(text.match(/[\s\S]{1,1500}/gu) ?? []).map(part => ({ type: "section" as const, text: { type: "plain_text" as const, text: part } })),
+    ],
+    unfurl_links: false, unfurl_media: false,
+  })
+  return { channel, ts: sent.ts }
 }

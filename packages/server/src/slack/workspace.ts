@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArgu
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
-import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
+import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
@@ -392,6 +392,25 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
+  // The thread this session was synced to from the web, while the session still holds it.
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const key = webSyncKey(session.id)
+    const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
+    const { channel, threadTs, senderId } = sync?.target ?? {}
+    if (sync && senderId && await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
+  }
+
+  // A web-synced session shares the composer's new messages. Queue the exact
+  // event with its admission, then wake the Slack worker once that commits.
+  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const sync = await this.webSync(session)
+    return sync && {
+      onQueued: (tx: Store, runId: string, seq: number) =>
+        this.notices.watch(tx, runId, { ...sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
+      publish: (runId: string) => void this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending")),
+    }
+  }
+
   // Without input, report what the dialog should show. With a destination, post the session's thread and bind it.
   async sessionSync(owner: Pick<AuthUser, "id" | "teamId">, id: string, input?: SlackSyncRequest): Promise<SlackSync> {
     const session = await this.store.getSession(id)
@@ -412,7 +431,7 @@ export class SlackWorkspace {
       if (input) throw new WorkspaceError("Link one Slack profile to this account first.", 409)
       return { state: "link" }
     }
-    const { senderId, allowOrganization } = sender
+    const { senderId, linkId, allowOrganization } = sender
     const title = session.title.trim() || "Moyai session"
     const bot = await this.botClient(installation)
     if (!input) {
@@ -426,7 +445,10 @@ export class SlackWorkspace {
     // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     // False when another tab or an agent switch gave this session a thread first.
-    if (!await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id)) {
+    // The bind also records that this session shares its new web messages there.
+    const web: WebSync = { installation, linkId, target: { channel, threadTs: ts, senderId } }
+    if (!await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id,
+      tx => tx.updateGatewayGrant(webSyncKey(id), async () => this.box.seal(webSyncKey(id), web)))) {
       throw new WorkspaceError("This session already has a Slack thread. Reopen Sync with Slack.", 409)
     }
     return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts) }
@@ -476,7 +498,7 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, senderId, botUserId }
+    const base = { channel, senderId, botUserId, ...((await this.webSync(session))?.installation === installation && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)

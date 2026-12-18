@@ -19,6 +19,7 @@ import type { AppConfig } from "../config.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
+import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
@@ -59,6 +60,7 @@ export function registerSessionRoutes(
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
   authenticate: Authenticator,
+  slack?: SlackWorkspace,
 ): void {
   const eventStreams = new Set<ServerResponse>()
   let draining = false
@@ -413,12 +415,16 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
+    const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId,
+      modelId: input.modelId, onQueued: shared?.onQueued,
     })
     if (steered) {
-      if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
+      if (steered.outcome === "injected") {
+        shared?.publish(steered.activeRun.id)
+        return reply.status(202).send({ run: steered.activeRun, steered: true })
+      }
       if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
     }
 
@@ -426,6 +432,7 @@ export function registerSessionRoutes(
       interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      onQueued: shared?.onQueued,
       ...selection,
       modelId: input.modelId,
       operationKey,
@@ -437,6 +444,7 @@ export function registerSessionRoutes(
       const [run] = visibleRuns([result.run], await store.listEvents(id))
       return reply.status(202).send({ run, deduplicated: true })
     }
+    shared?.publish(result.run.id)
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 

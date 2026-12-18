@@ -1366,6 +1366,7 @@ export class SessionOrchestrator {
 
   async steerWebTurn(params: {
     userAuthored?: boolean
+    onQueued?: TurnInput["onQueued"]
     sessionId: string; userId: string; teamId: string | null;
     operationKey: string; prompt: string; modelId?: string;
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {

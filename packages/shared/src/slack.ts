@@ -143,6 +143,8 @@ export interface SlackThreadMessage {
 }
 
 export interface SlackThreadPage {
+  /** The session owner's new web messages are posted in this thread. */
+  webMessages?: boolean
   channel: string
   threadTs?: string
   senderId: string

@@ -5,7 +5,7 @@ import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
-import { recordReplyRefusal, replyInPlace, type Destination } from "./reply.js"
+import { recordReplyRefusal, replyInPlace, shareWebMessages, type Destination } from "./reply.js"
 
 interface Watch extends Destination {
   retryAt?: number
@@ -91,6 +91,8 @@ export class SlackNotices {
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
+    // Whatever the notice, a web-synced turn shares only the owner's messages. A final notice sends any still waiting.
+    if (watch.webMessages) return shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
       if (watch.nativeReply && (notice === "completed" || notice === "message")) {
