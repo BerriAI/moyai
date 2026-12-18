@@ -142,8 +142,9 @@ export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github
  */
 export function withMoyaiPrAttribution(body: string): string {
   const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
-  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /\bcommit\b/i.test(line)).join("\n").trimEnd()
-  if (kept.split("\n").some(line => harnessFooter.test(line) && /\bcommit\b/i.test(line))) return kept
+  const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => commitFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
 }
 
@@ -697,7 +698,7 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
         "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+        `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",

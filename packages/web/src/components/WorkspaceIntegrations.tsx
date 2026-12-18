@@ -91,7 +91,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
   const fields = slackCredentialFormState(status)
   const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, interactiveUrl: status.interactiveUrl, redirectUrl: status.redirectUrl }
-  const template = reviewSlackManifest({ display_information: { name: "Commit" } }, urls).updated
+  const template = reviewSlackManifest({ display_information: { name: "Commit" }, features: { bot_user: { display_name: "Commit" } } }, urls).updated
   const botRedirect = status.redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
 
