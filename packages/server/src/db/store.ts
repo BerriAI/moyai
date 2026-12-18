@@ -1167,8 +1167,10 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const files = await this.attachments.held(id)
-    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId })
+    const [files, res] = await this.db.transaction(async tx => [
+      await this.attachments.held(tx, id),
+      await tx.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId }),
+    ] as const)
     if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
     await this.attachments.sweep(files)
     return res.length > 0

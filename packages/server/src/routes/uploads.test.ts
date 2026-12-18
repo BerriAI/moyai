@@ -4,6 +4,7 @@ import { once } from "node:events"
 import { createServer as createStandIn } from "node:http"
 import type { AddressInfo } from "node:net"
 import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -93,6 +94,17 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
   assert.equal((await show(left[24])).headers["content-type"], "image/png")
   if (objects.delete(`/files/uploads/${left[1]}`)) assert.equal((await show(left[1])).statusCode, 500)
+  if (store instanceof PostgresStore) {
+    // A chat deleted while a Send is attaching one more file takes that file's bytes with it.
+    const sending = await store.withSession(shown.session.id, async (tx, chat) => {
+      await tx.attachments.claim(chat, [left[3]])
+      const deleted = store.deleteSession(chat.id)
+      await delay(200)
+      return { deleted }
+    })
+    await sending.deleted
+    assert.equal(stored(left[3]), false)
+  }
   // A bot task refused for one of its files, or whose write failed, can be sent again under the same key.
   const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
   const delegate = (uploadIds: string[]) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { operationKey, prompt: "read", uploadIds }, headers: crowd })

@@ -71,10 +71,12 @@ export class PostgresAttachments implements AttachmentStore {
   bucket?: UploadBucket
   constructor(private pool: pg.Pool, private db: NodePgDatabase<Record<string, unknown>>) {}
 
-  async held(sessionId: string) {
+  // Runs in the transaction that deletes the chat, and locks the chat before listing its files: a Send that is
+  // attaching one more has finished by then, or fails.
+  async held(tx: NodePgDatabase<Record<string, unknown>>, sessionId: string) {
     if (!this.bucket) return []
-    const { rows } = await this.pool.query<{ id: string }>("SELECT id FROM web_uploads WHERE session_id = $1 AND chunks = 0", [sessionId])
-    return rows
+    await tx.execute(sql`SELECT FROM sessions WHERE id = ${sessionId} FOR UPDATE`)
+    return (await tx.execute<{ id: string }>(sql`SELECT id FROM web_uploads WHERE session_id = ${sessionId} AND chunks = 0`)).rows
   }
 
   // Runs once the rows are deleted, so a failure leaves bytes nothing points to and never a file without bytes.
