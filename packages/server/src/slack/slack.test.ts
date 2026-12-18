@@ -283,7 +283,7 @@ async function webChat(t: import("node:test").TestContext) {
     }
     if (method === "conversations.members") return { ok: true, members: body.channel === "C3" || !controls.member ? [] : ["U2"] }
     assert.equal(method, "chat.postMessage")
-    if (controls.limited) throw new WebAPIRateLimitedError(0)
+    if (controls.limited) throw new WebAPIRateLimitedError(5)
     posts.push(body)
     // One-shot: something that commits while this post is in flight.
     await [controls.posting, controls.posting = undefined][0]?.()
@@ -435,11 +435,16 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await queue("before sync")
   await sync("C1")
   controls.limited = true
-  await queue("after sync")
+  // Slack asks for five seconds. A failed turn waits them out like any other.
+  await store.updateRun(await queue("after sync"), { status: "failed" })
   await replica.recover()
-  assert.equal(posts.length, 1)
   controls.limited = false
   await Promise.all([workspace.recover(), replica.recover()])
+  assert.equal(posts.length, 1)
+  const now = Date.now()
+  const later = t.mock.method(Date, "now", () => now + 6000)
+  await workspace.recover()
+  later.mock.restore()
   assert.equal(posts[1].text, "Session owner · Moyai web\nafter sync")
   controls.lost = true
   await queue("lost acknowledgement")

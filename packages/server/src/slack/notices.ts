@@ -44,7 +44,8 @@ export class SlackNotices {
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<Watch>(key, raw)
       if (!current || (notice === "completed" && !current.nativeReply)) return null
-      if ((notice === "completed" || notice === "message") && (current.retryAt ?? 0) > Date.now()) return raw
+      // Every notice delivers a web turn's messages, so every notice waits out Slack's retry delay for one.
+      if ((notice === "completed" || notice === "message" || current.webMessages) && (current.retryAt ?? 0) > Date.now()) return raw
       if (current.sent?.includes(kind) || (current.lease && current.lease.until > Date.now())) return raw
       watch = current
       return this.box.seal(key, { ...current, lease: { id, until: Date.now() + leaseMs } })
