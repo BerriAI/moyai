@@ -300,6 +300,20 @@ createInterface({ input: process.stdin }).on("line", async line => {
         _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
     }
+    if (text === "pull-request-results") {
+      const name = "mcp__moyai__open_pull_request"
+      for (const [callId, status, text] of [
+        ["prepare-rejection", "failed", "Create a feature branch and commit your changes before opening a pull request."],
+        ["push-conflict", "failed", "The checkout changed. Refresh the Git status and try again. " + process.env.ACP_TEST_SECRET],
+        ["published", "completed", "https://github.com/example/project/pull/42"],
+      ]) {
+        const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId: callId, ...value } } })
+        const fence = String.fromCharCode(96).repeat(3)
+        update({ sessionUpdate: "tool_call", title: "moyai: open_pull_request", kind: "other", status: "pending" })
+        update({ sessionUpdate: "tool_call_update", status, _meta: { claudeCode: { toolName: name } },
+          content: [{ type: "content", content: { type: "text", text: status === "failed" ? [fence, text, fence].join("\\n") : text } }] })
+      }
+    }
     if (text === "tool-span-outcomes") {
       for (const [i, { name, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
         const toolCallId = "outcome-" + i
@@ -2455,6 +2469,26 @@ describe("ACP process reuse", () => {
     assert.ok(command?.type === "tool_result" && command.isError)
     assert.equal(command.details?.output, "Earlier command output")
     assert.ok(!events.some(e => e.type === "approval_request"))
+  })
+
+  it("preserves failed pull request MCP results from Claude Code without changing successful results", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const req = request()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "pull-request-results", env: { ...req.env, ACP_TEST_SECRET: secret } },
+      root, new AbortController().signal, event => events.push(RunnerStreamEventSchema.parse(event)),
+    ))
+    const results = events.flatMap(event => event.type === "tool_result"
+      ? [[event.callId, event.isError, event.details?.output]] : [])
+    assert.deepEqual(results, [
+      ["prepare-rejection", true, "Create a feature branch and commit your changes before opening a pull request."],
+      ["push-conflict", true, "The checkout changed. Refresh the Git status and try again. [REDACTED]"],
+      ["published", false, undefined],
+    ])
+    assert.ok(!JSON.stringify(events).includes(secret))
   })
 
   it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {

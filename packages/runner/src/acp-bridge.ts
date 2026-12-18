@@ -259,6 +259,21 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
+function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: string) {
+  if (name !== "mcp__moyai__open_pull_request" &&
+      textField(update._meta?.claudeCode, "toolName") !== "mcp__moyai__open_pull_request") return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text !== "string" || !text.trim()) continue
+    const output = new ToolActivityOutput()
+    output.append(text.startsWith("```\n") && text.endsWith("\n```") ? text.slice(4, -4) : text)
+    const preview = output.preview()
+    if (preview?.trim()) return preview
+  }
+}
+
 function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
   details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
 }, permissionDenial?: string) {
@@ -1785,7 +1800,8 @@ export class AcpBridge {
                 }
                 tool.span.end()
               }
-              const details = denial && !tool?.details?.output ? { ...tool?.details, output: denial } : tool?.details
+              const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
+              const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
