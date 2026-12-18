@@ -32,6 +32,10 @@ export function defaultRoute(tab: NavTab): AppRoute {
   }
 }
 
+export function resolveSettingsSection(section: SettingsSection, visible: readonly SettingsSection[]): SettingsSection {
+  return visible.includes(section) ? section : "profile"
+}
+
 function decodeSegment(segment: string | undefined): string | null {
   if (!segment) return null
   try {
@@ -114,13 +118,18 @@ export function appRouteUrl(
 export function readAppRoute(location: Pick<Location, "pathname" | "search">, isAdmin: boolean) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
+  const hasGitHubReturn = params.has("github") || params.has("github_error")
   const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
+  const slackError = slack && !hasGitHubReturn ? params.get("slack_error") || null : null
   const consumed: ReturnParam[] = ["github", "github_error"]
-  if (slack) consumed.push("slack", "slack_error")
-  const route: AppRoute = params.has("github") || params.has("github_error") ? { tab: "settings", section: "github" }
+  if (slack) {
+    consumed.push("slack")
+    if (!slackError) consumed.push("slack_error")
+  }
+  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "github" }
     : slack ? { tab: "settings", section: "slack" }
     : parseAppRoute(location.pathname, location.search)
-  return { route, github, slackError: slack ? params.get("slack_error") : null, consumed }
+  return { route, github, slackError, consumed }
 }
 
 const PENDING_ROUTE_KEY = "moyai:sign-in-route"
