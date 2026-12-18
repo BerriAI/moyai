@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { randomBytes } from "node:crypto"
+import { createHmac, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -11,7 +11,7 @@ import { createServer } from "../index.js"
 import { acpPeerToken, orchestrationAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
-function fixture(mode = "dev", endpoints: string[] = []) {
+function fixture(mode = "dev", endpoints: string[] = [], githubWebhookSecret?: string) {
   return createServer({
     config: loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
@@ -20,6 +20,7 @@ function fixture(mode = "dev", endpoints: string[] = []) {
       MOYAI_PUBLIC_URL: "https://moyai.example.test",
       MOYAI_AUTH_PROXY_SECRET: randomBytes(24).toString("hex"),
       MOYAI_SESSION_SECRET: randomBytes(24).toString("hex"),
+      GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
     }),
     sandboxes: new WarmEndpointPoolProvider(endpoints),
   })
@@ -72,6 +73,38 @@ function parseJson(result: ToolResult | undefined) {
 }
 
 describe("control plane orchestration MCP", () => {
+  for (const configured of [false, true]) {
+    it(`lists watch only with a configured GitHub webhook secret (configured: ${configured})`, async t => {
+      const secret = configured ? randomBytes(32).toString("hex") : undefined
+      const { app, config, store, orchestrator, close } = await fixture("proxy", [], secret)
+      t.after(close)
+      const session = await orchestrator.createSession({ userId: "alex" })
+      const runId = "run-tool-list"
+      await activeRun(store, session.id, runId)
+      const request = (method: string, params: object) => app.inject({
+        method: "POST",
+        url: `/api/internal/orchestration/${runId}`,
+        headers: {
+          authorization: `Bearer ${orchestrationAccess(config, runId).token}`,
+          accept: "application/json, text/event-stream",
+        },
+        payload: { jsonrpc: "2.0", id: 1, method, params },
+      })
+
+      const listed = await request("tools/list", {})
+      assert.equal(listed.statusCode, 200)
+      const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
+      assert.equal(names.includes("watch"), configured)
+      assert.ok(names.includes("schedule_task"))
+
+      const initialized = await request("initialize", {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
+      })
+      assert.equal(initialized.statusCode, 200)
+      assert.equal(initialized.json<{ result: { instructions: string } }>().result.instructions.includes("watch for GitHub events"), configured)
+    })
+  }
+
   it("enforces run-scoped bearer auth without browser cookies in proxy mode", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
@@ -561,7 +594,8 @@ describe("session scheduling tools", () => {
   }
 
   it("filters PR events, deduplicates webhook deliveries, and retires watches at close", async t => {
-    const { app, config, store, orchestrator, close } = await fixture()
+    const secret = randomBytes(32).toString("hex")
+    const { app, config, store, orchestrator, close } = await fixture("dev", [], secret)
     t.after(close)
     const session = await orchestrator.createSession({ userId: "user-dev" })
     await activeRun(store, session.id, "watching")
@@ -580,10 +614,17 @@ describe("session scheduling tools", () => {
     const comments = parseJson((await watch("pr_comment")).result)
     const ci = parseJson((await watch("ci_completed", { once: true })).result)
     const check = parseJson((await watch("ci_completed", { checkName: "lint" })).result)
-    const send = (event: string, payload: object, id = randomBytes(10).toString("hex")) => app.inject({
-      method: "POST", url: "/hooks/github", headers: { "x-github-event": event, "x-github-delivery": id },
-      payload: { repository: { full_name: repository }, ...payload },
-    })
+    const send = (event: string, payload: object, id = randomBytes(10).toString("hex")) => {
+      const body = JSON.stringify({ repository: { full_name: repository }, ...payload })
+      const signature = createHmac("sha256", secret).update(body).digest("hex")
+      return app.inject({
+        method: "POST", url: "/hooks/github",
+        headers: {
+          "content-type": "application/json", "x-github-event": event, "x-github-delivery": id, "x-hub-signature-256": `sha256=${signature}`,
+        },
+        payload: body,
+      })
+    }
     const rows = () => store.sessionWakes({ sessionId: session.id })
     const comment = (association: string) => ({
       action: "created", issue: { number: prNumber, pull_request: {} },

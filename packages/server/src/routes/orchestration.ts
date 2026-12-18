@@ -23,7 +23,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
-  "Use schedule_task for a requested future check or recurring heartbeat and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Use schedule_task for a requested future check or recurring heartbeat. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -104,9 +104,10 @@ export function registerOrchestration(
     // interactive permissions through steering, peer ACP or a nested child.
     const background = (await store.turnStart(caller.id, run.id))?.background === true
     const restricted = background || !!caller.botId
+    const watchEnabled = Boolean(config.githubWebhookSecret)
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
-      { instructions: ORCHESTRATION_INSTRUCTIONS },
+      { instructions: watchEnabled ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },
     )
 
     const wakes = orchestrator.wakes
@@ -127,20 +128,22 @@ export function registerOrchestration(
       },
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
-    server.registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
-      inputSchema: {
-        repository: GitHubRepoName,
-        prNumber: z.number().int().positive(),
-        event: z.enum(["pr_comment", "ci_completed"]),
-        checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
-        once: z.boolean().optional().describe("Stop after the first matching wake. Otherwise watch until PR close or cancellation."),
-        prompt: wakePrompt,
-      },
-    }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
-      return wakes.watch(caller, run, prompt, watch)
-    }))
+    if (watchEnabled) {
+      server.registerTool("watch", {
+        description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
+        inputSchema: {
+          repository: GitHubRepoName,
+          prNumber: z.number().int().positive(),
+          event: z.enum(["pr_comment", "ci_completed"]),
+          checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
+          once: z.boolean().optional().describe("Stop after the first matching wake. Otherwise watch until PR close or cancellation."),
+          prompt: wakePrompt,
+        },
+      }, async ({ prompt, ...watch }) => scheduled(async () => {
+        if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
+        return wakes.watch(caller, run, prompt, watch)
+      }))
+    }
 
     server.registerTool("list_scheduled_tasks", {
       description: "List pending timers, recurring tasks and GitHub watches for this session.",
