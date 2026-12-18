@@ -4,6 +4,7 @@ import type { Store } from "../db/store.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { buildGoalInitialPrompt, formatGoalStatus, GoalError } from "../runtime/goals.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import {
@@ -13,7 +14,7 @@ import {
 import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
-  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses">>
+  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
@@ -26,6 +27,7 @@ export const slackCommandHelp = [
   "• `/profile save <name>`, `/profile <name>`, `/profile delete <name>` — save, apply, or delete a profile",
   "• `/allow @teammate` and `/revoke @teammate` — change who can steer",
   "• `/flag <what you expected>` — flag this session for admin review",
+  "• `/goal <objective>` — set a persistent goal (also `/goal status`, `/goal pause`, `/goal resume`, `/goal cancel`)",
   "• `/help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
   "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
@@ -74,6 +76,14 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!slash) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
+  }
+  if (action === "goal") {
+    if (!slash) return
+    const body = commandText.slice(keyword.length).trim()
+    if (!body || body.toLowerCase() === "status") return { action: "goal", op: "status" }
+    const sub = body.toLowerCase()
+    if (sub === "pause" || sub === "resume" || sub === "cancel") return { action: "goal", op: sub }
+    return { action: "goal", op: "set", objective: body }
   }
   if (!slash) return
   // Slack may wrap a pasted identifier in code formatting.
@@ -353,6 +363,10 @@ export class SlackSessionCommands {
       return session ? this.recordFeedback(session, command.expectations, request)
         : "Start a session in this thread first."
     }
+    if (command?.action === "goal") {
+      return session ? this.handleGoal(session, command, sender)
+        : "Start a session in this thread first."
+    }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
       return slackCommandHelp
     }
@@ -539,6 +553,49 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
+  private async handleGoal(
+    session: Session,
+    command: SlackCommand & { action: "goal" },
+    sender: SenderProfile,
+  ): Promise<string> {
+    const goals = this.sessions.goals
+    if (!goals) return "Goal mode is not available here."
+    const current = await this.store.getSession(session.id)
+    if (!current) return "Start a session in this thread first."
+    if (command.op === "status") {
+      if (!current.goal) return "This session has no goal. Send `/goal <objective>` to set one."
+      const wakes = await this.store.sessionWakes({ sessionId: current.id })
+      return formatGoalStatus(current.goal, wakes.length)
+    }
+    try {
+      if (command.op === "set") {
+        const { goal } = await goals.setGoal(current.id, sender.account.userId, { objective: command.objective })
+        let started = false
+        try {
+          await this.sessions.startTurn({
+            sessionId: current.id,
+            prompt: buildGoalInitialPrompt(goal),
+            operationKey: `slack-goal-${Date.now()}`,
+            userId: sender.account.userId,
+            teamId: current.teamId,
+          })
+          started = true
+        } catch (error) {
+          if (!(error instanceof SessionBusy)) throw error
+        }
+        const suffix = started
+          ? "Starting work now. Send `/goal status` to check progress or `/goal cancel` to stop."
+          : "Goal saved and will apply on the next turn. Send `/goal status` to check progress."
+        return `Goal set (${goal.budget.maxTurns} turn budget): ${goal.objective}\n${suffix}`
+      }
+      const { goal } = await goals.applyAction(current.id, sender.account.userId, command.op)
+      return `Goal ${goal.state}: ${goal.objective}`
+    } catch (error) {
+      if (error instanceof GoalError) return error.message
+      throw error
+    }
+  }
+
   private async setModel(sessionId: string, currentModelId: string, modelId: string) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`

@@ -54,6 +54,19 @@ test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
 })
 
+test("/goal parses status, pause, resume, cancel, and objective forms", () => {
+  assert.deepEqual(parseSlackCommand("/goal", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("<@U1> /goal status", bot), { action: "goal", op: "status" })
+  assert.deepEqual(parseSlackCommand("/goal pause", bot), { action: "goal", op: "pause" })
+  assert.deepEqual(parseSlackCommand("/goal RESUME", bot), { action: "goal", op: "resume" })
+  assert.deepEqual(parseSlackCommand("<@U1> /goal cancel", bot), { action: "goal", op: "cancel" })
+  assert.deepEqual(
+    parseSlackCommand("<@U1> /goal ship persistent goal mode with tests", bot),
+    { action: "goal", op: "set", objective: "ship persistent goal mode with tests" },
+  )
+  assert.equal(parseSlackCommand("<@U1> goal is to ship this", bot), undefined)
+})
+
 test("only a bot mention followed by sleep pauses a thread", () => {
   assert.deepEqual(parseSlackCommand("<@U1> sleep", bot), { action: "sleep" })
   assert.deepEqual(parseSlackCommand("  <@U1>  Sleep  ", bot), { action: "sleep" })

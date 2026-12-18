@@ -7,6 +7,8 @@ export type SlackCommand =
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
   | { action: "feedback"; expectations: string }
+  | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
+  | { action: "goal"; op: "set"; objective: string }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
   | { action: "sleep" }
   | { action: "help" }

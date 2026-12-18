@@ -6,7 +6,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { goalContinuationPrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
 import type {
   Approval,
@@ -39,7 +39,7 @@ import {
 } from "./schema.js"
 
 // A pre-execution claim from an older server has no execution trace yet.
-const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPrefix}) OR starts_with(r.operation_key, ${wakePrefix})) AND
+const unstartedTaskFollowup = sql`(starts_with(r.operation_key, ${taskFollowupPrefix}) OR starts_with(r.operation_key, ${wakePrefix}) OR starts_with(r.operation_key, ${goalContinuationPrefix})) AND
   (r.status = 'queued' OR (r.status = 'running' AND r.trace_id IS NULL))`
 
 // Refresh tokens rotate. Serialize refresh, replacement and logout for the same account.
@@ -636,7 +636,7 @@ export class PostgresStore implements Store {
   async abandonedQueuedTaskFollowups() {
     const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
-      .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
+      .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}) OR starts_with(runs.operation_key, ${goalContinuationPrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
     return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))

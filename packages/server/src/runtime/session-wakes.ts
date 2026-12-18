@@ -247,7 +247,7 @@ export class SessionWakes {
           pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
-        if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
+        if (current.status === "checkpointing" || current.goal?.state === "paused" || await tx.hasUnfinishedRun(current.id)) return
         if (pr === null) {
           await tx.saveWake({ ...wake, dueAt: new Date(now.getTime() + 60_000).toISOString() })
           return

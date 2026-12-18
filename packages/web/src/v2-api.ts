@@ -246,6 +246,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ expectations }),
     }),
+  setSessionGoal: (
+    sessionId: string,
+    body: { objective: string; criteria?: string[]; maxTurns?: number; maxAgeHours?: number; startTurn?: boolean },
+  ) =>
+    req<{ session: Session; goal: NonNullable<Session["goal"]>; run: Run | null }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/goal`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  updateSessionGoal: (sessionId: string, action: "pause" | "resume" | "cancel") =>
+    req<{ session: Session; goal: NonNullable<Session["goal"]> }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/goal`,
+      { method: "PATCH", body: JSON.stringify({ action }) },
+    ),
   listFeedback: () => req<{ feedback: SessionFeedbackSummary[] }>("/api/admin/feedback"),
   updateFeedback: (id: string, status: FeedbackStatus) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/admin/feedback/${encodeURIComponent(id)}`, {
