@@ -147,9 +147,14 @@ export async function replyInPlace(
     || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined
-  for (const message of messages) {
-    if (!message.final && replies.get(message.seq) !== "answered" && message !== opening) continue
-    const { seq, index, text } = message
+  const outgoing = messages.filter(message => message.final || replies.get(message.seq) === "answered" || message === opening)
+    .map(({ seq, index, text }) => ({ seq, index, text, status: false }))
+  for (const event of events) {
+    if (event.kind === "status" && event.payload.code === "long_wait" && typeof event.payload.message === "string") {
+      outgoing.push({ seq: event.seq, index: undefined, text: event.payload.message, status: true })
+    }
+  }
+  for (const { seq, index, text, status } of outgoing.sort((a, b) => a.seq - b.seq)) {
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
     try {
       const refused = await postRefusal(store, workspace, session, run, watch, source)
@@ -187,6 +192,7 @@ export async function replyInPlace(
         throw error
       }
     }
+    if (status) continue
     if (index === undefined) {
       // A direction can precede the delivery cursor when the opening was
       // already streaming. Preserve it until a later message answers it.

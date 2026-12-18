@@ -1138,7 +1138,7 @@ export class WorkspaceMessages {
       if (event.kind === "tool_call") context.progress?.("tool", toolProgress(event.payload))
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", "Workspace ready…")
       if (event.kind === "assistant_delta") context.progress?.("running", "Writing response…")
-      if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "assistant_segment" || (event.kind === "status" && event.payload.code === "long_wait")) notify("message")
       if (event.kind === "status") {
         if (event.payload.code === "reply_unavailable") replyUnavailable = true
         const detail = statusProgress(event.payload)

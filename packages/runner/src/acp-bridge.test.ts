@@ -493,7 +493,14 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
-    if (text === "segmented" || text === "tool only") {
+    if (text.endsWith("compact silently") || text.endsWith("compact after text")) {
+      chunk(text.endsWith("compact silently") ? "  " : "Checking.")
+      for (const id of ["first-compaction", "second-compaction"]) {
+        update({ sessionUpdate: "tool_call", toolCallId: id, title: "Compact conversation", status: "pending" })
+        update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+      }
+      chunk("Done.")
+    } else if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
       update({ sessionUpdate: "tool_call", toolCallId: "test", title: "Run tests", status: "pending" })
@@ -598,6 +605,24 @@ describe("ACP process reuse", () => {
     }
     assert.fail(`ACP process ${pid} did not exit`)
   }
+
+  it("reports compaction before the first tool event only when the turn has not spoken", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const req = request()
+    for (const prompt of ["compact silently", "compact after text"]) {
+      const response = await app.inject({ method: "POST", url: "/turns", payload: { ...req, runId: prompt, prompt } })
+      assert.equal(response.statusCode, 200)
+      const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+      const statuses = events.filter(event => event.type === "status")
+      assert.equal(statuses.length, prompt === "compact silently" ? 1 : 0)
+      if (statuses.length) {
+        assert.deepEqual(statuses[0], { type: "status", code: "long_wait", message: "I’m compacting the conversation so I can continue." })
+        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "tool_call"))
+        assert.equal(events.at(-1)?.type, "complete")
+      }
+    }
+  })
 
   it("authenticates Antigravity and relays native Gemini streaming for the selected model", async t => {
     const bridge = new AcpBridge()

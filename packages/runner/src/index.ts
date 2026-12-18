@@ -776,7 +776,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
+    let hasReply = false
+    const reportLongWait = (message: string) => {
+      if (hasReply || controller.signal.aborted) return
+      hasReply = true
+      stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
     const emit = (event: RunnerStreamEvent) => {
+      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      if (event.type === "tool_call" && event.name === "Compact conversation") {
+        reportLongWait("I’m compacting the conversation so I can continue.")
+      }
       if (event.type === "complete" || event.type === "error") terminal = event
       else stream.emit(event, secrets)
     }
@@ -879,7 +889,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const waitServer = waits.begin(controller.signal)
+          const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])

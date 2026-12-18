@@ -453,6 +453,28 @@ test("tool discovery preserves the live opening and final answer across recovery
   assert.deepEqual(notices, ["Looking now.", "Done."])
 })
 
+test("a long wait posts a live status even after a silent tool, without replacing the final answer", async t => {
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId } = await start()
+  emit({ type: "tool_call", callId: "start", name: "Bash", input: {} })
+  const message = "I’m waiting for the background task to finish."
+  emit({ type: "status", code: "long_wait", message })
+  for (let i = 0; !notices.length && i < 100; i++) await delay(5)
+  assert.equal((await store.getRun(runId))?.status, "running")
+  assert.deepEqual(notices, [message])
+  await workspace.recover()
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [message, "Done."])
+})
+
 test("a live correction gets its own reply, skipping narration already in flight", async t => {
   const { store, start, workspace, sessions, complete, controls, notices } = await fixture(t)
   const { runId, sessionId } = await start()
