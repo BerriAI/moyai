@@ -328,6 +328,8 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
+  confirmSlackSignIn: (token: string) =>
+    req<{ ok: true }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>

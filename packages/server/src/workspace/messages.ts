@@ -23,6 +23,8 @@ export class WorkspaceAccessRevoked extends Error {
   constructor() { super("Workspace access is no longer available.") }
 }
 
+export const ownerSignIn = "The session owner needs to sign in to Moyai again."
+
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
 }
@@ -252,7 +254,7 @@ export class WorkspaceMessages {
         allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
-    return { allowOrganization: allowOrganization !== false }
+    return { allowOrganization: allowOrganization !== false, sender }
   }
 
   private sender(key: string, raw: string | null) {
@@ -340,7 +342,13 @@ export class WorkspaceMessages {
     const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
     const status = account && this.login?.grantStatus
       ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
-    return signInNotice(this.channel.name, this.publicUrl, status)
+    const linkId = await this.boundLinkId(installation, senderId)
+    // The token identifies the prompt, never the person signing in. Only the
+    // original sender's active account can acknowledge it after the browser returns.
+    const token = linkId && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce: randomUUID(), expiresAt: Date.now() + 5 * 60_000,
+    })
+    return signInNotice(this.channel.name, this.publicUrl, status, token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`)
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -468,10 +476,40 @@ export class WorkspaceMessages {
     return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
   }
 
-  async hasProfileBinding(installation: string, senderId: string) {
+  private async boundLinkId(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
-    return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    const account = link?.account
+    if (account && (!this.login || account.revision) && await this.accountActive(account, "binding")) return link.linkId
+  }
+
+  async hasProfileBinding(installation: string, senderId: string) {
+    return Boolean(await this.boundLinkId(installation, senderId))
+  }
+
+  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">) {
+    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
+      `${this.channel.id}:sign-in:${installation}`, token,
+    )
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    const owner = { userId: user.id, teamId: user.teamId }
+    let sender = await this.linkedSender(installation, owner, pending.senderId)
+    if (!sender) {
+      // The same person may have signed back in under another team. Move the
+      // stopped link to that sign-in, as their next mention would. A working link never moves.
+      const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
+      const link = this.sender(key, await this.store.getGatewayGrant(key))
+      if (link && !await this.activeProfile(pending.senderId, link)
+        && await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)) {
+        sender = await this.linkedSender(installation, owner, pending.senderId)
+      }
+    }
+    if (!sender || sender.linkId !== pending.linkId) {
+      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+    }
+    // The delivery record is first-wins on every replica, so one prompt sends one DM.
+    const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
+    return first ? sender.senderId : undefined
   }
 
   async issueProfileLink(
@@ -709,6 +747,7 @@ export class WorkspaceMessages {
       waiter = randomUUID()
       await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
     }
+    let ownerId = sender.id
     try {
       if (context.followUpOnly) {
         const timestamp = message.metadata.ts
@@ -753,6 +792,7 @@ export class WorkspaceMessages {
       const route = context.route ? await context.route(author) : { owner: author }
       if (!route || typeof route === "string") return route
       const { owner } = route
+      ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
@@ -919,6 +959,8 @@ export class WorkspaceMessages {
       if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
         if (context.followUpOnly || context.profileLinkRefresh === "resumed") return
+        // A different person's expired sign-in must never hand the requester a sign-in link.
+        if (ownerId !== sender.id && await this.profile(installation, sender.id).catch(error => !(error instanceof SignInRequired))) return ownerSignIn
         return await this.hasProfileBinding(installation, sender.id) ? signIn() : instruction
       }
       if (error instanceof SessionBusy) return error.message

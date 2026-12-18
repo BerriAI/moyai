@@ -6,7 +6,7 @@ import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
-import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
+import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
@@ -30,7 +30,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { buildSessionUrl, parseSessionId } from "./sessionRoute"
+import { buildSessionUrl, parseSessionId, parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -787,13 +787,14 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlackToken }: { initialSlackToken: string | null }) {
+function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackReturn> }) {
   React.useLayoutEffect(initializeAppearance, [])
-  const [slackToken, setSlackToken] = React.useState(initialSlackToken)
-  return <GatewaySignIn>{(account, update) => slackToken
-    ? <SlackProfileLink token={slackToken} account={account?.email || account?.name}
-        allowToolChoice={account?.gatewaySignIn} onDone={() => setSlackToken(null)} />
-    : <App account={account} onAccountChange={update} />}</GatewaySignIn>
+  const [slack, setSlack] = React.useState(initialSlack)
+  return <GatewaySignIn>{(account, update) => {
+    if (!slack) return <App account={account} onAccountChange={update} />
+    const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
+    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+  }}</GatewaySignIn>
 }
 
 const chunkReloadDeps: ChunkReloadDeps = {
@@ -807,8 +808,19 @@ const chunkReloadDeps: ChunkReloadDeps = {
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
 
+// Opening a Slack link over an existing home tab changes only the fragment.
+// Run the same session check as a new tab, including SSO for expired grants.
+window.addEventListener("hashchange", () => {
+  if (parseSlackReturn(location.hash.slice(1))) location.reload()
+})
+
+const slackFragment = location.hash.slice(1)
+const slackReturn = readSlackReturn(slackFragment)
+// The private token must not stay in the address bar.
+if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
-    <Root initialSlackToken={readSlackProfileLink()} />
+    <Root initialSlack={slackReturn} />
   </ErrorBoundary>,
 )
