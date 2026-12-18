@@ -6,10 +6,10 @@ import type { DelegatedGatewayLogin } from "./login.js"
 
 const statePurpose = "mcp-oauth"
 const stateTtlMs = 10 * 60_000
-const pendingLimit = 5
 const statusConcurrency = 4
 
-const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
+/** RFC 7636 section 4.2 requires an S256 challenge over the ASCII verifier. */
+export const pkceChallenge = (verifier: string) => createHash("sha256").update(verifier, "ascii").digest("base64url")
 const pendingKey = (userId: string, serverId: string) => `connector-oauth:pending:${userId}:${serverId}`
 
 export class ConnectorOAuthError extends Error {
@@ -121,7 +121,7 @@ export class ConnectorOAuth {
     return this.gateway.mcpAuthorizeLocation(userId, serverId, {
       redirectUri: this.publicUrl + this.callbackPath,
       state: this.login.seal(statePurpose, state),
-      codeChallenge: digest(verifier),
+      codeChallenge: pkceChallenge(verifier),
     })
   }
 
@@ -162,7 +162,7 @@ export class ConnectorOAuth {
     await this.store.withDirectoryLock(async tx => {
       const current = await this.readPending(tx, key)
       const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
-      await tx.putSetting(key, { cards: [...kept.slice(-(pendingLimit - 1)), card] })
+      await tx.putSetting(key, { cards: [...kept, card] })
     })
   }
 
@@ -179,7 +179,7 @@ export class ConnectorOAuth {
     return this.store.withDirectoryLock(async tx => {
       const cards = await this.readPending(tx, key)
       const sessions = new Set<string>()
-      for (const card of cards) {
+      for (const card of cards.toReversed()) {
         if (sessions.has(card.sessionId)) continue
         sessions.add(card.sessionId)
         await tx.saveWake({

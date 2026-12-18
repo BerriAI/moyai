@@ -72,7 +72,7 @@ export function registerIntegrationRoutes(
   store: Store,
   scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
-  connectorOAuth?: ConnectorOAuth,
+  connectorFlow?: ConnectorOAuth,
 ): void {
   // 1. Agent tools: MCP servers registered on the LiteLLM / AI Gateway
   app.get("/api/integrations/mcps", async (request, reply) => {
@@ -80,7 +80,7 @@ export function registerIntegrationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
       const mcps = await gateway.listMcpServers(user.id)
-      if (connectorOAuth) await connectorOAuth.decorateAuthStatus(user.id, mcps)
+      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
       return { mcps, ...await gateway.endpoints() }
     } catch (error) {
       if (error instanceof SignInRequired) throw error
@@ -90,7 +90,7 @@ export function registerIntegrationRoutes(
     }
   })
 
-  if (connectorOAuth) {
+  if (connectorFlow) {
     const page = (heading: string, detail: string, ok: boolean) =>
       connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
     // Browser routes for a connector's per-user OAuth. The person must already
@@ -103,7 +103,7 @@ export function registerIntegrationRoutes(
       }
       const { serverId } = request.params as { serverId: string }
       try {
-        return await reply.redirect(await connectorOAuth.begin(user.id, serverId))
+        return await reply.redirect(await connectorFlow.begin(user.id, serverId))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
         const known = error instanceof ConnectorOAuthError
@@ -114,7 +114,7 @@ export function registerIntegrationRoutes(
       }
     })
 
-    app.get(connectorOAuth.callbackPath, async (request, reply) => {
+    app.get(connectorFlow.callbackPath, async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) {
         return reply.status(401).type("text/html").send(page(
@@ -131,7 +131,7 @@ export function registerIntegrationRoutes(
         return sendError(400, "The sign-in response was incomplete. Start again from the Connect button.")
       }
       try {
-        const { server } = await connectorOAuth.complete(user.id, query.code, query.state)
+        const { server } = await connectorFlow.complete(user.id, query.code, query.state)
         return reply.type("text/html").send(page(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
       } catch (error) {

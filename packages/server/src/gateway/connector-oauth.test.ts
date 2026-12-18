@@ -1,9 +1,8 @@
 import assert from "node:assert/strict"
-import { createHash } from "node:crypto"
 import { describe, it } from "node:test"
 import type { GatewayMcpServer } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
-import { ConnectorOAuth, type ConnectorConnected, type PendingConnectorCard } from "./connector-oauth.js"
+import { ConnectorOAuth, pkceChallenge, type ConnectorConnected, type PendingConnectorCard } from "./connector-oauth.js"
 import type { LiteLLMGateway, McpAuthStatus, McpOAuthToken } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 
@@ -62,6 +61,11 @@ function card(overrides: Partial<PendingConnectorCard> = {}): PendingConnectorCa
 }
 
 describe("connector OAuth", () => {
+  it("matches the public S256 test vector from RFC 7636 Appendix B", () => {
+    assert.equal(pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+  })
+
   it("begins only for visible OAuth servers and binds the state to the account", async () => {
     const { gateway, calls } = fakeGateway({ servers: [
       { id: "linear-1", name: "Linear", authType: "oauth2" },
@@ -77,7 +81,7 @@ describe("connector OAuth", () => {
     const state = login.open<{ userId: string; serverId: string; verifier: string }>("mcp-oauth", request.state)
     assert.equal(state?.userId, "user-1")
     assert.equal(state?.serverId, "linear-1")
-    assert.equal(request.codeChallenge, createHash("sha256").update(state!.verifier).digest("base64url"))
+    assert.equal(request.codeChallenge, pkceChallenge(state!.verifier))
   })
 
   it("completes once per state, for the signed-in account only, and stores the credential", async () => {
@@ -156,15 +160,22 @@ describe("connector OAuth", () => {
     }
   })
 
-  it("drops expired pending cards and keeps at most five", async () => {
-    const { gateway } = fakeGateway()
+  it("resumes every unexpired conversation once even after more than five cards", async () => {
+    const { gateway, calls } = fakeGateway()
     const store = new MemoryStore()
     const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
     await flow.notePending("user-1", "linear-1", card({ ts: "1.0", expiresAt: Date.now() - 1 }))
-    for (let i = 2; i <= 8; i++) await flow.notePending("user-1", "linear-1", card({ ts: `${i}.0` }))
-    const stored = await store.getSetting("connector-oauth:pending:user-1:linear-1")
-    const cards = (stored?.value as { cards: PendingConnectorCard[] }).cards
-    assert.equal(cards.length, 5)
-    assert.deepEqual(cards.map(item => item.ts), ["4.0", "5.0", "6.0", "7.0", "8.0"])
+    for (let i = 2; i <= 8; i++) {
+      await flow.notePending("user-1", "linear-1", card({ ts: `${i}.0`, sessionId: `session-${i}` }))
+    }
+    await flow.notePending("user-1", "linear-1", card({ ts: "9.0", sessionId: "session-2", originRunId: "newest" }))
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[0]!.state)
+    assert.equal((await store.sessionWakes({ sessionId: "session-1" })).length, 0)
+    for (let i = 2; i <= 8; i++) {
+      const wakes = await store.sessionWakes({ sessionId: `session-${i}` })
+      assert.equal(wakes.length, 1)
+      if (i === 2) assert.equal(wakes[0].originRunId, "newest")
+    }
   })
 })

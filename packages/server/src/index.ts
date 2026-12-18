@@ -148,11 +148,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     )
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
-  const connectorOAuth = gatewayLogin
+  const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
     : undefined
-  if (connectorOAuth) {
-    connectorOAuth.onConnected(async ({ server, pending }) => {
+  if (connectorFlow) {
+    connectorFlow.onConnected(async ({ server, pending }) => {
       for (const card of pending) {
         if (slack) {
           await slack.updateMessage(card.installation, card.channel, card.ts,
@@ -274,11 +274,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
   registerA2ARoutes(app, config, store, orchestrator)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorOAuth)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
   registerSlackRoutes(app, config, slack)
   if (slack) {
     if (tools) {
-      registerSlackTools(app, tools, connectorOAuth)
+      registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
     app.addHook("onReady", async () => slack.start())
