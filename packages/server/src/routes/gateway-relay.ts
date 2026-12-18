@@ -21,6 +21,7 @@ import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
+  task?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -197,7 +198,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
-        if (usesMcp && session.botId && !bot?.personal) return refuseInactive("bot_access")
+        // Only a run-scoped MCP credential can exercise a bot task's tools.
+        // Inline MCP declarations use the model credential and bypass tool filtering.
+        const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === session.userId
+        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
