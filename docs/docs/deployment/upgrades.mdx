@@ -1,0 +1,120 @@
+---
+title: "Upgrade LiteLLM Commit safely"
+sidebarTitle: "Upgrades"
+description: "Roll out new LiteLLM Commit releases without stranded turns: keep server and runner versions together, stage feature flags, and plan rollbacks."
+keywords:
+  - "upgrade"
+  - "rollout"
+  - "rollback"
+  - "temporal"
+  - "runner"
+  - "helm upgrade"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Upgrade with the same command you installed with. Rerun the install script or `helm upgrade --install` with your values.
+
+```bash
+helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai -n moyai -f moyai-values.yaml
+kubectl -n moyai rollout status deployment/moyai
+```
+
+## Rules for every upgrade
+
+- Keep server and runner images on the same release.
+- With `local` checkpoint storage, Helm uses `Recreate`, so expect downtime. `postgres` and `s3` keep `RollingUpdate`.
+- If turns ran in process (without Temporal), drain them and switch all replicas together.
+- With ALB, keep `rollout.preStopSeconds` longer than the deregistration delay. See [High availability](/docs/deployment/high-availability).
+- With `opensandbox.readyReserve`, budget for two reserves during the rollout.
+
+## Staged settings
+
+Some settings must wait until every worker runs a version that supports them.
+
+| Setting | Turn on after | Rollback note |
+| --- | --- | --- |
+| `temporal.commandSequenceEnabled` (`MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED`) | All workers on the task queue run the version that adds it | Do not roll back to workers older than the setting. Turning it off does not remove recorded deduplication decisions. |
+| `opensandbox.requireRunnerSandboxId` (`MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID`) | All server replicas and your rollback target send sandbox IDs, and the runner image validates them | Before rolling back to a server that does not send IDs, checkpoint and release strict-mode sandboxes and drain strict-mode warm sandboxes. |
+
+## Static runner pools
+
+- Drain and upgrade static pools together with the server. Old pool servers cannot bind new runners, and new servers with a signing key do not send unsigned requests to old runners.
+- Upgrade the OpenSandbox provider before switching the runner image. New runners without provisioned origins refuse HTTP(S) checkpoint transfers.
+- Replace running OpenSandbox runners as sessions finish so new allocations pick up the checkpoint configuration.
+
+## Replacing process-local schedulers
+
+With Temporal, cron automations become Temporal Schedules. Replace all process-local schedulers together during an upgrade to avoid duplicate runs, and use the same timezone, task queue and signing secret across replicas.

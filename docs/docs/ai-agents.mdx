@@ -1,0 +1,162 @@
+---
+title: "Use LiteLLM Commit docs with your coding agent"
+sidebarTitle: "Use with AI agents"
+description: "Give Claude Code, Codex, Cursor or another coding agent the LiteLLM Commit docs as Markdown, and copy ready-made prompts to install, configure and troubleshoot it."
+icon: "wand-magic-sparkles"
+keywords:
+  - "llms.txt"
+  - "ai agents"
+  - "claude code"
+  - "codex"
+  - "cursor"
+  - "prompts"
+  - "markdown"
+  - "moyai"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Point your coding agent at these docs instead of pasting pages by hand.
+
+## Give your agent the docs
+
+- **Every page as Markdown:** add `.md` to any page URL, for example `https://commit.litellm.ai/docs/quickstart.md`.
+- **Index of all pages:** `https://commit.litellm.ai/llms.txt`
+- **All docs in one file:** `https://commit.litellm.ai/llms-full.txt`
+- **From any page:** open the **Copy page** menu at the top to copy it as Markdown, or open it in ChatGPT, Claude, Perplexity, Cursor or VS Code.
+
+## Prompts
+
+Copy a prompt into Claude Code, Codex, Cursor or any agent that can read URLs and run commands.
+
+### Evaluation install
+
+Installs on your current Kubernetes context, with a dry run and your yes before anything changes.
+
+```text Paste into your coding agent icon=bolt wrap
+Read https://commit.litellm.ai/docs/quickstart.md and https://commit.litellm.ai/docs/reference/install-flags.md.
+
+Install LiteLLM Commit on my current kubectl context for evaluation:
+1. Show me the current kubectl context and ask me to confirm it before you do anything else.
+2. Run the install script with --dry-run first and show me the plan and the Helm values.
+3. Only run the real install after I say yes.
+4. Ask me for the LiteLLM gateway URL and key. Never write the key into a file in this repo.
+5. When it finishes, give me the port-forward command and the next steps from the quickstart.
+```
+
+### Production values file
+
+Drafts a Helm values file for external PostgreSQL and HTTPS ingress, without installing anything.
+
+```text Paste into your coding agent icon=server wrap
+Read https://commit.litellm.ai/docs/deployment/kubernetes.md, https://commit.litellm.ai/docs/deployment/sizing.md and https://commit.litellm.ai/docs/reference/helm-values.md.
+
+Draft a values file for a production LiteLLM Commit install with external PostgreSQL and HTTPS ingress.
+- Reference Kubernetes Secrets for every credential. Don't inline secrets.
+- Use only values the docs list. Mark any value you had to guess with a TODO comment.
+- Don't run helm install. Show me the file and the exact helm commands to review.
+```
+
+### Connect a LiteLLM gateway
+
+Walks you through the AI Gateway settings and what to check if no models show up.
+
+```text Paste into your coding agent icon=plug wrap
+Read https://commit.litellm.ai/docs/deployment/connect-litellm.md.
+
+Walk me through connecting my LiteLLM gateway to LiteLLM Commit:
+1. Ask me whether I want a service account token or per-user token exchange, and explain the difference in two lines.
+2. Give me the exact settings to enter under Settings, AI Gateway.
+3. Tell me how to confirm it worked, and what to check in LiteLLM if no models show up.
+```
+
+### Troubleshoot an install
+
+Checks a running install with read-only commands and waits for your go-ahead before fixing anything.
+
+```text Paste into your coding agent icon=life-ring wrap
+Read https://commit.litellm.ai/docs/reference/troubleshooting.md and https://commit.litellm.ai/docs/how-it-works.md.
+
+Check my LiteLLM Commit install. Ask me which namespace it runs in first.
+- Use read-only commands only: kubectl get, describe and logs, and curl against the health endpoint.
+- Don't restart, scale, delete or edit anything.
+- Report what's failing, the matching fix from the docs, and the commands you'd run to fix it, then wait for my go-ahead.
+```
+
+## Tips for agents
+
+- LiteLLM Commit was previously named Moyai. The repository, Helm chart, container images and environment variables still use `moyai`.
+- Prefer `--dry-run` on the install script before changing a cluster.
+- Model and MCP server access comes from your LiteLLM gateway, so fix model access in LiteLLM, not in LiteLLM Commit.

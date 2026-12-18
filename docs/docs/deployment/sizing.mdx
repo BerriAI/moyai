@@ -1,0 +1,104 @@
+---
+title: "Size a LiteLLM Commit production deployment"
+sidebarTitle: "Sizing"
+description: "Plan server replicas, PostgreSQL connections, Temporal and sandbox capacity for LiteLLM Commit from peak concurrent sessions, with measured load test results."
+keywords:
+  - "sizing"
+  - "capacity"
+  - "replicas"
+  - "sandbox cpu memory"
+  - "postgres connections"
+  - "load test"
+---
+
+<NavStyle />
+
+Size LiteLLM Commit for peak concurrent sessions, not for the number of accounts. If 500 developers need up to 200 sessions at once, plan for at least 200 live sandboxes.
+
+## Quick math
+
+| Input | Rule |
+| --- | --- |
+| Sandboxes | One per concurrent session, plus the warm pool (2 to 10 by default) |
+| Sandbox CPU | 500m requested per default sandbox |
+| Sandbox memory | 4 GiB per default sandbox |
+| 200 sessions | **100 CPU cores and 800 GiB** before warm sandboxes and system overhead |
+| Server replicas | Start at 2 to 5 with autoscaling |
+| PostgreSQL connections | `database.poolMax` per replica (default 10), plus up to 5 more per replica with PostgreSQL checkpoints |
+
+## Server replicas
+
+- The HPA scales on CPU and memory relative to `resources.requests`.
+- Tune `resources.requests` and `autoscaling.maxReplicas` from your pilot.
+- For a fixed count, set `autoscaling.enabled: false` and `replicaCount: 2`.
+- Replicas share one Temporal task queue and one PostgreSQL database.
+
+## PostgreSQL and Temporal
+
+- Leave connection headroom for Temporal, migrations and operations.
+- With OpenTelemetry on, watch `moyai.postgres.pool.waiting` before you raise the pool limit. `moyai.postgres.pool.connections` shows idle and in-use connections per pool.
+- Use PostgreSQL with failover and point-in-time recovery. Test restores of the LiteLLM Commit database, both Temporal databases, and any checkpoint bucket.
+- For Temporal availability, set `server.frontend.replicaCount`, `server.history.replicaCount` and `server.matching.replicaCount` to 2 and spread their Pods across nodes.
+
+## Sandboxes
+
+- Enable node autoscaling. Check cluster and namespace quotas.
+- Tune new sandbox size under `opensandbox.blueprintResources.portable-default`. See [Sandboxes](/docs/deployment/sandboxes).
+- Use the 4 GiB default as a starting point and measure your own builds.
+
+## How to ramp
+
+1. Start with one team.
+2. Ramp real sessions and viewers through your ingress.
+3. Watch HTTP 429s, turn queue time, sandbox startup, CPU, memory and database usage.
+4. Add teams.
+
+## Measured results
+
+| Test | Sessions | Turns | Turn completion p95 | Server peak per Pod | Sandbox peak per Pod |
+| --- | --: | --: | --: | --: | --: |
+| 1 cold, one replica | 1/1 | 3/3 | 196 s | 76m CPU / 266 MiB | 275m CPU / 308 MiB |
+| 6 cold, one replica | 6/6 | 18/18 | 110.6 s | 141m CPU / 290 MiB | 421m CPU / 380 MiB |
+| 10 cold, one replica | 9/10 | 29/30 | 86.06 s | 244m CPU / 342 MiB | 429m CPU / 399 MiB |
+| 16 cold, one replica | 15/16 | 47/48 | 126.20 s | 330m CPU / 362 MiB | 415m CPU / 403 MiB |
+| 10 warm, one replica | 10/10 | 30/30 | 54.20 s | 221m CPU / 288 MiB | 496m CPU / 319 MiB |
+| 16, two replicas | 16/16 | 48/48 | 68.51 s | 175m CPU / 260 MiB | 438m CPU / 473 MiB |
+
+- Each cold run with a miss had one Codex turn finish after the 240-second cutoff.
+- No run returned HTTP 429 or 5xx.
+- In the two-replica run, 7 of 16 first allocations hit leftover warm sandboxes, and 30 turns streamed through a different replica from the worker.
+- A three-replica test with MinIO completed 12/12 turns, including an admitted turn that finished exactly once on another Pod after the first Pod was killed.
+
+**Startup times**
+
+| Case | Time |
+| --- | --- |
+| Warm sandbox ready (p95) | 0.96 s |
+| Cold, image cached, 10 sessions | 9.04 s |
+| Image pull without pre-pull | about 46 s |
+| Image pull with digest-pinned pre-pull | 8 to 15 s, or a cache hit |
+| During node scale-out, without pre-pull | 54 to 78 s |
+| During node scale-out, with pre-pull | 68 to 71 s |
+
+**Memory for real builds**: a coding turn running TypeScript and Vite builds concurrently ran out of memory at 1 GiB and finished in 527 seconds at 2 GiB. Anonymous memory fell to about 234 MiB after the tools exited.
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

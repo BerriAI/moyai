@@ -1,0 +1,236 @@
+---
+title: "Get started with LiteLLM Commit"
+sidebarTitle: "Quickstart"
+description: "Install LiteLLM Commit on a Kubernetes cluster with one script, create the first admin, connect your LiteLLM gateway, and send your first coding task."
+keywords:
+  - "install"
+  - "quickstart"
+  - "helm"
+  - "install.sh"
+  - "evaluation"
+icon: "bolt"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+This quickstart installs LiteLLM Commit on an existing Kubernetes cluster for evaluation. The install script sets up Temporal, OpenSandbox, an in-cluster PostgreSQL, and LiteLLM Commit itself, then prints a port-forward command to reach it.
+
+<Callout icon="wand-magic-sparkles" className="!rounded-2xl !border !border-[#203bc1]/20 !bg-[#203bc1]/5 dark:!border-[#a4baff]/20 dark:!bg-[#a4baff]/10">
+  Using a coding agent? It can run this install with you. [Copy the install prompt](/docs/ai-agents#evaluation-install)
+</Callout>
+
+**You need**
+
+- A Kubernetes cluster (1.30 or later) with room for sandbox Pods
+- `kubectl`, `helm`, `curl` and `openssl` on your machine
+- A LiteLLM gateway URL and a scoped virtual key
+
+<Steps>
+  <Step title="Run the install script">
+    <InstallBox />
+
+    <Visibility for="agents">
+      ```bash
+      curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
+      ```
+    </Visibility>
+
+    - Asks before it changes the cluster.
+    - Safe to run again to upgrade or change settings.
+    - Add `--dry-run` to print the plan and Helm values without changing anything.
+
+    <Warning>
+      `--with-postgres` runs one PostgreSQL Pod with one volume and no backups. Use it for evaluation only.
+    </Warning>
+  </Step>
+  <Step title="Open LiteLLM Commit">
+    Run the port-forward command the script prints, then open `http://localhost:8787`.
+  </Step>
+  <Step title="Create the admin account">
+    Enter your name, work email and a password of at least 12 characters, then choose **Create admin account**. The setup screen closes once the first admin exists.
+
+    <Frame>
+      <img
+        className="block dark:hidden"
+        alt="Setup screen asking for full name, work email and password"
+        src="/images/setup-admin.png"
+      />
+      <img
+        className="hidden dark:block"
+        alt="Setup screen asking for full name, work email and password"
+        src="/images/dark/setup-admin.png"
+      />
+    </Frame>
+  </Step>
+  <Step title="Connect your LiteLLM gateway">
+    Open **Settings → AI Gateway**:
+
+    1. Enter your **Gateway URL**.
+    2. Set **Authentication method** to **Service account token** and paste a scoped LiteLLM key.
+    3. Choose **Save changes**, then **Test saved connection**.
+
+    You should see `Connected. Found N models.`
+
+    <Frame>
+      <img
+        className="block dark:hidden"
+        alt="AI Gateway settings with a saved gateway URL and a successful connection test"
+        src="/images/settings-ai-gateway.png"
+      />
+      <img
+        className="hidden dark:block"
+        alt="AI Gateway settings with a saved gateway URL and a successful connection test"
+        src="/images/dark/settings-ai-gateway.png"
+      />
+    </Frame>
+  </Step>
+  <Step title="Send your first task">
+    Go back to **Home**, pick an agent and a model, and describe a task. For example:
+
+    ```text
+    Create a Python script that prints the first 20 Fibonacci numbers, run it, and show me the output.
+    ```
+
+    <Frame>
+      <img
+        className="block dark:hidden"
+        alt="Model picker open in the composer, listing models from the gateway"
+        src="/images/model-picker.png"
+      />
+      <img
+        className="hidden dark:block"
+        alt="Model picker open in the composer, listing models from the gateway"
+        src="/images/dark/model-picker.png"
+      />
+    </Frame>
+  </Step>
+</Steps>
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Connect GitHub" icon="github" href="/docs/deployment/connect-github">
+    Let agents clone repositories and open pull requests.
+  </Card>
+
+  <Card title="Connect Slack" icon="slack" href="/docs/deployment/connect-slack">
+    Start sessions by mentioning the bot in a thread.
+  </Card>
+
+  <Card title="Deploy for production" icon="server" href="/docs/deployment/kubernetes">
+    Swap the evaluation database for your own PostgreSQL and add HTTPS.
+  </Card>
+
+  <Card title="Set up single sign-on" icon="key" href="/docs/deployment/connect-okta">
+    Sign your team in with Okta or another OIDC provider.
+  </Card>
+</Columns>
+
+export const InstallBox = () => {
+  const cmd = "curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres";
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(t);
+  }, [copied]);
+  const copy = () => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(cmd).then(() => setCopied(true)).catch(() => {});
+    }
+  };
+  return (
+    <div className="not-prose my-6 overflow-hidden rounded-2xl border border-[#0f172a]/10 bg-[#f7f8fb] dark:border-white/10 dark:bg-[#131826]">
+      <div className="border-b border-[#0f172a]/10 px-5 py-3 dark:border-white/10">
+        <span className="font-mono text-[12px] font-medium tracking-[0.25em] text-[#64748b] dark:text-[#cbd5e1]">QUICK START</span>
+      </div>
+      <div className="flex items-center gap-3 px-5 py-4">
+        <div className="min-w-0 flex-1 overflow-x-auto whitespace-pre [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,black_88%,transparent)] font-mono text-[14px] leading-6 text-[#0f172a] dark:text-[#e2e8f0]">{cmd}</div>
+        <button
+          type="button"
+          onClick={copy}
+          aria-label="Copy install command"
+          className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-solid border-[#0f172a]/15 bg-transparent px-3 py-1.5 text-[14px] font-semibold text-[#0f172a] hover:bg-[#0f172a]/5 dark:border-white/15 dark:text-white dark:hover:bg-white/5"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="12" height="12" rx="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+    </div>
+  );
+};

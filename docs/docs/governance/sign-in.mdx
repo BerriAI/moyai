@@ -1,0 +1,157 @@
+---
+title: "Choose how people sign in to LiteLLM Commit"
+sidebarTitle: "Sign-in modes"
+description: "Compare LiteLLM Commit sign-in modes: password accounts with optional OIDC single sign-on, sign in with LiteLLM, and proxy mode behind an identity proxy."
+keywords:
+  - "sign in"
+  - "auth mode"
+  - "accounts"
+  - "sso"
+  - "oidc"
+  - "litellm login"
+  - "proxy"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Set the sign-in mode with `auth.mode` in Helm or `MOYAI_AUTH_MODE` outside Helm. Roles always come from LiteLLM Commit's own user directory, whatever the mode.
+
+| Mode | Who signs in how | Use when |
+| --- | --- | --- |
+| `accounts` | Password accounts, plus optional OIDC single sign-on | Most deployments |
+| `litellm` | Through your LiteLLM gateway's hosted sign-in | You want users and teams to come straight from LiteLLM |
+| `proxy` | Behind an identity proxy | You already front internal apps with an identity-aware proxy |
+
+## Accounts
+
+Required settings: `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of 32+ characters, and `DATABASE_URL`. Everything else is configured in the app.
+
+- The first visitor sees **Set up Moyai** and creates the platform admin.
+- Admins add password accounts under **Settings → Users**.
+- Passwords are at least 12 characters.
+
+### Add single sign-on
+
+Open **Settings → Single sign-on**. See [Okta SSO](/docs/deployment/connect-okta) for a full walkthrough.
+
+- Redirect URI: `/auth/oidc/callback`
+- Discovery is checked before saving. The client secret is stored encrypted.
+- Authorization Code with S256 PKCE and `nonce`. ID tokens are verified against `jwks_uri`.
+- The team claim (default `groups`) must carry the LiteLLM team ID in the ID token.
+- After SSO is on, everyone goes to the identity provider. The password form stays at `/?local` for admins.
+
+### First sign-in rules with SSO in Helm
+
+- No setup screen. When no admin exists, the first person to sign in becomes admin.
+- A first-time SSO user with a verified email (`email_verified`) matching an admin's password account joins as admin.
+- Everyone who already has an account keeps their role.
+
+## Sign in with LiteLLM
+
+```yaml
+auth:
+  mode: litellm
+gateway:
+  apiBase: https://gateway.example.com
+```
+
+<Steps>
+  <Step title="Check the gateway">
+    It must support hosted sign-in and publish `/.well-known/litellm-cli-auth`.
+  </Step>
+  <Step title="Register the URL in LiteLLM">
+    In the LiteLLM dashboard, connect LiteLLM Commit's public HTTPS URL (`moyai_url`). The callback is `/auth/litellm/callback`.
+  </Step>
+  <Step title="Sign in">
+    Users choose a team during sign-in and use its models and MCP tools without a virtual key.
+  </Step>
+</Steps>
+
+Outside Helm, set `MOYAI_AUTH_MODE=litellm`, `LITELLM_API_URL` (with or without `/v1`), `MOYAI_PUBLIC_URL`, `MOYAI_SESSION_SECRET` and `DATABASE_URL`.
+
+| Behavior | Detail |
+| --- | --- |
+| Protocol | Authorization code with S256 PKCE. Hosted requests are signed with a per-login DPoP key. |
+| Runner credential | Scoped to the active run and selected model, valid for up to one hour |
+| Teams | Each team has separate sessions and automations |
+| Sign-out | Ends the grant in LiteLLM Commit immediately and requests revocation in LiteLLM |
+| Re-sign-in | After seven days, or when LiteLLM rejects renewal |
+| Registration | Automatic, or set `MOYAI_GATEWAY_LOGIN_REGISTRATION` for the same gateway and callback |
+
+New people join as members. The first person to complete setup becomes admin.
+
+## Proxy
+
+Put LiteLLM Commit behind an organization-restricted identity proxy. Use the same `MOYAI_AUTH_PROXY_SECRET` on every replica (at least 32 characters). Webhook and Slack hook paths must stay reachable without interactive sign-in. See [Sandbox security](/docs/governance/sandbox-security#inbound-hooks).

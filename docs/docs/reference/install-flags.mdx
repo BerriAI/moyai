@@ -1,0 +1,193 @@
+---
+title: "install.sh flags and environment variables"
+sidebarTitle: "Install script flags"
+description: "Every LiteLLM Commit install.sh option: components, cluster, chart, gateway, SSO, PostgreSQL, Temporal and OpenSandbox flags, plus the secrets it reads."
+keywords:
+  - "install.sh"
+  - "flags"
+  - "options"
+  - "cli"
+  - "secrets"
+icon: "flag"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+`install.sh` installs Temporal, OpenSandbox and the LiteLLM Commit chart. Every flag also has an environment variable, for example `MOYAI_NAMESPACE`, `MOYAI_VERSION`, `TEMPORAL_NAMESPACE`, `OPENSANDBOX_NAMESPACE`, `SANDBOX_NAMESPACE` and `KUBE_CONTEXT`.
+
+```bash
+bash install.sh --help
+```
+
+## What to install
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--components LIST` | `temporal,opensandbox,moyai` | Comma-separated: `postgres`, `temporal`, `opensandbox`, `moyai` |
+| `--with-postgres` |  | Add an in-cluster PostgreSQL for evaluation |
+| `--skip LIST` |  | Remove components, for example `--skip opensandbox` |
+| `--uninstall` |  | Remove the Helm releases. Namespaces, Secrets, volumes and CRDs stay. |
+
+## Cluster
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--context NAME` | current context | kubectl context |
+| `--timeout DURATION` | `15m` | Wait per release |
+| `-y`, `--yes` |  | Skip confirmation |
+| `--dry-run` |  | Print the plan and Helm values, change nothing |
+
+## LiteLLM Commit chart
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-n`, `--namespace NS` | `moyai` | Namespace |
+| `--release NAME` | `moyai` | Helm release name |
+| `--version VERSION` | latest | Chart version |
+| `--chart REF` | `oci://ghcr.io/berriai/charts/moyai` | Chart reference or local path |
+| `--public-url URL` | `http://localhost:8787` | URL users open |
+| `--replicas N` |  | Fixed replicas, no autoscaling |
+| `--min-replicas N` | `2` | Autoscaling minimum |
+| `--max-replicas N` | `5` | Autoscaling maximum |
+| `--storage-backend KIND` | `postgres` | `postgres` or `s3` |
+| `--s3-bucket NAME` |  | With `s3` |
+| `--s3-region REGION` |  | With `s3` |
+| `--s3-endpoint URL` |  | S3-compatible storage |
+| `--ingress-host HOST` |  | Create an AWS ALB Ingress for this host |
+| `--ingress-class NAME` | `alb` | Ingress class |
+| `--warm-pool-min N` | `2` | Idle sandboxes kept ready |
+| `--warm-pool-max N` | `10` | Set both to `0` to disable prewarming |
+| `--prepull` |  | Cache the sandbox image on nodes with a DaemonSet |
+| `--otel-endpoint URL` | none | OTLP endpoint |
+| `-f`, `--values FILE` |  | Extra values file. Repeatable, applied last. |
+| `--set KEY=VALUE` |  | Extra chart value. Repeatable, applied last. |
+
+## Gateway and single sign-on
+
+Both can also be set later in Settings.
+
+| Flag | Description |
+| --- | --- |
+| `--gateway-url URL` | LiteLLM gateway URL |
+| `--default-model NAME` | Model used when the user has not chosen one |
+| `--sso-issuer URL` | OIDC issuer, for example `https://example.okta.com/oauth2/default` |
+| `--sso-client-id ID` | OIDC client ID. Needs `MOYAI_SSO_CLIENT_SECRET`. |
+
+## PostgreSQL (with `--with-postgres`)
+
+| Flag | Default |
+| --- | --- |
+| `--postgres-namespace NS` | The LiteLLM Commit namespace |
+| `--postgres-storage SIZE` | `20Gi` |
+| `--postgres-storage-class C` | Cluster default |
+| `--postgres-image IMAGE` | `postgres:17` |
+
+## Temporal
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--temporal-namespace NS` | `temporal` | Kubernetes namespace |
+| `--temporal-chart-version V` | `1.9.0` | Chart version |
+| `--temporal-db-addr H:PORT` |  | PostgreSQL holding the two Temporal databases |
+| `--temporal-db-user USER` |  | Owner of those databases. Needs `TEMPORAL_DB_PASSWORD`. |
+| `--temporal-db-name NAME` | `temporal` |  |
+| `--temporal-visibility-db-name NAME` | `temporal_visibility` |  |
+| `--temporal-workflow-namespace NAME` | `moyai` | Temporal namespace to run in |
+| `--temporal-values FILE` |  | Extra values. Repeatable. |
+| `--temporal-address H:PORT` |  | Use an existing Temporal. Implies `--skip temporal`. |
+
+## OpenSandbox
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--opensandbox-namespace NS` | `opensandbox-system` | Controller and server namespace |
+| `--sandbox-namespace NS` | `opensandbox` | Namespace sandbox Pods run in |
+| `--opensandbox-version V` | `1.3.1` |  |
+| `--opensandbox-values FILE` |  | Extra values. Repeatable. |
+| `--opensandbox-domain H:PORT` |  | Use an existing server. Implies `--skip opensandbox`. Needs `OPENSANDBOX_API_KEY`. |
+| `--opensandbox-protocol P` | `http` | `http` or `https` |
+
+## Secrets
+
+Read from the environment, never from flags. Each is stored in a Kubernetes Secret. Leave a variable unset to keep an existing Secret.
+
+| Variable | Stored in | Notes |
+| --- | --- | --- |
+| `DATABASE_URL` | `moyai-db` | LiteLLM Commit PostgreSQL URL |
+| `TEMPORAL_DB_PASSWORD` | `temporal-db` |  |
+| `OPENSANDBOX_API_KEY` | `opensandbox-api-key`, `moyai-opensandbox` | Generated when not set |
+| `LITELLM_API_KEY` | `moyai-gateway` | Optional shared gateway key |
+| `MOYAI_SSO_CLIENT_SECRET` | `moyai-okta` | OIDC client secret |
+| `MOYAI_SESSION_SECRET` | `moyai-session` | Generated when not set |

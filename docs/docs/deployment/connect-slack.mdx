@@ -1,0 +1,148 @@
+---
+title: "Install the LiteLLM Commit bot in Slack"
+sidebarTitle: "Slack"
+description: "Create and install the LiteLLM Commit Slack app with OAuth v2 and the Events API, set its request URLs, and test it with a mention in a channel."
+keywords:
+  - "slack"
+  - "slack app"
+  - "bot"
+  - "events api"
+  - "interactivity"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+The Slack bot lets your team start and steer sessions from a thread. You need an admin who can install Slack apps, and LiteLLM Commit must be reachable on a public HTTPS hostname.
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Slack settings page with a Connect Slack button"
+    src="/images/settings-slack.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Slack settings page with a Connect Slack button"
+    src="/images/dark/settings-slack.png"
+  />
+</Frame>
+
+## Install
+
+<Steps>
+  <Step title="Create the app">
+    Open **Settings → Slack → Connect Slack** and choose **Create a preconfigured Slack app**. From Slack's **Basic Information** page, copy the **Client ID**, **Client Secret** and **Signing Secret** into LiteLLM Commit, then choose **Save and connect** and approve the install.
+  </Step>
+  <Step title="Check the request URLs">
+    New apps created this way already have them. All use your public HTTPS hostname:
+
+    | Slack setting | Path |
+    | --- | --- |
+    | OAuth redirect | `/api/admin/integrations/slack/oauth/callback` |
+    | Event Subscriptions request URL | `/hooks/slack/events` |
+    | Interactivity request URL | `/hooks/slack/interactive` |
+    | Interactivity options load URL | `/hooks/slack/interactive` |
+
+    Slack must reach the hook URLs without interactive sign-in. If verification fails during setup, retry it in **Event Subscriptions** after saving the credentials.
+  </Step>
+  <Step title="Test a mention">
+    Invite the bot to a channel and mention it with a task. Follow the account-link prompt if asked, then check the thread for a reply.
+  </Step>
+  <Step title="Test the menus">
+    In that thread, send `@Moyai /model`, search for a model and choose **Save**. Then try profiles:
+
+    ```text
+    @Moyai /profile save fast
+    @Moyai /profile
+    ```
+
+    - Menus stay empty: check the **Options Load URL**.
+    - **Save** fails: check the **Request URL**.
+  </Step>
+</Steps>
+
+## Existing Slack apps
+
+- Enable **Interactivity** and set both **Request URL** and **Options Load URL** to `/hooks/slack/interactive` on your host.
+- For file sharing, add the `files:read` and `files:write` bot scopes and reinstall.
+- For channel search, add the `message.channels` and `message.groups` events and the `channels:history`, `groups:history`, `channels:read` and `groups:read` scopes, then reinstall.
+
+## Operator notes
+
+- Credentials and OAuth tokens are stored encrypted in PostgreSQL. A persistent `MOYAI_SESSION_SECRET` is required.
+- To supply the app ahead of time, set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` and `SLACK_SIGNING_SECRET` on the server. Otherwise no Slack environment variables are needed.
+- **Disconnect** removes the stored installation and stops delivery.
+
+For how people use the bot, see [Slack](/docs/features/slack).

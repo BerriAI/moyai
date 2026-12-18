@@ -1,0 +1,161 @@
+---
+title: "Install LiteLLM Commit on Kubernetes with the install script"
+sidebarTitle: "Install script"
+description: "Use install.sh to create the Kubernetes Secrets and install Temporal, OpenSandbox and LiteLLM Commit with Helm, for evaluation or production."
+keywords:
+  - "install.sh"
+  - "helm"
+  - "kubernetes"
+  - "install"
+  - "evaluation"
+  - "production"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+`scripts/install.sh` creates the Kubernetes Secrets, then installs Temporal, OpenSandbox and LiteLLM Commit with Helm. It asks before changing the cluster and is safe to run again to upgrade or change settings.
+
+**You need**: `kubectl`, `helm`, `curl` and `openssl`, and a kubectl context pointing at your cluster.
+
+## Evaluate
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
+```
+
+- Installs an in-cluster PostgreSQL (one Pod, one volume, no backups).
+- No ingress. Open LiteLLM Commit with the port-forward command the script prints.
+- Create the admin account on first visit.
+
+## Production
+
+Download the script, then pass your PostgreSQL details and public URL. Secrets come from the environment, never from flags.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh
+DATABASE_URL='postgres://moyai:<password>@postgres.example.com:5432/moyai' \
+TEMPORAL_DB_PASSWORD='<password>' \
+bash install.sh \
+  --public-url https://commit.example.com \
+  --temporal-db-addr postgres.example.com:5432 --temporal-db-user temporal \
+  --gateway-url https://gateway.example.com --default-model my-model
+```
+
+Then:
+
+1. Route your public hostname over HTTPS to the `moyai` Service on port `8787`.
+2. Stream SSE without buffering. Allow WebSocket upgrades if you use [Computer](/docs/features/computer).
+3. Restrict visitor access until you create the first admin.
+4. Read [Size a production deployment](/docs/deployment/sizing) before adding teams.
+
+<Info>
+  Before you start: a cluster with sandbox node capacity, a DNS name with HTTPS ingress, external PostgreSQL with `moyai`, `temporal` and `temporal_visibility` databases, and a LiteLLM gateway.
+</Info>
+
+## Common options
+
+| To | Pass |
+| --- | --- |
+| Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Use a Temporal you already run | `--temporal-address HOST:PORT` |
+| Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
+| Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
+| Set replicas | `--replicas 2`, or `--min-replicas` and `--max-replicas` for autoscaling |
+| Add your own chart values | `--values FILE` or `--set KEY=VALUE`; `--temporal-values FILE`; `--opensandbox-values FILE` |
+| Preview without changing anything | `--dry-run` |
+| Remove the Helm releases | `--uninstall` |
+
+See [Install script flags](/docs/reference/install-flags) for every option, or run:
+
+```bash
+bash install.sh --help
+```
+
+<Warning>
+  OpenSandbox installs cluster-wide CRDs, so a cluster holds one OpenSandbox install. If the script finds another, it stops and asks for `--opensandbox-domain`.
+</Warning>
+
+## Before you connect GitHub or Slack
+
+GitHub and Slack call LiteLLM Commit back on its public URL. On a port-forward install, run the script again with `--public-url` and route that hostname to the Service first.
+
+## Remove
+
+```bash
+bash install.sh --uninstall
+```
+
+Removes the Helm releases of the selected components. Namespaces, Secrets, volumes and CRDs stay.
