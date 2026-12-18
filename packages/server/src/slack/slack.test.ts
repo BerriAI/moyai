@@ -241,6 +241,120 @@ test("Slack puts the session link after a multiline reply without changing artif
   ])
 })
 
+test("sync a personal web session to a DM and resume it from that thread on another replica", async t => {
+  const { workspace, makeWorkspace, turns, store, signIn, send, link, starts } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  registerSlackRoutes(app, { ...config, authMode: "dev" }, workspace)
+  t.after(async () => { await app.close(); await workspace.close(); await replica.close() })
+  await signIn("first")
+  const title = "Review <@U3> & <!channel>"
+  const session = await turns.createSession({ title, userId: user.id, teamId: user.teamId })
+  await store.appendEvent(session.id, null, "user_message", { text: "private web prompt" })
+  const url = `/api/integrations/slack/threads/${session.id}/sync`
+  const headers = { authorization: `Bearer ${signSessionToken({
+    ...user, name: "Member", email: "member@example.test", role: "member",
+  }, config.sessionSecret)}` }
+  const preview = () => app.inject({ method: "GET", url, headers })
+  assert.deepEqual((await preview()).json(), { state: "link" })
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const posts: Record<string, unknown>[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    if (method === "users.conversations") throw new Error("channel list unavailable")
+    assert.equal(method, "chat.postMessage")
+    posts.push(body)
+    return { ok: true, channel: "D1", ts: "1700.100" }
+  })
+  const { state, revision, channels } = (await preview()).json()
+  assert.equal(state, "ready")
+  assert.equal(channels, null)
+  const post = (channel: string) => app.inject({ method: "POST", url, headers, payload: { channel, revision } })
+  for (const id of ["U3", "D2"]) assert.equal((await post(id)).statusCode, 400)
+  const result = { state: "synced", url: "https://slack.com/archives/D1/p1700100" }
+  assert.deepEqual((await post("dm")).json(), result)
+  assert.deepEqual((await post("dm")).json(), result)
+  assert.deepEqual((await preview()).json(), result)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].channel, "U2")
+  assert.ok(String(posts[0].text).includes(`/sessions/${session.id}`))
+  assert.deepEqual((posts[0].blocks as { text: object }[])[0].text, { type: "plain_text", text: title })
+  assert.doesNotMatch(JSON.stringify(posts), /private web prompt/)
+  assert.equal(starts.length, 0)
+  const thread = await replica.sessionThread(user, session.id)
+  assert.equal(thread.threadTs, "1700.100")
+  assert.deepEqual(thread.messages, [])
+  await replica.handleEvent(slackEvent("continue", "im", "U2", { ts: "1700.101", threadTs: "1700.100" }))
+  assert.equal(starts[0].sessionId, session.id)
+  assert.equal(starts[0].prompt, "continue")
+  assert.equal(starts[0].message?.source?.threadTs, "1700.100")
+  await send(slackEvent("unrelated DM"))
+  assert.notEqual(starts[1].sessionId, session.id)
+})
+
+test("channel sync checks both memberships, restricts session access and accepts unmentioned follow-ups", async t => {
+  const { workspace, turns, store, signIn, send, link, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const session = await turns.createSession({ userId: user.id, teamId: user.teamId, title: "Release" })
+  await store.appendEvent(session.id, null, "user_message", { text: "prepare notes" })
+  await assert.rejects(workspace.sessionSync({ ...user, id: "other" }, session.id), { statusCode: 404 })
+  await assert.rejects(workspace.sessionSync({ ...user, teamId: "other" }, session.id), { statusCode: 404 })
+  const archived = await store.createSession({ ...session, id: "archived", status: "archived" })
+  await assert.rejects(workspace.sessionSync(user, archived.id), { statusCode: 409 })
+  const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
+    is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
+  let member = false
+  let posts = 0
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { user?: string; channel?: string }) => {
+    if (method === "users.conversations") return { ok: true, channels: [
+      room, { ...room, id: args.user ? "C2" : "C3" }, { ...room, id: "C4", is_ext_shared: true },
+    ] }
+    if (method === "conversations.info") return { ok: true, channel: room }
+    if (method === "conversations.members") return { ok: true, members: member ? ["U2"] : [] }
+    assert.equal(method, "chat.postMessage")
+    assert.equal(args.channel, room.id)
+    posts++
+    return { ok: true, channel: room.id, ts: "1700.100" }
+  })
+  const preview = await workspace.sessionSync(user, session.id)
+  assert.ok(preview.state === "ready")
+  assert.deepEqual(preview.channels, [{ id: "C1", name: "release" }])
+  const input = { channel: "C1", revision: preview.revision }
+  const sync = () => workspace.sessionSync(user, session.id, input)
+  await assert.rejects(sync(), { statusCode: 403 })
+  member = true
+  const results = await Promise.allSettled([sync(), sync()])
+  assert.ok(results.some(result => result.status === "fulfilled"))
+  assert.equal(posts, 1)
+  assert.deepEqual(await workspace.sessionIds(user), [session.id])
+  assert.ok(await workspace.isActiveThread((await workspace.current())!.installation, "C1", "1700.100"))
+  await send(slackEvent("continue", "channel", "U2", { ts: "1700.101", type: "message", threadTs: "1700.100" }))
+  assert.equal(starts[0].sessionId, session.id)
+  assert.equal(starts[0].message?.source?.channel, "C1")
+  assert.equal((await store.listSessions()).filter(s => s.status !== "archived").length, 1)
+})
+
+test("a sync retry reuses the Slack receipt after a failed binding and rejects stale account links", async t => {
+  const { workspace, turns, signIn, send, link } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const session = await turns.createSession({ userId: user.id, teamId: user.teamId })
+  const api = t.mock.method(WebClient.prototype, "apiCall", async (method: string) =>
+    method === "users.conversations" ? { ok: true, channels: [] } : { ok: true, channel: "D1", ts: "1700.100" })
+  const preview = await workspace.sessionSync(user, session.id)
+  assert.ok(preview.state === "ready")
+  const sync = () => workspace.sessionSync(user, session.id, { channel: "dm", revision: preview.revision })
+  const binding = t.mock.method(workspace.messages, "bindConversation", async () => { throw new Error("store unavailable") })
+  await assert.rejects(sync(), /store unavailable/)
+  binding.mock.restore()
+  assert.equal((await sync()).state, "synced")
+  await send(slackEvent("unlink"))
+  await assert.rejects(sync(), { statusCode: 409 })
+  assert.equal(api.mock.calls.filter(call => call.arguments[0] === "chat.postMessage").length, 1)
+})
+
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
   const { workspace, send, link, starts, signIn, login } = await setup()
   await signIn("first")

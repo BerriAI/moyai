@@ -426,9 +426,29 @@ export class WorkspaceMessages {
     return result
   }
 
+  private conversationKey(installation: string, senderId: string, userId: string, conversationId: string) {
+    return `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+  }
+
+  /** Attach a newly posted thread without taking it away from a concurrent turn or agent switch. */
+  async bindConversation(
+    installation: string, senderId: string, conversationId: string, session: Session,
+    validate: (tx: Store) => Promise<void>,
+  ) {
+    const key = this.conversationKey(installation, senderId, session.userId, conversationId)
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      await validate(tx)
+      if (!raw) return this.box.seal(key, { id: session.id })
+      if (this.box.open<{ id: string }>(key, raw)?.id !== session.id) {
+        throw new WorkspaceError("This thread already belongs to another session.", 409)
+      }
+      return raw
+    })
+  }
+
   /** The session this sender's conversation binding points at, if it is still theirs. */
   async conversationSession(installation: string, senderId: string, userId: string, conversationId: string) {
-    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const key = this.conversationKey(installation, senderId, userId, conversationId)
     const binding = this.box.open<{ id: string }>(key, await this.store.getGatewayGrant(key))
     const session = binding && await this.store.getSession(binding.id)
     if (!session || session.userId !== userId) return
@@ -444,7 +464,7 @@ export class WorkspaceMessages {
     installation: string, senderId: string, userId: string, conversationId: string,
     fromSessionId: string, toSessionId: string,
   ) {
-    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const key = this.conversationKey(installation, senderId, userId, conversationId)
     let rebound = false
     await this.store.updateGatewayGrant(key, async raw => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
@@ -460,7 +480,7 @@ export class WorkspaceMessages {
     session: { id: string; userId: string; teamId: string | null },
   ) {
     const sender = `${this.channel.id}:sender:${installation}:${senderId}`
-    const binding = `${this.channel.id}:conversation:${installation}:${senderId}:${session.userId}:${conversationId}`
+    const binding = this.conversationKey(installation, senderId, session.userId, conversationId)
     const [link, raw] = await Promise.all([this.store.getGatewayGrant(sender), this.store.getGatewayGrant(binding)])
     const account = this.box.open<SenderLink>(sender, link)?.account
     if (account?.userId !== session.userId || account.teamId !== session.teamId || (this.login && !account.revision)) return false
@@ -795,7 +815,7 @@ export class WorkspaceMessages {
       const { owner } = route
       ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
-      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
+      const conversationKey = this.conversationKey(installation, owner.senderId, userId, context.conversation.id)
       const readBinding = async () =>
         this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       let binding = await readBinding()

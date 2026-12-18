@@ -15,6 +15,7 @@ import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
+import { SlackSyncDialog } from "./SlackSyncDialog"
 import "./sidebar.css"
 
 const destinations = [
@@ -304,8 +305,11 @@ export function Sidebar({
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
-    {activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
-      onSaved={async () => { setSearch(""); await onOrganized() }} />}
+    {activeAction?.kind === "Sync with Slack"
+      ? <SlackSyncDialog sessionId={activeAction.session.id} onClose={clearAction}
+        onSetup={() => { clearAction(); onSelectTab("integrations") }} />
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
+        onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
         <Button autoFocus variant="ghost" onClick={clearDeleting} disabled={busy}>Cancel</Button>

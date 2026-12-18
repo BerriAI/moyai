@@ -1,8 +1,9 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf } from "./delivery.js"
+import { checkSyncChannel, postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
@@ -380,6 +381,65 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
+  async sessionSync(owner: Pick<AuthUser, "id" | "teamId">, id: string, input?: SlackSyncRequest): Promise<SlackSync> {
+    const session = await this.store.getSession(id)
+    if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
+      throw new WorkspaceError("Session not found.", 404)
+    }
+    if (!canSyncToSlack(session)) throw new WorkspaceError("Only personal chat sessions can sync to Slack.", 409)
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) {
+      if (input) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+      return { state: "setup" }
+    }
+    const { installation, workspaceId } = settings
+    const existing = await this.threadFor(session)
+    if (existing) return { state: "synced", url: slackDestinationUrl(existing.workspaceId, existing.channel, existing.threadTs) }
+
+    const sender = await this.messages.linkedSender(installation, session)
+    if (!sender) {
+      if (input) throw new WorkspaceError("Link one Slack profile to this account first.", 409)
+      return { state: "link" }
+    }
+    const { senderId, linkId, allowOrganization } = sender
+    const title = session.title.trim() || "Moyai session"
+    const revision = digestOf([installation, id, title, senderId, linkId, allowOrganization])
+    const changed = () => new WorkspaceError("The session or Slack account changed. Reopen Sync with Slack.", 409)
+    if (input && input.revision !== revision) throw changed()
+    const bot = await this.botClient(installation)
+    if (!input) {
+      const channels = await syncChannels(bot, workspaceId, senderId).catch(() => null)
+      if ((await this.current())?.installation !== installation ||
+        (await this.messages.linkedSender(installation, session))?.linkId !== linkId) throw changed()
+      return { state: "ready", workspace: settings.workspace ?? workspaceId, title, revision, allowOrganization, channels }
+    }
+
+    const profile = await this.messages.profile(installation, senderId)
+    if (!profile || profile.linkId !== linkId || profile.allowOrganization !== allowOrganization) throw changed()
+    const validate = async (tx: Store) => {
+      await tx.updateGatewayGrant(settingsKey, async raw => {
+        if (this.decode(raw)?.installation !== installation) throw changed()
+        return raw
+      })
+      if (!await this.messages.profileUnchanged(tx, installation, profile)) throw changed()
+      const current = await tx.getSession(id, "update")
+      if (!current || current.userId !== owner.id || current.teamId !== owner.teamId || !canSyncToSlack(current)
+        || current.title !== session.title) throw changed()
+    }
+    // A retry after posting but before binding must reuse the exact same Slack root.
+    const key = `slack:sync:${installation}:${id}`
+    const { channel, ts } = await deliverOnce(this.store, this.box, key, { channel: input.channel, senderId },
+      () => postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id)),
+      async () => {
+        await checkSyncChannel(bot, workspaceId, senderId, input.channel)
+        await validate(this.store)
+      })
+    if (!ts) throw new WorkspaceError("Couldn’t confirm the Slack thread.", 409)
+    await this.messages.bindConversation(installation, senderId, `${channel}:${ts}`, session, validate)
+    if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
+    return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts) }
+  }
+
   async threadFor(session: Pick<Session, "id" | "userId" | "teamId">): Promise<SlackThread | null> {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return null
@@ -419,7 +479,7 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, senderId, botUserId }
+    const base = { channel, threadTs, senderId, botUserId }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
@@ -440,7 +500,7 @@ export class SlackWorkspace {
         !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor }
+    return { ...base, messages: page.messages, nextCursor: page.nextCursor }
   }
 
   async attachmentSource(owner: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {

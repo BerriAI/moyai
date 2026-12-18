@@ -26,6 +26,8 @@ import type {
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
+  SlackSync,
+  SlackSyncRequest,
   SlackThreadPage,
   SlackStatus,
   AuthOptions,
@@ -320,6 +322,11 @@ export const api = {
   setSlackPreferences: (changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
     req("/api/integrations/slack/preferences", { method: "PATCH", body: JSON.stringify(changes) }),
   slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
+  slackSync: (id: string, signal: AbortSignal) =>
+    req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`, { signal }),
+  syncToSlack: (id: string, body: SlackSyncRequest) =>
+    req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`,
+      { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
