@@ -944,7 +944,9 @@ export class SessionOrchestrator {
         const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
         parentSessionId = chat.id
       }
-      const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
+      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
+      const boundary = promptTitle.lastIndexOf(" ", 48)
+      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id,

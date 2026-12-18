@@ -298,8 +298,8 @@ export const api = {
   addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
   listBots: (scope?: "mine" | "all") => req<{ bots: Bot[] }>(scope ? `/api/bots?scope=${scope}` : "/api/bots"),
-  botActivity: (id: string, offset = 0) =>
-    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}`),
+  botActivity: (id: string, offset: number, limit: number) =>
+    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
   updateBot: (bot: Bot, body: Partial<Bot>) =>

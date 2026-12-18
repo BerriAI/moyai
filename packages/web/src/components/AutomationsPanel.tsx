@@ -50,12 +50,12 @@ function initialSchedule(auto?: Automation) {
 const accountBrief = { name: "Weekly account brief", frequency: "weekly" as const, prompt: "Prepare a brief for my upcoming customer conversations. Summarize recent updates, open questions, commitments, and next steps. Link to the sources and call out missing context." }
 
 export function AutomationsPanel({
-  search?: routeSearch, filter?: routeFilter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations, scopedBot, sessions = [],
+  search: routeSearch, filter: routeFilter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations, scopedBot, sessions = [],
 }: {
   search?: string
   filter?: AutomationFilter
-  onSearchChange?: (search?: string) => void
-  onFilterChange?: (filter?: AutomationFilter) => void
+  onSearchChange?: (search: string) => void
+  onFilterChange?: (filter: AutomationFilter) => void
   onClearFilters?: () => void
   onOpenSession: (id: string) => void
   initialTrigger?: "slack" | "webhook"
@@ -285,9 +285,14 @@ export function AutomationsPanel({
         </Button>
       </>}>
       <form id={formId} className="management-form" onSubmit={save}>
-        {!editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
+        {scopedBot && !editing && !name && !prompt && <div className="automation-starters">
+          <Button variant="outline" type="button" onClick={() => {
+            setName(accountBrief.name); setPrompt(accountBrief.prompt); setFrequency(accountBrief.frequency)
+          }}>{accountBrief.name}</Button>
+        </div>}
+        {!scopedBot && !editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
           <summary>Use a template</summary>
-          <div className="automation-starters">{(scopedBot ? [accountBrief, ...STARTERS] : STARTERS).map(starter =>
+          <div className="automation-starters">{STARTERS.map(starter =>
             <Button variant="ghost" type="button" key={starter.name} onClick={() => {
               setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency)
             }}>{starter.name}</Button>)}</div>
