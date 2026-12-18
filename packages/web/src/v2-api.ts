@@ -19,6 +19,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -29,6 +33,8 @@ import type {
   MoyaiUser,
   SessionFeedbackSummary,
   SsoSettingsView,
+  WorkloadIdentitySettingsInput,
+  WorkloadIdentitySettingsView,
   TeamSummary,
   TeamView,
   UserRole,
@@ -137,6 +143,9 @@ export const api = {
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
+  workloadIdentity: () => req<WorkloadIdentitySettingsView>("/api/admin/workload-identity"),
+  saveWorkloadIdentity: (body: WorkloadIdentitySettingsInput) =>
+    req<WorkloadIdentitySettingsView>("/api/admin/workload-identity", { method: "PUT", body: JSON.stringify(body) }),
   gatewaySettings: () => req<GatewaySettingsView>("/api/admin/integrations/gateway"),
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
@@ -221,6 +230,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    folderId?: string | null
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -328,6 +338,27 @@ export const api = {
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

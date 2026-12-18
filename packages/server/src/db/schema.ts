@@ -178,6 +178,7 @@ export const usersTable = pgTable("users", {
   grantIds: text("grant_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
+  emailVerified: boolean("email_verified"),
 })
 
 export const appSettingsTable = pgTable("app_settings", {
@@ -481,6 +482,7 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_sign_in_at TIMESTAMPTZ
 )`,
+`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN`,
 `CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
