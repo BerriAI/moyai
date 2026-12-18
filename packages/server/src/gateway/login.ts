@@ -156,6 +156,8 @@ export interface SessionLogin {
 export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
   readonly mcpConnectUrl?: string
+  /** Send with the user's own grant only. Shared credentials are never eligible. */
+  connectorRequest?(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
   readonly gatewayUiRoot?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null

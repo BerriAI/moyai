@@ -253,6 +253,30 @@ export class SlackToolAccess {
     return bot
   }
 
+  /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
+  async findUsers(query: string, cursor?: string) {
+    const { bot } = await this.clients()
+    const needle = query.toLowerCase()
+    const members = []
+    let next = cursor
+    // Scan ahead through non-matching directory pages, and return every match
+    // on a scanned page: a capped result would hide people the cursor skips.
+    for (let scanned = 0; scanned < 10; scanned++) {
+      const page = await bot.users.list({ limit: 200, cursor: next })
+      if (!page.ok) throw new WorkspaceError("Couldn’t read the Slack directory.")
+      for (const user of page.members ?? []) {
+        if (!user.id || user.deleted || (user.team_id && user.team_id !== this.binding.workspaceId)) continue
+        const names = [user.profile?.display_name, user.real_name, user.name].filter((name): name is string => Boolean(name))
+        if (!names.some(name => name.toLowerCase().includes(needle))) continue
+        members.push({ id: user.id, name: names[0], ...(user.is_bot ? { bot: true } : {}) })
+      }
+      next = page.response_metadata?.next_cursor || undefined
+      if (!next || members.length) break
+    }
+    await this.validate()
+    return { members, nextCursor: next }
+  }
+
   // A live correction reuses the turn grant but moves the history boundary.
   async historyTarget() {
     const latest = await this.store.latestUserMessage(this.sessionId, this.runId)

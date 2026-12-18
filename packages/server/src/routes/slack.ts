@@ -299,12 +299,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return { ok: true, allowOrganization }
     })
     routes.post("/api/integrations/slack/sign-in", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
-      const settings = await slack.current()
       const parsed = signInLink.safeParse(request.body)
-      if (!settings?.botToken || !parsed.success) throw invalidProfileLink()
-      const sender = await slack.messages.confirmSignIn(settings.installation, parsed.data.token, getRequestUser(request, config)!)
-      if (sender) slack.announceLink(settings.installation, sender, "sign-in")
-      return { ok: true }
+      if (!parsed.success) throw invalidProfileLink()
+      const { resuming } = await slack.confirmSignIn(parsed.data.token, getRequestUser(request, config)!)
+      return { ok: true, resuming }
     })
     routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       return slack.confirmProfileLink(readProfileLink(request.body).token)

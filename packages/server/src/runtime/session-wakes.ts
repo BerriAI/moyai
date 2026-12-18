@@ -24,6 +24,7 @@ export type SessionWake = {
   userId: string
   teamId: string | null
   originRunId: string
+  connectorId?: string
   slack: false | { linkId: string; senderId: string }
   prompt: string
   dueAt: string | null

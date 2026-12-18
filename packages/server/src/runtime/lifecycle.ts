@@ -1658,6 +1658,9 @@ export class SessionOrchestrator {
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
+    const slackSource = source as { kind?: string; connectorId?: string } | undefined
+    const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
+      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     // Workspace tools, gateway access, and handoff are mutually independent after
@@ -1673,7 +1676,7 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined, connectorId,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -2780,6 +2783,9 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, prompt) : undefined
     if (wake.slack && !continuation) return
+    if (wake.connectorId && continuation) {
+      Object.assign(continuation.message.source, { connectorId: wake.connectorId })
+    }
     const queued = await this.enqueueTurn(tx, session, {
       sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
