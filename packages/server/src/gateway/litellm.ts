@@ -153,7 +153,8 @@ export class LiteLLMGateway {
   }
 
   async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
-    if (this.settings && !(await this.settings.current())) {
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
     }
     const login = this.login
@@ -169,6 +170,8 @@ export class LiteLLMGateway {
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayScriptToken: allowMcp && user.subject && connection?.method !== "service-account"
+        ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
       gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
       skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,

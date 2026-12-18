@@ -1,11 +1,13 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
-import { feedbackCommand } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import type { MessageFiles } from "../v2-api"
+import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
@@ -59,7 +61,7 @@ interface SessionViewProps {
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -123,9 +125,11 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const uploads = useComposerUploads(submitting)
+  const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
+  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
   const blocked = composerBlocked(flags)
-  const controls = composerControls(prompt, flags)
+  const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
@@ -165,10 +169,10 @@ export function SessionView({
   const delegate = useDelegateTask()
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
-    const trimmed = prompt.trim()
+    const trimmed = message.trim()
     if (awaitingModels) return
-    if (!acceptsSubmission(prompt, flags, background)) {
-      const reason = submissionRefusal(prompt, flags, background)
+    if (!acceptsSubmission(message, flags, background)) {
+      const reason = submissionRefusal(message, flags, background)
       if (reason) {
         setSubmissionError("")
         setRefusal({ message: reason, runId: activeRunId })
@@ -181,11 +185,16 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
-        await delegate(session.botId, trimmed, session.id, mentions)
+      const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
+      if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
+      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
+      if (uploads.hasFiles && !batch) return
+      if (background && session?.isBotChat && session.botId && !isFeedback) {
+        await delegate(session.botId, trimmed, session.id, mentions, batch)
       } else {
-        await onSubmitPrompt(trimmed, mentions)
+        await onSubmitPrompt(trimmed, mentions, batch)
       }
+      uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
@@ -222,22 +231,27 @@ export function SessionView({
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
-  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {slackDestination && <p className="composer-hint">Your messages also appear in {slackDestination}.</p>}
-    <form className="composer" onSubmit={submit}>
+    {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    <form className="composer" onSubmit={submit} onPasteCapture={uploads.paste}>
+      {uploads.previews}
       {input}
       <div className="composer-actions">
-        {mentionsEnabled && <div className="composer-tools">
-          <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
-            onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
-          <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
-            onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
-        </div>}
+        <div className="composer-tools">
+          {uploads.button}
+          {mentionsEnabled && <>
+            <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
+            <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
+          </>}
+        </div>
         {session?.isBotChat ? (
-          <Button type="button" variant="ghost" size="sm" disabled={blocked || !prompt.trim()} onClick={() => void submit(undefined, true)}>
+          <Button type="button" variant="ghost" size="sm" disabled={blocked || !message.trim()} onClick={() => void submit(undefined, true)}>
             <Layers size={14} />Run in background
           </Button>
         ) : <div className="composer-selects">
@@ -264,7 +278,7 @@ export function SessionView({
 
   const { files, filesTruncated } = timeline
   if (!session) return (
-    <section className="home">
+    <section className="home" {...uploads.dropZone}>
       <div className="home-content">
         <h1>What are we building?</h1>
         <div className="home-prompt">{composer}</div>
@@ -355,7 +369,7 @@ export function SessionView({
         </div>
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
-        <div className="chat">
+        <div className="chat" {...uploads.dropZone}>
           {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
             ? <BotWelcome key={session.id} session={session} busy={busy || submitting} perform={perform}
                 focusComposer={() => (editor.current ?? promptRef.current)?.focus()} />
