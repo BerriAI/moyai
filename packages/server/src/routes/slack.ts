@@ -138,9 +138,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         }
         return { ok: true }
       } catch (error) {
-        if (isInteraction) throw error
-        slackDecision(telemetry, "failed", "webhook_error", { error })
-        return reply.code(500).send({ error: "Could not process Slack event." })
+        if (!isInteraction) slackDecision(telemetry, "failed", "webhook_error", { error })
+        throw error
       }
     }
   })

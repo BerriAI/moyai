@@ -332,6 +332,24 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
   }
 })
 
+test("signed Slack callbacks preserve the status of settings failures", async t => {
+  const { app, store } = await fixture(t)
+  await store.updateGatewayGrant("slack:workspace", async () => "unreadable settings")
+  const warn = t.mock.method(console, "warn", () => {})
+  const payload = JSON.stringify({ type: "event_callback" })
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const signature = createHmac("sha256", appCredentials.signingSecret).update(`v0:${timestamp}:${payload}`).digest("hex")
+  const response = await app.inject({ method: "POST", url: "/hooks/slack/events", payload, headers: {
+    "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + signature,
+  } })
+  assert.equal(response.statusCode, 503)
+  assert.match(response.json().message, /Could not decrypt Slack settings/)
+  assert.deepEqual(warn.mock.calls.map(call => JSON.parse(String(call.arguments[0]))), [{
+    message: "Slack inbox decision", "slack.disposition": "failed", "slack.reason": "webhook_error",
+    "error.type": "WorkspaceError",
+  }])
+})
+
 test("file-only history retains visible names even when Slack omits a file ID", () => {
   const file = { name: "R&amp;D.txt", preview: "private snippet" }
   const plain = threadMessage({ ts: "1.2", files: [file] }, "U1")
