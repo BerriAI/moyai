@@ -125,6 +125,7 @@ async function fixture(
   }
   const files = {
     uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4,
+    uploadUrl: "https://files.slack.com/upload/example",
     posts: [] as Record<string, unknown>[], shareChecks: 0, pendingShareChecks: 0, realShareCheck: false,
   }
   const apiCall = WebClient.prototype.apiCall
@@ -184,7 +185,7 @@ async function fixture(
         } } } }
       case "files.getUploadURLExternal":
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
-        return { ok: true, file_id: "F2", upload_url: "https://files.slack.com/upload/example" }
+        return { ok: true, file_id: "F2", upload_url: files.uploadUrl }
       case "files.completeUploadExternal":
         files.posts.push(args)
         if (controls.timeout) throw new Error("private network error")
@@ -1227,6 +1228,55 @@ test("Slack avatar downloads verify every host and raster content and never send
   assert.equal((await avatar()).statusCode, 404)
 })
 
+test("Slack upload denials return and trace only a safe reason", async t => {
+  const { app, start, complete, workspace, controls, files } = await fixture(t)
+  const turn = await start()
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    context.disable()
+    trace.disable()
+    await provider.shutdown()
+  })
+  let requestId = 0
+  const check = async (reason: string, target: object = {}, token = turn.slackToken) => {
+    exporter.reset()
+    const metadata = Buffer.from(JSON.stringify({ requestId: ++requestId, filename: "private-name.png", text: "private comment", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("plot")])
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: {
+        authorization: "Bearer " + token, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+      },
+    })
+    assert.equal(response.statusCode, 403)
+    assert.deepEqual(response.json(), { reason })
+    const span = exporter.getFinishedSpans().find(span => span.name === "POST /api/internal/slack/upload")
+    assert.equal(span?.attributes["moyai.slack.upload_denial"], reason)
+    assert.doesNotMatch(JSON.stringify(span?.attributes), /private-name|private comment|authorization/i)
+  }
+
+  await check("destination_mismatch", { channel: "C2" })
+  await check("destination_mismatch", { threadTs: "1700.999" })
+  await check("invalid_grant", {}, "invalid")
+  controls.member = false
+  await check("channel_access_denied")
+  controls.member = true
+  let paused = true
+  t.mock.method(workspace.steering, "asleep", async () => paused)
+  await check("thread_paused")
+  paused = false
+  files.uploadUrl = "https://blocked.example/upload/file"
+  await check("upload_url_rejected")
+  t.mock.method(workspace.messages, "linkedSender", async () => null)
+  await check("access_denied")
+  await complete()
+  await check("turn_inactive")
+  assert.equal(files.posts.length, 0)
+})
+
 test("Slack upload failures before publication are reported and safe to retry", async t => {
   const { app, start, files, controls } = await fixture(t)
   const turn = await start()
@@ -1445,7 +1495,9 @@ test("signed file-only mentions and thread history expose references and support
   assert.equal(files.posts.length, 4)
   controls.timeout = false
   revoke = true
-  assert.equal((await upload(5)).statusCode, 403)
+  const revoked = await upload(5)
+  assert.equal(revoked.statusCode, 403)
+  assert.deepEqual(revoked.json(), { reason: "channel_access_denied" })
   assert.equal(files.posts.length, 4)
   assert.equal(transferred.length, 7)
   const authored = (await complete()).find(event => event.kind === "user_message")!

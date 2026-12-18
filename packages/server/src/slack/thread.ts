@@ -2,6 +2,7 @@ import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
 import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackAccessDenied } from "./denial.js"
 
 export interface SlackThread {
   installation: string
@@ -136,7 +137,7 @@ export async function checkMembership(client: WebClient, channel: string, ...sen
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
   }
-  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
