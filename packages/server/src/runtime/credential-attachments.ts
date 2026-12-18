@@ -165,6 +165,7 @@ export class SessionCredentials {
         : input.organization ? { organization_id: organizations[0] ?? unavailable() } : input.team && { team_id: input.team }),
     })).id : input.id
     const replaced = await this.change(session, state => {
+      if (answered && state.request?.id !== answered.id) unavailable(409, "This request has ended.")
       const previous = state.attached.filter(item => item.target === target && item.id !== id)
       state.attached = [...state.attached.filter(item => item.target !== target), { id, target, resource, temporary }]
       state.declined = state.declined.filter(item => item.target !== target)

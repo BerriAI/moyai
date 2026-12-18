@@ -202,6 +202,23 @@ test("a turn start keeps a credential the owner attached while it was reading Li
   assert.deepEqual((await credentials.read(session.id)).attached.map(item => item.target), ["models", "orders"])
 })
 
+test("an answer still in flight when a newer turn asks again is refused, and the newer question stays", async t => {
+  const { credentials, client, rows } = gateway()
+  await credentials.request(session, "run-1", ask("orders", "42"))
+  const old = (await credentials.read(session.id)).request!
+  const list = client.list.bind(client)
+  t.mock.method(client, "list", async (user: string, within?: string) => {
+    const listing = await list(user, within)
+    await credentials.begin(session, "run-2")
+    await credentials.request(session, "run-2", ask("orders", "43"))
+    return listing
+  }, { times: 1 })
+  const answer = { name: "Orders", target: "orders", value: "value", temporary: true, request: old.id }
+  await assert.rejects(credentials.attach(session, answer), { statusCode: 409 })
+  const { attached, request } = await credentials.read(session.id)
+  assert.deepEqual([attached, request?.run, request?.resource, rows.size], [[], "run-2", "43", 0])
+})
+
 test("a route with {id} needs a resource, other routes refuse one, and an unregistered service is refused", async () => {
   const { credentials } = gateway()
   await assert.rejects(credentials.request(session, "run-1", ask("orders")), { statusCode: 400 })
