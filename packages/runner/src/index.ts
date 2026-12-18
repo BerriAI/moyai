@@ -99,7 +99,7 @@ function collectTurnSecrets(req: {
   gatewayMcpToken?: string
   gatewayImageToken?: string
   gatewayScriptToken?: string
-  skills?: { token: string }
+  skills?: { token: string; management?: string }
   computerKey?: string
   steeringKey?: string
   slackToken?: string
@@ -121,6 +121,7 @@ function collectTurnSecrets(req: {
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
   if (req.skills) secrets.push(req.skills.token)
+  if (req.skills?.management) secrets.push(req.skills.management)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)

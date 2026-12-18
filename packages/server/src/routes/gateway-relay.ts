@@ -1,3 +1,4 @@
+import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
@@ -30,6 +31,7 @@ interface RunAccess extends LoginRef {
 }
 
 const imagesPath = "/v1/images/generations"
+const managementPath = "/v1/management"
 const skillsPath = "/v1/skills"
 const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
@@ -41,6 +43,7 @@ const skillRequest = z.discriminatedUnion("action", [
 
 function relayPurpose(path: string) {
   if (path.startsWith("/scripts/")) return "run-scripts"
+  if (path === managementPath) return "run-management"
   if (path === skillsPath) return "run-skills"
   if (path === imagesPath) return "run-images"
   return path === "/mcp" ? "run-mcp" : "run"
@@ -140,7 +143,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     scripts.addContentTypeParser<Buffer>("multipart/form-data", { parseAs: "buffer" }, (_request, body, done) => done(null, body))
     for (const endpoint of SCRIPT_GATEWAY_PATHS) register(scripts, `/v1/${endpoint}`, true)
   })
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath, geminiPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, managementPath, imagesPath, geminiPath]) {
     register(app, path, false)
   }
 
@@ -149,7 +152,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
     const gemini = path === geminiPath
-    const modelRelay = !mcp && route !== skillsPath && route !== imagesPath
+    const modelRelay = !mcp && route !== managementPath && route !== skillsPath && route !== imagesPath
     routes.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${route}`,
@@ -207,6 +210,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
         }
         const modelId = requested?.model ?? run.modelId
+
+        if (path === managementPath) {
+          const permitted = async () => {
+            const live = await store.getRun(access.runId)
+            const owner = await store.getSession(session.id)
+            return !!owner && live?.status === "running" && expires > Date.now() &&
+              owner.status !== "archived" && owner.userId === access.userId && owner.teamId === access.teamId &&
+              live.writerEpoch === owner.writerEpoch && live.sandboxId === owner.sandboxId &&
+              (!owner.botId || (await botContext(store, owner))?.personal === true)
+          }
+          if (!await permitted()) return refuseInactive("management_access")
+          return manageGateway(request.body,
+            (path, init) => login.connectorRequest(access.userId, path, init, access.revision), reply, permitted)
+        }
 
         if (path === skillsPath) {
           reply.header("cache-control", "private, no-store")

@@ -119,7 +119,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
-  skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
+  skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),

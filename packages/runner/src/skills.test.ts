@@ -96,3 +96,46 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   offline = true
   await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
 })
+
+it("filters management schemas on discovery and refuses hidden calls after revocation", async t => {
+  const app = Fastify()
+  const runner = Fastify()
+  const calls: object[] = []
+  let allowed = ["upload", "get"]
+  app.post("/api/internal/gateway/v1/management", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer test-management")
+    const body = request.body as { group: string }
+    if (body.group === "discover") return { skills: allowed }
+    calls.push(body)
+    return reply.send({ status: "pending_review" })
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  const skills = registerSkills(runner, root)
+  t.after(async () => { await skills.end(); await runner.close(); await app.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+  const turn = await skills.begin(RunnerTurnRequestSchema.parse({
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare notes",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    skills: { token: "test-read", selected: [], management: "test-management" },
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  }), new AbortController().signal)
+  const endpoint = turn!.skillServer!
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  const headers = { authorization: "Bearer " + endpoint.token }
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }))
+  const schema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")?.inputSchema
+  const visible = JSON.stringify(await schema())
+  assert.match(visible, /"upload"/)
+  assert.doesNotMatch(visible, /"approve"|"delete"|test-management/)
+  const operation = { action: "upload", archive: { markdown: "Sample" } }
+  const invoke = () => client.callTool({ name: "manage_skills", arguments: { operation } })
+  assert.match(JSON.stringify((await invoke()).content), /pending_review/)
+  allowed = ["get"]
+  assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
+  assert.ok((await invoke()).isError)
+  assert.deepEqual(calls, [{ group: "skills", operation }])
+  allowed = []
+  assert.equal(await schema(), undefined)
+})

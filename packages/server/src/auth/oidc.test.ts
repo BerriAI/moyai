@@ -522,6 +522,82 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
+  it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
+    const key = makeKeyPair("RS256", "management")
+    let nonce = ""
+    let bearer = ""
+    let role = "internal_user"
+    const writes: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        bearer = signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000)))
+        return Response.json({ id_token: bearer })
+      }
+      assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/user/info?admin_mcp=true") {
+        return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
+      }
+      writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/skill-hub/skills/upload") {
+        assert.ok(init?.body instanceof FormData && init.body.get("file") instanceof Blob)
+        return Response.json({ submission_id: "pending", status: "pending_review" })
+      }
+      assert.equal(init?.method, "DELETE")
+      return new Response(null, { status: 204 })
+    })
+    const server = await serverWithSso(accountsConfig)
+    t.after(() => server.close())
+    const { store, app } = server
+    const settings = new GatewaySettings(accountsConfig, store)
+    const sso = new SsoConfiguration(accountsConfig, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(accountsConfig, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const run = await store.createRun({
+      id: "live", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    assert.ok(access.skills?.management)
+    assert.equal((await gateway.runnerAccess(userId, run.id, "trace", false)).skills, undefined)
+    const call = (payload: object, token = access.skills!.management!) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/management", payload, headers: { authorization: "Bearer " + token },
+    })
+    const discovery = { group: "discover" }
+    for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
+      assert.equal((await call(discovery, token)).statusCode, 401)
+    }
+    const member = await call(discovery)
+    assert.equal(member.statusCode, 200)
+    assert.ok(member.json().skills.includes("upload"))
+    assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
+    const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
+    assert.equal((await call(upload)).json().status, "pending_review")
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    role = "proxy_admin"
+    assert.ok((await call(discovery)).json().skills.includes("delete"))
+    role = "internal_user_viewer"
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.equal((await call(upload)).statusCode, 403)
+    role = "proxy_admin"
+    assert.equal((await call(remove)).json().status, "success")
+    assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.deepEqual(writes, ["/skill-hub/skills/upload", "/skill-hub/skills/notes"])
+  })
+
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
     const key = makeKeyPair("RS256", "rsa-e2e")
     const revokedTokens: string[] = []

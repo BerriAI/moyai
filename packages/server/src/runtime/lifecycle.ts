@@ -1792,6 +1792,7 @@ export class SessionOrchestrator {
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.gatewayScriptToken) secrets.push(access.gatewayScriptToken)
     if (access.skills) secrets.push(access.skills.token)
+    if (access.skills?.management) secrets.push(access.skills.management)
     // Always provide delegation so the open_pull_request tool is available to all coding sessions.
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)

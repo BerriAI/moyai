@@ -3,9 +3,10 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
 import {
@@ -111,6 +112,21 @@ class TurnSkills {
     return `Skill /${name}\nDirectory: ${directory}\nFiles: ${files.join(", ")}\n\n${instructions}`
   }
 
+  async save(name: string, data: Buffer) {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-download-"))
+    this.directories.add(directory)
+    const path = join(directory, name)
+    try {
+      this.done.signal.throwIfAborted()
+      await writeFile(path, data, { flag: "wx", mode: 0o600 })
+      this.done.signal.throwIfAborted()
+      return path
+    } catch (error) {
+      await rm(directory, { recursive: true, force: true })
+      throw error
+    }
+  }
+
   async close() {
     this.done.abort()
     await Promise.allSettled(this.loaded.values())
@@ -142,7 +158,7 @@ function skillsMcp(turn: TurnSkills) {
 
 export function registerSkills(app: FastifyInstance, serverUrl?: string) {
   const relay = configuredRelay(serverUrl)
-  const mcp = registerTurnMcp(app, "/skills/mcp")
+  const mcp = registerTurnMcp(app, "/skills/mcp", GATEWAY_REQUEST_BYTES)
   let current: TurnSkills | undefined
   return {
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
@@ -153,7 +169,13 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
       if (!remote && !req.orchestration) return
       const turn = new TurnSkills(remote ? relay + "/skills" : undefined, remote?.token, signal)
       current = turn
-      const endpoint = mcp.begin(signal, () => skillsMcp(turn))
+      const endpoint = mcp.begin(signal, async (active, _reply, body) => {
+        const server = skillsMcp(turn)
+        if (remote?.management) {
+          await addManagement(server, body, relay + "/management", remote.management, active, (name, bytes) => turn.save(name, bytes))
+        }
+        return server
+      })
       const selected = []
       for (const skill of remote?.selected ?? []) {
         try { selected.push(await turn.load(skill)) }
