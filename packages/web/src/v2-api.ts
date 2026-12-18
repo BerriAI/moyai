@@ -3,6 +3,7 @@ import type {
   Automation,
   Blueprint,
   Bot,
+  BotActivity,
   Connection,
   ComputerAction,
   ComputerState,
@@ -298,7 +299,9 @@ export const api = {
   botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
   addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
-  listBots: () => req<{ bots: Bot[] }>("/api/bots"),
+  listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  botActivity: (id: string, offset: number, limit: number) =>
+    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
   updateBot: (bot: Bot, body: Partial<Bot>) =>
@@ -319,6 +322,8 @@ export const api = {
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations"),
+  createAutomation: (body: Partial<Automation>) =>
+    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>

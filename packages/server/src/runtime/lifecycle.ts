@@ -49,6 +49,8 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
+import { proxyTeamId } from "../auth/auth.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
@@ -56,6 +58,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -810,7 +813,9 @@ export class SessionOrchestrator {
           if (session.isBotChat && session.botId) {
             const botId = session.botId
             return this.store.withTaskLock(botId, null, async tx => {
-              if (!(await tx.getBot(botId))?.enabled) throw taskError(409, "This bot is unavailable.")
+              const bot = await tx.getBot(botId)
+              if (!bot || !await canUseBot(tx, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
+              if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
               return tx.createSession(session)
             })
           }
@@ -891,6 +896,7 @@ export class SessionOrchestrator {
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
       const current = await tx.getBot(bot.id)
+      if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
       }
@@ -912,10 +918,16 @@ export class SessionOrchestrator {
   async startTask(input: TaskRequest) {
     const { bot, automation, userId } = input
     const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
-    const teamId = account ? account.user.teamId : input.teamId ?? null
+    let teamId = account ? account.user.teamId : input.teamId ?? null
+    if (!account && input.teamId === undefined && bot && automation) {
+      if (this.config.authMode === "proxy") teamId = proxyTeamId(this.config)
+      else if (this.config.authMode === "dev") teamId = "team-default"
+      else teamId = (await findDirectoryUser(this.store, userId))?.teamId ?? null
+    }
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")
       const previous = await store.findTask(key)
       if (previous) {
         if (input.child && !sameChildSettings(previous, input.child)) {
@@ -951,7 +963,9 @@ export class SessionOrchestrator {
         const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
         parentSessionId = chat.id
       }
-      const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
+      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
+      const boundary = promptTitle.lastIndexOf(" ", 48)
+      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id,
@@ -991,7 +1005,9 @@ export class SessionOrchestrator {
         throw error
       })
       if (parentSessionId) {
-        notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
+        notification = await store.appendEvent(parentSessionId, null, "task_started", {
+          taskId: session.id, title: session.title, ...(automation && { automationId: automation.id }),
+        })
       }
       if (automation) {
         await store.recordAutomationOutcome(automation.id, {
@@ -1040,6 +1056,7 @@ export class SessionOrchestrator {
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
+      if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
@@ -1760,7 +1777,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && (bot?.maxChildSessions || context?.personal)) || repositories.promptPrefix ? delegation : undefined
+    const delegationPayload = (session.isBotChat && context?.personal) || repositories.promptPrefix ? delegation : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.

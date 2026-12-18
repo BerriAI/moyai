@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -81,6 +82,7 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+export const BotVisibility = z.enum(["private", "team", "organization"])
 
 export const BotSchema = z.object({
   id: z.string(),
@@ -89,6 +91,7 @@ export const BotSchema = z.object({
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
+  visibility: BotVisibility.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
@@ -115,6 +118,14 @@ export const AutomationTriggerFilterSchema = z.object({
   textContains: z.string().trim().min(1).optional(),
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
+export interface BotActivity {
+  work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
+    status: RunStatus | "not_started"
+  }>
+  workCount: number
+  pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
+}
 
 export const AutomationSchema = z.object({
   id: z.string(),

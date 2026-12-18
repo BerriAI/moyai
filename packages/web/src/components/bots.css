@@ -16,6 +16,51 @@
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--tint) 58%, transparent);
 }
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-catalog-section + .bot-catalog-section { margin-top: 24px; }
+.bot-catalog-section h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+.bot-template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 14px; }
+.bot-template {
+  container-type: inline-size;
+  display: grid; grid-template: auto 1fr auto / auto 1fr; column-gap: 12px;
+  padding: 18px; border: 1px solid var(--ui-border); border-radius: 14px;
+}
+.bot-template .bot-avatar { grid-row: span 2; width: 48px; height: 48px; }
+.bot-template h3 { align-self: center; font-size: 16px; font-weight: 600; }
+.bot-template p { margin-top: 4px; color: var(--ui-muted); }
+.bot-template button { grid-column: 1 / -1; margin-top: 18px; min-height: var(--ui-control-height); }
+@container (max-width: 280px) {
+  .bot-template .bot-avatar { grid-row: auto; width: 32px; height: 32px; }
+  .bot-template p { grid-column: 1 / -1; margin-top: 8px; }
+}
+.bot-owner, .bot-work-list small { color: var(--ui-muted); font-size: 13px; }
+.bot-empty-actions, .bot-chat-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bot-chat-controls { justify-content: flex-end; }
+.bot-count { min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--ui-hover); font-size: 11px; text-align: center; }
+.workspace:has(.bot-work-panel) { grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); }
+.bot-work-panel { overflow-y: auto; padding: 20px; border-left: 1px solid var(--ui-border); }
+.bot-work-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.bot-work-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.bot-work-list { list-style: none; padding: 0; margin: 10px 0; }
+.bot-work-list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--ui-border); overflow-wrap: anywhere; }
+.bot-work-list li > div { min-width: 0; }
+.bot-work-list strong, .bot-work-list small { display: block; }
+.bot-work-list strong { font-size: 13px; font-weight: 600; }
+.bot-work-list button { flex-shrink: 0; }
+.bot-general, .bot-scoped-automations { display: grid; gap: 12px; margin-top: 18px; }
+.bot-general p { margin: 0; }
+.bot-general dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin: 0; }
+.bot-general dt { color: var(--ui-muted); }
+.bot-general dd { margin: 0; }
+.bot-approval-notice { margin: 8px auto; padding: 0 16px; }
+.bot-scoped-automations .panel-content { padding: 0; }
+.bot-chat-welcome { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; }
+.bot-chat-welcome .bot-avatar { width: 64px; height: 64px; margin-bottom: 8px; }
+.bot-chat-welcome h2 { font-size: 20px; font-weight: 550; margin: 0; }
+.bot-chat-welcome p { color: var(--ui-muted); margin: 0; }
+@media (max-width: 900px) {
+  .workspace:has(.bot-work-panel) { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+  .bot-work-panel { grid-row: 1; max-height: 38vh; border-left: 0; border-bottom: 1px solid var(--ui-border); }
+}
 .bot-identity { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }
 .bot-identity .bot-avatar { width: 64px; height: 64px; border-radius: 16px; }
 .bot-identity .bot-avatar[data-bot-color]:not([data-bot-color="original"]) { padding: 5px; }
@@ -70,42 +115,3 @@
 .bot-sidebar-list h3 ~ button { font-size: 13px; min-height: 36px; }
 .bot-sidebar > .sidebar-link { color: var(--ui-muted); font-size: 13px; }
 .bot-slack-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
-
-.bot-intro { flex: 1; min-height: 0; }
-.bot-welcome {
-  display: flex; flex-direction: column; gap: 12px; max-width: 626px;
-  margin: clamp(0px, 12vh - 55px, 100px) auto 0; padding-left: 46px; overflow-wrap: anywhere;
-}
-.bot-greeting { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; position: relative; }
-.bot-greeting .bot-avatar { position: absolute; bottom: 3px; left: -46px; width: 36px; height: 36px; }
-.bot-greeting p {
-  max-width: 100%; padding: 9px 15px; border-radius: 5px 18px 18px 5px;
-  background: var(--ui-secondary); font-size: 15px; line-height: 1.5;
-}
-.bot-greeting p:first-of-type { border-top-left-radius: 18px; }
-.bot-greeting p:last-child { border-bottom-left-radius: 18px; }
-.bot-welcome > button { align-self: flex-start; color: var(--ui-muted); }
-.bot-welcome > button:hover { color: var(--ui-foreground); }
-.bot-specialties, .bot-setup { border: 1px solid var(--ui-border); border-radius: 17px; }
-.bot-specialties { padding: 6px; }
-.bot-specialties button {
-  display: flex; gap: 12px; align-items: center; width: 100%; padding: 11px 12px;
-  border-radius: 11px; text-align: left;
-}
-.bot-specialties button:hover { background: var(--ui-hover); }
-.bot-specialties button > span {
-  display: grid; place-items: center; flex: none; width: 36px; height: 36px;
-  border-radius: 10px; background: var(--ui-secondary);
-}
-.bot-specialties button > svg { margin-left: auto; color: var(--ui-muted); }
-.bot-setup { padding: 20px; }
-.bot-setup footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
-.bot-setup footer small { flex: 1 1 240px; margin-right: auto; }
-@container chat (max-width: 550px) {
-  .bot-welcome { margin-top: 0; padding-left: 0; }
-  .bot-greeting { margin-left: 38px; }
-  .bot-greeting .bot-avatar { left: -38px; width: 30px; height: 30px; }
-  .bot-specialties button { padding: 9px; gap: 9px; }
-  .bot-setup { padding: 14px; }
-  .bot-setup footer small { flex-basis: 100%; }
-}

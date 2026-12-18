@@ -75,16 +75,17 @@ export class AutomationService {
     private readonly scheduler: AutomationScheduler,
   ) {}
 
-  private save(auto: Automation, previous?: Automation): Promise<Automation | null> {
+  private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
     if (!botId && !previous) return this.store.upsertAutomation(auto)
     return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
       // The legacy timezone repair preserves the revision for pending
       // deliveries. Compare the original zone under the same lock as the edit.
       if (previous && (await tx.getAutomation(auto.id))?.timezone !== previous.timezone) return null
-      if (botId) {
+      if (botId && !pauseOnly) {
         const bot = await tx.getBot(botId)
-        if (!bot || (auto.enabled && !bot.enabled)) {
+        if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
+        if (auto.enabled && !bot.enabled) {
           throw serviceError(400, "Choose an available bot.")
         }
       }
@@ -185,6 +186,7 @@ export class AutomationService {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
+    const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
     const triggerFilter = parsed.data.triggerFilter === undefined
       ? current.triggerFilter
       : parsed.data.triggerFilter === null
@@ -193,24 +195,24 @@ export class AutomationService {
     const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
-    const auto: Automation = {
+    const auto: Automation = pauseOnly ? merged : {
       ...merged,
       webhookToken: needsToken
         ? (wasWebhook ? current.webhookToken : randomBytes(24).toString("hex"))
         : null,
     }
-    const error = validateAutomationSchedule(auto)
+    const error = pauseOnly ? null : validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
-    const saved = await this.save(auto, current)
+    const saved = await this.save(auto, current, pauseOnly)
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     return saved
   }
 
-  async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
+  async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
     const auto = await this.store.getAutomation(id)
     if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    const sessionId = await this.scheduler.trigger(auto)
+    const sessionId = await this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
     return { ok: Boolean(sessionId), sessionId }
   }
 

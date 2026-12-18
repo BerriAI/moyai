@@ -226,6 +226,7 @@ export interface Store {
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
+  latestRunStatuses(sessionIds: string[]): Promise<Map<string, Run["status"]>>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -257,6 +258,7 @@ export interface Store {
   createApproval(approval: Approval): Promise<Approval>
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
+  listPendingApprovals(sessionIds: string[]): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
 
@@ -1332,6 +1334,15 @@ export class PostgresStore implements Store {
     return Object.fromEntries(rows.map(row => [row.sessionId, Number(row.count)]))
   }
 
+  async latestRunStatuses(sessionIds: string[]) {
+    if (!sessionIds.length) return new Map<string, Run["status"]>()
+    const rows = await this.db.selectDistinctOn([runsTable.sessionId], {
+      sessionId: runsTable.sessionId, status: runsTable.status,
+    }).from(runsTable).where(sql`${runsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])`)
+      .orderBy(runsTable.sessionId, desc(runsTable.startedAt), desc(runsTable.id))
+    return new Map(rows.map(row => [row.sessionId, row.status as Run["status"]]))
+  }
+
   async hasCompletedRun(sessionId: string) {
     const result = await this.db.execute(sql`
       SELECT 1 FROM runs WHERE session_id = ${sessionId} AND status = 'completed' LIMIT 1
@@ -1593,6 +1604,18 @@ export class PostgresStore implements Store {
     })
   }
 
+  async listPendingApprovals(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    const rows = await this.db.select({ approval: approvalsTable }).from(approvalsTable)
+      .innerJoin(runsTable, eq(runsTable.id, approvalsTable.runId))
+      .where(and(
+        sql`${approvalsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])`,
+        eq(approvalsTable.status, "pending"),
+        isNull(runsTable.finishedAt),
+      )).orderBy(desc(approvalsTable.createdAt), desc(approvalsTable.id))
+    return rows.map(row => mapApproval(row.approval))
+  }
+
   async expirePendingApprovals(runId: string): Promise<void> {
     await this.db.update(approvalsTable)
       .set({ status: "expired" })
@@ -1664,6 +1687,7 @@ export class PostgresStore implements Store {
           description: b.description,
           avatarIcon: b.avatarIcon,
           avatarColor: b.avatarColor,
+          visibility: b.visibility ?? "private",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
           modelId: b.modelId,
@@ -2397,6 +2421,18 @@ export class MemoryStore implements Store {
     }
     return counts
   }
+  async latestRunStatuses(sessionIds: string[]) {
+    const wanted = new Set(sessionIds)
+    const latest = new Map<string, Run>()
+    for (const run of this.runs.values()) {
+      if (!wanted.has(run.sessionId)) continue
+      const previous = latest.get(run.sessionId)
+      if (!previous || run.startedAt > previous.startedAt || (run.startedAt === previous.startedAt && run.id > previous.id)) {
+        latest.set(run.sessionId, run)
+      }
+    }
+    return new Map([...latest].map(([id, run]) => [id, run.status]))
+  }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
       if (run.sessionId === sessionId && run.status === "completed") return true
@@ -2593,6 +2629,13 @@ export class MemoryStore implements Store {
         return a
       })
   }
+  async listPendingApprovals(sessionIds: string[]) {
+    const wanted = new Set(sessionIds)
+    return [...this.approvals.values()].filter(approval => {
+      const run = this.runs.get(approval.runId)
+      return wanted.has(approval.sessionId) && approval.status === "pending" && run?.finishedAt === null
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+  }
   private feedback = new Map<string, SessionFeedback>()
 
   async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
@@ -2643,8 +2686,9 @@ export class MemoryStore implements Store {
   }
 
   async upsertBot(b: Bot): Promise<Bot> {
-    this.bots.set(b.id, { ...b })
-    return { ...b }
+    const saved: Bot = { ...b, visibility: b.visibility ?? "private" }
+    this.bots.set(b.id, saved)
+    return { ...saved }
   }
   async listBots(): Promise<Bot[]> {
     return [...this.bots.values()]
