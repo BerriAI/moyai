@@ -536,6 +536,8 @@ function spawnEnvironment(
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+    ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
+      ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
 }
 
