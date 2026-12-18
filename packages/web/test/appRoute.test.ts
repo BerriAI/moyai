@@ -9,13 +9,13 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   const routes: Array<[string, AppRoute]> = [
     ["/", { tab: "sessions", sessionId: null }],
     ["/sessions/sess.1%2Fwith%20space", { tab: "sessions", sessionId: "sess.1/with space" }],
-    ["/board", { tab: "board", scope: { kind: "view", view: "all" }, q: "", agent: null }],
-    ["/board?view=active", { tab: "board", scope: { kind: "view", view: "active" }, q: "", agent: null }],
-    ["/board?view=attention&q=fix+%26+ship&agent=claude-code", {
-      tab: "board", scope: { kind: "view", view: "attention" }, q: "fix & ship", agent: "claude-code",
+    ["/board", { tab: "board", scope: { kind: "all" }, layout: "board", q: "", agent: null }],
+    ["/board?layout=list", { tab: "board", scope: { kind: "all" }, layout: "list", q: "", agent: null }],
+    ["/board?layout=list&q=fix+%26+ship&agent=claude-code", {
+      tab: "board", scope: { kind: "all" }, layout: "list", q: "fix & ship", agent: "claude-code",
     }],
-    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, q: "", agent: null }],
-    ["/board?project=folder%2F1", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, q: "", agent: null }],
+    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
+    ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
     ["/bots", { tab: "bots", q: "" }],
     ["/bots?q=review", { tab: "bots", q: "review" }],
     ["/automations", { tab: "automations", filter: "all", q: "" }],
@@ -51,6 +51,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/unknown?q=ignore", "/"], ["/bots/unknown", "/"],
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
     ["/board?view=attention&project=42", "/board?project=42"],
+    ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
     ["/automations?filter=unknown&q=ping", "/automations?q=ping"],
     ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
@@ -112,7 +113,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?view=attention&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
+    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
     "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
   ]) {
     savePendingRoute(path, storage)
@@ -120,7 +121,7 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
     assert.equal(consumePendingRoute("/", storage), null)
   }
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
-  assert.equal(consumePendingRoute("/", storage), "/board?view=active")
+  assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)
   assert.equal(consumePendingRoute("/sessions/sess-123", storage), null)
   assert.equal(consumePendingRoute("/", storage), null)

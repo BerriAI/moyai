@@ -1,27 +1,29 @@
-import type { Session, SessionFolder } from "@moyai/shared"
+import type { BoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
 import { historyRows } from "./SessionHistory"
 
-export type KanbanColumnId = "in_progress" | "needs_approval" | "ready" | "failed" | "archived"
-export type KanbanTone = "active" | "warning" | "ready" | "danger" | "muted"
-export type BoardViewId = "all" | "active" | "attention"
+export type KanbanColumnId = BoardStage
+export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
+export type BoardLayout = "board" | "list"
+type ColumnId = KanbanColumnId | "archived"
 
 export type BoardScope =
-  | { kind: "view"; view: BoardViewId }
+  | { kind: "all" }
   | { kind: "project"; folderId: string }
   | { kind: "unassigned" }
 
-export interface KanbanColumnSpec {
-  id: KanbanColumnId
+export interface KanbanColumnSpec<Id extends ColumnId = ColumnId> {
+  id: Id
   label: string
   tone: KanbanTone
 }
 
-export const PRIMARY_COLUMNS: readonly KanbanColumnSpec[] = [
+export const PRIMARY_COLUMNS: readonly KanbanColumnSpec<KanbanColumnId>[] = [
+  { id: "backlog", label: "Backlog", tone: "muted" },
   { id: "in_progress", label: "In progress", tone: "active" },
-  { id: "needs_approval", label: "Needs approval", tone: "warning" },
-  { id: "ready", label: "Ready", tone: "ready" },
-  { id: "failed", label: "Failed", tone: "danger" },
+  { id: "needs_input", label: "Needs input", tone: "warning" },
+  { id: "in_review", label: "In review", tone: "ready" },
+  { id: "done", label: "Done", tone: "done" },
 ]
 
 export const ARCHIVED_COLUMN: KanbanColumnSpec = {
@@ -33,7 +35,7 @@ export const ARCHIVED_COLUMN: KanbanColumnSpec = {
 export type HistoryRow = ReturnType<typeof historyRows>[number]
 
 export interface KanbanTask extends HistoryRow {
-  column: KanbanColumnId
+  column: ColumnId
   folderName: string | null
 }
 
@@ -44,33 +46,32 @@ export interface KanbanColumnGroup extends KanbanColumnSpec {
 export interface BoardSummary {
   counts: {
     all: number
-    active: number
-    attention: number
+    archived: number
     unassigned: number
     byFolder: Record<string, number>
+    needsInputByFolder: Record<string, number>
   }
   workingCount: number
   workingHarnessIds: string[]
   presentHarnessIds: string[]
 }
 
-export function columnForStatus(status: Session["status"]): KanbanColumnId {
-  switch (status) {
-    case "running":
-    case "allocating":
-    case "checkpointing":
-      return "in_progress"
-    case "waiting_approval":
-      return "needs_approval"
-    case "failed":
-      return "failed"
-    case "archived":
-      return "archived"
-    case "idle":
-    case "paused":
-    default:
-      return "ready"
-  }
+export function isWorkingStatus(status: Session["status"]): boolean {
+  return status === "running" || status === "allocating" || status === "checkpointing"
+}
+
+export function columnForSession(session: Session): KanbanColumnId | "archived" {
+  const { status, boardStage, pullRequests } = session
+  if (status === "archived") return "archived"
+  if (isWorkingStatus(status)) return "in_progress"
+  if (status === "waiting_approval" || status === "failed") return "needs_input"
+  if (boardStage === "done" || boardStage === "backlog") return boardStage
+  if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
+  if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
+  if (pullRequests?.length && pullRequests.every(pr => pr.status === "closed")) return "needs_input"
+  if (boardStage === "in_review") return "in_review"
+  if (session.latestEventSeq === 0 && !session.lastUserMessage) return "backlog"
+  return "in_progress"
 }
 
 export function boardTasks(
@@ -82,14 +83,14 @@ export function boardTasks(
   const taskSessions = sessions.filter(session => !session.isBotChat)
   return historyRows(taskSessions, slack).map(row => ({
     ...row,
-    column: columnForStatus(row.session.status),
+    column: columnForSession(row.session),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,
   }))
 }
 
 export function resolveBoardScope(scope: BoardScope, folders: readonly Pick<SessionFolder, "id">[]): BoardScope {
   if (scope.kind === "project" && !folders.some(folder => folder.id === scope.folderId)) {
-    return { kind: "view", view: "all" }
+    return { kind: "all" }
   }
   return scope
 }
@@ -102,10 +103,8 @@ export function resolveBoardRoute(route: AppRoute, folders: readonly Pick<Sessio
 
 export function matchesBoardScope(task: KanbanTask, scope: BoardScope): boolean {
   switch (scope.kind) {
-    case "view":
-      if (scope.view === "all") return true
-      if (scope.view === "active") return task.column === "in_progress" || task.column === "needs_approval"
-      return task.column === "needs_approval" || task.column === "failed"
+    case "all":
+      return true
     case "project":
       return task.session.folderId === scope.folderId
     case "unassigned":
@@ -118,10 +117,12 @@ export function filterBoardTasks(
   scope: BoardScope,
   search: string,
   harnessId: string | null,
+  showArchived = false,
 ): KanbanTask[] {
   const term = search.trim().toLowerCase()
   return tasks.filter(task => {
     if (!matchesBoardScope(task, scope)) return false
+    if (!showArchived && task.column === "archived") return false
     if (harnessId && task.session.harnessId !== harnessId) return false
     if (!term) return true
     return [
@@ -129,6 +130,7 @@ export function filterBoardTasks(
       task.session.title,
       task.preview,
       task.session.lastUserMessage?.text ?? "",
+      task.session.backlogDraft?.content ?? "",
       task.folderName ?? "",
       task.session.harnessId,
     ].some(value => value.toLowerCase().includes(term))
@@ -136,7 +138,7 @@ export function filterBoardTasks(
 }
 
 export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
-  const buckets = new Map<KanbanColumnId, KanbanTask[]>()
+  const buckets = new Map<ColumnId, KanbanTask[]>()
   for (const col of PRIMARY_COLUMNS) buckets.set(col.id, [])
   buckets.set(ARCHIVED_COLUMN.id, [])
 
@@ -146,7 +148,7 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
 
   const groups: KanbanColumnGroup[] = PRIMARY_COLUMNS.map(col => ({
     ...col,
-    tasks: buckets.get(col.id)!,
+    tasks: sortProjectTasks(buckets.get(col.id)!),
   }))
   const archived = buckets.get(ARCHIVED_COLUMN.id)!
   if (archived.length > 0) {
@@ -156,11 +158,10 @@ export function groupBoardColumns(tasks: KanbanTask[]): KanbanColumnGroup[] {
 }
 
 export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): BoardSummary {
-  const byFolder: Record<string, number> = {}
-  for (const folder of folders) byFolder[folder.id] = 0
+  const byFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
+  const needsInputByFolder: Record<string, number> = Object.fromEntries(folders.map(folder => [folder.id, 0]))
 
-  let active = 0
-  let attention = 0
+  let archived = 0
   let unassigned = 0
   let workingCount = 0
   const workingHarnesses = new Set<string>()
@@ -168,19 +169,20 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
 
   for (const task of tasks) {
     presentHarnesses.add(task.session.harnessId)
-    if (task.column === "in_progress") {
+    if (task.column === "archived") {
+      archived++
+      continue
+    }
+    if (isWorkingStatus(task.session.status)) {
       workingCount++
-      active++
       workingHarnesses.add(task.session.harnessId)
-    } else if (task.column === "needs_approval") {
-      active++
-      attention++
-    } else if (task.column === "failed") {
-      attention++
     }
 
     if (task.folderName !== null && task.session.folderId) {
       byFolder[task.session.folderId] = (byFolder[task.session.folderId] ?? 0) + 1
+      if (task.column === "needs_input") {
+        needsInputByFolder[task.session.folderId] = (needsInputByFolder[task.session.folderId] ?? 0) + 1
+      }
     } else {
       unassigned++
     }
@@ -188,16 +190,48 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
 
   return {
     counts: {
-      all: tasks.length,
-      active,
-      attention,
+      all: tasks.length - archived,
+      archived,
       unassigned,
       byFolder,
+      needsInputByFolder,
     },
     workingCount,
     workingHarnessIds: Array.from(workingHarnesses),
     presentHarnessIds: Array.from(presentHarnesses),
   }
+}
+
+export function isStaleNeedsInput(task: KanbanTask, now: Date = new Date()): boolean {
+  return task.column === "needs_input" && now.getTime() - Date.parse(task.session.updatedAt) >= 24 * 60 * 60 * 1000
+}
+
+function sortProjectTasks(tasks: KanbanTask[]): KanbanTask[] {
+  return tasks.slice().sort((a, b) => {
+    const aNeedsInput = a.column === "needs_input"
+    const bNeedsInput = b.column === "needs_input"
+    if (aNeedsInput !== bNeedsInput) return aNeedsInput ? -1 : 1
+    const difference = Date.parse(b.session.updatedAt) - Date.parse(a.session.updatedAt)
+    return (aNeedsInput ? -difference : difference) || a.session.id.localeCompare(b.session.id)
+  })
+}
+
+export function groupBoardByProject(tasks: KanbanTask[], folders: SessionFolder[]) {
+  const groups = new Map(folders.map(folder => [folder.id, [] as KanbanTask[]]))
+  const unassigned: KanbanTask[] = []
+  for (const task of tasks) {
+    const group = task.session.folderId ? groups.get(task.session.folderId) : undefined
+    if (group) group.push(task)
+    else unassigned.push(task)
+  }
+  function project(folderId: string | null, name: string, tasks: KanbanTask[]) {
+    const counts: Record<KanbanColumnId, number> = { backlog: 0, in_progress: 0, needs_input: 0, in_review: 0, done: 0 }
+    for (const task of tasks) if (task.column !== "archived") counts[task.column]++
+    return { folderId, name, counts, tasks: sortProjectTasks(tasks) }
+  }
+  const projects = folders.map(folder => project(folder.id, folder.name, groups.get(folder.id)!))
+  if (unassigned.length) projects.push(project(null, "No project", unassigned))
+  return projects
 }
 
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
@@ -216,10 +250,8 @@ export function formatRelativeTime(date: Date, now: Date = new Date()): string {
 
 export function scopeHeading(scope: BoardScope, folders: SessionFolder[]): string {
   switch (scope.kind) {
-    case "view":
-      if (scope.view === "all") return "All tasks"
-      if (scope.view === "active") return "Active tasks"
-      return "Needs attention"
+    case "all":
+      return "All projects"
     case "project":
       return folders.find(folder => folder.id === scope.folderId)?.name ?? "Project"
     case "unassigned":

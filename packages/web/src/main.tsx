@@ -44,7 +44,7 @@ import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
-const defaultBoardScope: BoardScope = { kind: "view", view: "all" }
+const defaultBoardScope: BoardScope = { kind: "all" }
 
 function replaceRouteUrl(url: string) {
   if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
@@ -60,6 +60,7 @@ function App({ account, onAccountChange }: {
   const activeTab = route.tab
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
+  const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsSection = React.useRef<SettingsSection>(route.tab === "settings" ? route.section : "profile")
   const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
   const [githubReturn, setGitHubReturn] = React.useState(initialRoute.github)
@@ -80,6 +81,10 @@ function App({ account, onAccountChange }: {
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
+  const [homeProject, setHomeProject] = React.useState<string | null>()
+  const defaultProject = folders.find(folder => folder.isDefault)?.id
+  const homeFolderId = homeProject === null ? null
+    : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -102,7 +107,10 @@ function App({ account, onAccountChange }: {
       creationGeneration.current++
       setChat({ id: activeSessionIdRef.current })
     }
-    if (next.tab === "board") lastBoardScope.current = next.scope
+    if (next.tab === "board") {
+      lastBoardScope.current = next.scope
+      lastBoardLayout.current = next.layout
+    }
     if (next.tab === "settings") lastSettingsSection.current = next.section
     if (next.tab === "skills" && !next.skillName) lastSkillQuery.current = next.q
     routeRef.current = next
@@ -256,7 +264,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", agent: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
     else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
     else navigate(defaultRoute(tab))
   }
@@ -628,6 +636,7 @@ function App({ account, onAccountChange }: {
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
+        folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -639,6 +648,7 @@ function App({ account, onAccountChange }: {
           setApprovals([])
         }
         setDraftChoice(undefined)
+        setHomeProject(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
@@ -781,6 +791,9 @@ function App({ account, onAccountChange }: {
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
+            homeFolders={folders}
+            homeFolderId={homeFolderId ?? null}
+            onChangeHomeFolder={setHomeProject}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
               const sessionId = activeSessionId
@@ -844,6 +857,8 @@ function App({ account, onAccountChange }: {
             onSelectScope={selectBoardScope}
             search={route.q}
             harnessFilter={route.agent}
+            layout={route.layout}
+            onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onHarnessFilterChange={agent => navigate({ ...route, agent })}
             onClearFilters={() => navigate({ ...route, q: "", agent: null }, { replace: !route.agent })}

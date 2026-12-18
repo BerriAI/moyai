@@ -2,7 +2,7 @@ import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
@@ -42,6 +42,9 @@ interface SessionViewProps {
   modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
+  homeFolders?: SessionFolder[]
+  homeFolderId?: string | null
+  onChangeHomeFolder?: (id: string | null) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -79,6 +82,9 @@ export function SessionView({
   modelsLoading = false,
   selectedHarness,
   selectedModel,
+  homeFolders = [],
+  homeFolderId,
+  onChangeHomeFolder,
   queued = false,
   activeRunId = null,
   queuesFollowUps,
@@ -277,6 +283,11 @@ export function SessionView({
             <Layers size={14} />Run in background
           </Button>
         ) : <div className="composer-selects">
+          {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
+            disabled={blocked} options={[
+              { value: "", label: "No project" },
+              ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
+            ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
           {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}

@@ -2,6 +2,7 @@ import type {
   Approval,
   Automation,
   Blueprint,
+  BoardStage,
   Bot,
   Connection,
   ComputerAction,
@@ -193,7 +194,9 @@ export const api = {
     id ? `/api/session-folders/${encodeURIComponent(id)}` : "/api/session-folders",
     { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null }) =>
+  setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
+    `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: BoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
@@ -237,6 +240,7 @@ export const api = {
     blueprintId?: string
     modelId?: string
     folderId?: string | null
+    boardStage?: BoardStage | null
     operationKey?: string
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -244,10 +248,10 @@ export const api = {
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}`, ...uploads }),
+      body: JSON.stringify({ content, modelId, mentions, operationKey, ...uploads }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {

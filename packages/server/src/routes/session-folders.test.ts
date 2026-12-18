@@ -63,4 +63,87 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(saved.titleEdited, true)
     assert.equal(saved.status, mine.status)
   })
+
+  it(`${backend} persists project defaults, deferred prompts and board stage edits`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const { app, close } = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      store, sandboxes: new WarmEndpointPoolProvider([]),
+    })
+    const userId = "user-dev"
+    const first = (await store.saveFolder(userId, randomUUID()))!
+    const second = (await store.saveFolder(userId, randomUUID()))!
+    const other = (await store.saveFolder("another-user", randomUUID()))!
+    const repository = `example/${randomUUID()}`
+    const sessions: string[] = []
+    t.after(async () => {
+      await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      for (const id of sessions) await store.deleteSession(id)
+      await store.deleteFolder(userId, first.id)
+      await store.deleteFolder(userId, second.id)
+      await store.deleteFolder("another-user", other.id)
+    })
+    t.after(close)
+
+    const patchDefault = (id: string, isDefault: boolean) => app.inject({
+      method: "PATCH", url: `/api/session-folders/${id}`, payload: { isDefault },
+    })
+    const create = async (payload: object) => {
+      const response = await app.inject({ method: "POST", url: "/api/sessions", payload })
+      assert.equal(response.statusCode, 201, response.body)
+      const body = response.json()
+      sessions.push(body.session.id)
+      return body
+    }
+    const patchStage = (id: string, boardStage: string | null) => app.inject({
+      method: "PATCH", url: `/api/sessions/${id}`, payload: { boardStage },
+    })
+    const list = async () => (await app.inject({ method: "GET", url: "/api/sessions" })).json()
+
+    assert.equal((await patchDefault(first.id, true)).statusCode, 200)
+    assert.equal((await patchDefault(second.id, true)).statusCode, 200)
+    assert.equal((await patchDefault(other.id, true)).statusCode, 404)
+    assert.equal((await patchDefault(first.id, false)).statusCode, 200)
+    assert.deepEqual((await store.listFolders(userId)).filter(folder => folder.isDefault).map(folder => folder.id), [second.id])
+    const prompt = "Review the full onboarding checklist and propose updates. Then summarize the gaps in the handoff process."
+    const draft = await create({ prompt, boardStage: "backlog" })
+    assert.equal(draft.session.folderId, second.id)
+    assert.equal(draft.session.boardStage, "backlog")
+    assert.equal(draft.run, null)
+    assert.deepEqual(await store.listRuns(draft.session.id), [])
+    assert.equal((await store.getSession(draft.session.id))?.backlogDraft?.content, prompt)
+    const unassigned = (await create({ title: "No project", folderId: null })).session
+    assert.equal(unassigned.folderId, null)
+    const explicit = (await create({ title: "First project", folderId: first.id })).session
+    assert.equal(explicit.folderId, first.id)
+
+    assert.equal((await patchStage(draft.session.id, "in_review")).json().session.boardStage, "in_review")
+    assert.equal((await patchStage(draft.session.id, "finished")).statusCode, 400)
+    assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
+    assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
+    const started = await app.inject({
+      method: "POST", url: `/api/sessions/${draft.session.id}/messages`, payload: { content: prompt },
+    })
+    assert.equal(started.statusCode, 202, started.body)
+    assert.equal(started.json().run.prompt, prompt)
+    const afterStart = await store.getSession(draft.session.id)
+    assert.equal(afterStart?.boardStage, null)
+    assert.equal(afterStart?.backlogDraft, null)
+
+    await store.upsertSessionPullRequest({
+      sessionId: explicit.id, repository, prNumber: 1, branch: "project-setup", headSha: "head",
+      status: "clean", greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null,
+      bugbotTriggeredSha: null, pendingPrompt: null, pendingOperationKey: null,
+    })
+    const pullRequests = (await list()).sessions.find((session: { id: string }) => session.id === explicit.id).pullRequests
+    assert.deepEqual(pullRequests, [{ repository, prNumber: 1, branch: "project-setup", status: "open" }])
+    await store.updateSessionPullRequest(repository, 1, { status: "merged" })
+    assert.equal((await list()).sessions.find((session: { id: string }) => session.id === explicit.id).pullRequests[0].status, "merged")
+
+    assert.equal((await patchDefault(second.id, false)).statusCode, 200)
+    assert.equal((await create({ title: "Implicit no project" })).session.folderId, null)
+  })
 }
