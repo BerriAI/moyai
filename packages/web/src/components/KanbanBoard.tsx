@@ -745,7 +745,7 @@ export function KanbanBoard({
               <span className="kanban-working-logos" aria-hidden>
                 {summary.workingHarnessIds.slice(0, 3).map(id => <HarnessLogo key={id} harnessId={id} size={12} />)}
               </span>
-              <span>{summary.workingCount} {summary.workingCount === 1 ? "harness" : "harnesses"} working</span>
+              <span>{summary.workingCount} {summary.workingCount === 1 ? "task" : "tasks"} working</span>
             </span>
           )}
           <Button size="sm" onClick={() => setCreating(true)}>
