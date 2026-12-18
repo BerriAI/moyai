@@ -601,7 +601,7 @@ export default function UsageAnalyticsPanel({
           <div className="an-banner" role="status">
             <AlertTriangle size={15} />
             <span>
-              Gateway returned more spend log pages than the per-request cap; narrow the date range or filter for complete totals.
+              Gateway returned more usage pages than the per-request cap; narrow the date range for complete totals.
             </span>
           </div>
         )}

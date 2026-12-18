@@ -19,7 +19,7 @@ import {
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
-import type { GatewaySpendFetcher, GatewaySpendLogEntry } from "../gateway/spend.js"
+import type { GatewaySpendFetcher } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
 
 const MS_PER_DAY = 86_400_000
@@ -154,7 +154,7 @@ export class UsageAnalyticsService {
       this.store.listSessions(effectiveScope === "mine" ? user.id : undefined),
       canViewAll ? this.store.listUsers() : Promise.resolve<DirectoryUser[]>([]),
       readTeamAliases(this.store),
-      this.spendClient.fetchSpendLogs({
+      this.spendClient.fetchUsage({
         startDate: window.previousStartDate,
         endDate: window.endDate,
         userId: user.id,
@@ -207,64 +207,103 @@ export class UsageAnalyticsService {
     let completionTokens = 0
 
     const isUnfilteredAllScope = effectiveScope === "all" && !query.feature && !query.teamId && !query.harnessId
+    // The unfiltered all-sessions view reports the gateway's own Moyai-tagged daily
+    // and per-model totals, so spend that no stored session claims still shows up.
+    // Scoped or filtered views can only attribute spend through matched sessions.
+    const useGatewayTotals = isUnfilteredAllScope && spendResult.source === "litellm"
 
-    for (const entry of spendResult.entries) {
-      const inCurrent = entry.date >= window.startDate && entry.date <= window.endDate
-      const inPrevious = entry.date >= window.previousStartDate && entry.date <= window.previousEndDate
-      if (!inCurrent && !inPrevious) continue
+    const inCurrent = (date: string) => date >= window.startDate && date <= window.endDate
+    const inPrevious = (date: string) => date >= window.previousStartDate && date <= window.previousEndDate
 
-      const matchedSession = entry.sessionId ? filteredSessionMap.get(entry.sessionId) : undefined
-      const belongsToScope = Boolean(matchedSession) || (
-        isUnfilteredAllScope && this.isMoyaiLog(entry) && !entry.sessionId
-      )
-      if (!belongsToScope) continue
+    let matchedPreviousSpendUsd = 0
+    const matchedDailyTotals = new Map<string, number>()
 
-      if (inPrevious) {
-        previousSpendUsd += entry.spendUsd
+    for (const row of spendResult.sessions) {
+      const session = filteredSessionMap.get(row.sessionId)
+      if (!session) continue
+      if (inPrevious(row.date)) {
+        matchedPreviousSpendUsd += row.spendUsd
         continue
       }
+      if (!inCurrent(row.date)) continue
 
-      totalSpendUsd += entry.spendUsd
-      totalTokens += entry.totalTokens
-      promptTokens += entry.promptTokens
-      completionTokens += entry.completionTokens
+      const acc = sessionSpend.get(session.id) ?? {
+        spendUsd: 0, totalTokens: 0, promptTokens: 0, completionTokens: 0,
+      }
+      acc.spendUsd += row.spendUsd
+      acc.totalTokens += row.totalTokens
+      acc.promptTokens += row.promptTokens
+      acc.completionTokens += row.completionTokens
+      sessionSpend.set(session.id, acc)
 
-      const entryFeature: UsageAnalyticsFeature = matchedSession
-        ? sessionFeature(matchedSession)
-        : "sessions"
-      const dayBucket = dailySpend.get(entry.date) ?? {
+      const dayBucket = dailySpend.get(row.date) ?? {
         spendUsd: 0,
         totalTokens: 0,
         spendByFeature: emptyFeatureSpend(),
       }
-      dayBucket.spendUsd += entry.spendUsd
-      dayBucket.totalTokens += entry.totalTokens
-      dayBucket.spendByFeature[entryFeature] += entry.spendUsd
-      dailySpend.set(entry.date, dayBucket)
+      dayBucket.spendByFeature[sessionFeature(session)] += row.spendUsd
+      matchedDailyTotals.set(row.date, (matchedDailyTotals.get(row.date) ?? 0) + row.spendUsd)
+      if (!useGatewayTotals) {
+        dayBucket.spendUsd += row.spendUsd
+        dayBucket.totalTokens += row.totalTokens
+        totalSpendUsd += row.spendUsd
+        totalTokens += row.totalTokens
+        promptTokens += row.promptTokens
+        completionTokens += row.completionTokens
 
-      if (matchedSession) {
-        const acc = sessionSpend.get(matchedSession.id) ?? {
-          spendUsd: 0, totalTokens: 0, promptTokens: 0, completionTokens: 0,
+        const modelKey = session.modelId || "unknown"
+        const modelBucket = modelSpend.get(modelKey) ?? {
+          provider: inferProviderFromModel(modelKey),
+          spendUsd: 0,
+          totalTokens: 0,
+          sessions: new Set<string>(),
+          runs: 0,
         }
-        acc.spendUsd += entry.spendUsd
-        acc.totalTokens += entry.totalTokens
-        acc.promptTokens += entry.promptTokens
-        acc.completionTokens += entry.completionTokens
-        sessionSpend.set(matchedSession.id, acc)
+        modelBucket.spendUsd += row.spendUsd
+        modelBucket.totalTokens += row.totalTokens
+        modelSpend.set(modelKey, modelBucket)
       }
+      dailySpend.set(row.date, dayBucket)
+    }
 
-      const modelKey = entry.model || matchedSession?.modelId || "unknown"
-      const modelBucket = modelSpend.get(modelKey) ?? {
-        provider: entry.provider || inferProviderFromModel(modelKey),
-        spendUsd: 0,
-        totalTokens: 0,
-        sessions: new Set<string>(),
-        runs: 0,
+    if (useGatewayTotals) {
+      for (const day of spendResult.daily) {
+        if (inPrevious(day.date)) {
+          previousSpendUsd += day.spendUsd
+          continue
+        }
+        if (!inCurrent(day.date)) continue
+        totalSpendUsd += day.spendUsd
+        totalTokens += day.totalTokens
+        promptTokens += day.promptTokens
+        completionTokens += day.completionTokens
+
+        const dayBucket = dailySpend.get(day.date) ?? {
+          spendUsd: 0,
+          totalTokens: 0,
+          spendByFeature: emptyFeatureSpend(),
+        }
+        dayBucket.spendUsd += day.spendUsd
+        dayBucket.totalTokens += day.totalTokens
+        const unattributed = day.spendUsd - (matchedDailyTotals.get(day.date) ?? 0)
+        if (unattributed > 0) dayBucket.spendByFeature.sessions += unattributed
+        dailySpend.set(day.date, dayBucket)
       }
-      modelBucket.spendUsd += entry.spendUsd
-      modelBucket.totalTokens += entry.totalTokens
-      if (matchedSession) modelBucket.sessions.add(matchedSession.id)
-      modelSpend.set(modelKey, modelBucket)
+      for (const model of spendResult.models) {
+        if (!inCurrent(model.date)) continue
+        const modelBucket = modelSpend.get(model.model) ?? {
+          provider: model.provider || inferProviderFromModel(model.model),
+          spendUsd: 0,
+          totalTokens: 0,
+          sessions: new Set<string>(),
+          runs: 0,
+        }
+        modelBucket.spendUsd += model.spendUsd
+        modelBucket.totalTokens += model.totalTokens
+        modelSpend.set(model.model, modelBucket)
+      }
+    } else {
+      previousSpendUsd = matchedPreviousSpendUsd
     }
 
     const sessionRows: UsageAnalyticsSessionRow[] = currentSessions
@@ -546,10 +585,6 @@ export class UsageAnalyticsService {
       harnesses,
       filters,
     }
-  }
-
-  private isMoyaiLog(entry: GatewaySpendLogEntry): boolean {
-    return entry.tags.some(tag => tag.toLowerCase() === "moyai" || tag.toLowerCase().startsWith("moyai:"))
   }
 
   private collectFilters(sessions: Session[], teamAliases: Map<string, string>) {

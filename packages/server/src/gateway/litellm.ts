@@ -151,8 +151,8 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
-  private identityHeaders(harnessId?: string): Record<string, string> {
-    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId)
+  private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
+    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId, sessionId)
   }
 
   async endpoints() {
@@ -304,7 +304,7 @@ export class LiteLLMGateway {
       "x-moyai-run-id": params.runId,
       "x-moyai-harness-id": params.harnessId,
       "x-litellm-session-id": params.sessionId,
-      ...this.identityHeaders(params.harnessId),
+      ...this.identityHeaders(params.harnessId, params.sessionId),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
       ...(params.tracestate ? { tracestate: params.tracestate } : {}),
     }

@@ -136,35 +136,24 @@ describe("UsageAnalyticsService", () => {
   it("computes Gateway spend, cost per PR, merge rate, and breakdowns accurately", async () => {
     const store = await seedAnalyticsFixture()
     const spendClient: GatewaySpendFetcher = {
-      async fetchSpendLogs() {
+      async fetchUsage() {
         return {
-          source: "litellm",
+          source: "litellm" as const,
           truncated: false,
-          entries: [
-            {
-              sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
-              model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
-              spendUsd: 4.5, totalTokens: 120_000, promptTokens: 100_000, completionTokens: 20_000,
-              date: "2026-04-14", tags: ["moyai"],
-            },
-            {
-              sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
-              model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
-              spendUsd: 1.5, totalTokens: 40_000, promptTokens: 30_000, completionTokens: 10_000,
-              date: "2026-04-14", tags: ["moyai"],
-            },
-            {
-              sessionId: "sess-2", userId: "user-dev", teamId: "team-infra",
-              model: "openai/gpt-5.4", provider: "openai",
-              spendUsd: 3.0, totalTokens: 90_000, promptTokens: 70_000, completionTokens: 20_000,
-              date: "2026-04-13", tags: ["moyai"],
-            },
-            {
-              sessionId: "sess-prev", userId: "user-admin", teamId: "team-core",
-              model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
-              spendUsd: 5.0, totalTokens: 150_000, promptTokens: 120_000, completionTokens: 30_000,
-              date: "2026-04-05", tags: ["moyai"],
-            },
+          daily: [
+            { date: "2026-04-14", spendUsd: 6.0, totalTokens: 160_000, promptTokens: 130_000, completionTokens: 30_000 },
+            { date: "2026-04-13", spendUsd: 3.0, totalTokens: 90_000, promptTokens: 70_000, completionTokens: 20_000 },
+            { date: "2026-04-05", spendUsd: 5.0, totalTokens: 150_000, promptTokens: 120_000, completionTokens: 30_000 },
+          ],
+          sessions: [
+            { sessionId: "sess-1", date: "2026-04-14", spendUsd: 6.0, totalTokens: 160_000, promptTokens: 130_000, completionTokens: 30_000 },
+            { sessionId: "sess-2", date: "2026-04-13", spendUsd: 3.0, totalTokens: 90_000, promptTokens: 70_000, completionTokens: 20_000 },
+            { sessionId: "sess-prev", date: "2026-04-05", spendUsd: 5.0, totalTokens: 150_000, promptTokens: 120_000, completionTokens: 30_000 },
+          ],
+          models: [
+            { date: "2026-04-14", model: "anthropic/claude-sonnet-4-6", provider: "anthropic", spendUsd: 6.0, totalTokens: 160_000 },
+            { date: "2026-04-13", model: "openai/gpt-5.4", provider: "openai", spendUsd: 3.0, totalTokens: 90_000 },
+            { date: "2026-04-05", model: "anthropic/claude-sonnet-4-6", provider: "anthropic", spendUsd: 5.0, totalTokens: 150_000 },
           ],
         }
       },
@@ -242,23 +231,21 @@ describe("UsageAnalyticsService", () => {
   it("restricts non-admin users to their own sessions even when requesting scope=all", async () => {
     const store = await seedAnalyticsFixture()
     const spendClient: GatewaySpendFetcher = {
-      async fetchSpendLogs() {
+      async fetchUsage() {
         return {
-          source: "litellm",
+          source: "litellm" as const,
           truncated: false,
-          entries: [
-            {
-              sessionId: "sess-1", userId: "user-admin", teamId: "team-core",
-              model: "anthropic/claude-sonnet-4-6", provider: "anthropic",
-              spendUsd: 10, totalTokens: 100_000, promptTokens: 80_000, completionTokens: 20_000,
-              date: "2026-04-14", tags: ["moyai"],
-            },
-            {
-              sessionId: "sess-2", userId: "user-dev", teamId: "team-infra",
-              model: "openai/gpt-5.4", provider: "openai",
-              spendUsd: 2.5, totalTokens: 50_000, promptTokens: 40_000, completionTokens: 10_000,
-              date: "2026-04-13", tags: ["moyai"],
-            },
+          daily: [
+            { date: "2026-04-14", spendUsd: 10, totalTokens: 100_000, promptTokens: 80_000, completionTokens: 20_000 },
+            { date: "2026-04-13", spendUsd: 2.5, totalTokens: 50_000, promptTokens: 40_000, completionTokens: 10_000 },
+          ],
+          sessions: [
+            { sessionId: "sess-1", date: "2026-04-14", spendUsd: 10, totalTokens: 100_000, promptTokens: 80_000, completionTokens: 20_000 },
+            { sessionId: "sess-2", date: "2026-04-13", spendUsd: 2.5, totalTokens: 50_000, promptTokens: 40_000, completionTokens: 10_000 },
+          ],
+          models: [
+            { date: "2026-04-14", model: "anthropic/claude-sonnet-4-6", provider: "anthropic", spendUsd: 10, totalTokens: 100_000 },
+            { date: "2026-04-13", model: "openai/gpt-5.4", provider: "openai", spendUsd: 2.5, totalTokens: 50_000 },
           ],
         }
       },
@@ -280,8 +267,8 @@ describe("UsageAnalyticsService", () => {
   it("preserves session and PR metrics when Gateway spend logs are unavailable", async () => {
     const store = await seedAnalyticsFixture()
     const spendClient: GatewaySpendFetcher = {
-      async fetchSpendLogs() {
-        return { source: "unavailable", message: "Direct provider configured", truncated: false, entries: [] }
+      async fetchUsage() {
+        return { source: "unavailable" as const, message: "Direct provider configured", truncated: false, daily: [], sessions: [], models: [] }
       },
     }
     const service = new UsageAnalyticsService(store, spendClient, () => NOW)
@@ -310,24 +297,18 @@ describe("UsageAnalyticsService", () => {
     }))
 
     const spendClient: GatewaySpendFetcher = {
-      async fetchSpendLogs() {
+      async fetchUsage() {
         return {
-          source: "litellm",
+          source: "litellm" as const,
           truncated: false,
-          entries: [
-            {
-              sessionId: "sess-bot-subagent",
-              userId: "user-admin",
-              teamId: "team-core",
-              model: "anthropic/claude-sonnet-4-6",
-              provider: "anthropic",
-              spendUsd: 4.5,
-              totalTokens: 45_000,
-              promptTokens: 35_000,
-              completionTokens: 10_000,
-              date: "2026-04-14",
-              tags: ["moyai"],
-            },
+          daily: [
+            { date: "2026-04-14", spendUsd: 4.5, totalTokens: 45_000, promptTokens: 35_000, completionTokens: 10_000 },
+          ],
+          sessions: [
+            { sessionId: "sess-bot-subagent", date: "2026-04-14", spendUsd: 4.5, totalTokens: 45_000, promptTokens: 35_000, completionTokens: 10_000 },
+          ],
+          models: [
+            { date: "2026-04-14", model: "anthropic/claude-sonnet-4-6", provider: "anthropic", spendUsd: 4.5, totalTokens: 45_000 },
           ],
         }
       },
@@ -348,6 +329,129 @@ describe("UsageAnalyticsService", () => {
 })
 
 describe("GatewaySpendClient", () => {
+  it("aggregates /tag/daily/activity into daily, session, and model usage", async () => {
+    let spendLogCalls = 0
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (url.pathname === "/tag/daily/activity") {
+        res.writeHead(200, { "content-type": "application/json" })
+        if (url.searchParams.get("tags") === "moyai") {
+          res.end(JSON.stringify({
+            results: [{
+              date: "2026-04-14",
+              metrics: { spend: 4.0, prompt_tokens: 30000, completion_tokens: 10000, total_tokens: 40000 },
+              breakdown: {
+                model_groups: {
+                  "anthropic/claude-sonnet-4-6": { metrics: { spend: 2.5, total_tokens: 25000 } },
+                  "openai/gpt-5.4": { metrics: { spend: 1.5, total_tokens: 15000 } },
+                },
+                entities: { moyai: { metrics: { spend: 4.0 } } },
+              },
+            }],
+            metadata: { page: 1, total_pages: 1 },
+          }))
+          return
+        }
+        res.end(JSON.stringify({
+          results: [{
+            date: "2026-04-14",
+            metrics: { spend: 9.0 },
+            breakdown: {
+              entities: {
+                "moyai-session:sess-a": { metrics: { spend: 2.5, prompt_tokens: 20000, completion_tokens: 5000, total_tokens: 25000 } },
+                "moyai-session:sess-b": { metrics: { spend: 1.5, total_tokens: 15000 } },
+                "other-app": { metrics: { spend: 5.0 } },
+              },
+            },
+          }],
+          metadata: { page: 1, total_pages: 1 },
+        }))
+        return
+      }
+      if (url.pathname.startsWith("/spend/logs")) spendLogCalls++
+      res.writeHead(404).end()
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const config = loadConfig({
+        LITELLM_API_BASE: `http://127.0.0.1:${port}/v1`,
+        LITELLM_API_KEY: "test-gateway-credential",
+      })
+      const client = new GatewaySpendClient(config)
+      const result = await client.fetchUsage({ startDate: "2026-04-09", endDate: "2026-04-15" })
+
+      assert.equal(result.source, "litellm")
+      assert.equal(result.truncated, false)
+      assert.equal(spendLogCalls, 0)
+      assert.equal(result.daily.length, 1)
+      assert.equal(result.daily[0].spendUsd, 4.0)
+      assert.equal(result.daily[0].totalTokens, 40000)
+      assert.equal(result.sessions.length, 2)
+      const sessA = result.sessions.find(row => row.sessionId === "sess-a")!
+      assert.equal(sessA.spendUsd, 2.5)
+      assert.equal(sessA.totalTokens, 25000)
+      assert.equal(result.models.length, 2)
+      const claude = result.models.find(row => row.model === "anthropic/claude-sonnet-4-6")!
+      assert.equal(claude.spendUsd, 2.5)
+      assert.equal(claude.provider, "anthropic")
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it("falls back to spend logs when daily activity has spend but no session tags yet", async () => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (url.pathname === "/tag/daily/activity") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({
+          results: [{
+            date: "2026-04-14",
+            metrics: { spend: 4.0, total_tokens: 40000 },
+            breakdown: { entities: { moyai: { metrics: { spend: 4.0 } } } },
+          }],
+          metadata: { page: 1, total_pages: 1 },
+        }))
+        return
+      }
+      if (url.pathname === "/spend/logs/v2") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({
+          page: 1, page_size: 100, total: 1, total_pages: 1,
+          data: [{
+            spend: 4.0,
+            total_tokens: 40000,
+            startTime: "2026-04-14T11:00:00Z",
+            model: "claude-sonnet-4-6",
+            session_id: "sess-untagged",
+            request_tags: ["moyai"],
+          }],
+        }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const config = loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` })
+      const client = new GatewaySpendClient(config)
+      const result = await client.fetchUsage({ startDate: "2026-04-09", endDate: "2026-04-15" })
+
+      assert.equal(result.source, "litellm")
+      assert.equal(result.sessions.length, 1)
+      assert.equal(result.sessions[0].sessionId, "sess-untagged")
+      assert.equal(result.sessions[0].spendUsd, 4.0)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it("paginates /spend/logs/v2 and extracts Moyai session IDs from headers and session_id", async () => {
     const server = createHttpServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1")
@@ -400,15 +504,19 @@ describe("GatewaySpendClient", () => {
         LITELLM_API_KEY: "test-gateway-credential",
       })
       const client = new GatewaySpendClient(config)
-      const result = await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15" })
+      const result = await client.fetchUsage({ startDate: "2026-04-09", endDate: "2026-04-15" })
 
       assert.equal(result.source, "litellm")
       assert.equal(result.truncated, false)
-      assert.equal(result.entries.length, 2)
-      assert.equal(result.entries[0].sessionId, "sess-direct")
-      assert.equal(result.entries[0].spendUsd, 1.25)
-      assert.equal(result.entries[1].sessionId, "sess-header")
-      assert.equal(result.entries[1].spendUsd, 2.75)
+      assert.equal(result.sessions.length, 2)
+      const direct = result.sessions.find(row => row.sessionId === "sess-direct")!
+      assert.equal(direct.spendUsd, 1.25)
+      const header = result.sessions.find(row => row.sessionId === "sess-header")!
+      assert.equal(header.spendUsd, 2.75)
+      assert.equal(result.daily.length, 1)
+      assert.equal(result.daily[0].date, "2026-04-14")
+      assert.equal(result.daily[0].spendUsd, 4.0)
+      assert.equal(result.models.length, 2)
     } finally {
       server.closeAllConnections()
       server.close()
@@ -441,12 +549,14 @@ describe("GatewaySpendClient", () => {
       const { port } = server.address() as AddressInfo
       const config = loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` })
       const client = new GatewaySpendClient(config)
-      const result = await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15" })
+      const result = await client.fetchUsage({ startDate: "2026-04-09", endDate: "2026-04-15" })
 
       assert.equal(result.source, "litellm")
-      assert.equal(result.entries.length, 1)
-      assert.equal(result.entries[0].sessionId, "sess-legacy")
-      assert.equal(result.entries[0].spendUsd, 0.8)
+      assert.equal(result.sessions.length, 1)
+      assert.equal(result.sessions[0].sessionId, "sess-legacy")
+      assert.equal(result.sessions[0].spendUsd, 0.8)
+      assert.equal(result.daily.length, 1)
+      assert.equal(result.daily[0].spendUsd, 0.8)
     } finally {
       server.closeAllConnections()
       server.close()
@@ -456,10 +566,11 @@ describe("GatewaySpendClient", () => {
   it("reports unavailable cleanly for direct provider endpoints", async () => {
     const config = loadConfig({ LITELLM_API_BASE: "https://api.openai.com/v1" })
     const client = new GatewaySpendClient(config)
-    const result = await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15" })
+    const result = await client.fetchUsage({ startDate: "2026-04-09", endDate: "2026-04-15" })
 
     assert.equal(result.source, "unavailable")
-    assert.equal(result.entries.length, 0)
+    assert.equal(result.daily.length, 0)
+    assert.equal(result.sessions.length, 0)
   })
 })
 
@@ -468,8 +579,8 @@ describe("GET /api/analytics/usage route", () => {
     const store = await seedAnalyticsFixture()
     const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
     const spendClient: GatewaySpendFetcher = {
-      async fetchSpendLogs() {
-        return { source: "litellm", truncated: false, entries: [] }
+      async fetchUsage() {
+        return { source: "litellm" as const, truncated: false, daily: [], sessions: [], models: [] }
       },
     }
     const app = Fastify()

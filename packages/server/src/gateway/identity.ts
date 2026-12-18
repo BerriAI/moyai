@@ -1,8 +1,16 @@
 import type { AppConfig } from "../config.js"
 
-export function gatewayIdentityHeaders(config: AppConfig, harnessId?: string): Record<string, string> {
+export const MOYAI_TAG = "moyai"
+export const MOYAI_SESSION_TAG_PREFIX = "moyai-session:"
+
+export function gatewayIdentityHeaders(config: AppConfig, harnessId?: string, sessionId?: string): Record<string, string> {
   if (!config.gatewayRequestTagsEnabled) return {}
-  const tags = new Set(["moyai", ...(harnessId ? [`moyai-harness:${harnessId}`] : []), ...config.gatewayExtraRequestTags])
+  const tags = new Set([
+    MOYAI_TAG,
+    ...(harnessId ? [`moyai-harness:${harnessId}`] : []),
+    ...(sessionId ? [`${MOYAI_SESSION_TAG_PREFIX}${sessionId}`] : []),
+    ...config.gatewayExtraRequestTags,
+  ])
   return { "x-litellm-tags": [...tags].join(","), "user-agent": "Moyai" }
 }
 

@@ -434,7 +434,7 @@ describe("gateway-relay SSE stream timing", () => {
     })
 
     assert.equal(res.statusCode, 200, res.body)
-    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId}`)
+    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId},moyai-session:${session.id}`)
     assert.equal(upstreamHeaders?.get("user-agent"), "Moyai")
     assert.equal(upstreamHeaders?.get("x-moyai-session-id"), session.id)
     assert.match(String(res.headers["content-type"]), /text\/event-stream/)
