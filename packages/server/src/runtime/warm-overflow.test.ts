@@ -4,11 +4,14 @@ import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import pg from "pg"
 import { Sandbox, SandboxManager } from "@alibaba-group/opensandbox"
+import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator, WarmCapacityWait } from "./lifecycle.js"
-import { OpenSandboxProvider, StaleSandboxError, WarmPoolExhausted, type SandboxProvider } from "./opensandbox.js"
+import {
+  OpenSandboxProvider, StaleSandboxError, WarmEndpointPoolProvider, WarmPoolExhausted, type SandboxProvider,
+} from "./opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -164,4 +167,32 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
   await sessions.recoverTurn(interrupted.command, new AbortController().signal)
   assert.equal((await store.getRun(interrupted.run.id))?.status, "interrupted")
   assert.equal(coldCreates, 0)
+})
+
+const blueprint = DEFAULT_BLUEPRINTS[0]!
+
+it("endpoint pool overflow parks the turn only when the caller can queue", async t => {
+  const pool = new WarmEndpointPoolProvider(["http://runner-busy.test"])
+  // Every bind attempt is refused: the single runner is busy.
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 409 }))
+  await assert.rejects(pool.allocate("session-1", blueprint, undefined, { queueOnOverflow: true }), WarmPoolExhausted)
+  await assert.rejects(pool.allocate("session-1", blueprint), /No free warm sandbox endpoints/)
+  await assert.rejects(pool.allocate("session-1", blueprint, undefined, {}), /No free warm sandbox endpoints/)
+})
+
+it("endpoint pool without endpoints reports the configuration error even when the caller can queue", async () => {
+  const pool = new WarmEndpointPoolProvider([])
+  await assert.rejects(pool.allocate("session-1", blueprint, undefined, { queueOnOverflow: true }),
+    /No free warm sandbox endpoints/)
+})
+
+it("endpoint pool allocates a free runner even when the caller can queue", async t => {
+  const pool = new WarmEndpointPoolProvider(["http://runner-free.test"])
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, "http://runner-free.test/reset")
+    return new Response(null)
+  })
+  const allocated = await pool.allocate("session-1", blueprint, undefined, { queueOnOverflow: true })
+  assert.equal(allocated.endpoint, "http://runner-free.test")
+  assert.equal(allocated.fromWarmPool, true)
 })

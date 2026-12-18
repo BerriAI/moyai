@@ -145,6 +145,11 @@ database:
 temporal:
   # Temporal frontend gRPC address, e.g. "temporal-frontend.temporal.svc.cluster.local:7233".
   # Leave empty to run turns in-process without Temporal (single-process dev only).
+  # WARNING: an empty address disables ALL turn queueing. Prompts sent while a
+  # session is mid-turn are rejected with SessionBusy instead of queueing, and
+  # turns that overflow the warm sandbox pool fail instead of parking until
+  # capacity frees up. Set this address in any shared or production deployment;
+  # see docs/deploy.md ("Install Temporal") for how to run Temporal.
   address: ""
   # Existing Temporal namespace to use when temporal.address is set.
   namespace: "default"
