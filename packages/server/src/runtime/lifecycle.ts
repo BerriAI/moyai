@@ -901,7 +901,10 @@ export class SessionOrchestrator {
   async startTask(input: TaskRequest) {
     const { bot, automation, userId } = input
     const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
-    const teamId = account ? account.user.teamId : input.teamId ?? null
+    let teamId = account ? account.user.teamId : input.teamId ?? null
+    if (!account && input.teamId === undefined && bot && automation) {
+      teamId = this.config.authMode === "dev" ? "team-default" : (await this.store.getUser(userId))?.teamId ?? null
+    }
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
@@ -965,7 +968,9 @@ export class SessionOrchestrator {
         } }),
       })
       if (parentSessionId) {
-        notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
+        notification = await store.appendEvent(parentSessionId, null, "task_started", {
+          taskId: session.id, title: session.title, ...(automation && { automationId: automation.id }),
+        })
       }
       if (automation) await store.noteAutomationRun(automation.id)
       return { session, run, event, actor, deduplicated: false }

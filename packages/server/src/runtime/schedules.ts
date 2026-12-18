@@ -10,13 +10,17 @@ function field(values: number[], offset = 0) {
   return values.flatMap((value, index) => value ? [index + offset] : []).join(",")
 }
 
-export function scheduleExpressions(expression: string) {
+export function scheduleExpressions(expression: string, timezone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
   if (/^\d{4}-\d{2}-\d{2}T/.test(expression)) {
-    const cron = new Cron(expression, { paused: true })
+    const cron = new Cron(expression, { paused: true, timezone })
     const next = cron.nextRun(new Date(0))
     cron.stop()
     if (!next) return []
-    return [[next.getSeconds(), next.getMinutes(), next.getHours(), next.getDate(), next.getMonth() + 1, "*", next.getFullYear()].join(" ")]
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone, year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23",
+    }).formatToParts(next).map(({ type, value }) => [type, value]))
+    return [[parts.second, parts.minute, parts.hour, parts.day, parts.month, "*", parts.year].map(value => value === "*" ? value : Number(value)).join(" ")]
   }
   const pattern = new CronPattern(expression)
   const time = [field(pattern.second), field(pattern.minute), field(pattern.hour)].join(" ")
@@ -51,10 +55,11 @@ export function startScheduleRelay(client: Client, taskQueue: string, store: Pos
         }
         return
       }
+      const timezone = auto.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
       const desired = {
         spec: {
-          cronExpressions: scheduleExpressions(auto.cronExpression),
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          cronExpressions: scheduleExpressions(auto.cronExpression, timezone),
+          timezone,
         },
         action: {
           type: "startWorkflow" as const, workflowType: scheduledAutomation, taskQueue,

@@ -133,6 +133,7 @@ export function AutomationsPanel({
   const schedulePreview = trigger === "schedule" && (frequency === "custom" ? !cron.trim() : !time)
     ? frequency === "custom" ? "Enter a cron expression" : "Choose a time for this schedule"
     : automationScheduleLabel({ triggerType: trigger === "schedule" ? "cron" : "webhook", webhookProvider: trigger === "schedule" ? null : trigger, cronExpression: scheduleExpression } as Automation)
+  const scheduleTimezone = editing?.triggerType === "cron" ? editing.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone
   const shown = items.filter((item) => (filter === "all" || item.enabled === (filter === "active")) && `${item.name} ${item.prompt}`.toLowerCase().includes(search.toLowerCase().trim()))
   const activeCount = items.filter((item) => item.enabled).length
 
@@ -149,6 +150,7 @@ export function AutomationsPanel({
       name: name.trim(), prompt: prompt.trim(), botId: botId || null,
       triggerType: trigger === "schedule" ? "cron" as const : "webhook" as const,
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
+      timezone: trigger === "schedule" ? scheduleTimezone : null,
       webhookProvider: trigger === "schedule" ? null : trigger,
       enabled: editing?.enabled ?? true,
     }
@@ -226,7 +228,7 @@ export function AutomationsPanel({
             <div className="management-row-copy">
               <button onClick={() => openEditor(item)}>{item.name}</button>
               {!item.enabled && <span className="management-status">Paused</span>}
-              <p>{[automationScheduleLabel(item), item.triggerType === "cron" && timezone, bot?.name].filter(Boolean).join(" · ")}</p>
+              <p>{[automationScheduleLabel(item), item.triggerType === "cron" && (item.timezone ?? timezone), bot?.name].filter(Boolean).join(" · ")}</p>
               <details>
                 <summary>{item.enabled && nextRuns[item.id] ? `Next ${dateLabel(nextRuns[item.id]!)}`
                   : item.lastRunAt ? `Last run ${dateLabel(item.lastRunAt)}` : "No runs yet"}</summary>
@@ -288,7 +290,7 @@ export function AutomationsPanel({
               ? <Field label="Cron expression"><input required placeholder="0 9 * * 1-5" value={cron} onChange={e => setCron(e.target.value)} /></Field>
               : <Field label="Time"><input type="time" required value={time} onChange={e => setTime(e.target.value)} /></Field>}
           </div>
-          <small role="status">{schedulePreview} · {timezone || "Server time"}</small>
+          <small role="status">{schedulePreview} · {scheduleTimezone ?? (timezone || "Server time")}</small>
         </div> : <div className="automation-trigger-help">
           Each {trigger === "slack" ? "mention" : "event"} runs all active {trigger === "slack" ? "Slack" : "webhook"} automations.
           {onNavigateIntegrations && <button type="button" onClick={() => { setOpen(false); onNavigateIntegrations() }}>

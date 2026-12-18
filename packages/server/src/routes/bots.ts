@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, Mentions } from "@moyai/shared"
+import { BotSchema, Mentions, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -29,6 +29,44 @@ const DelegationSchema = z.object({
   operationKey: z.string().min(1).max(256).optional(),
 })
 
+async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
+  const sessions = await store.listSessions(userId)
+  const children = new Map<string, Session[]>()
+  const roots = sessions.filter(session => session.botId === botId &&
+    (session.isBotChat || (session.taskKey && session.automationId)))
+  for (const session of sessions) {
+    if (!session.taskKey || !session.parentSessionId) continue
+    const siblings = children.get(session.parentSessionId) ?? []
+    siblings.push(session)
+    children.set(session.parentSessionId, siblings)
+  }
+  const members = new Map<string, Session>()
+  const pending = [...roots]
+  while (pending.length) {
+    const session = pending.pop()!
+    if (members.has(session.id)) continue
+    members.set(session.id, session)
+    for (const child of children.get(session.id) ?? []) pending.push(child)
+  }
+  const work = sessions.filter(session => !session.isBotChat && members.has(session.id))
+  const page = work.slice(offset, offset + limit)
+  const [statuses, approvals] = await Promise.all([
+    store.latestRunStatuses(page.map(session => session.id)),
+    store.listPendingApprovals([...members.keys()]),
+  ])
+  const awaiting = new Set(approvals.map(approval => approval.sessionId))
+  return {
+    work: page.map(({ id, title, automationId, updatedAt }) => ({
+      id, title, automationId, updatedAt,
+      status: awaiting.has(id) ? "waiting_approval" : statuses.get(id) ?? "not_started",
+    })),
+    workCount: work.length,
+    pendingApprovals: approvals.map(({ id, sessionId, summary, createdAt }) => ({
+      id, sessionId, summary, createdAt, sessionTitle: members.get(sessionId)!.title,
+    })),
+  }
+}
+
 export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -39,7 +77,22 @@ export function registerBotRoutes(
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { bots: await store.listBots() }
+    const query = z.object({ scope: z.enum(["mine", "all"]).default("all") }).safeParse(request.query)
+    if (!query.success) return reply.status(400).send({ error: "Choose Mine or All." })
+    const bots = await store.listBots()
+    return { bots: query.data.scope === "mine" ? bots.filter(bot => bot.ownerId === user.id) : bots }
+  })
+
+  app.get<{ Params: { id: string } }>("/api/bots/:id/activity", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (!await store.getBot(request.params.id)) return reply.status(404).send({ error: "Bot not found" })
+    const query = z.object({
+      offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+      limit: z.coerce.number().int().min(1).max(100).default(30),
+    }).safeParse(request.query)
+    if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
+    return botActivity(store, user.id, request.params.id, query.data.offset, query.data.limit)
   })
 
   app.post("/api/bots", async (request, reply) => {

@@ -126,7 +126,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
             return <article key={id} className="message task-message">
-              <small>Background task · {String(payload.status ?? "Started")}</small>
+              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
               {sessions.some(s => s.id === taskId)
                 ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
                 : <strong>{String(payload.title)}</strong>}

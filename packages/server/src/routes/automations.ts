@@ -11,7 +11,7 @@ import { withSpan } from "../telemetry.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
-  name: true, botId: true, triggerType: true, cronExpression: true, webhookProvider: true,
+  name: true, botId: true, triggerType: true, cronExpression: true, timezone: true, webhookProvider: true,
   prompt: true, harnessId: true, blueprintId: true, maxConcurrency: true, enabled: true,
 }).partial()
 
@@ -22,8 +22,16 @@ function validateSchedule(auto: Automation): string | null {
     return auto.webhookProvider ? null : "Choose a trigger: Slack mention or webhook."
   }
   if (!auto.cronExpression?.trim()) return "Choose when this automation should run."
+  if (auto.timezone !== null) {
+    try {
+      if (!auto.timezone || /^[+-]/.test(auto.timezone)) throw new RangeError()
+      new Intl.DateTimeFormat("en", { timeZone: auto.timezone })
+    } catch {
+      return "Choose a valid timezone for this schedule."
+    }
+  }
   try {
-    const check = new Cron(auto.cronExpression, { paused: true })
+    const check = new Cron(auto.cronExpression, { paused: true, timezone: auto.timezone ?? undefined })
     const next = check.nextRun()
     check.stop()
     return next ? null : "This schedule has no future runs."
@@ -58,6 +66,7 @@ export class AutomationScheduler {
     this.jobs.delete(auto.id)
     if (!auto.enabled || auto.triggerType !== "cron" || !auto.cronExpression) return
     const job = new Cron(auto.cronExpression, {
+      timezone: auto.timezone ?? undefined,
       catch: (error) => console.error("Automation %s could not start:", auto.id, error),
     }, async () => { await this.trigger(auto, undefined, randomUUID(), true) })
     this.jobs.set(auto.id, job)
@@ -65,7 +74,7 @@ export class AutomationScheduler {
 
   nextRun(id: string, auto?: Automation): string | null {
     if (this.temporal && auto?.enabled && auto.triggerType === "cron" && auto.cronExpression) {
-      const cron = new Cron(auto.cronExpression, { paused: true })
+      const cron = new Cron(auto.cronExpression, { paused: true, timezone: auto.timezone ?? undefined })
       const next = cron.nextRun()
       cron.stop()
       return next?.toISOString() ?? null
@@ -76,7 +85,7 @@ export class AutomationScheduler {
   async fire(id: string, revision: string, occurrence: string, scheduledAt: Date) {
     const auto = await this.store.getAutomation(id)
     if (!auto?.enabled || auto.triggerType !== "cron" || !auto.cronExpression || auto.updatedAt !== revision) return
-    const cron = new Cron(auto.cronExpression, { paused: true })
+    const cron = new Cron(auto.cronExpression, { paused: true, timezone: auto.timezone ?? undefined })
     const when = Math.floor(scheduledAt.getTime() / 1000) * 1000
     const matches = cron.nextRun(new Date(when - 1000))?.getTime() === when
     cron.stop()
@@ -163,6 +172,7 @@ export function registerAutomationRoutes(
       botId: body.botId ?? null,
       triggerType: body.triggerType ?? "cron",
       cronExpression: body.cronExpression ?? null,
+      timezone: body.timezone ?? null,
       webhookProvider: body.webhookProvider ?? null,
       prompt: body.prompt,
       harnessId: body.harnessId ?? (await resolveSessionDefaults(store, config)).harnessId,

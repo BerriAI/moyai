@@ -2,12 +2,13 @@ import { describe, it } from "node:test"
 import { randomUUID } from "node:crypto"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
-import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
+import { ApprovalSchema, RunSchema, botAvatarPresets, type RunnerTurnRequest, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { AutomationScheduler } from "./automations.js"
 
 function fixture() {
   return createServer({
@@ -17,6 +18,104 @@ function fixture() {
 }
 
 describe("bot customization and delegation", () => {
+  it("posts scheduled automation results to the same chat the owner opens", async t => {
+    const { app, store, close, orchestrator } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    const created = await app.inject({
+      method: "POST", url: "/api/automations",
+      payload: { name: "Scheduled review", botId: bot.id, cronExpression: "0 9 * * *", timezone: "America/New_York", prompt: "Review CI" },
+    })
+    assert.equal(created.statusCode, 201)
+    const { automation } = created.json()
+    const scheduler = new AutomationScheduler(store, orchestrator)
+    await scheduler.fire(automation.id, automation.updatedAt, "scheduled-tick", new Date("2026-01-02T14:00:00Z"))
+    const chat = (await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })).json().session
+    const child = (await store.listSessions(chat.userId)).find(session => session.automationId === automation.id)
+    assert.ok(child)
+    assert.equal(child.parentSessionId, chat.id)
+    assert.equal(child.teamId, chat.teamId)
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await store.listEvents(chat.id)).some(event => event.kind === "task_result")) break
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    const results = (await store.listEvents(chat.id)).filter(event => event.kind === "task_result")
+    assert.equal(results.length, 1)
+    assert.equal(results[0].payload.automationId, automation.id)
+    assert.equal(results[0].payload.taskId, child.id)
+    assert.equal(results[0].payload.status, "failed")
+    assert.ok(results[0].payload.text)
+    assert.equal((await store.listRuns(chat.id)).length, 0)
+  })
+
+  for (const mode of ["memory", "postgres"]) it(`scopes bot work and pending approvals to the viewer in ${mode}`, {
+    skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    const secret = randomUUID()
+    const store = mode === "postgres" ? new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!) : new MemoryStore()
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_TEMPORAL_ENABLED: "false" })
+    const { app, close } = await createServer({ config, store, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}-${secret}@example.org` })
+    const create = async (name: string) => (await app.inject({
+      method: "POST", url: "/api/bots", headers: headers(name), payload: { name },
+    })).json().bot
+    const [alexBot, samBot] = await Promise.all([create("alex"), create("sam")])
+    const path = `/api/bots/${alexBot.id}`
+    const open = async (name: string): Promise<Session> => (await app.inject({
+      method: "POST", url: path + "/chat", headers: headers(name),
+    })).json().session
+    const [alex, sam] = await Promise.all([open("alex"), open("sam")])
+    const add = async (chat: Session, patch: Partial<Session> = {}) => store.createSession({
+      ...chat, id: randomUUID(), isBotChat: false, taskKey: randomUUID(), parentSessionId: chat.id, ...patch,
+    })
+    const child = await add(alex)
+    const nested = await add(alex, { parentSessionId: child.id, botId: samBot.id })
+    const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
+    const spoof = await add(alex, { taskKey: null })
+    const foreign = await add(sam, { parentSessionId: alex.id, automationId: randomUUID() })
+    const now = new Date().toISOString()
+    const requestApproval = async (session: Session) => {
+      const run = await store.createRun(RunSchema.parse({
+        id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+        prompt: "Run this check", harnessId: session.harnessId, modelId: session.modelId, writerEpoch: 0, startedAt: now,
+      }))
+      const approval = await store.createApproval(ApprovalSchema.parse({
+        id: randomUUID(), sessionId: session.id, runId: run.id, toolName: "test", summary: "Review this step", createdAt: now,
+      }))
+      return { approval, run }
+    }
+    const chatAsk = (await requestApproval(alex)).approval
+    const nestedAsk = (await requestApproval(nested)).approval
+    const autoAsk = (await requestApproval(automation)).approval
+    const expired = await requestApproval(child)
+    await store.updateRun(expired.run.id, { status: "failed", finishedAt: now })
+    await requestApproval(spoof)
+    await requestApproval(foreign)
+    const activity = async (query = "") => {
+      const response = await app.inject({ url: path + "/activity" + query, headers: headers("alex") })
+      assert.equal(response.statusCode, 200)
+      return response.json()
+    }
+    const page = await activity("?limit=1")
+    assert.equal(page.workCount, 3)
+    assert.equal(page.work.length, 1)
+    assert.deepEqual(new Set(page.pendingApprovals.map((item: { id: string }) => item.id)),
+      new Set([chatAsk.id, nestedAsk.id, autoAsk.id]))
+    const all = await activity()
+    assert.deepEqual(Object.fromEntries(all.work.map((row: { id: string; status: string }) => [row.id, row.status])), {
+      [child.id]: "failed", [nested.id]: "waiting_approval", [automation.id]: "waiting_approval",
+    })
+    assert.deepEqual((await app.inject({ url: "/api/bots?scope=mine", headers: headers("alex") })).json().bots
+      .map((bot: { id: string }) => bot.id), [alexBot.id])
+    assert.ok((await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
+      .some((bot: { id: string }) => bot.id === samBot.id))
+    await store.deleteSession(foreign.id)
+    for (const session of [spoof, nested, child, automation, alex, sam]) await store.deleteSession(session.id)
+    await store.deleteBot(alexBot.id)
+    await store.deleteBot(samBot.id)
+  })
+
   for (const mode of ["memory", "postgres"]) it(`protects bot dependencies during deletion in ${mode}`, {
     skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
   }, async t => {

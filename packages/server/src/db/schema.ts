@@ -119,6 +119,7 @@ export const automationsTable = pgTable("automations", {
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
+  timezone: text("timezone"),
   webhookProvider: text("webhook_provider"),
   prompt: text("prompt").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
@@ -449,6 +450,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   bot_id TEXT,
   trigger_type TEXT NOT NULL,
   cron_expression TEXT,
+  timezone TEXT,
   webhook_provider TEXT,
   prompt TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
@@ -459,6 +461,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
