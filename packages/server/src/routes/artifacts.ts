@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import { EventSourceParserStream } from "eventsource-parser/stream"
 import { z } from "zod"
+import { AccountError } from "../auth/accounts.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -50,7 +51,8 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
           return reply.code(status >= 400 ? status : 502).send({ error })
         }
         return (item ? method === "PATCH" ? summary : opened : list).parse(await response.json())
-      } catch {
+      } catch (error) {
+        if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })
       }
     } })

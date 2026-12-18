@@ -164,6 +164,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const cards = new Map<string, { turn: Turn; callId: string }>()
   const paths = new Set<string>()
   const artifacts = new Map<string, string>()
+  const mentioned = new Map<string, string>()
   let filesTruncated = false
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
@@ -268,13 +269,14 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       turns.set(turnId, turn)
     }
     if (kind === "gateway_artifact" && typeof payload.artifactId === "string") {
+      mentioned.delete(payload.artifactId)
       artifacts.delete(payload.artifactId)
       artifacts.set(payload.artifactId, event.id)
       return true
     }
     if (kind === "assistant_message" && typeof payload.text === "string") {
       for (const match of payload.text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        if (!artifacts.has(match[1])) artifacts.set(match[1], event.id)
+        if (!artifacts.has(match[1]) && !mentioned.has(match[1])) mentioned.set(match[1], event.id)
       }
     }
     if (kind === "generated_image") {
@@ -425,7 +427,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, artifacts: [...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    return { items: visible, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

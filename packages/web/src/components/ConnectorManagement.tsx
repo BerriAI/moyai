@@ -19,7 +19,7 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
   const submit = () => run(async () => {
     const operation = mcpOperation.safeParse(server ? {
       action: "update", server_id: server.id, changes: {
-        description: description.trim() || undefined, ...(url.trim() && { url: url.trim(), transport }),
+        description: description.trim(), ...(url.trim() && { url: url.trim(), transport }),
       },
     } : {
       action: request ? "request" : "create",
@@ -34,7 +34,7 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
     footer={<><Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
       <Button type="submit" form="connector-editor" disabled={busy}>{busy ? "Saving…" : server ? "Save changes" : request ? "Submit request" : "Add connector"}</Button></>}>
     <form id="connector-editor" className="gateway-form" onSubmit={e => { e.preventDefault(); void submit() }}>
-      {!server && <Field label="Name"><input required value={name} onChange={e => setName(e.target.value)} placeholder="Calendar" /></Field>}
+      {!server && <Field label="Name" hint="Use a short tool prefix without spaces."><input required pattern="[a-zA-Z0-9_.\-]+" maxLength={128} value={name} onChange={e => setName(e.target.value)} placeholder="Calendar" /></Field>}
       <Field label={server ? "Replace endpoint (optional)" : "MCP endpoint"} hint={server ? "Leave blank to keep the current endpoint." : "Use the running server’s HTTPS address."}>
         <input required={!server} type="url" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.org/mcp" />
       </Field>

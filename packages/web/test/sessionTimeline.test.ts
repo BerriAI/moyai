@@ -18,8 +18,12 @@ test("shows gateway pages from older replies and promotes republished pages with
   const refresh = event("gateway_artifact", { artifactId: first })
   const timeline = createSessionTimeline([old, publish])
   assert.deepEqual(timeline.snapshot().artifacts, [[second, publish.id], [first, old.id]])
+  const linked = crypto.randomUUID()
+  const reply = event("assistant_message", { text: "See also /artifacts/" + linked })
+  timeline.append(reply)
+  assert.deepEqual(timeline.snapshot().artifacts[0], [second, publish.id])
   timeline.append(refresh)
-  assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id]])
+  assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id], [linked, reply.id]])
 })
 
 test("a generated image appears once between activity and the final response", () => {

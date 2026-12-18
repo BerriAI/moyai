@@ -239,7 +239,7 @@ describe("gateway MCP registry", () => {
       { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", userConnection: "needed" },
       { id: "docs", name: "docs" },
       { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png", userConnection: "connected" },
-      { id: "crm", name: "crm", userConnection: "needed" },
+      { id: "crm", name: "crm", byok: true, userConnection: "needed" },
     ])
   })
 

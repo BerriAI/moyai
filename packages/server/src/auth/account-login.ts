@@ -192,6 +192,9 @@ export class AccountLogin implements DelegatedGatewayLogin {
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
   async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+    if ((await this.gateway?.current())?.method === "personal-key") {
+      throw new AccountError("Use your personal virtual key for this gateway.", 403)
+    }
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }

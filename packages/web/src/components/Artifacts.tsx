@@ -64,6 +64,25 @@ function LibraryResults({ query, open }: { query: string; open: (id: string) => 
   </section>
 }
 
+function artifactUrl(url: string, key: string) {
+  if (key === "href" && /^(?:#|https?:\/\/)/i.test(url)) return url
+  if (key === "src" && /^data:image\/(png|jpeg|webp|gif);base64,/i.test(url)) return url
+  return undefined
+}
+
+function followSection(event: React.MouseEvent<HTMLElement>) {
+  const href = (event.target as Element).closest("a")?.getAttribute("href")
+  if (!href?.startsWith("#")) return
+  event.preventDefault()
+  const slug = (text: string) => text.trim().toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, "").replace(/ +/g, "-")
+  for (const heading of event.currentTarget.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
+    if (encodeURI(slug(heading.textContent ?? "")) === href.slice(1)) {
+      heading.scrollIntoView({ block: "start" })
+      break
+    }
+  }
+}
+
 function Sharing({ page, close, saved }: { page: Page; close: () => void; saved: () => void }) {
   const [visibility, setVisibility] = React.useState(page.visibility)
   const [people, setPeople] = React.useState(page.shared_with.map(person => person.user_id).join(", "))
@@ -150,7 +169,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
       ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + page.source.content} />
-      : <article className="markdown"><Markdown text={page.source.content} urlTransform={(url, key) => key === "src" && /^data:image\/(png|jpeg|webp|gif);base64,/i.test(url) ? url : ""} /></article>)}
+      : <article onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
 }

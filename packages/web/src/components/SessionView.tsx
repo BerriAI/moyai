@@ -398,8 +398,9 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || computer.open}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || computer.open || !!artifact}
             onSelect={view => {
+              setArtifact(undefined)
               setFilesOpen(false)
               setFilesExpanded(false)
               if (computer.open) computer.show(false)
