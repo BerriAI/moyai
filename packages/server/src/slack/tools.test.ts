@@ -2359,6 +2359,12 @@ test("a Slack channel timer waits for its destination and grants only origin-sco
   assert.equal(sends[before]?.channel, "C1")
   assert.equal(sends[before]?.thread_ts, undefined)
   assert.equal(sends[before]?.text, "@here Roundup ready.")
+  const tagged = await rpc(8, "send_message", {
+    channel: "C1", text: "<!here> Roundup for <!channel>, <!everyone> and <!subteam^S123|@oncall> in <#C1>.",
+  }, wakeTurn.slackToken)
+  assert.equal(tagged.json().result.isError, undefined)
+  assert.equal(sends[before + 1]?.text,
+    "&lt;!here&gt; Roundup for &lt;!channel&gt;, &lt;!everyone&gt; and &lt;!subteam^S123|@oncall&gt; in <#C1>.")
   const crossChannel = await rpc(6, "send_message", { channel: "C2", text: "Nope" }, wakeTurn.slackToken)
   assert.equal(crossChannel.json().result.isError, true)
   const dm = await rpc(7, "send_message", { channel: "U2", text: "Nope" }, wakeTurn.slackToken)

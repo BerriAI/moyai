@@ -100,8 +100,12 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
+      const formatted = formatSlackReply(body)
+      const safeText = access.wake
+        ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
+        : formatted
       const sent = await bot.chat.postMessage({
-        channel, ...(threadTs && { thread_ts: threadTs }), text: formatSlackReply(body), unfurl_links: false, unfurl_media: false,
+        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
