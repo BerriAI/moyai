@@ -78,6 +78,8 @@ test("only someone LiteLLM lets save for the organization shares a credential wi
   assert.deepEqual([...litellm.rows.values()].map(row => [row.organization_id, row.team_id, row.session]), [["north", null, undefined]])
   const view = (await app.inject({ url: path })).json()
   assert.deepEqual([view.organization, view.items.map((item: { shared: string | null }) => item.shared)], [true, ["organization"]])
+  assert.equal((await app.inject({ method: "POST", url: path, payload: { ...everyone, shared: "team" } })).statusCode, 200)
+  assert.deepEqual([...litellm.rows.values()].map(row => row.organization_id), ["north", null])
 })
 
 test("an answer does not continue a turn that failed", async t => {
