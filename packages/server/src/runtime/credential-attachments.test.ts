@@ -219,6 +219,21 @@ test("an answer still in flight when a newer turn asks again is refused, and the
   assert.deepEqual([attached, request?.run, request?.resource, rows.size], [[], "run-2", "43", 0])
 })
 
+test("an answer refused after LiteLLM heard of it leaves LiteLLM with what the newer turn uses", async t => {
+  const { credentials, client, grants, save } = gateway()
+  const [chosen, , model] = [await save("orders"), await save("orders"), await save("models")]
+  await credentials.request(session, "run-1", ask("orders", "42"))
+  const old = (await credentials.read(session.id)).request!
+  const grant = client.grant.bind(client)
+  t.mock.method(client, "grant", async (...sent: Parameters<typeof grant>) => {
+    await credentials.begin(session, "run-2")
+    await credentials.request(session, "run-2", ask("models"))
+    return grant(...sent)
+  }, { times: 1 })
+  await assert.rejects(credentials.attach(session, { id: chosen, request: old.id }), { statusCode: 409 })
+  assert.deepEqual(grants.get("box-1"), [{ id: model }])
+})
+
 test("a route with {id} needs a resource, other routes refuse one, and an unregistered service is refused", async () => {
   const { credentials } = gateway()
   await assert.rejects(credentials.request(session, "run-1", ask("orders")), { statusCode: 400 })

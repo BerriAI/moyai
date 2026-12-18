@@ -164,14 +164,15 @@ export class SessionCredentials {
       name: input.name, target, value: input.value, ...(temporary ? { session_id: session.id }
         : input.organization ? { organization_id: organizations[0] ?? unavailable() } : input.team && { team_id: input.team }),
     })).id : input.id
+    // A question that ended while LiteLLM was answering is refused after the change, which by then has told LiteLLM what is saved.
     const replaced = await this.change(session, state => {
-      if (answered && state.request?.id !== answered.id) unavailable(409, "This request has ended.")
+      if (answered && state.request?.id !== answered.id) return
       const previous = state.attached.filter(item => item.target === target && item.id !== id)
       state.attached = [...state.attached.filter(item => item.target !== target), { id, target, resource, temporary }]
       state.declined = state.declined.filter(item => item.target !== target)
       if (state.request?.target === target) delete state.request
       return previous
-    }).catch(async error => {
+    }).then(previous => previous ?? unavailable(409, "This request has ended.")).catch(async error => {
       if ("name" in input) await this.gateway.remove(session.userId, id).catch(() => undefined)
       throw error
     })
