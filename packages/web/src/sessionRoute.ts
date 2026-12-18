@@ -55,6 +55,8 @@ const SLACK_RETURN_KEY = "moyai:slack-return"
 
 export function parseSlackReturn(fragment: string) {
   const params = new URLSearchParams(fragment)
+  const teams = params.get("teams_sign_in") || params.get("teams_profile_link")
+  if (teams) return { provider: "teams" as const, signIn: !!params.get("teams_sign_in"), token: teams }
   const signIn = params.get("slack_sign_in")
   const token = signIn || params.get("slack_profile_link")
   return token ? { signIn: !!signIn, token } : null

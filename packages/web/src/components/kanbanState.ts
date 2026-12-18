@@ -75,11 +75,11 @@ export function columnForStatus(status: Session["status"]): KanbanColumnId {
 export function boardTasks(
   sessions: Session[],
   folders: SessionFolder[],
-  slack: ReadonlySet<string>,
+  slack: ReadonlySet<string>, teams?: ReadonlySet<string>,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   const taskSessions = sessions.filter(session => !session.isBotChat)
-  return historyRows(taskSessions, slack).map(row => ({
+  return historyRows(taskSessions, slack, teams).map(row => ({
     ...row,
     column: columnForStatus(row.session.status),
     folderName: row.session.folderId ? (folderNames.get(row.session.folderId) ?? null) : null,

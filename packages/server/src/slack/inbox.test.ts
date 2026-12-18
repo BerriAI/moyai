@@ -3,13 +3,13 @@ import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
+import { WorkspaceInbox, type Admission, type WorkspaceRequest } from "../workspace/inbox.js"
 
 it("reclaims a legacy resumed mention after its processing lease expires", async t => {
   const store = new MemoryStore()
   const box = new SecretBox(randomUUID())
   const key = "slack:incoming:example:C1:100.1"
-  const request: SlackRequest = {
+  const request: WorkspaceRequest = {
     installation: "example", channel: "C1", ts: "100.1", threadTs: "100.1", userId: "U1",
     direct: false, isMention: true, isChannelReply: false,
     message: { id: "C1:100.1", text: "check", metadata: {} },
@@ -20,8 +20,8 @@ it("reclaims a legacy resumed mention after its processing lease expires", async
   await store.updateGatewayGrant(key, async () => box.seal(key, {
     request, linkId: "link", resumed: true, owner: "previous-worker", until,
   }))
-  const dispatch = t.mock.fn(async (_request: SlackRequest, _admission: Admission) => {})
-  const inbox = new SlackInbox(store, box, new AbortController().signal, dispatch)
+  const dispatch = t.mock.fn(async (_request: WorkspaceRequest, _admission: Admission) => {})
+  const inbox = new WorkspaceInbox(store, box, new AbortController().signal, dispatch)
   await inbox.recover(async () => false)
   assert.equal(dispatch.mock.callCount(), 0)
 
@@ -40,13 +40,13 @@ it("withdraws all pending mentions of a message and rejects late mentions across
   let finish!: () => void
   const started = new Promise<void>(resolve => { start = resolve })
   const release = new Promise<void>(resolve => { finish = resolve })
-  const replica = () => new SlackInbox(store, box, new AbortController().signal, async (_, admission) => {
+  const replica = () => new WorkspaceInbox(store, box, new AbortController().signal, async (_, admission) => {
     admissions.push(admission)
     if (admissions.length === 3) start()
     await release
   })
   const inbox = replica()
-  const request = (managedBotId: string, ts = "100.1"): SlackRequest => ({
+  const request = (managedBotId: string, ts = "100.1"): WorkspaceRequest => ({
     managedBotId, installation: "example", channel: "C1", ts, threadTs: ts, userId: "U1",
     direct: false, isMention: true, isChannelReply: false,
     message: { id: managedBotId + ":C1:" + ts, text: "check", metadata: {} },

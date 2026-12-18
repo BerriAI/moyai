@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
-import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
+import { WorkspaceError, type SecretBox } from "./messages.js"
 
 export type Receipt = { channel: string; ts?: string; fileId?: string }
 type Delivery = { digest: string; receipt?: Receipt }

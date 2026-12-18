@@ -6,8 +6,8 @@ import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
-import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
-import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { WorkspaceProfileLink, WorkspaceSignIn } from "./components/WorkspaceProfileLink"
+import { WorkspaceSessions, useWorkspaceSessions, useWorkspaceThread } from "./components/WorkspaceThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import type { BoardScope } from "./components/kanbanState"
@@ -122,10 +122,12 @@ function App({ account, onAccountChange }: {
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
-  const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread } = useSlackThread(
-    activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
-  )
+  const slack = useWorkspaceSessions("slack", sessions, activeSessionId)
+  const teams = useWorkspaceSessions("teams", sessions, activeSessionId)
+  const workspaceSessions = React.useMemo(() => ({ slack, teams }), [slack, teams])
+  const provider = activeSessionId && teams.has(activeSessionId) ? "teams"
+    : activeSessionId && slack.has(activeSessionId) ? "slack" : undefined
+  const { project, changed, failed: threadFailed, retry: retryThread } = useWorkspaceThread(activeSessionId, provider)
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
   const dismissApproval = React.useCallback((id: string) => {
@@ -237,6 +239,7 @@ function App({ account, onAccountChange }: {
     setSettingsSection(section)
     selectTab("settings")
   }
+  const openTeamsSettings = account?.role === "admin" ? () => openSettings("microsoft-teams") : undefined
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
@@ -555,7 +558,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><div className="app">
+    <WorkspaceSessions.Provider value={workspaceSessions}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
@@ -621,7 +624,7 @@ function App({ account, onAccountChange }: {
             {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">{feedbackNotice}<button onClick={() => setFeedbackNotice("")}>Dismiss</button></div>}
             {activeTab === "sessions" && threadFailed && <div className="action-toast" role="alert">
-              Couldn’t load the Slack thread. <button onClick={retryThread}>Retry</button>
+              Couldn’t load the {provider === "teams" ? "Teams" : "Slack"} thread. <button onClick={retryThread}>Retry</button>
             </div>}
             {sessionAlert && <div className="action-toast" role="alert">{sessionAlert}<button onClick={() => sessionError ? setSessionError("") : setRecentSessionsError("")}>Dismiss</button></div>}
           </div>
@@ -660,6 +663,7 @@ function App({ account, onAccountChange }: {
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
+            onOpenTeamsSettings={openTeamsSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
@@ -762,6 +766,7 @@ function App({ account, onAccountChange }: {
         {activeTab === "integrations" && (
           <IntegrationsPanel
             onOpenSlackSettings={openSlackSettings}
+            onOpenTeamsSettings={openTeamsSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
             onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
@@ -790,7 +795,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         )}
       </main>
-    </div></SlackSessions.Provider>
+    </div></WorkspaceSessions.Provider>
   )
 }
 
@@ -799,8 +804,8 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   const [slack, setSlack] = React.useState(initialSlack)
   return <GatewaySignIn>{(account, update) => {
     if (!slack) return <App account={account} onAccountChange={update} />
-    const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
-    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+    const props = { ...slack, account: account?.email || account?.name, onDone: () => setSlack(null) }
+    return slack.signIn ? <WorkspaceSignIn {...props} /> : <WorkspaceProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>
 }
 

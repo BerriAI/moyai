@@ -14,7 +14,7 @@ import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
-import { SlackSessions } from "./SlackThread"
+import { WorkspaceSessions } from "./WorkspaceThread"
 import "./sidebar.css"
 
 const destinations = [
@@ -189,7 +189,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
-  const slack = React.useContext(SlackSessions)
+  const { slack, teams } = React.useContext(WorkspaceSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
@@ -198,11 +198,11 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
+  const rows = React.useMemo(() => historyRows(sessions, slack, teams), [sessions, slack, teams])
   const results = filterHistoryRows(rows, term)
   const boardSummary = React.useMemo(
-    () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
-    [sessions, folders, slack],
+    () => summarizeBoard(boardTasks(sessions, folders, slack, teams), folders),
+    [sessions, folders, slack, teams],
   )
   const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
 

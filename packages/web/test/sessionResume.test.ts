@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
-import { slackTimeline } from "../src/components/slackTimeline"
+import { workspaceTimeline } from "../src/components/workspaceTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
 
@@ -164,7 +164,7 @@ test("Slack history updates in place without replacing the private event cache o
   const cache = new SessionTranscriptCache()
   const h = harness({ one: [first] })
   const transcript = h.open("one", cache)
-  const project = (events: SessionEvent[]) => slackTimeline(events, {
+  const project = (events: SessionEvent[]) => workspaceTimeline(events, {
     channel: "C1", senderId: "U1", threadTs: "10.1", botUserId: "B1",
     messages: [
       { ts: "10.1", senderId: "U1", author: "You", text: "Look", files: [{ id: "F1", name: "layout.png" }] },
@@ -192,7 +192,7 @@ test("Slack history updates in place without replacing the private event cache o
   h.flushFrames()
   assert.doesNotMatch(JSON.stringify(snapshot()), /layout.png/)
   assert.ok(texts(snapshot()).includes("Message deleted"))
-  transcript.present(events => slackTimeline(events))
+  transcript.present(events => workspaceTimeline(events))
   assert.doesNotMatch(JSON.stringify(snapshot()), /Avery/)
   assert.equal(h.subscriptions.length, 1)
   assert.deepEqual(h.accepted, [2, 3, 4, 5])

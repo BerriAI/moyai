@@ -27,13 +27,13 @@ import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
-import { slackServer } from "./slack.js"
+import { workspaceServer } from "./workspace-server.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
-import { prepareInputs, type ReadCapture } from "./attachments.js"
-import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { prepareInputs, workspaceInputs, type ReadCapture } from "./attachments.js"
+import { registerSlackFiles } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
@@ -102,6 +102,7 @@ function collectTurnSecrets(req: {
   computerKey?: string
   steeringKey?: string
   slackToken?: string
+  teamsInputToken?: string
   delegation?: { token?: string }
   sessionLookup?: { token?: string }
   orchestration?: { token?: string }
@@ -121,6 +122,7 @@ function collectTurnSecrets(req: {
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
+  if (req.teamsInputToken) secrets.push(req.teamsInputToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
@@ -305,7 +307,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (typeof body.slackToken !== "string" || !body.slackToken) {
       return reply.status(400).send({ error: "Invalid Slack grant" })
     }
-    const slack = slackServer(body.slackToken)
+    const slack = workspaceServer("slack", body.slackToken)
     if (!slack) return { attached: false, servers: [] }
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     const cancel = new AbortController()
@@ -730,8 +732,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
-    const slack = slackServer(parsed.slackToken)
-    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
+    const slack = workspaceServer("slack", parsed.slackToken)
+    const inputs = workspaceServer("teams", parsed.teamsInputToken) ?? slack
+    const prepare = prepareInputs(wsRoot, controller.signal, inputs && workspaceInputs(inputs))
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
     }, prepare)

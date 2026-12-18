@@ -1,11 +1,21 @@
 import type { Run, Session, SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
-import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
-import { workspaceOutput } from "../workspace/output.js"
+import { WorkspaceError, type SecretBox } from "./messages.js"
+import { workspaceOutput } from "./output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
-import { checkMembership } from "./thread.js"
-import type { SlackTarget, SlackWorkspace } from "./workspace.js"
+import { checkMembership } from "../slack/thread.js"
+import type { SlackWorkspace } from "../slack/workspace.js"
+import type { TeamsWorkspace } from "../teams/workspace.js"
+
+export type ReplyWorkspace = SlackWorkspace | TeamsWorkspace
+
+export interface ReplyTarget {
+  serviceUrl?: string
+  channel: string
+  threadTs?: string
+  senderId: string
+}
 
 export type ReplyRefusal =
   | "thread_changed"
@@ -16,8 +26,9 @@ export type ReplyRefusal =
   | "sender_unlinked"
 
 export interface Destination {
+  provider?: "slack" | "teams"
   managedBotId?: string
-  target: SlackTarget
+  target: ReplyTarget
   installation: string
   linkId: string
   cursor: number
@@ -36,6 +47,7 @@ export async function recordReplyRefusal(
   store: Store, session: Pick<Session, "id">, runId: string, watch: Destination, reason: ReplyRefusal,
 ) {
   if (watch.refusal) return
+  const name = watch.provider === "teams" ? "Teams" : "Slack"
   const appended = await store.withSession(session.id, async tx => {
     // Each run has one destination. Serialize the check and append across workers.
     const events = await tx.listEvents(session.id, watch.cursor)
@@ -43,7 +55,7 @@ export async function recordReplyRefusal(
       return false
     }
     await tx.appendEvent(session.id, runId, "status", {
-      message: "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
+      message: `A ${name} reply was withheld because delivery could not be authorized. The full answer stays in this session.`,
       code: "reply_refused",
       reason,
     })
@@ -51,17 +63,23 @@ export async function recordReplyRefusal(
   })
   watch.refusal = reason
   // Identifiers only: no message text, Slack channel or sender IDs.
-  if (appended) console.warn("Slack reply delivery refused", { sessionId: session.id, runId, reason })
+  if (appended) console.warn(`${name} reply delivery refused`, { sessionId: session.id, runId, reason })
 }
 
 // Recheck the audience before each post. A live direction can reach the
 // adapter before its event is committed, so include in-flight grants too.
 // Returns the refusal reason, or undefined when posting is allowed.
 async function postRefusal(
-  store: Store, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
+  store: Store, workspace: ReplyWorkspace, session: Session, run: Run, watch: Destination,
   source: Record<string, string>,
 ): Promise<ReplyRefusal | undefined> {
   const { target, installation, linkId } = watch
+  if ("authorizeTurn" in workspace) {
+    if (source.threadTs !== target.threadTs || source.serviceUrl !== target.serviceUrl) return "thread_changed"
+    const latest = await store.getSession(session.id)
+    if (!latest || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
+    return await workspace.authorizeTurn(latest, run, source) ? undefined : "conversation_unlinked"
+  }
   if (watch.managedBotId) {
     if (watch.managedBotId !== session.botId || source.threadTs !== target.threadTs) return "thread_changed"
     const current = await store.getSession(session.id)
@@ -123,13 +141,13 @@ function repliesToDirections(events: SessionEvent[], direction = 0) {
 }
 
 export async function replyInPlace(
-  store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
+  store: Store, box: SecretBox, workspace: ReplyWorkspace, session: Session, run: Run, watch: Destination,
   renew: () => Promise<void>,
 ) {
   const { target, installation, linkId } = watch
   const start = await store.turnStart(session.id, run.id)
   const source = start?.source as Record<string, string> | undefined
-  if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
+  if (!watch.nativeReply || source?.kind !== workspace.messages.channel.id || source.linkId !== linkId ||
     source.channel !== target.channel || (source.ownerId ?? source.senderId) !== target.senderId) return
   const events = (await store.listEvents(session.id, watch.through ?? watch.cursor)).filter(e => e.runId === run.id)
   // Send the opening live. Only completion distinguishes the answer (which can
@@ -158,7 +176,7 @@ export async function replyInPlace(
       // cannot have sent anything, so the next worker can safely retry.
       const post = await workspace.prepareReply(installation, session.id, watch.managedBotId)
       await renew()
-      const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
+      const key = `${source.kind}:turn:${run.id}:native:${seq}:${index ?? 0}`
       let asleep = false
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
         // Consume muted output so recovery cannot replay it after a later mention.

@@ -3,9 +3,9 @@ import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
 import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SecretBox, TurnNotice } from "../workspace/messages.js"
-import type { SlackTarget, SlackWorkspace } from "./workspace.js"
-import { recordReplyRefusal, replyInPlace, type Destination } from "./reply.js"
+import type { SecretBox, TurnNotice } from "./messages.js"
+import type { ReplyTarget, ReplyWorkspace } from "./delivery-reply.js"
+import { recordReplyRefusal, replyInPlace, type Destination } from "./delivery-reply.js"
 
 interface Watch extends Destination {
   retryAt?: number
@@ -21,23 +21,23 @@ const messages = {
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
 }
 
-export class SlackNotices {
+export class WorkspaceNotices {
   constructor(
     private store: Store,
     private box: SecretBox,
-    private workspace: SlackWorkspace,
-    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
+    private workspace: ReplyWorkspace,
+    private deliver: (installation: string, target: ReplyTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void>,
   ) {}
 
   async watch(tx: Store, runId: string, watch: Watch) {
-    await watchTurn(tx, this.box, runId, watch)
+    await watchTurn(tx, this.box, runId, { ...watch, provider: this.workspace.messages.channel.id })
   }
 
   // The live receiver and restart recovery share a claim. Never hold a database
   // transaction while talking to Slack. A lost worker's claim expires.
   async notify(runId: string, notice: TurnNotice) {
     if (notice === "timeout") return // Recovery continues watching for approvals and the result.
-    const key = `slack:turn:${runId}:watch`
+    const key = `${this.workspace.messages.channel.id}:turn:${runId}:watch`
     const id = randomUUID()
     const kind = typeof notice === "string" ? notice : `approval:${notice.approvalId}`
     let watch: Watch | null = null
@@ -55,7 +55,7 @@ export class SlackNotices {
     // lease. Only its current owner may extend it or start another post.
     const renew = () => this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<Watch>(key, raw)
-      if (current?.lease?.id !== id) throw new Error("Slack delivery lease was reassigned")
+      if (current?.lease?.id !== id) throw new Error("Delivery lease was reassigned")
       current.lease.until = Date.now() + leaseMs
       return this.box.seal(key, current)
     })
@@ -98,7 +98,11 @@ export class SlackNotices {
       }
       return
     }
-    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
+    const notify = async (text: string) => {
+      const { installation, target, managedBotId } = watch
+      if (!managedBotId && await this.workspace.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
+      return this.deliver(installation, target, text, session.id, managedBotId)
+    }
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return
@@ -122,7 +126,7 @@ export class SlackNotices {
   async recover(signal: AbortSignal) {
     const runs = new Map<string, Run | null>()
     // Keep receipts and steering grants until the last delivery finishes.
-    const records = await this.store.listGatewayGrants("slack:turn:")
+    const records = await this.store.listGatewayGrants(`${this.workspace.messages.channel.id}:turn:`)
     records.sort((a, b) => Number(b.key.endsWith(":watch")) - Number(a.key.endsWith(":watch")))
     for (const { key, encrypted } of records) {
       if (signal.aborted) return
@@ -133,7 +137,7 @@ export class SlackNotices {
         const watch = this.box.open<Watch>(key, encrypted)
         if (watch) await this.recoverRun(run, watch).catch(() => {})
       } else if (!run || run.finishedAt) {
-        if (run && await this.store.getGatewayGrant(`slack:turn:${runId}:watch`)) continue
+        if (run && await this.store.getGatewayGrant(`${this.workspace.messages.channel.id}:turn:${runId}:watch`)) continue
         await this.store.updateGatewayGrant(key, async () => null)
       }
     }

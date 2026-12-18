@@ -400,7 +400,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
     }
-    if (kind === "user_message" && !payload.source && !payload.slack) lastUserMessageId = event.id
+    if (kind === "user_message" && !payload.source && !payload.slack && !payload.workspaceMessage) lastUserMessageId = event.id
     insert(messageKey(event.id), { kind: "message", event, text })
     return true
   }

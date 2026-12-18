@@ -2,13 +2,14 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
+import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, profileListReply } from "./profiles.js"
+import { profileLimit, SessionProfiles } from "../workspace/profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
 test("profiles persist per account and respect the limit", async () => {
   const store = new MemoryStore()
-  const profiles = new SlackProfiles(store, box)
+  const profiles = new SessionProfiles(store, box, "slack")
   assert.deepEqual(await profiles.all("inst", "user"), {})
   assert.equal(await profiles.save("inst", "user", "fast", { harnessId: "codex", modelId: "m1" }), undefined)
   assert.equal(await profiles.save("inst", "user", "fast", { harnessId: "codex", modelId: "m2" }), undefined)

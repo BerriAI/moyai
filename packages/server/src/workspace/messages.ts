@@ -25,8 +25,14 @@ export class WorkspaceAccessRevoked extends Error {
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 
-export function invalidProfileLink() {
-  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+export function linkConfirmation(reason: "link" | "sign-in") {
+  return reason === "sign-in"
+    ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
+    : "✅ You’re successfully connected to Moyai."
+}
+
+export function invalidProfileLink(name = "Slack") {
+  return new WorkspaceError(`This ${name} link is invalid or expired. Mention Moyai again for a new one.`)
 }
 
 class WatchError extends Error {}
@@ -139,6 +145,8 @@ export function workspaceInputs(source: unknown, box: SecretBox) {
   return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
 }
 
+export type WorkspaceThreadRef = { channel: string; threadTs?: string; team?: string; aadObjectId: string }
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -151,7 +159,7 @@ export interface WorkspaceContext {
     metadata: Readonly<Record<string, unknown>>
   }
   source?: Record<string, string>
-  conversation: { id: string }
+  conversation: { id: string; thread?: WorkspaceThreadRef }
   onSession?(sessionId: string, ownerId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
@@ -219,7 +227,7 @@ export class WorkspaceMessages {
   private readonly defaultModel: string
 
   constructor(
-    private readonly channel: { id: string; name: string },
+    readonly channel: { id: "slack" | "teams"; name: string },
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
     private readonly sessions: WorkspaceSessions,
@@ -240,7 +248,7 @@ export class WorkspaceMessages {
     allowTools: boolean, allowChannelTools = false,
   ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
-    const [sender] = code.split(".")
+    const sender = code.slice(0, code.lastIndexOf("."))
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account = await this.resolveAccount(user)
     let allowOrganization: boolean | undefined
@@ -381,11 +389,11 @@ export class WorkspaceMessages {
   async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,
     changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) {
     const profile = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId })
-    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError("Link your Slack profile first.", 409)
+    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError(`Link your ${this.channel.name} profile first.`, 409)
     const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
     await this.store.updateGatewayGrant(key, async raw => {
       const link = this.sender(key, raw)
-      if (link?.linkId !== profile.linkId) throw new WorkspaceError("Your Slack profile changed. Refresh and try again.", 409)
+      if (link?.linkId !== profile.linkId) throw new WorkspaceError(`Your ${this.channel.name} profile changed. Refresh and try again.`, 409)
       if (changes.allowChannelTools !== undefined && changes.allowChannelTools !== !!link.allowChannelTools) {
         link.linkId = randomUUID()
         link.allowChannelTools = changes.allowChannelTools
@@ -410,7 +418,7 @@ export class WorkspaceMessages {
 
   /** Existing conversation grants are authoritative, including sessions predating source metadata. */
   async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
-    const result: Array<{ sessionId: string; senderId: string; conversationId: string }> = []
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string; thread?: WorkspaceThreadRef }> = []
     const senders = `${this.channel.id}:sender:${installation}:`
     for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
@@ -419,8 +427,8 @@ export class WorkspaceMessages {
       const senderId = key.slice(senders.length)
       const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
       for (const grant of await this.store.listGatewayGrants(prefix)) {
-        const binding = this.box.open<{ id: string }>(grant.key, grant.encrypted)
-        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length) })
+        const binding = this.box.open<{ id: string; thread?: WorkspaceThreadRef }>(grant.key, grant.encrypted)
+        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length), thread: binding.thread })
       }
     }
     return result
@@ -492,7 +500,7 @@ export class WorkspaceMessages {
     const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
-    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink(this.channel.name)
     const owner = { userId: user.id, teamId: user.teamId }
     let sender = await this.linkedSender(installation, owner, pending.senderId)
     if (!sender) {
@@ -506,7 +514,7 @@ export class WorkspaceMessages {
       }
     }
     if (!sender || sender.linkId !== pending.linkId) {
-      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+      throw new WorkspaceError(`Sign in with the Moyai account linked to your ${this.channel.name} profile, then reopen the link.`, 403)
     }
     // The delivery record is first-wins on every replica, so one prompt sends one DM.
     const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
@@ -557,7 +565,7 @@ export class WorkspaceMessages {
       const previous = this.box.open<SenderLink>(key, raw)
       const pending = previous?.profileLink
       if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
-        throw invalidProfileLink()
+        throw invalidProfileLink(this.channel.name)
       }
       return { previous, messageId: pending.latest?.messageId }
     }
@@ -850,7 +858,7 @@ export class WorkspaceMessages {
           conversation: {
             key: conversationKey,
             loginRevision: revision,
-            openingMessageId: message.id,
+            openingMessageId: message.id, thread: context.conversation.thread,
           },
         })
         if (route.configure) {

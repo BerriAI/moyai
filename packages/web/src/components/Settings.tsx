@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, Check, Cloud, Download, Github, MessagesSquare, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -12,15 +12,16 @@ import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
-import { SlackAccess } from "./SlackAccount"
+import { WorkspaceAccess } from "./WorkspaceAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import "./settings.css"
 
+const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
-export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
+export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "microsoft-teams" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
@@ -53,13 +54,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
     ["feedback", "Feedback", MessageSquareWarning],
-    ["slack", "Slack", Slack],
+    ["slack", "Slack", Slack], ["microsoft-teams", "Microsoft Teams", MessagesSquare],
     ["github", "GitHub", Github],
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["microsoft-teams", "Microsoft Teams", MessagesSquare], ["github", "GitHub", Github],
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -96,13 +97,16 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
         {active === "feedback" && admin && <FeedbackSettings />}
+        {active === "microsoft-teams" && <React.Suspense fallback={<p role="status">Loading Teams settings…</p>}>
+          <MicrosoftTeams admin={admin} allowToolChoice={account?.gatewaySignIn} />
+        </React.Suspense>}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
               <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />
             </React.Suspense>
           : <section className="settings-section">
               <PanelHeader title="Slack" />
-              <SlackAccess allowToolChoice={account?.gatewaySignIn} />
+              <WorkspaceAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "github" && <section className="settings-section">
@@ -246,7 +250,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
   ["Add, edit, disable, and remove users", false],
   ["Change anyone’s role", false],
   ["Configure single sign-on", false],
-  ["Connect the Slack workspace", false],
+  ["Connect Slack and Microsoft Teams workspace bots", false],
 ]
 
 function RolesSettings() {
@@ -534,7 +538,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web and Slack sessions while the AI Gateway still offers it.</p>
+        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web, Slack and Teams sessions while the AI Gateway still offers it.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -587,14 +591,14 @@ function FeedbackSettings() {
       description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
+      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack or Teams thread." />}
     {rows.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
         <tbody>{rows.map(row => <tr key={row.id}>
           <td><div className="settings-person"><span>
             <strong>{row.sessionTitle || row.sessionId}</strong>
-            <small>via {row.surface === "slack" ? "Slack" : "web"} · {row.snapshotSeq} events</small>
+            <small>via {row.surface === "slack" ? "Slack" : row.surface === "teams" ? "Teams" : "web"} · {row.snapshotSeq} events</small>
           </span></div></td>
           <td className="settings-feedback-cell" title={row.expectations}>
             <span className="settings-feedback-expectations">{row.expectations}</span>

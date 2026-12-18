@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { slackMessageUrl, slackVisibleText, type SlackThreadMessage } from "@moyai/shared"
+import { slackMessageUrl, slackVisibleText, type WorkspaceThreadMessage } from "@moyai/shared"
 import { WebAPIRateLimitedError, type WebClient } from "@slack/web-api"
 import { z } from "zod"
 import { WorkspaceError } from "../workspace/messages.js"
@@ -22,7 +22,7 @@ const input = z.object({
 })
 
 type Search = z.infer<typeof input>
-type Match = SlackThreadMessage & { threadTs: string; url: string; matchedFiles?: string[] }
+type Match = WorkspaceThreadMessage & { threadTs: string; url: string; matchedFiles?: string[] }
 type Thread = { threadTs: string; replies: number }
 
 // conversations.history omits ordinary replies. Expose their roots so the caller can

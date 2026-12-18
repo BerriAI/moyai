@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
-import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
+import { openAttachment, saveAttachment, type ReadCapture } from "./attachments.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
@@ -40,14 +40,6 @@ async function failure(response: Response, upload = false) {
 async function* uploadBody(metadata: Buffer, file: FileHandle) {
   yield metadata
   yield* file.createReadStream()
-}
-
-export function slackInputs(slack: { url: string; token: string }): ReadInput {
-  return (messageId, fileId, signal) => fetch(slack.url + "/attachments", {
-    method: "POST", redirect: "error",
-    headers: { authorization: "Bearer " + slack.token, "content-type": "application/json" },
-    body: JSON.stringify({ messageId, fileId }), signal,
-  })
 }
 
 function fileMcp(

@@ -6,6 +6,7 @@ import { it } from "node:test"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
+import { workspaceServer } from "./workspace-server.js"
 
 const http = { mcpCapabilities: { http: true } }
 const gatewayBaseUrl = "https://gateway.example.test/api/internal/gateway/v1"
@@ -66,6 +67,9 @@ it("passes fresh credentials to ACP new and load and redacts echoes before strea
     else process.env.MOYAI_INTERNAL_URL = previousServer
     if (previousAllowlist === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
     else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previousAllowlist
+  })
+  assert.deepEqual(workspaceServer("teams", "test-token"), {
+    url: "https://moyai.example/api/internal/teams", token: "test-token",
   })
   const app = createRunnerApp({ workspaceDir })
   const path = process.env.PATH

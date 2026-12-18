@@ -73,6 +73,14 @@ export async function saveAttachment(
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
+export function workspaceInputs(endpoint: { url: string; token: string }): ReadInput {
+  return (messageId, fileId, signal) => fetch(endpoint.url + "/attachments", {
+    method: "POST", redirect: "error",
+    headers: { authorization: "Bearer " + endpoint.token, "content-type": "application/json" },
+    body: JSON.stringify({ messageId, fileId }), signal,
+  })
+}
+
 export type InputImage = { type: "image"; data: string; mimeType: string }
 type Prepared = { prompt: string; inputImages: InputImage[] }
 export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>

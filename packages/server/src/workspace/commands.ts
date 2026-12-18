@@ -5,19 +5,20 @@ import { rememberModel } from "../session-defaults.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
-import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
+import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "./messages.js"
+import type { Admission, WorkspaceCommand, WorkspaceRequest } from "./inbox.js"
 import {
-  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply, profileNamePattern,
-  profileOptions, type SessionProfile, type SlackClick, type SlackProfiles,
-} from "./profiles.js"
-import type { SlackThreadEvents } from "./thread.js"
+  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply,
+  profileOptions, type SlackClick,
+} from "../slack/profiles.js"
+import { profileNamePattern, type SessionProfile, type SessionProfiles } from "./profiles.js"
+import type { WorkspaceThreads } from "./threads.js"
 
-export type SlackWorkspaceSessions = WorkspaceSessions
+export type CommandSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses">>
-export type SlackModelCatalog = LiteLLMGateway["listModels"]
+export type ModelCatalog = LiteLLMGateway["listModels"]
 
-export const slackCommandHelp = [
+export const commandHelp = [
   "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
   "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
   "• `/model <model-id>` — use another model from the next turn and for your new sessions",
@@ -32,10 +33,10 @@ export const slackCommandHelp = [
   "No session yet? Mention me with `/model`, `/agent` or `/profile` to start one with that setup.",
 ].join("\n")
 
-type OpeningCommand = SlackCommand & { action: "model" | "agent" | "profile" }
+type OpeningCommand = WorkspaceCommand & { action: "model" | "agent" | "profile" }
 
 /** Commands that may open this thread's session when mentioned before one exists. */
-export function opensSession(command: SlackCommand | undefined): command is OpeningCommand {
+export function opensSession(command: WorkspaceCommand | undefined): command is OpeningCommand {
   return command?.action === "model" || command?.action === "agent"
     || (command?.action === "profile" && (command.op === "list" || command.op === "apply"))
 }
@@ -52,11 +53,16 @@ const modelIdMax = 512
  * agent still becomes a turn; a malformed known command replies with usage
  * instead of starting one.
  */
-export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
+export function parseSlackCommand(rawText: string, botUserId?: string): WorkspaceCommand | undefined {
   const trimmed = rawText.trim()
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
   const commandText = mention ? mention[2].trim() : trimmed
+  const teammate = /^\S+\s+<@([A-Z0-9]+)>$/i.exec(commandText)?.[1]
+  return parseCommand(commandText, Boolean(mention), teammate)
+}
+
+export function parseCommand(commandText: string, mention: boolean, teammate?: string): WorkspaceCommand | undefined {
   if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
   const [keyword, ...rest] = commandText.split(/\s+/)
   const slash = keyword.startsWith("/")
@@ -65,8 +71,7 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
   const action = (slash ? keyword.slice(1) : keyword).toLowerCase()
   if (!commandKeywords.has(action)) return
   if (action === "allow" || action === "revoke") {
-    const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
-    if (target) return { action, target: target[1] }
+    if (teammate) return { action, target: teammate }
     return slash ? { action: "help" } : undefined
   }
   // "feedback" stays as a hidden alias; Slack's own /feedback slash command
@@ -170,17 +175,17 @@ function matchingModels(ids: string[], target: string, currentModel: string) {
 }
 
 // Executes a session command for the thread owner. Ownership was already
-// established by SlackSteering; the conversation binding scopes every change
+// established by WorkspaceSteering; the conversation binding scopes every change
 // to the session this sender owns in this thread.
-export class SlackSessionCommands {
+export class SessionCommands {
   constructor(
     private readonly store: Store,
     private readonly messages: WorkspaceMessages,
-    private readonly threads: SlackThreadEvents,
-    private readonly sessions: SlackWorkspaceSessions,
+    private readonly threads: WorkspaceThreads,
+    private readonly sessions: CommandSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
-    private readonly listModels?: SlackModelCatalog,
-    private readonly profiles?: SlackProfiles,
+    private readonly listModels?: ModelCatalog,
+    private readonly profiles?: SessionProfiles,
   ) {}
 
   private allHarnesses() {
@@ -218,7 +223,7 @@ export class SlackSessionCommands {
       || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
-  canResume({ command, message }: SlackRequest) {
+  canResume({ command, message }: WorkspaceRequest) {
     const text = message.text.trim()
     // Top-level /flag is routed as text, but is still a Slack control. Unknown
     // slash prompts such as /review belong to the agent.
@@ -228,11 +233,11 @@ export class SlackSessionCommands {
     return !chat || !!chat.model || /\s/.test(chat.target)
   }
 
-  prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
+  prepare(request: WorkspaceRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return
     const opening = request.isMention && opensSession(request.command) ? request.command : undefined
-    let selection: ReturnType<SlackSessionCommands["openingSelection"]> | undefined
+    let selection: ReturnType<SessionCommands["openingSelection"]> | undefined
     const select = opening ? () => selection ??= this.openingSelection(request, sender, opening) : undefined
     return {
       validateOpening: select,
@@ -250,7 +255,7 @@ export class SlackSessionCommands {
 
   /** Resolves the settings a mentioned command asks for, before this thread's session exists. */
   private async openingSelection(
-    request: SlackRequest, sender: SenderProfile, command: OpeningCommand,
+    request: WorkspaceRequest, sender: SenderProfile, command: OpeningCommand,
   ): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string> {
     if (command.action === "model") {
       if (!command.modelId) return {}
@@ -282,7 +287,7 @@ export class SlackSessionCommands {
 
   /** Replies for a command that just opened this thread's session with its settings applied. */
   private async openThread(
-    request: SlackRequest, sender: SenderProfile, session: Session, command: OpeningCommand,
+    request: WorkspaceRequest, sender: SenderProfile, session: Session, command: OpeningCommand,
   ): Promise<string | WorkspaceReply> {
     const catalog = await this.harnessCatalog()
     const link = withLink(this.sessionLink(session.id))
@@ -346,16 +351,18 @@ export class SlackSessionCommands {
   }
 
   private async run(
-    request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
+    request: WorkspaceRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
   ): Promise<string | WorkspaceReply | null | undefined> {
     const { installation, threadTs } = request
+    const { selection } = request
+    if (selection && (selection.sessionId !== session?.id || selection.linkId !== sender.linkId || selection.expiresAt <= Date.now())) return null
     let { command } = request
     if (command?.action === "feedback") {
       return session ? this.recordFeedback(session, command.expectations, request)
         : "Start a session in this thread first."
     }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
-      return slackCommandHelp
+      return commandHelp
     }
     if (!threadTs) return
     if (!session) {
@@ -397,7 +404,7 @@ export class SlackSessionCommands {
   }
 
   private async switchTo(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: Pick<WorkspaceRequest, "installation" | "channel" | "threadTs">,
     senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined, loginRevision?: string,
   ): Promise<string> {
     const { installation, channel, threadTs } = request
@@ -424,11 +431,11 @@ export class SlackSessionCommands {
   }
 
   /** Files a /flag report for this thread's session. Any linked sender in the thread may report. */
-  async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
+  async recordFeedback(session: Session, expectations: string, request: WorkspaceRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
     if (!trimmed) return FEEDBACK_USAGE
     await captureSessionFeedback(this.store, session, {
-      expectations: trimmed, reporter: request.userId, surface: "slack",
+      expectations: trimmed, reporter: request.userId, surface: this.messages.channel.id,
     }, `${request.installation}:${request.message.id}`)
     return FEEDBACK_ACK
   }
@@ -482,7 +489,7 @@ export class SlackSessionCommands {
 
   /** Applies an agent button or model dropdown pick for the thread owner. */
   async applyPick(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: Pick<WorkspaceRequest, "installation" | "channel" | "threadTs">,
     sender: SenderProfile, session: Session, pick: { harnessId: string } | { modelId: string },
   ): Promise<string> {
     if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId, sender)
@@ -500,7 +507,7 @@ export class SlackSessionCommands {
 
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
   async applyProfile(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: Pick<WorkspaceRequest, "installation" | "channel" | "threadTs">,
     senderId: string, session: Session, profile: SessionProfile, loginRevision?: string,
   ): Promise<string> {
     const catalog = await this.harnessCatalog()
@@ -514,8 +521,8 @@ export class SlackSessionCommands {
   }
 
   private async profile(
-    request: SlackRequest, sender: SenderProfile, session: Session, catalog: HarnessCatalog,
-    command: SlackCommand & { action: "profile" },
+    request: WorkspaceRequest, sender: SenderProfile, session: Session, catalog: HarnessCatalog,
+    command: WorkspaceCommand & { action: "profile" },
   ): Promise<string | WorkspaceReply> {
     const { installation, threadTs } = request
     if (!this.profiles || !threadTs) return "Profiles aren’t available here."

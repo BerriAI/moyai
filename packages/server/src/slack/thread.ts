@@ -1,7 +1,7 @@
-import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
-import type { Store } from "../db/store.js"
-import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackFileRef, type WorkspaceThreadMessage } from "@moyai/shared"
+import { WebAPIPlatformError, type ConversationsHistoryResponse, type ConversationsMembersResponse, type ConversationsRepliesResponse, type WebClient } from "@slack/web-api"
+import { WorkspaceThreads } from "../workspace/threads.js"
+import { WorkspaceError } from "../workspace/messages.js"
 
 export interface SlackThread {
   installation: string
@@ -9,10 +9,6 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
-}
-
-function threadKey(installation: string, channel: string, threadTs: string) {
-  return `slack:thread:${installation}:${channel}:${threadTs}`
 }
 
 // Slack also sends message_changed when it unfurls a link.
@@ -23,64 +19,7 @@ export function textChanged(message: object, previous: unknown) {
   return "edited" in message && Boolean(message.edited)
 }
 
-// A reverse index only. The encrypted sender and conversation grants still decide
-// access. No message text from other participants is copied into session events.
-export class SlackThreadEvents {
-  constructor(private readonly store: Store, private readonly box: SecretBox, private readonly messages: WorkspaceMessages) {}
-
-  async watch(installation: string, channel: string, threadTs: string, sessionId: string, senderId: string) {
-    const key = threadKey(installation, channel, threadTs)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const senders = this.box.open<Record<string, string>>(key, raw) ?? {}
-      return senders[sessionId] === senderId ? raw : this.box.seal(key, { ...senders, [sessionId]: senderId })
-    })
-  }
-
-  private async subscribers(installation: string, channel: string, threadTs: string) {
-    const key = threadKey(installation, channel, threadTs)
-    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key))
-    const ids = new Set<string>()
-    for (const [id, sender] of Object.entries(senders ?? {})) {
-      const session = await this.store.getSession(id)
-      if (session && session.status !== "archived" &&
-          await this.messages.ownsConversation(installation, sender, `${channel}:${threadTs}`, session)) ids.add(id)
-    }
-    return ids
-  }
-
-  async active(installation: string, channel: string, threadTs: string) {
-    return (await this.subscribers(installation, channel, threadTs)).size > 0
-  }
-
-  async owner(installation: string, channel: string, threadTs: string) {
-    const key = threadKey(installation, channel, threadTs)
-    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key)) ?? {}
-    for (const [id, senderId] of Object.entries(senders)) {
-      const session = await this.store.getSession(id)
-      if (session && session.status !== "archived" &&
-          await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
-        return { senderId, userId: session.userId, teamId: session.teamId }
-      }
-    }
-    // Threads created before the timeline have only a sender-scoped binding.
-    // Prefer a current binding. If the only owner unlinked, keep the thread
-    // reserved for them instead of handing their work to the next speaker.
-    const prefix = `slack:conversation:${installation}:`
-    const suffix = `:${channel}:${threadTs}`
-    let first
-    for (const row of await this.store.listGatewayGrants(prefix, suffix)) {
-      const binding = this.box.open<{ id: string }>(row.key, row.encrypted)
-      const session = binding && await this.store.getSession(binding.id)
-      const senderId = row.key.slice(prefix.length).split(":")[0]
-      if (!session || session.status === "archived" || row.key !== prefix + senderId + ":" + session.userId + suffix) continue
-      const active = await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
-      if (!first || (active && !first.active) || (active === first.active && session.createdAt < first.createdAt)) {
-        first = { senderId, userId: session.userId, teamId: session.teamId, createdAt: session.createdAt, active }
-      }
-    }
-    return first
-  }
-
+export class SlackThreadEvents extends WorkspaceThreads {
   async record(installation: string, event: Record<string, unknown>, eventId: string) {
     if (event.type !== "message" || typeof event.channel !== "string") return
     const deleted = event.subtype === "message_deleted"
@@ -100,21 +39,7 @@ export class SlackThreadEvents {
       if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
       return
     }
-    const key = threadKey(installation, event.channel, threadTs)
-    const ids = await this.subscribers(installation, event.channel, threadTs)
-    if (!ids.size) return
-    // Commit the receipt and all session cursors together before acknowledging
-    // Slack. A retry on another replica cannot duplicate or lose an update.
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (!await tx.recordWebhookDelivery(`slack:thread:${installation}:${eventId}`, "slack")) return raw
-      for (const id of ids) {
-        const session = await tx.getSession(id, "update")
-        if (!session || session.status === "archived") continue
-        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
-        if (invalidate) await tx.clearSlackPreview(id, ts)
-      }
-      return raw
-    })
+    await this.changed(installation, event.channel, threadTs, ts, eventId, deleted, invalidate)
   }
 }
 
@@ -163,7 +88,7 @@ export function slackFiles(value: unknown): SlackFileRef[] {
   return [...files.values()]
 }
 
-export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
+export function threadMessage(message: SlackMessage, botUserId: string): WorkspaceThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
   const files = slackFiles(message.files)
@@ -186,7 +111,7 @@ export async function replyPage(
     channel, ts: threadTs, oldest, latest, inclusive: Boolean(oldest), limit: 200, cursor,
   })
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
-  const messages: SlackThreadMessage[] = []
+  const messages: WorkspaceThreadMessage[] = []
   for (const message of result.messages ?? []) {
     if (message.thread_ts && message.thread_ts !== threadTs) continue
     const item = threadMessage(message, botUserId)
@@ -208,13 +133,13 @@ const historyMaxMessageChars = 2_000
 export async function slackThreadContext(
   client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
-  const messages = new Map<string, SlackThreadMessage>()
+  const messages = new Map<string, WorkspaceThreadMessage>()
   const seen = new Set<string>()
   let chars = 0
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
-  const add = (message: SlackThreadMessage) => {
+  const add = (message: WorkspaceThreadMessage) => {
     const { ts, text } = message
     if (messages.has(ts) || ts === messageTs) return
     const truncated = text.length > historyMaxMessageChars
@@ -260,7 +185,7 @@ export async function slackThreadContext(
     ).catch(() => senderId))
   }
   // An app can post under the sender's ID. Only what they typed after the request adds to it.
-  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
+  const adds = ({ senderId, bot, ts }: WorkspaceThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
   const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
   if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
@@ -273,4 +198,19 @@ export async function slackThreadContext(
     lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")
+}
+
+export async function slackMembers(bot: WebClient, workspaceId: string, channel: string, owner: string, participant: string) {
+  // An event's team_id names the receiving installation. Slack Connect
+  // can deliver messages here from someone in another organization.
+  try {
+    if (!await localTeammate(bot, workspaceId, participant)) return false
+    await checkMembership(bot, channel, owner, participant)
+    return true
+  } catch (error) {
+    // A temporary lookup failure must leave the inbox or reply available for retry.
+    if (error instanceof WorkspaceError && error.statusCode === 403) return false
+    if (error instanceof WebAPIPlatformError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.data.error)) return false
+    throw error
+  }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseSlackCommand } from "./commands.js"
+import { parseSlackCommand } from "../workspace/commands.js"
 
 const bot = "U1"
 

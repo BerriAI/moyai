@@ -26,7 +26,7 @@ import type {
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
-  SlackThreadPage,
+  WorkspaceThreadPage,
   SlackStatus,
   AuthOptions,
   FeedbackStatus,
@@ -113,8 +113,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
-function slackChanged<T>(result: T) {
-  window.dispatchEvent(new Event("moyai-slack-changed"))
+export type WorkspaceProvider = "slack" | "teams"
+export type TeamsStatus = { revision: string | null; clientId?: string; tenantId?: string; endpoint: string }
+export type ProfilePreview = Omit<SlackProfileLinkPreview, "slackUserId"> & { userId: string }
+
+function workspaceChanged<T>(result: T) {
+  window.dispatchEvent(new Event("moyai-workspace-changed"))
   return result
 }
 
@@ -306,38 +310,46 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
+  teamsStatus: () => req<TeamsStatus>("/api/admin/integrations/teams"),
+  saveTeams: (revision: string | null, credentials?: { clientId: string; tenantId: string; clientSecret: string }) =>
+    req<TeamsStatus>("/api/admin/integrations/teams", {
+      method: credentials ? "PUT" : "DELETE", body: JSON.stringify({ revision, ...credentials }),
+    }).then(workspaceChanged),
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),
   startSlackOAuth: () =>
     req<{ url: string }>("/api/admin/integrations/slack/oauth/start", { method: "POST" }),
   disconnectSlack: (revision: string) =>
-    req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }).then(slackChanged),
-  slackBot: () => req<{
+    req<SlackStatus>("/api/admin/integrations/slack", { method: "DELETE", body: JSON.stringify({ revision }) }).then(workspaceChanged),
+  workspaceBot: (provider: WorkspaceProvider) => req<{
     available: boolean; bot: string | null; workspace: string | null; linked: boolean
     allowChannelTools?: boolean; allowOrganization?: boolean
-  }>("/api/integrations/slack"),
-  setSlackPreferences: (changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
-    req("/api/integrations/slack/preferences", { method: "PATCH", body: JSON.stringify(changes) }),
-  slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
-  slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
+  }>(`/api/integrations/${provider}`),
+  setWorkspacePreferences: (provider: WorkspaceProvider, changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
+    req(`/api/integrations/${provider}/preferences`, { method: "PATCH", body: JSON.stringify(changes) }),
+  workspaceSessions: (provider: WorkspaceProvider, signal: AbortSignal) => req<{ sessions: string[] }>(`/api/integrations/${provider}/threads`, { signal }),
+  workspaceThread: (provider: WorkspaceProvider, id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
     if (oldest) query.set("oldest", oldest)
-    return req<SlackThreadPage>(`/api/integrations/slack/threads/${encodeURIComponent(id)}?${query}`, { signal })
+    return req<WorkspaceThreadPage>(`/api/integrations/${provider}/threads/${encodeURIComponent(id)}?${query}`, { signal })
   },
-  linkSlack: (code: string, allowTools: boolean) =>
-    req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
+  linkWorkspace: (provider: WorkspaceProvider, code: string, allowTools: boolean) =>
+    req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${provider}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
-    }).then(slackChanged),
-  confirmSlackSignIn: (token: string) =>
-    req<{ ok: true }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
-  previewSlackProfileLink: (token: string) =>
-    req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
-  confirmSlackProfileLink: (token: string, allowTools: boolean) =>
-    req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
+    }).then(workspaceChanged),
+  confirmWorkspaceSignIn: (provider: WorkspaceProvider, token: string) =>
+    req<{ ok: true }>(`/api/integrations/${provider}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),
+  previewProfileLink: async (provider: WorkspaceProvider, token: string): Promise<ProfilePreview> => {
+    const profile = await req<SlackProfileLinkPreview | ProfilePreview>(`/api/integrations/${provider}/profile-link/preview`,
+      { method: "POST", body: JSON.stringify({ token }) })
+    return "slackUserId" in profile ? { ...profile, userId: profile.slackUserId } : profile
+  },
+  confirmProfileLink: (provider: WorkspaceProvider, token: string, allowTools: boolean) =>
+    req<{ ok: true; resuming: boolean }>(`/api/integrations/${provider}/profile-link`, {
       method: "POST", body: JSON.stringify({ token, allowTools }),
-    }).then(slackChanged),
+    }).then(workspaceChanged),
   listGatewayMcps: (signal?: AbortSignal) => req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string }>("/api/integrations/mcps", { signal }),
   triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
 import type { Store } from "../db/store.js"
-import type { ProfileLink, SecretBox, WorkspaceContext } from "../workspace/messages.js"
+import type { ProfileLink, SecretBox, WorkspaceContext } from "./messages.js"
 
-export type SlackCommand =
+export type WorkspaceCommand =
   | { action: "allow" | "revoke"; target: string }
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
@@ -11,8 +11,10 @@ export type SlackCommand =
   | { action: "sleep" }
   | { action: "help" }
 
-export interface SlackRequest {
+export interface WorkspaceRequest {
   managedBotId?: string
+  serviceUrl?: string
+  selection?: { sessionId: string; linkId: string; expiresAt: number }
   installation: string
   channel: string
   threadTs?: string
@@ -21,12 +23,12 @@ export interface SlackRequest {
   direct: boolean
   isMention: boolean
   isChannelReply: boolean
-  command?: SlackCommand
+  command?: WorkspaceCommand
   message: WorkspaceContext["message"]
 }
 
 interface Ticket {
-  request: SlackRequest
+  request: WorkspaceRequest
   linkId: string | null
   owner: string
   until: number
@@ -46,33 +48,35 @@ export interface Admission {
 const leaseMs = 60_000
 // Slack retries at five minutes. Allow one processing lease for that delivery.
 export const mentionReorderMs = 5 * 60_000 + leaseMs
-const prefix = "slack:incoming:"
 const withdrawn = (installation: string, channel: string, ts: string) =>
   `slack:withdrawn:${installation}:${channel}:${ts}`
 
-async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {
+async function managedWithdrawal(store: Store, request: WorkspaceRequest): Promise<boolean> {
   if (!request.managedBotId) return false
   return store.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))
 }
 
-// This inbox spans only the gap between acknowledging Slack and committing
+// This inbox spans only the gap between acknowledging a message and committing
 // the session turn. The run's operation key covers a crash at that boundary.
-export class SlackInbox {
+export class WorkspaceInbox {
   constructor(
     private readonly store: Store,
     private readonly box: SecretBox,
     private readonly signal: AbortSignal,
-    private readonly dispatch: (request: SlackRequest, admission: Admission) => Promise<void>,
+    private readonly dispatch: (request: WorkspaceRequest, admission: Admission) => Promise<void>,
+    private readonly provider = "slack",
   ) {}
 
-  async receive(request: SlackRequest, linkId: string | null, waitingForMention = false) {
-    const key = prefix + request.installation + ":" + request.message.id
+  private get prefix() { return `${this.provider}:incoming:` }
+
+  async receive(request: WorkspaceRequest, linkId: string | null, waitingForMention = false) {
+    const key = this.prefix + request.installation + ":" + request.message.id
     const until = Date.now() + (waitingForMention ? mentionReorderMs : leaseMs)
     const ticket: Ticket = { request, linkId, waitingForMention, owner: randomUUID(), until }
     let received = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       if (await managedWithdrawal(tx, request)) return raw
-      if (raw || !await tx.recordWebhookDelivery(key, "slack")) return raw
+      if (raw || !await tx.recordWebhookDelivery(key, this.provider)) return raw
       received = true
       return this.box.seal(key, ticket)
     })
@@ -82,7 +86,7 @@ export class SlackInbox {
   }
 
   async starting(installation: string, channel: string, threadTs: string) {
-    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${channel}:`)
+    const pending = await this.store.listGatewayGrants(`${this.prefix}${installation}:${channel}:`)
     return pending.some(row => {
       const ticket = this.box.open<Ticket>(row.key, row.encrypted)
       return !ticket?.waitingForLink && ticket?.request.isMention && ticket.request.threadTs === threadTs
@@ -90,7 +94,7 @@ export class SlackInbox {
   }
 
   async resume(tx: Store, installation: string, messageId: string, nonce: string, linkId: string) {
-    const key = `${prefix}${installation}:${messageId}`
+    const key = `${this.prefix}${installation}:${messageId}`
     let dispatch: (() => void) | undefined
     await tx.updateGatewayGrant(key, async (raw, store) => {
       const held = this.box.open<Ticket>(key, raw)
@@ -107,22 +111,23 @@ export class SlackInbox {
   }
 
   async cancel(installation: string, channel: string, ts: string) {
-    const key = `${prefix}${installation}:${channel}:${ts}`
+    const key = `${this.prefix}${installation}:${channel}:${ts}`
     await this.store.updateGatewayGrant(key, async (_raw, tx) => {
       // Out-of-order delivery must not revive the previous text.
-      await tx.recordWebhookDelivery(key, "slack")
-      await tx.recordWebhookDelivery(withdrawn(installation, channel, ts), "slack")
+      await tx.recordWebhookDelivery(key, this.provider)
+      if (this.provider === "slack") await tx.recordWebhookDelivery(withdrawn(installation, channel, ts), "slack")
       return null
     })
+    if (this.provider !== "slack") return
     // Named apps intentionally receive mentions only. Withdrawals are best effort
     // when the workspace app sees an edit or deletion. The shared marker covers
     // all named mentions of that message, including deliveries still in flight.
-    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:bot-`, `:${channel}:${ts}`)
+    const pending = await this.store.listGatewayGrants(`${this.prefix}${installation}:bot-`, `:${channel}:${ts}`)
     for (const row of pending) await this.store.updateGatewayGrant(row.key, async () => null)
   }
 
-  async recover(ignoresReply: (request: SlackRequest) => Promise<boolean>) {
-    for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+  async recover(ignoresReply: (request: WorkspaceRequest) => Promise<boolean>) {
+    for (const { key, encrypted } of await this.store.listGatewayGrants(this.prefix)) {
       if (this.signal.aborted) return
       const ticket = this.box.open<Ticket>(key, encrypted)
       if (!ticket) continue
@@ -162,7 +167,7 @@ export class SlackInbox {
       })
       const previous = link.latest?.messageId
       if (reserved && previous) {
-        const priorKey = `${prefix}${installation}:${previous}`
+        const priorKey = `${this.prefix}${installation}:${previous}`
         await tx.updateGatewayGrant(priorKey, async raw =>
           this.box.open<Ticket>(priorKey, raw)?.owner === link.nonce ? null : raw)
       }
@@ -200,7 +205,7 @@ export class SlackInbox {
       .catch(() => {
         // Errors can include private message text or Slack credentials.
         const kind = ticket.request.direct ? "dm" : ticket.request.isMention ? "mention" : "reply"
-        console.warn("Slack inbox dispatch failed", { kind, admitted: done })
+        console.warn(`${this.provider === "teams" ? "Teams" : "Slack"} inbox dispatch failed`, { kind, admitted: done })
       })
   }
 }
