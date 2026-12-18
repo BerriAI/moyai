@@ -174,7 +174,7 @@ export function AutomationsPanel({
       setItems((previous) => editing ? previous.map((item) => item.id === result.automation.id ? result.automation : item) : [result.automation, ...previous])
       setOpen(false)
       setNotice(`${result.automation.name} ${editing ? "updated" : "created"}.`)
-      onClearFilters()
+      clearFilters()
       void load()
     } catch (cause) { setFormError(errorMessage(cause)) }
     finally { setSaving(false) }
