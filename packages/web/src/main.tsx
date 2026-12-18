@@ -32,7 +32,7 @@ import {
 } from "./sessionTranscript"
 import { buildSessionUrl, parseSessionId, parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -149,8 +149,10 @@ function App({ account, onAccountChange }: {
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
+  // A new session starts on the model this person last picked, while their gateway still offers it.
+  const draft = resolveDraftChoice(models, draftChoice, account?.preferredModelId)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
-    ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draftChoice)
+    ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
@@ -165,11 +167,16 @@ function App({ account, onAccountChange }: {
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
-    else setDraftChoice(previous => selectDraftHarness(models, harness, previous))
+    else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
   const setSelectedModel = (modelId: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
-    else setDraftChoice(current => ({ ...current, modelId }))
+    // The pick is also this person's starting model for new web and Slack sessions.
+    setDraftChoice(current => ({ ...current, modelId }))
+    if (!account) return
+    onAccountChange({ preferredModelId: modelId })
+    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
+      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -503,7 +510,7 @@ function App({ account, onAccountChange }: {
       return
     }
     if (!activeSessionId) {
-      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, Boolean(account), modelError)
+      const options = draftSessionOptions(models, selectedModel, draft, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,

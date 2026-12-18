@@ -6,7 +6,7 @@ import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { signInNotice } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
@@ -225,6 +225,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
+    private readonly listModels?: (userId: string, revision?: string) => Promise<readonly { id: string }[]>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -830,11 +831,18 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        // The model this person last picked on the web or in Slack, while their gateway still offers it.
+        const person = owner.account.directoryId ?? userId
+        const picked = await preferredModel(this.store, person)
+        const offered = picked && await this.listModels?.(userId, revision).catch(() => [])
+        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false)) return
         if (typeof selection === "string") return selection
+        // Opening with only a model named is the person's own pick; saved first so a retry completes both.
+        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
           ...defaults,

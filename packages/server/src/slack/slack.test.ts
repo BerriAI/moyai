@@ -12,6 +12,7 @@ import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
+import { preferredModel, rememberModel } from "../session-defaults.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
@@ -332,6 +333,22 @@ test("new Slack threads infer the harness from the effective model unless an adm
     const session = await store.getSession(starts.at(-1)!.sessionId)
     assert.deepEqual([session?.harnessId, session?.modelId], [harnessId, modelId])
   }
+})
+
+test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
+  let offered = ["openai/gpt-5.4"]
+  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
+    async () => offered.map(id => ({ id, provider: "litellm" })))
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await rememberModel(store, user.subject, "openai/gpt-5.4")
+  const opened = async () => {
+    await send(slackEvent("start", "channel"))
+    return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
+  }
+  assert.equal(await opened(), "openai/gpt-5.4")
+  offered = []
+  assert.equal(await opened(), config.defaultModel)
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -2196,7 +2213,8 @@ test("Slack opening switch mentions start the first turn with the requested mode
     { text: "switch to codex", harnessId: "codex", modelId: config.defaultModel },
     { text: "switch to haiku", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
     { text: "use codex with haiku", harnessId: "codex", modelId: "anthropic/claude-haiku-5-5" },
-    { text: "switch to gpt", harnessId: "claude-code", modelId: config.defaultModel },
+    // No single model matches, so this is a prompt; the haiku picked by name above is now the owner's default.
+    { text: "switch to gpt", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
   ]
   const startTurn = turns.startTurn
   t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
@@ -2241,8 +2259,10 @@ for (const { winningTs, harness } of [
     const creating = new Promise<void>(resolve => { entered = resolve })
     const gate = new Promise<void>(resolve => { resume = resolve })
     const createSession = turns.createSession
+    let held = false
     t.mock.method(turns, "createSession", async (params: Parameters<typeof createSession>[0]) => {
-      if (params.modelId === modelId) {
+      if (params.modelId === modelId && !held) {
+        held = true
         entered()
         await gate
       }
@@ -2256,13 +2276,14 @@ for (const { winningTs, harness } of [
       const deadline = Date.now() + 2000
       while (!starts.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
       assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
-      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, config.defaultModel)
+      // A model named alone is saved as the owner's default before its session opens, so the winning mention starts on it.
+      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
       if (harness) await store.updateSession(starts[0].sessionId, { status: "running" })
     } finally {
       resume()
     }
     const deadline = Date.now() + 2000
-    const reply = harness ? "This session is busy." : "Switching to"
+    const reply = harness ? "This session is busy." : "Already using"
     while (!delivered.some(({ text }) => text.includes(reply)) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
@@ -2272,7 +2293,7 @@ for (const { winningTs, harness } of [
       assert.equal(busy.target.senderId, "U2")
       assert.match(busy.text, /Try again after the current turn finishes/)
     } else {
-      assert.ok(delivered.some(({ text }) => text.includes(`Switching to \`${modelId}\``)))
+      assert.ok(delivered.some(({ text }) => text.includes(`Already using \`${modelId}\``)))
     }
     assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
     assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
@@ -3239,7 +3260,12 @@ test("session commands show and change the model for the thread owner only", asy
   assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
   assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
+  assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  // A save that fails leaves the thread unchanged, so sending the command again completes both.
+  t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })
+  await send(reply("1700.1061", "/model test/model-y", "U2")).catch(() => undefined)
+  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
   assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
