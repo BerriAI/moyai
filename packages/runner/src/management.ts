@@ -45,7 +45,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
   const send = (request: object) => fetch(endpoint, {
     method: "POST", redirect: "error", body: JSON.stringify(request),
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    signal: AbortSignal.any([signal, AbortSignal.timeout("operation" in request ? 45_000 : 6000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout("operation" in request ? 50_000 : 7500)]),
   })
   try {
     const response = await send({ group: "discover" })

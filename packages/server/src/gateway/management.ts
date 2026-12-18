@@ -1,3 +1,4 @@
+import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
@@ -29,6 +30,7 @@ async function permissions(send: Send, mcp: McpContext) {
   }
   if (!response.ok) {
     await response.body?.cancel()
+    if (response.status === 401) throw new SignInRequired()
     return
   }
   const result = profile.safeParse(await response.json())
@@ -90,7 +92,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
     const { path, method, body: payload, file } = target
     const response = await send(path, {
-      method, body: payload, signal: AbortSignal.timeout(40_000),
+      method, body: payload, signal: AbortSignal.timeout(35_000),
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
     })
     if (!response.ok) {
@@ -117,7 +119,8 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
       return { status: data.is_byok ? "enter_key_in_gateway_connect_page" : "no_personal_oauth" }
     }
     return reply.type("application/json").send(JSON.stringify(data, group === "mcp" ? mcpResult : publicResult))
-  } catch {
+  } catch (error) {
+    if (error instanceof SignInRequired) return reply.code(401).send({ error: "Sign in again." })
     return reply.code(502).send({ error: "Gateway request failed. Check current state before retrying." })
   }
 }

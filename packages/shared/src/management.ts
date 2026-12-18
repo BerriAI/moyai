@@ -67,7 +67,7 @@ const write = [
   operation("scan_archive", { archive }),
   operation("scan_source", { source }),
   operation("update", { ...prior, changes: z.object({ ...metadata, source: z.record(z.string()).optional() }).strict() }),
-  operation("replace_archive", { ...prior, archive, version }),
+  operation("replace_archive", { ...named, expected_updated_at: z.string().datetime({ offset: true }), archive, version }),
   operation("refresh", { ...prior, ref: z.string().optional(), version }),
 ] as const
 
@@ -98,6 +98,6 @@ export type SkillOperation = z.infer<typeof skillOperation>
 export type GatewayRole = "admin" | "member" | "viewer"
 
 export function skillActions(role: GatewayRole) {
-  const actions = role === "admin" ? [...read, ...write, ...admin] : role === "member" ? [...read, ...write, ...own] : read
+  const actions = role === "admin" ? [...read, ...write, ...own, ...admin] : role === "member" ? [...read, ...write, ...own] : read
   return actions.map(entry => entry.shape.action.value)
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { zipSync } from "fflate"
 import { it } from "node:test"
 import { readSkillArchive } from "@moyai/shared/skill-archive"
 import { skillActions, skillOperation } from "@moyai/shared"
@@ -17,6 +18,16 @@ it("packages a portable archive and keeps review and version preconditions", asy
   assert.deepEqual(result.files, ["SKILL.md", "guide.md"])
   assert.equal(result.instructions, archive.markdown)
   await assert.rejects(skillRequest({ action: "upload", archive: { ...archive, files: [{ path: "../invalid", text: "" }] } }))
+  const zip = Buffer.from(zipSync({ "notes/SKILL.md": Buffer.from(archive.markdown) }))
+  const replacement = { action: "replace_archive", name: "notes", archive: { zip_base64: zip.toString("base64") } }
+  assert.ok(!skillOperation.safeParse({ ...replacement, expected_updated_at: null }).success)
+  const date = new Date().toISOString()
+  const form = (await skillRequest(skillOperation.parse({ ...replacement, expected_updated_at: date }))).body
+  assert.ok(form instanceof FormData)
+  assert.equal(form.get("expected_updated_at"), date)
+  const filePart = form.get("file")
+  assert.ok(filePart instanceof Blob)
+  assert.deepEqual(Buffer.from(await filePart.arrayBuffer()), zip)
   const review = await skillRequest({ action: "reject", submission_id: "pending", expected_revision: 3, reason: "Needs tests" })
   assert.deepEqual(JSON.parse(String(review.body)), { expected_revision: 3, reason: "Needs tests" })
   const restore = await skillRequest({
@@ -28,6 +39,7 @@ it("packages a portable archive and keeps review and version preconditions", asy
 
 it("offers only applicable review actions and rejects paths or identity overrides", () => {
   assert.ok(skillActions("admin").includes("scan_submission"))
+  assert.ok(skillActions("admin").includes("withdraw"))
   assert.ok(!skillActions("member").includes("scan_submission"))
   assert.ok(skillActions("member").includes("withdraw"))
   assert.ok(!skillActions("viewer").includes("withdraw"))
