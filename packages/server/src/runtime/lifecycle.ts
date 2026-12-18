@@ -94,7 +94,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean }
   followup?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
@@ -991,11 +991,14 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const interactive = !background && (await botContext(store, session))?.personal === true
+      const delegateMcp = input.delegateMcp === true && !background && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
-        interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
+        interactive, background, loginRevision: interactive || automation || delegateMcp ? account?.revision : undefined,
+        mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
+          ...(delegateMcp && { delegateMcp: true }),
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
@@ -1049,7 +1052,8 @@ export class SessionOrchestrator {
       }
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
-    if (session.botId && params.mentions?.length && !(await botContext(store, session))?.personal) {
+    const connectorTask = params.taskOrigin?.delegateMcp && params.mentions?.every(item => item.kind === "connector")
+    if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
     await assertHarnessEnabled(store, session.harnessId)
@@ -1695,13 +1699,17 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source, uploads } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
+    // Only the admitted task turn gets this grant. A result notification or
+    // later session wake must not inherit the automation's authority.
+    const taskMcp = session.taskKey === run.operationKey && (session.automationId || delegateMcp)
+      && (!session.botId || bot?.ownerId === userId)
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1720,7 +1728,8 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined, connectorId,
+          allowTools && mentions ? selectedSkills(mentions) : undefined,
+          connectorId ? { connectorId } : taskMcp ? "task" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -2468,7 +2477,8 @@ export class SessionOrchestrator {
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
     const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
-    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined }
+    const origin = prompt?.taskOrigin as TurnInput["taskOrigin"]
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true }
   }
 
   async deleteSession(sessionId: string) {
