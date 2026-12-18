@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { createServer } from "vite"
 
@@ -31,10 +31,10 @@ async function sessionView(t: TestContext) {
   cleanup.push(() => act(() => root.unmount()))
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null) => act(() => root.render(React.createElement(SessionView, {
-    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses: [],
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean) => act(() => root.render(React.createElement(SessionView, {
+    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
     models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
-    selectedHarness: "", selectedModel: "test-model", mentionsEnabled: false,
+    selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
     onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
     onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
     onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
@@ -65,6 +65,18 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
   assert.equal(requests.length, 0)
+  const input = form().querySelector("textarea")!
+  const type = (text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await type("!help")
+  await act(async () => send.click())
+  assert.equal(requests.length, 0)
+  assert.equal(submit.mock.callCount(), 0)
+  assert.equal(form().querySelectorAll(".draft-file").length, 2)
+  assert.equal(input.value, "!help")
+  await type("")
   await act(async () => send.click())
   assert.equal(requests.length, 2)
   assert.equal(send.disabled, true)
@@ -110,6 +122,74 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "Keep this draft")
   assert.equal(input.value, "")
+})
+
+test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, form, container, submit, render: show } = await sessionView(t)
+  const render = (current: Session, harnesses: HarnessEntry[] = []) => show(false, current, harnesses, false)
+  const session = (over: Partial<Session>): Session => ({
+    id: "s1", title: "Helper", userId: "u1", teamId: null, folderId: null, parentSessionId: null,
+    linkedFromSessionId: null, botId: null, harnessId: "claude", blueprintId: "b1", modelId: "test-model",
+    runtimeProfile: "portable", status: "idle", nativeSessionId: null, sandboxId: null, sandboxEndpoint: null,
+    writerEpoch: 0, latestCheckpointKey: null, latestEventSeq: 0,
+    lastActiveAt: "2026-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    ...over,
+  })
+  const claude: HarnessEntry = {
+    id: "claude", slug: "claude", name: "Claude Code", version: "1", adapterType: "acp",
+    command: "claude", args: [], nativeStatePaths: [], certified: true, description: "",
+    capabilities: {
+      acpVersion: "1", supportsLoadSession: true, supportsResume: true, supportsInterrupt: true,
+      supportsPermissions: true, supportsStreaming: true, supportsComputerUse: false,
+    },
+  }
+  const sendPrompt = async (text: string) => {
+    const input = form().querySelector("textarea")!
+    await act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  }
+  const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
+
+  // A bot chat always runs the bot's configured agent and model.
+  await render(session({ isBotChat: true, botId: "bot1" }))
+  await sendPrompt("!model test-model")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!help")
+  assert.equal(submit.mock.callCount(), 1)
+
+  // While a turn runs, agent switches are refused like the disabled dropdown;
+  // model changes, the bare info form, and the current agent (no switch — it
+  // only sets the model, like !model) stay available.
+  submit.mock.resetCalls()
+  await render(session({ status: "running" }), [claude])
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /running task/)
+  await sendPrompt("!agent")
+  await sendPrompt("!model test-model")
+  await sendPrompt("!agent Claude Code test-model")
+  await sendPrompt("/help")
+  await sendPrompt("ordinary follow-up")
+  assert.equal(submit.mock.callCount(), 4)
+
+  // Idle non-bot sessions take both commands.
+  submit.mock.resetCalls()
+  await render(session({}))
+  await sendPrompt("!agent Custom ACP Harness")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /agent list is unavailable/)
+  await render(session({}), [claude])
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 1)
+  assert.equal(submit.mock.calls[0].arguments[0], "!agent codex")
 })
 
 function botChat() {
