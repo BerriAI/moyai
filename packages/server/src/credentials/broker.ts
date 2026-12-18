@@ -190,7 +190,13 @@ export class CredentialBroker {
   }
 
   async originalRequester(sessionId: string) {
-    return (await this.store.listRuns(sessionId)).reverse().find(run => humanRunPrincipal(run))
+    const runs = (await this.store.listRuns(sessionId)).reverse()
+    const original = runs.find(run => humanRunPrincipal(run))
+    if (!original) return
+    // Pre-broker runs share the system source with newer automatic turns.
+    if (runs.some(run => !run.initiatorUserId && (!run.initiatorSource || run.initiatorSource === "system")
+      && Date.parse(run.startedAt) <= Date.parse(original.startedAt))) return
+    return original
   }
 
   async requestPullRequestHandoff(run: Run, original: Run, input: OpenSessionPullRequest) {

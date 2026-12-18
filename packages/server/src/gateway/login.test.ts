@@ -555,15 +555,17 @@ describe("delegated LiteLLM sign-in", () => {
       assert.ok(result.statusCode < 300, result.body)
       return result.json()
     }
-    const task = async (sessionId: string) => {
+    const task = async (sessionId: string, interactive = false) => {
       for (let i = 0; i < 200 && !turns.has(sessionId); i++) await new Promise(resolve => setTimeout(resolve, 5))
       const turn = turns.get(sessionId)
       assert.ok(turn)
-      assert.equal(turn.gatewayScriptToken, undefined)
-      assert.equal(turn.gatewayImageToken, undefined)
-      assert.equal(turn.skills, undefined)
-      assert.equal(turn.computerKey, undefined)
-      assert.equal(turn.sessionLookup, undefined)
+      if (!interactive) {
+        assert.equal(turn.gatewayScriptToken, undefined)
+        assert.equal(turn.gatewayImageToken, undefined)
+        assert.equal(turn.skills, undefined)
+        assert.equal(turn.computerKey, undefined)
+        assert.equal(turn.sessionLookup, undefined)
+      }
       return turn
     }
     const automate = async (botId?: string) => {
@@ -605,6 +607,32 @@ describe("delegated LiteLLM sign-in", () => {
     await store.upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await call(scheduled, "files-read")).statusCode, 403)
     assert.equal((await automate(bot.id)).gatewayMcpToken, undefined)
+  })
+
+  it("preserves the signed-in owner's credentials for delegated and prepared tasks in a private bot chat", async t => {
+    const { store, orchestrator, userId, post, task } = await taskMcpFixture(t)
+    const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2 })
+    const { session: parent } = await post(`/api/bots/${bot.id}/chat`, {})
+    t.mock.method(orchestrator.credentials, "secrets", async (principal: string) => {
+      assert.equal(principal, userId)
+      return { TEST: "test value" }
+    })
+    const { session: direct } = await post(`/api/bots/${bot.id}/delegate`, {
+      parentSessionId: parent.id, prompt: "Read the report",
+    })
+    const prepared = await orchestrator.prepareBotChild(parent, bot, {
+      title: "Prepared report", harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
+    })
+    await post(`/api/sessions/${prepared.id}/messages`, { content: "Read the prepared report" })
+    for (const sessionId of [direct.id, prepared.id]) {
+      const turn = await task(sessionId, true)
+      const run = await store.getRun(turn.runId)
+      assert.equal(run?.initiatorUserId, userId)
+      assert.equal(run?.initiatorSource, "web")
+      assert.equal(turn.initiatorUserId, userId)
+      assert.ok(turn.gatewayMcpToken)
+      assert.deepEqual(turn.personalSecrets, { TEST: "test value" })
+    }
   })
 
   it("withholds automation MCP when its creator is removed or disabled", async t => {

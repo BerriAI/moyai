@@ -2169,6 +2169,36 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(events.filter(event => event.payload.code === "credential_handoff_required").length, 1)
   })
 
+  it("denies original-requester writes when an earlier legacy turn cannot be attributed", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("A linked participant continues a legacy session")
+    const [later] = await server.store.listRuns(sessionId)
+    await server.store.createRun({
+      ...later, id: "legacy-original", operationKey: "legacy-original", status: "completed",
+      initiatorUserId: null, initiatorSource: "system",
+      startedAt: new Date(Date.parse(later.startedAt) - 1000).toISOString(),
+      finishedAt: new Date(Date.parse(later.startedAt) - 1).toISOString(),
+    })
+    const session = (await server.store.getSession(sessionId))!
+    const run = await server.store.createRun({
+      ...later, id: "later-linked-run", operationKey: "later-linked-run", status: "running",
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, finishedAt: null,
+    })
+    const open = t.mock.method(server.orchestrator.credentials, "openPullRequest", async () => ({ url: "unused" }))
+    const handoff = t.mock.method(server.orchestrator.credentials, "requestPullRequestHandoff")
+    const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
+      baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
+    for (const caller of [run, await server.store.createRun({
+      ...run, id: "other-participant", operationKey: "other-participant", initiatorUserId: "other-user", initiatorSource: "slack",
+      startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
+    })]) {
+      await assert.rejects(server.orchestrator.openPullRequestFromRun(caller, input),
+        { statusCode: 403, message: "The original requester could not be verified." })
+    }
+    assert.equal(open.mock.callCount(), 0)
+    assert.equal(handoff.mock.callCount(), 0)
+  })
+
   it("stores legacy progress-only completions without final segment metadata", async t => {
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Inspect the repo")

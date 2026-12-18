@@ -42,6 +42,58 @@ const token = {
 const delegated = (login: GatewayLogin, store: Store) =>
   new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
 
+it("denies inline MCP for all service turns and applies the service model policy", async t => {
+  const { app, store, orchestrator, close } = await createServer({ config })
+  t.after(close)
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const upstream = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${config.litellmApiKey}`)
+    if (url === `${issuer}/model/info`) {
+      return Response.json({ data: [{ model_name: session.modelId, model_info: { max_output_tokens: 1024 } }] })
+    }
+    assert.ok([`${issuer}/v1/messages`, `${issuer}/v1/messages/count_tokens`].includes(url))
+    return Response.json(JSON.parse(String(init.body)))
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  const sandboxId = "service-sandbox"
+  await store.updateSession(session.id, { sandboxId })
+  for (const initiatorSource of ["system", "slack", "automation"] as const) {
+    const run = await store.createRun({
+      id: initiatorSource, sessionId: session.id, operationKey: initiatorSource, status: "running", prompt: "Read",
+      initiatorUserId: initiatorSource === "automation" ? session.userId : null, initiatorSource,
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(null, run.id, "trace")
+    const send = (payload: object, suffix = "") => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages" + suffix,
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` }, payload,
+    })
+    const calls = upstream.mock.callCount()
+    for (const inline of [
+      { mcp_servers: [{ name: "files" }] },
+      { tools: [{ type: "mcp" }] },
+      { tools: [{ type: "mcp_toolset" }] },
+    ]) {
+      assert.equal((await send(inline)).statusCode, 403)
+    }
+    assert.equal(upstream.mock.callCount(), calls)
+    const counted = await send({ max_tokens: 4096 }, "/count_tokens")
+    assert.equal(counted.statusCode, 200, counted.body)
+    assert.equal(counted.json().max_tokens, 4096)
+    assert.equal(upstream.mock.callCount(), calls + 1)
+    const generated = await send({ max_tokens: 4096 })
+    assert.equal(generated.statusCode, 200, generated.body)
+    assert.equal(generated.json().max_tokens, 1024)
+  }
+  assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
+})
+
 it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {
   const server = await createServer({ config })
   t.after(() => server.close())

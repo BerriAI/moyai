@@ -247,8 +247,9 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async modelMetadata(userId?: string, revision?: string) {
-    if (this.login && (!userId || !revision)) return new Map<string, ModelCapabilities>()
+  private async modelMetadata(userId?: string | null, revision?: string) {
+    const service = userId === null
+    if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
     const credential = connection?.token ?? this.config.litellmApiKey
@@ -259,7 +260,10 @@ export class LiteLLMGateway {
     if (cached && cached.until > now) return cached.result
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) this.metadata.delete(this.metadata.keys().next().value!)
-    const result = this.catalog(userId, "/model/info", revision).then(async response => {
+    const request = service
+      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(1000) })
+      : this.catalog(userId, "/model/info", revision)
+    const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
         return new Map<string, ModelCapabilities>()
@@ -272,7 +276,7 @@ export class LiteLLMGateway {
     return result
   }
 
-  async modelPolicy(modelId: string, userId?: string, revision?: string): Promise<ModelPolicy | undefined> {
+  async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
     return policyFor((await this.modelMetadata(userId, revision)).get(modelId))
   }
 

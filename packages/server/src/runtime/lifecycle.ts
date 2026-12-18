@@ -996,13 +996,14 @@ export class SessionOrchestrator {
       )
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
-      const interactive = !background && (await botContext(store, session))?.personal === true
-      const delegateMcp = input.delegateMcp === true && !background && !interactive && !!bot && !!input.parentSessionId
+      const initiator = !background ? input.initiator : undefined
+      const interactive = !!initiator && (await botContext(store, session))?.personal === true
+      const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
-        ...(delegateMcp && { initiator: { source: "web", userId } }),
+        initiator,
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -1134,6 +1135,8 @@ export class SessionOrchestrator {
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
         const result = await this.startTask({
           ...params, bot, prepared: session, parentSessionId: session.parentSessionId,
+          initiator: params.initiator?.source === "web" && params.initiator.userId === params.userId
+            ? { source: "web", userId: params.userId } : undefined,
         })
         if (!result) throw taskError(429, "This bot has reached its background task limit.")
         if (!result.deduplicated) return result

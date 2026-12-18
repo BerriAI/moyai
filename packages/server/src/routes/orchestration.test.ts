@@ -498,6 +498,7 @@ describe("bot child sessions", () => {
       assert.ok(turns[1].prompt.includes(target.systemPrompt))
       assert.ok(turns[0].hindsight && turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
       const childTurn = turns[1]
+      assert.equal((await store.getRun(childTurn.runId))?.initiatorSource, "system")
       assert.equal(childTurn.initiatorUserId, null)
       assert.equal(childTurn.hindsight, undefined)
       assert.equal(childTurn.computerKey, undefined)

@@ -196,8 +196,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           })) return refuseInactive("grant_inactive")
-        if (automation && (access.service ? hasInlineMcp(request.body)
-          : !mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
+        const inlineMcp = modelRelay && hasInlineMcp(request.body)
+        if (access.service && inlineMcp) return refuseInactive("service_inline_mcp")
+        if (automation && !access.service &&
+          (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
           return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {
@@ -205,8 +207,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
 
         // Recheck each MCP request, including gateway-managed tools requested during inference.
-        const inlineMcp = modelRelay && !!session.botId && hasInlineMcp(request.body)
-        const usesMcp = (mcp && !closing) || inlineMcp
+        const usesMcp = (mcp && !closing) || (!!session.botId && inlineMcp)
         const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
         const initiatorTeamIsCurrent = async () => {
           const initiator = await findDirectoryUser(store, access.userId)
@@ -411,8 +412,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
-            const policy = access.service || path === "/v1/messages/count_tokens" ? undefined
-              : await gateway.modelPolicy(modelId, access.userId, revision)
+            const policy = path === "/v1/messages/count_tokens" ? undefined
+              : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()
