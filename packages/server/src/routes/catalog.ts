@@ -1,5 +1,6 @@
 import { z } from "zod"
-import { SkillName } from "@moyai/shared"
+import { manageGateway } from "../gateway/management.js"
+import { GATEWAY_REQUEST_BYTES, SkillName } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"
@@ -34,6 +35,23 @@ export function registerCatalogRoutes(
   app.get("/api/models", async (request) => ({
     models: await gateway.listModels(getRequestUser(request, config)?.id),
   }))
+
+  // Browser and agent actions use the same schemas, role checks and gateway routes.
+  app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    const login = gateway.login
+    if (config.authMode !== "accounts" || !user?.subject || !login?.connectorRequest) {
+      return reply.code(403).send({ error: "Connect a personal gateway account to manage resources." })
+    }
+    const { revision } = await login.account(user.id)
+    return manageGateway(request.body,
+      (path, init) => login.connectorRequest!(user.id, path, init, revision),
+      reply, () => login.hasActiveGrant(user.id, revision), {
+        enabled: true, team: Boolean(user.teamId),
+        tools: async id => await gateway.connectedMcpScope(user.id, revision, id)
+          ? gateway.listMcpTools(user.id, id, revision) : [],
+      })
+  })
 
   app.get("/api/skills", async (request, reply) => {
     reply.header("cache-control", "private, no-store")

@@ -602,7 +602,12 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
       assert.equal((await call(discovery, token)).statusCode, 401)
     }
+    const browser = (payload: object) => app.inject({
+      method: "POST", url: "/api/management", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await app.inject({ method: "POST", url: "/api/management", payload: discovery })).statusCode, 401)
     const member = await call(discovery)
+    assert.deepEqual((await browser(discovery)).json(), member.json())
     assert.equal(member.statusCode, 200)
     assert.ok(member.json().skills.includes("upload"))
     assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
@@ -623,8 +628,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
     role = "proxy_admin"
     const admin = (await call(discovery)).json()
+    assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))
     assert.ok(admin.mcp.includes("create"))
     assert.ok(!admin.mcp.includes("request"))

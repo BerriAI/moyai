@@ -4,6 +4,8 @@ import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@mo
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { SkillEditor, SkillOptions, SkillSubmissions } from "./SkillManagement"
+import { useGatewayActions } from "./gatewayActions"
 import { useSkillCatalog } from "./useSkillCatalog"
 import "./skills.css"
 
@@ -17,6 +19,16 @@ interface SkillsProps {
 }
 
 export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, onPreviewChange }: SkillsProps) {
+  const actions = useGatewayActions()?.skills
+  const [submissions, setSubmissions] = React.useState(false)
+  const [message, setMessage] = React.useState("")
+  const done = (message: string) => {
+    setMessage(message)
+    setAdding(false)
+    setSubmissions(false)
+    onPreviewChange(null)
+    refresh()
+  }
   const [adding, setAdding] = React.useState(false)
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
@@ -24,15 +36,20 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
 
   return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
-      {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} /> : <>
+      {message && <p role="status" className="management-muted">{message}</p>}
+      {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} actions={actions ?? []} done={done} /> : <>
         <PanelHeader title="Skills">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
+          {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
+          {actions ? actions.includes("upload") && <Button onClick={() => setAdding(true)}><Plus />Add skill</Button> :
           <Button aria-expanded={adding} aria-controls={adding ? "add-skill" : undefined} onClick={() => setAdding(!adding)}>
             <Plus />Add skill
-          </Button>
+          </Button>}
         </PanelHeader>
-        {adding && <section id="add-skill" className="skill-setup">
+        {actions && submissions && <SkillSubmissions actions={actions} done={done} close={() => setSubmissions(false)} />}
+        {actions && adding && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setAdding(false)} />}
+        {!actions && adding && <section id="add-skill" className="skill-setup">
           <div>
             <p>Register a ZIP with <code>SKILL.md</code> at the root or import a URL in LiteLLM Skills Hub.</p>
             <small>Internal users need admin approval. Refresh after publication.</small>
@@ -68,7 +85,8 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   </div>
 }
 
-function SkillPreview({ name, onBack, onUse }: { name: string; onBack: () => void; onUse: (skill: Skill) => void }) {
+function SkillPreview({ name, onBack, onUse, actions, done }: { actions: string[]; done: (message: string) => void; name: string; onBack: () => void; onUse: (skill: Skill) => void }) {
+  const [dialog, show] = React.useState<"edit" | "options">()
   const [detail, setDetail] = React.useState<SkillDetail>()
   const [error, setError] = React.useState("")
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -86,8 +104,12 @@ function SkillPreview({ name, onBack, onUse }: { name: string; onBack: () => voi
   return <>
     <Button className="skill-back" variant="ghost" onClick={onBack}><ArrowLeft /> All skills</Button>
     <PanelHeader title={name} description={detail?.skill.description}>
+      {actions.includes("download") && <Button variant="outline" disabled={!detail} onClick={() => show("options")}>Manage</Button>}
+      {actions.includes("replace_archive") && detail?.skill.updatedAt && <Button variant="outline" onClick={() => show("edit")}>Edit</Button>}
       <Button disabled={!detail} onClick={() => detail && onUse(detail.skill)}>Use in chat</Button>
     </PanelHeader>
+    {detail && dialog === "edit" && <SkillEditor detail={detail} actions={actions} done={done} close={() => show(undefined)} />}
+    {detail && dialog === "options" && <SkillOptions detail={detail} actions={actions} done={done} close={() => show(undefined)} />}
     {detail ? <div className="skill-preview">
       <div className="skill-files">
         {detail.skill.version && <span>v{detail.skill.version.replace(/^v/, "")}</span>}
