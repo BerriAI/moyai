@@ -255,7 +255,9 @@ describe("bot customization and delegation", () => {
   it("saves instructions the owner teaches in chat and keeps the tool out of other users' chats", async t => {
     const { app, store, orchestrator, close } = await fixture()
     t.after(close)
-    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0 } })).json().bot
+    // Whitespace-only saved instructions must read as "no instructions" to the tool.
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0, systemPrompt: "  \n" } })).json().bot
+    const long = "Review release notes weekly. Lead with breaking changes.".padEnd(30_000, " Flag renamed packages.")
     const prompts: string[] = []
     const listings: string[] = []
     const saves: string[] = []
@@ -275,10 +277,11 @@ describe("bot customization and delegation", () => {
           const save = (id: number, args: Record<string, string>) => mcp({ id, jsonrpc: "2.0", method: "tools/call", params: {
             name: "update_bot_instructions", arguments: args,
           } })
-          saves.push((await save(2, { instructions: "Review release notes weekly.", replaces: "", description: "Writes release notes." })).body)
+          saves.push((await save(2, { instructions: "Review release notes weekly.", replaces: "" })).body)
           // A stale replacement must not erase the newer save; retrying with the current text works.
           saves.push((await save(3, { instructions: "Review changelogs.", replaces: "" })).body)
-          saves.push((await save(4, { instructions: "Review release notes weekly. Lead with breaking changes.", replaces: "Review release notes weekly." })).body)
+          // Instructions longer than any input cap must stay replaceable and saveable.
+          saves.push((await save(4, { instructions: long, replaces: "Review release notes weekly." })).body)
         }
       }
       return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
@@ -299,8 +302,7 @@ describe("bot customization and delegation", () => {
     assert.match(saves[1], /changed while you were chatting[\s\S]*Review release notes weekly\./)
     assert.match(saves[2], /Saved\./)
     const taught = await store.getBot(bot.id)
-    assert.equal(taught?.systemPrompt, "Review release notes weekly. Lead with breaking changes.")
-    assert.equal(taught?.description, "Writes release notes.")
+    assert.equal(taught?.systemPrompt, long)
 
     // A wake turn carries untrusted event text: no tool and no hint for it.
     await turn(bot.ownerId, wakePrefix + "scheduled-check")

@@ -57,22 +57,20 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         server.registerTool("update_bot_instructions", {
           description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
           inputSchema: {
-            instructions: z.string().trim().min(1).max(24_000).describe("The bot's complete standing instructions."),
-            replaces: z.string().max(24_000).describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
-            description: z.string().trim().max(240).optional().describe("One-line summary shown in the bot list."),
+            instructions: z.string().trim().min(1).describe("The bot's complete standing instructions."),
+            replaces: z.string().describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
           },
-        }, async ({ instructions, replaces, description }) => {
+        }, async ({ instructions, replaces }) => {
           try {
             // Compare-and-swap on the saved text: a concurrent save from Edit bot
             // or bot setup must not be silently overwritten by an older merge.
             const result = await store.withTaskLock(bot.id, null, async tx => {
               const existing = await tx.getBot(bot.id)
               if (!existing?.enabled || existing.ownerId !== parent.userId) return null
-              if (existing.systemPrompt !== replaces) return { conflict: existing.systemPrompt }
+              const saved = existing.systemPrompt.trim()
+              if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse({
-                ...existing, systemPrompt: instructions, ...(description === undefined ? {} : { description }), updatedAt,
-              }))
+              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {
