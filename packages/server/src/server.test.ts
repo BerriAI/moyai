@@ -572,6 +572,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   const prompts: string[] = []
   const failures = new Map<string, string>()
   const runnerStreams = new Map<string, Record<string, unknown>[]>()
+  const runnerRequests = new Map<string, RunnerTurnRequest>()
   const gateway = createHttpServer(async (req, res) => {
     try {
       const chunks: Buffer[] = []
@@ -602,6 +603,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
       const turn = request.body as RunnerTurnRequest
+      runnerRequests.set(turn.prompt, turn)
       turn.harness.command = "fixture-gateway-direct"
       const stream = runnerStreams.get(turn.prompt)
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
@@ -665,7 +667,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     return response.json().session.id as string
   }
 
-  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex,
+  return { server, prompts, failures, runnerStreams, runnerRequests, workspaceFor, createSource, send, switchToCodex, waitForTurn,
     checkpointDir: join(directory, "checkpoints") }
 }
 
@@ -2105,6 +2107,39 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(answer?.payload.segments, [progress, "Found [REDACTED]."])
   })
 
+  it("redacts tool input keys without rewriting structured event fields", async t => {
+    const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
+    t.mock.method(server.orchestrator.credentials, "secrets", async () => ({ SHORT: "output" }))
+    const sourceId = await createSource("Inspect the repo")
+    const prompt = "Check tool output"
+    runnerStreams.set(prompt, [
+      { type: "tool_call", callId: "one", name: "Check", input: { output: "output" }, details: { output: "output" } },
+      { type: "complete", text: "Done" },
+    ])
+    const run = await send(sourceId, prompt)
+    const call = (await server.store.listEvents(sourceId)).find(e => e.kind === "tool_call" && e.runId === run.id)
+    assert.deepEqual(call?.payload.input, { "[REDACTED]": "[REDACTED]" })
+    assert.deepEqual(call?.payload.details, { output: "[REDACTED]" })
+  })
+
+  it("offers PR handoff to a linked participant without a repository catalog", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the requester's account")
+    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    const prompt = "Request approval from the original requester"
+    const { run } = await server.orchestrator.startTurn({
+      sessionId, userId: owner, prompt, initiator: { userId: participant, source: "slack" },
+    })
+    await waitForTurn(sessionId, run.id, "completed")
+    const submitted = runnerRequests.get(prompt)
+    assert.ok(submitted)
+    assert.equal(submitted.initiatorUserId, participant)
+    assert.ok(submitted.delegation)
+    assert.equal(submitted.orchestration, undefined)
+  })
+
   it("stores legacy progress-only completions without final segment metadata", async t => {
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Inspect the repo")
@@ -2266,6 +2301,48 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(lost?.sandboxId, null)
     assert.equal(lost?.latestCheckpointKey, checkpointed.latestCheckpointKey)
     assert.equal(lost?.nativeSessionId, null)
+  })
+
+  it("records replayed deltas for a submitted human turn without secrets", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+    const runner = createHttpServer((req, res) => {
+      assert.equal(req.method, "GET")
+      assert.match(req.url ?? "", /^\/turns\/[^/]+\/events\?/)
+      res.end([
+        { type: "thought_delta", text: "Inspecting" },
+        { type: "delta", text: "Replayed answer" },
+        { type: "complete", text: "" },
+      ].map(event => JSON.stringify(event) + "\n").join(""))
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SANDBOX_ENDPOINTS: endpoint })
+    const store = new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!)
+    await store.init()
+    const sandboxes = createSandboxProvider(config, async () => 0)
+    const orchestrator = new SessionOrchestrator(config, store, sandboxes, {
+      async getUploadUrl() { throw new Error("Unexpected upload") },
+      async getDownloadUrl() { throw new Error("Unexpected download") },
+    }, new LiteLLMGateway(config))
+    const userId = crypto.randomUUID()
+    const { id: sessionId } = await orchestrator.createSession({ userId, harnessId: "codex" })
+    t.after(async () => {
+      await store.deleteSession(sessionId)
+      await Promise.all([store.close(), sandboxes.close()])
+    })
+    await store.updateSession(sessionId, { sandboxId: "bound", sandboxEndpoint: endpoint, writerEpoch: 1 })
+    const { run } = await orchestrator.startTurn({
+      sessionId, userId, prompt: "Already submitted", initiator: { source: "web", userId },
+    })
+    assert.equal(run.initiatorUserId, userId)
+    await store.markSubmitted(run.id, null, false)
+    await orchestrator.recoverTurn({ id: run.id, sessionId, runId: run.id, kind: "turn" }, new AbortController().signal)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    const events = await store.listEvents(sessionId)
+    assert.equal(events.find(event => event.kind === "thought_delta")?.payload.text, "Inspecting")
+    assert.equal(events.find(event => event.kind === "assistant_delta")?.payload.text, "Replayed answer")
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
@@ -3260,20 +3337,21 @@ it("consumes workspaceContext rejection when turnContext rejects concurrently", 
   t.after(() => store.deleteSession(session.id))
   const actor = { userId: "u-test", teamId: null, interactive: false }
   const internal = orchestrator as unknown as {
-    prepareGitHubContext(session: unknown, actor: unknown): Promise<unknown>
+    prepareGitHubContext(session: unknown, run: unknown): Promise<unknown>
     runnerRequest(...a: unknown[]): Promise<unknown>
   }
 
+  const run = { id: "run-test", sessionId: session.id, initiatorUserId: actor.userId, initiatorSource: "web" }
   await assert.rejects(
     () => internal.runnerRequest(
       session,
-      { id: "run-test", sessionId: session.id },
+      run,
       {},
       actor,
       "00-0000000000000000000000000000000-0000000000000000-00",
       null,
       [],
-      internal.prepareGitHubContext(session, actor),
+      internal.prepareGitHubContext(session, run),
     ),
     /db-down/,
   )

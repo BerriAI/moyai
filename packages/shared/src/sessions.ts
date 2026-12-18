@@ -88,6 +88,8 @@ export const RunSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
   operationKey: z.string(),
+  initiatorUserId: z.string().nullable().optional(),
+  initiatorSource: z.enum(["web", "slack", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),

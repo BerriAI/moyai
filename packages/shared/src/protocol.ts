@@ -93,6 +93,7 @@ export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
+  initiatorUserId: z.string().nullable().optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
   workspacePreparation: z.object({
@@ -133,6 +134,7 @@ export const RunnerTurnRequestSchema = z.object({
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
+  personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),
@@ -252,6 +254,29 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+const runnerEventControlFields = new Set([
+  "type", "approvalId", "callId", "nativeSessionId", "operationKey", "reason", "code",
+])
+
+export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly string[]): RunnerStreamEvent {
+  if (!secrets.length) return event
+  const redact = (value: string) => {
+    for (const secret of secrets) if (secret) value = value.replaceAll(secret, "[REDACTED]")
+    return value
+  }
+  const walk = (value: unknown, input = false): unknown => {
+    if (typeof value === "string") return redact(value)
+    if (Array.isArray(value)) return value.map(item => walk(item, input))
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
+      .map(([key, item]) => [input ? redact(key) : key, walk(item, input)]))
+    return value
+  }
+  return Object.fromEntries(Object.entries(event).map(([key, value]) => [
+    key, runnerEventControlFields.has(key) || (event.type === "generated_image" && key === "name")
+      ? value : walk(value, key === "input"),
+  ])) as RunnerStreamEvent
+}
 
 export function joinTextSegments(segments: readonly string[]): string {
   if (segments.length <= 1) return segments[0] ?? ""

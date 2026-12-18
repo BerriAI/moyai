@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
-import { existsSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
@@ -24,6 +25,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
+import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
@@ -110,10 +112,16 @@ function collectTurnSecrets(req: {
   hindsight?: { token?: string }
   acpPeerToken?: string
   env?: Record<string, string>
+  personalSecrets?: Record<string, string>
   gitHubRefresh?: { capability: string }
   workloadIdentity?: { capability: string }
 }): string[] {
   const secrets: string[] = []
+  secrets.push(...Object.values(req.personalSecrets ?? {}))
+  if (req.env?.MOYAI_GIT_READ_RELAY) {
+    const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
+    if (grant.token) secrets.push(grant.token)
+  }
   if (req.gatewayApiKey) secrets.push(req.gatewayApiKey)
   if (req.gitHubRefresh) secrets.push(req.gitHubRefresh.capability)
   if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
@@ -181,6 +189,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  app.addHook("onReady", async () => {
+    if (agentIsolation) process.umask(0o002)
+    await resetAgent()
+  })
   // Harness processes inherit the runner environment, so installing here puts
   // the moyai-oidc CLI on PATH for every shell in the sandbox.
   const workloadIdentity = new WorkloadIdentityLease()
@@ -193,6 +205,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
+  let previousPrincipal: string | null | undefined
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -240,7 +253,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     tmpdir(),
     `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
   )
-  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+  const hasRestoreMarker = () => {
+    const marker = lstatSync(restoreMarker, { throwIfNoEntry: false })
+    return !!marker?.isFile() && (!agentIsolation || marker.uid === process.getuid?.())
+  }
+  const isRestorePending = () => restorePending || hasRestoreMarker()
+  const markRestorePending = async () => {
+    restorePending = true
+    if (!hasRestoreMarker()) await writeFile(restoreMarker, "1", { flag: "wx", mode: 0o600 })
+  }
 
   const activityState = () => {
     const state = activity.getActivity()
@@ -286,7 +307,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/acp/prepared-mcp-attach", async (request, reply) => {
     const state = activity.getActivity()
-    if (resetting || preparedMcp || !state.canRelease || isRestorePending()) {
+    if (resetting || preparedMcp || !state.canRelease || isRestorePending() || previousPrincipal !== undefined) {
       return { attached: false, servers: [] }
     }
     const body = request.body as {
@@ -544,6 +565,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await resetAgent()
       await bridge.clear()
       await computer?.reset()
       turn = undefined
@@ -558,6 +580,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await Promise.all(
         entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
       )
+      previousPrincipal = undefined
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -575,6 +598,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await resetAgent()
       await bridge.clear()
       await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
@@ -612,6 +636,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
+      await resetAgent()
       await bridge.clear()
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
@@ -736,7 +761,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
-    const reuseFiles = Boolean(pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
+    const principalChanged = previousPrincipal !== undefined && previousPrincipal !== (parsed.initiatorUserId ?? null)
+    const reuseFiles = Boolean(!principalChanged && pending && scope === turnAdmissionScope && matchesAttach(pending.binding, parsed) &&
       !pending.cancel.signal.aborted && pending.slackToken === parsed.slackToken && !parsed.restoreUrl &&
       parsed.harness.id === "claude-code" && !parsed.nativeSessionId)
     if (reuseFiles && pending) {
@@ -766,12 +792,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
+    const hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
-      else stream.emit(event, secrets)
+      else if (!hasPersonalSecrets || (event.type !== "delta" && event.type !== "thought_delta")) stream.emit(event, secrets)
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -786,8 +813,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
-          if (pending && !reuseFiles) await dropPreparedMcp(pending)
+          if (principalChanged) {
+            await resetAgent()
+            await bridge.clear()
+            if (pending) await dropPreparedMcp(pending)
+            await computer?.reset()
+            if (agentIsolation) parsed.nativeSessionId = null
+          }
+          previousPrincipal = parsed.initiatorUserId ?? null
+          if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
           if (parsed.restoreUrl) {
+            if (!principalChanged) await resetAgent()
             await bridge.clear()
             await withRunnerSpan(
               "moyai.runner.restore",
@@ -796,15 +832,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 await mkdir(workspaceDir, { recursive: true })
                 const existing = await readdir(workspaceDir)
                 if (existing.length === 0) {
-                  restorePending = true
-                  await writeFile(restoreMarker, "1", "utf8")
+                  await markRestorePending()
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
                   workspaceGeneration++
                   if (!restorePending) {
-                    restorePending = true
-                    await writeFile(restoreMarker, "1", "utf8")
+                    await markRestorePending()
                   }
                   await clearWorkspace(workspaceDir, options.removeWorkspaceEntry)
                   await extract?.()
@@ -835,10 +869,28 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               "moyai.runner.workspace_files",
               { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
               async () => {
-                for (const [relPath, content] of files) {
-                  const fullPath = resolve(wsRoot, relPath)
-                  await mkdir(dirname(fullPath), { recursive: true })
-                  await writeFile(fullPath, content, "utf8")
+                if (agentIsolation) {
+                  const writer = isolatedHarness(process.execPath, ["-e", `
+                    const fs = require("node:fs")
+                    const path = require("node:path")
+                    for (const [file, content] of JSON.parse(fs.readFileSync(0, "utf8"))) {
+                      fs.mkdirSync(path.dirname(file), { recursive: true })
+                      fs.writeFileSync(file, content)
+                    }
+                  `])
+                  await new Promise<void>((resolve, reject) => {
+                    const child = execFile(writer.executable, writer.args, {
+                      cwd: wsRoot, env: {}, signal: controller.signal,
+                    }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
+                    child.stdin?.on("error", reject)
+                    child.stdin?.end(JSON.stringify(files))
+                  })
+                } else {
+                  for (const [relPath, content] of files) {
+                    const fullPath = resolve(wsRoot, relPath)
+                    await mkdir(dirname(fullPath), { recursive: true })
+                    await writeFile(fullPath, content, "utf8")
+                  }
                 }
               },
             )

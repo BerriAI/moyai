@@ -144,7 +144,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     } finally { await store.close() }
   })
   async function turn(prompt: string) {
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt, initiator: { source: "web", userId } })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     const finished = await store.getRun(run.id)
     assert.ok(finished?.finishedAt, "turn did not finish")

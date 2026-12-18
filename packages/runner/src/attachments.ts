@@ -9,6 +9,7 @@ import { buffer } from "node:stream/consumers"
 import { finished, pipeline } from "node:stream/promises"
 import { promisify } from "node:util"
 import { configuredServer } from "./relay.js"
+import { agentFileMode } from "./agent-isolation.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
 // Sharing a file outside the workspace is a separate decision.
@@ -55,7 +56,7 @@ export async function saveAttachment(
   if (!response.body) throw new Error("No attachment received.")
   const suffix = response.headers.get("x-moyai-extension") ?? ""
   const path = join(workspace, prefix + "-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
-  const file = await open(path, "wx", 0o600).catch(async error => {
+  const file = await open(path, "wx", agentFileMode).catch(async error => {
     await response.body?.cancel()
     throw error
   })
