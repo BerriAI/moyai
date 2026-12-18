@@ -22,6 +22,7 @@ import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
+import { pullRequestApprovalId } from "../credentials/broker.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -75,7 +76,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (!session || session.userId !== user.id) {
+    if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
@@ -255,6 +256,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
+    const uploads = input.uploadIds
+    // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
+    if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
 
     let folderId = input.folderId
     if (folderId !== null && (folderId !== undefined || !input.botId)) {
@@ -269,6 +273,8 @@ export function registerSessionRoutes(
     const backlog = input.boardStage === "backlog"
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
+      // Reuse the existing conversation binding if a sender retries a lost response.
+      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
@@ -284,17 +290,22 @@ export function registerSessionRoutes(
 
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
-          interactive: true,
+          interactive: true, uploads,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
+          initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
           userId: user.id,
           teamId: user.teamId,
+        }).catch(async error => {
+          // A refused first message leaves no empty chat behind.
+          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          throw error
         })
       : null
-    return reply.status(201).send({ session, run: started?.run ?? null, event: started?.event ?? null })
+    return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 
   app.get("/api/sessions/:id", async (request, reply) => {
@@ -399,11 +410,12 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
+    const uploads = input.uploadIds
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
+    const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId,
     })
@@ -413,9 +425,10 @@ export function registerSessionRoutes(
     }
 
     const result = await orchestrator.startWebTurn({
-      interactive: true,
+      interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      initiator: { source: "web", userId: user.id },
       ...selection,
       modelId: input.modelId,
       operationKey,

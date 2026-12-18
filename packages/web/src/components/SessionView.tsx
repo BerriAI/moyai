@@ -1,10 +1,13 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import type { MessageFiles } from "../v2-api"
+import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
@@ -62,7 +65,7 @@ interface SessionViewProps {
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
@@ -138,9 +141,11 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const uploads = useComposerUploads(submitting)
+  const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
+  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
   const blocked = composerBlocked(flags)
-  const controls = composerControls(prompt, flags)
+  const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
@@ -179,10 +184,10 @@ export function SessionView({
 
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    const trimmed = prompt.trim()
+    const trimmed = message.trim()
     if (awaitingModels) return
-    if (!acceptsSubmission(prompt, flags)) {
-      const reason = submissionRefusal(prompt, flags)
+    if (!acceptsSubmission(message, flags)) {
+      const reason = submissionRefusal(message, flags)
       if (reason) {
         setSubmissionError("")
         setRefusal({ message: reason, runId: activeRunId })
@@ -195,7 +200,12 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      await onSubmitPrompt(trimmed, mentions)
+      const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
+      if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
+      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
+      if (uploads.hasFiles && !batch) return
+      await onSubmitPrompt(trimmed, mentions, batch)
+      uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
@@ -232,19 +242,24 @@ export function SessionView({
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
-  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
-    <form className="composer" onSubmit={submit}>
+    {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    <form className="composer" onSubmit={submit} onPasteCapture={uploads.paste}>
+      {uploads.previews}
       {input}
       <div className="composer-actions">
-        {mentionsEnabled && <div className="composer-tools">
+        <div className="composer-tools">
+          {uploads.button}
+          {mentionsEnabled && <>
           <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
             onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
           <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
             onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
-        </div>}
+          </>}
+        </div>
         {!session?.isBotChat && <div className="composer-selects">
           {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
             disabled={blocked} options={[
@@ -276,7 +291,7 @@ export function SessionView({
   const backlogDraft = session?.latestEventSeq === 0 && !hasRuns && timeline.items.length === 0
     ? session.backlogDraft : undefined
   if (!session) return (
-    <section className="home">
+    <section className="home" {...uploads.dropZone}>
       <div className="home-content">
         <h1>What are we building?</h1>
         <div className="home-prompt">{composer}</div>
@@ -353,7 +368,7 @@ export function SessionView({
         </div>
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
-        <div className="chat">
+        <div className="chat" {...uploads.dropZone}>
           {approvalTarget.handled && <p className="bot-approval-notice management-muted" role="status">This approval was already handled.</p>}
           {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
             ? <div className="bot-chat-welcome">

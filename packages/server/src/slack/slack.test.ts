@@ -3106,7 +3106,7 @@ test("legacy threads skip archived sessions and stale timeline entries when choo
 })
 
 test("only the owner can grant steering, and a grant never transfers the session or upgrades a DM opt-in", async t => {
-  const { starts, send, reply, store, workspace, installation, turns } = await sharedThread(t)
+  const { starts, send, reply, store, workspace, installation, turns, teammate } = await sharedThread(t)
   const initial = starts[0]
   assert.equal(initial.interactive, false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
@@ -3126,7 +3126,8 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(next.sessionId, initial.sessionId)
   assert.equal(next.userId, user.id)
   assert.equal(next.teamId, user.teamId)
-  assert.equal(next.loginRevision, "first")
+  assert.equal(next.loginRevision, "second")
+  assert.deepEqual(next.initiator, { source: "slack", userId: teammate.id })
   assert.equal(next.interactive, false)
   assert.equal(next.message?.text, "change the title")
   assert.equal(next.message?.source.senderId, "U3")

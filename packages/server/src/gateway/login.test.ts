@@ -213,6 +213,12 @@ describe("delegated LiteLLM sign-in", () => {
       disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
     })
     const { revision, user } = await sessions.account("user-pat")
+    const gateway = new LiteLLMGateway(config, sessions)
+    const passwordAccess = await gateway.runnerAccess(user.id, "password-run", "trace", true)
+    assert.equal(passwordAccess.gatewayScriptToken, undefined)
+    assert.equal(passwordAccess.gatewayImageToken, undefined)
+    assert.ok(passwordAccess.gatewayMcpToken)
+    assert.ok(passwordAccess.skills?.token)
     assert.equal(user.teamId, "team-a")
     assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
     await store.updateUser("user-pat", { teamId: "team-b" })
@@ -377,9 +383,11 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await app.inject({ method: "POST", url: `${url}/messages`, cookies, payload: { content: "hello" } })).statusCode, 404)
     assert.equal((await app.inject({ method: "DELETE", url, cookies })).statusCode, 404)
     assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 200)
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-1", sessionId: session.id, operationKey: "op-1", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
@@ -439,9 +447,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "relay-disconnect", sessionId: session.id, operationKey: "relay-disconnect", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace")
@@ -485,7 +495,8 @@ describe("delegated LiteLLM sign-in", () => {
     for (const options of [{ interactive: true }, { interactive: true, botId: "bot" }, {}]) {
       const session = await orchestrator.createSession({ userId, botId: options.botId })
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive,
+        initiator: options.interactive ? { source: "web", userId } : undefined })
       for (let retry = 0; retry < 100 && (await store.getRun(run.id))?.status !== "completed"; retry++) {
         await new Promise(resolve => setTimeout(resolve, 1))
       }
@@ -494,6 +505,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.deepEqual(result?.payload.usage, { thoughtTokens: 18 })
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
+    assert.ok(turns[0].gatewayScriptToken)
     assert.ok(turns[0].gatewayImageToken)
     assert.notEqual(turns[0].gatewayImageToken, turns[0].gatewayMcpToken)
     assert.equal(turns[1].gatewayImageToken, undefined)
@@ -505,6 +517,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.notEqual(turns[0].skills.token, turns[0].gatewayMcpToken)
     assert.notEqual(turns[0].gatewayMcpToken, turns[0].gatewayApiKey)
     for (const turn of turns.slice(1)) {
+      assert.equal(turn.gatewayScriptToken, undefined)
       assert.equal(turn.gatewayMcpToken, undefined)
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
@@ -545,6 +558,105 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(saved, revision)
     assert.notEqual((await signIn()).revision, revision)
     await assert.rejects(gateway.runnerAccess(actor, command.runId, "trace", interactive, saved), SignInRequired)
+  })
+
+  it("keeps the harness pinned and checks each script call against the current delegated model list", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const sessions = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, sessions)
+    const calls: Array<{ url: string; body: unknown }> = []
+    let allowed = true
+    let interrupt = false
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json(token)
+      checkProof(init, url, token.access_token)
+      if (interrupt && url === issuer + "/v1/models") await store.updateRun("script-run", { status: "interrupted" })
+      if (url === issuer + "/model/info") return Response.json({ data: [
+        { model_name: "vision", model_info: { mode: "responses", max_output_tokens: 512 } },
+      ] })
+      if (url === issuer + "/v1/models") return Response.json({ data: [
+        { id: "chat" }, { id: "*" }, { id: "blocked", blocked: true }, { id: "default" },
+        { id: "edit", mode: "image_generation", private: "omit" }, { id: "embed", mode: "embedding" },
+        ...(allowed ? [{ id: "vision" }] : []),
+      ] })
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("x-moyai-run-id"), "script-run")
+      assert.equal(headers.get("x-moyai-team-id"), token.team_id)
+      calls.push({ url, body: init.body instanceof FormData ? init.body : JSON.parse(String(init.body)) })
+      return Response.json({ ok: true })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId, modelId: "chat" })
+    await store.updateSession(session.id, { sandboxId: "script-sandbox" })
+    const run = await store.createRun({
+      id: "script-run", sessionId: session.id, operationKey: "script", status: "running", prompt: "test",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "script-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    const settings = new GatewaySettings(config, store)
+    await settings.save({ url: issuer, method: "service-account", token: "deployment-key" })
+    const shared = new LiteLLMGateway(config, sessions, settings)
+    const sharedAccess = await shared.runnerAccess(user.id, run.id, "trace", true)
+    assert.equal(sharedAccess.gatewayScriptToken, undefined)
+    assert.ok(sharedAccess.gatewayImageToken)
+    assert.ok(sharedAccess.gatewayMcpToken)
+    assert.ok(sharedAccess.skills?.token)
+    const systemAccess = await gateway.runnerAccess(null, run.id, "trace", true)
+    assert.equal(systemAccess.gatewayScriptToken, undefined)
+    assert.ok(!("gatewayImageToken" in systemAccess))
+    assert.ok(!("gatewayMcpToken" in systemAccess))
+    assert.ok(!("skills" in systemAccess))
+    const key = access.gatewayScriptToken!
+    const prefix = "/api/internal/gateway/scripts/v1/"
+    const headers = (credential: string) => ({ authorization: "Bearer " + credential, "x-moyai-team-id": "spoofed" })
+    const post = (payload: object, credential = key, url = prefix + "responses") =>
+      app.inject({ method: "POST", url, headers: headers(credential), payload })
+    const catalog = await app.inject({ url: prefix + "models", headers: headers(key) })
+    assert.equal(catalog.statusCode, 200)
+    assert.deepEqual(catalog.json().data.map((m: { id: string }) => m.id), ["chat", "edit", "embed", "vision"])
+    assert.doesNotMatch(catalog.body, /omit/)
+    const primary = "/api/internal/gateway/v1/responses"
+    for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, access.gatewayImageToken!, sessions.seal("run-scripts", { expires: 0 })]) {
+      assert.equal((await post({ model: "vision" }, other)).statusCode, 401)
+    }
+    assert.equal((await post({ model: "vision" }, key, primary)).statusCode, 401)
+    assert.equal((await post({ model: "vision", api_base: "https://example.test" })).statusCode, 400)
+    assert.equal((await post({})).statusCode, 400)
+    assert.equal((await post({ model: "blocked" })).statusCode, 403)
+    assert.equal(calls.length, 0)
+    const input = [{ role: "user", content: ["one", "two"].map(image_url => ({ type: "input_image", image_url })) }]
+    assert.equal((await post({ model: "vision", input, max_output_tokens: 900 })).statusCode, 200)
+    assert.deepEqual(calls.pop(), { url: issuer + "/v1/responses", body: { model: "vision", input, max_output_tokens: 512 } })
+    assert.equal((await post({ model: "vision" }, access.gatewayApiKey, primary)).statusCode, 200)
+    assert.deepEqual(calls.pop()?.body, { model: "chat" })
+
+    const form = new FormData()
+    form.set("model", "edit")
+    for (const name of ["a.png", "b.png"]) form.append("image[]", new Blob([name]), name)
+    const edit = async () => {
+      const encoded = new Response(form)
+      return app.inject({ method: "POST", url: prefix + "images/edits", payload: Buffer.from(await encoded.arrayBuffer()),
+        headers: { ...headers(key), "content-type": encoded.headers.get("content-type")! } })
+    }
+    assert.equal((await edit()).statusCode, 200)
+    const sent = calls.pop()?.body
+    assert.ok(sent instanceof FormData)
+    assert.deepEqual(sent.getAll("image[]").map(file => (file as File).name), ["a.png", "b.png"])
+    form.append("model", "second")
+    assert.equal((await edit()).statusCode, 400)
+    allowed = false
+    assert.equal((await post({ model: "vision" })).statusCode, 403)
+    interrupt = true
+    assert.equal((await post({ model: "chat" })).statusCode, 403)
+    assert.equal((await app.inject({ url: prefix + "models", headers: headers(key) })).statusCode, 403)
+    assert.equal(calls.length, 0)
   })
 
   it("generates a private image using the pinned model or an authorized direct deployment", async t => {
@@ -625,9 +737,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await signIn()
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId, modelId: "chat" })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "image",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
@@ -879,10 +993,12 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     for (const id of ["chat", "other"]) {
       await store.createRun({
         id, sessionId: session.id, operationKey: id, status: "running", prompt: "hello",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        initiatorUserId: user.id, initiatorSource: "web",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
     }
@@ -917,12 +1033,13 @@ describe("delegated LiteLLM sign-in", () => {
     const denied = await relay("tools/call", handle)
     assert.equal(denied.statusCode, 403)
     assert.doesNotMatch(denied.body, /private denial/)
+    assert.equal((await relay("DELETE")).statusCode, 404)
+    assert.equal((await relay("DELETE", handle)).statusCode, 204)
     await store.updateRun("chat", { status: "waiting_approval" })
     assert.equal((await relay("tools/call", handle)).statusCode, 403)
     await store.updateRun("chat", { status: "completed" })
     assert.equal((await relay("tools/list", handle)).statusCode, 403)
-    assert.equal((await relay("DELETE")).statusCode, 404)
-    assert.equal((await relay("DELETE", handle)).statusCode, 204)
+    assert.equal((await relay("DELETE", handle)).statusCode, 403)
     await login.revokeGrant(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
@@ -969,7 +1086,8 @@ describe("delegated LiteLLM sign-in", () => {
     const session = await orchestrator.createSession({ userId: user.id })
     await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: endpoint, status: "running" })
     const run = await store.createRun({
-      id: "run", sessionId: session.id, operationKey: "op", status: "running", prompt: "write",
+      id: "run", sessionId: session.id, operationKey: "op", status: "waiting_approval", prompt: "write",
+      initiatorUserId: session.userId, initiatorSource: "web",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
@@ -1018,9 +1136,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-long", sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
@@ -1072,9 +1192,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, modelId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
     })
     await store.enqueue({ id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }, user.id, session.teamId)
@@ -1206,9 +1328,11 @@ describe("delegated LiteLLM Skills Hub", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
@@ -1310,10 +1434,12 @@ describe("delegated LiteLLM Skills Hub", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-err", sessionId: session.id, operationKey: "op-err", status: "running", prompt: "hi",
+      initiatorUserId: session.userId, initiatorSource: "web",
       harnessId: session.harnessId, modelId: "bedrock/us.anthropic.claude-fable-5-2",
-      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")

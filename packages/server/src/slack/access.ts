@@ -6,6 +6,8 @@ import { botContext, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
 import { steeringPending } from "../runtime/steering.js"
+import { activeCredentialGrant } from "../credentials/broker.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { checkMembership, localTeammate } from "./thread.js"
@@ -24,11 +26,14 @@ export interface SlackBinding {
 
 type Target = { channel: string; threadTs?: string }
 interface Grant {
+  expires: number
   runId: string
   sessionId: string
   writerEpoch: number
   sandboxId: string
   binding: SlackBinding
+  conversationLinkId?: string
+  sessionTeamId?: string | null
   origin?: Target
   fromSlack: boolean
   nativeReply?: boolean
@@ -68,7 +73,7 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!await personalChat(this.store, session) || !session.sandboxId
+    if (!run.initiatorUserId || !await personalChat(this.store, session) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
     if (source !== undefined ? !sender.success : !actor.interactive) return
@@ -77,23 +82,35 @@ export class SlackTools {
     const { installation, workspaceId, botUserId } = settings
     const origin = await this.workspace.threadFor(session)
     if (origin && origin.installation !== installation) return
-    const profile = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
-    if (!profile || (actor.loginRevision && profile.loginRevision !== actor.loginRevision)) return
+    const owner = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
+    if (!owner) return
     const participant = sender.success && sender.data.senderId !== origin?.senderId ? sender.data : undefined
-    if (sender.success && (!origin || sender.data.channel !== origin.channel || sender.data.linkId !== profile.linkId)) return
-    if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
+    if (sender.success && (!origin || sender.data.channel !== origin.channel || sender.data.linkId !== owner.linkId)) return
     if (participant && (!origin || participant.ownerId !== origin.senderId || !origin.threadTs
       || participant.threadTs !== origin.threadTs || origin.channel.startsWith("D")
       || !await this.workspace.steering.authorized(installation, workspaceId, session, participant))) return
-    const binding = { ...profile, installation, workspaceId, botUserId, userId: session.userId, teamId: session.teamId }
+    const linkedParticipant = participant && await this.workspace.messages.profile(installation, participant.senderId)
+    if (participant && (!linkedParticipant || linkedParticipant.account.userId !== run.initiatorUserId)) return
+    const profile = linkedParticipant ? {
+      senderId: linkedParticipant.senderId, linkId: linkedParticipant.linkId, loginRevision: linkedParticipant.account.revision,
+      allowChannelTools: linkedParticipant.allowChannelTools,
+    } : owner
+    if (!profile || (actor.loginRevision && profile.loginRevision !== actor.loginRevision)
+      || (!participant && run.initiatorUserId !== session.userId)) return
+    if (participant && !profile.allowChannelTools) return
+    if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
+    const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
+      teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
-      binding, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+      binding, conversationLinkId: owner.linkId, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
       fromSlack: sender.success, participant, nativeReply: workspaceReply(source)?.streamMessages,
     }
   }
 
   readonly forTurn: WorkspaceTools = async (session, run, actor, source) => {
+    if (!run.initiatorUserId) return
     if (session.botId && source !== undefined) {
       const parsed = sourceSchema.safeParse(source)
       const managed = parsed.success && await this.workspace.managed.authorize(session, parsed.data).catch(() => undefined)
@@ -157,16 +174,16 @@ export class SlackToolAccess {
   async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
     const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
-    const [run, session, current] = await Promise.all([
-      this.store.getRun(this.runId), this.store.getSession(sessionId), this.workspace.current(),
+    const [live, current] = await Promise.all([
+      activeCredentialGrant(this.store, { runId: this.runId, sessionId, userId, writerEpoch, sandboxId, expires: this.grant.expires }),
+      this.workspace.current(),
     ])
-    if (!run || !["running", "waiting_approval"].includes(run.status) || run.finishedAt || run.sessionId !== sessionId
-      || run.writerEpoch !== writerEpoch || run.sandboxId !== sandboxId
-      || !session || !await personalChat(this.store, session) || session.userId !== userId || session.teamId !== teamId || session.status === "archived"
-      || session.writerEpoch !== writerEpoch || session.sandboxId !== sandboxId
+    const session = live?.session
+    if (!session || !await personalChat(this.store, session)
+      || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
-    const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
+    const profile = await this.workspace.messages.linkedSender(installation, { userId, teamId }, senderId)
     if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
     if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
       const speakers = await this.workspace.steering.participants(this.runId)
@@ -264,7 +281,7 @@ export class SlackToolAccess {
     }
     const latest = await this.store.latestUserMessage(sessionId, runId)
     const author = sourceSchema.safeParse(latest?.source)
-    if (!latest?.text || !author.success || author.data.linkId !== this.binding.linkId
+    if (!latest?.text || !author.success || author.data.linkId !== (this.grant.conversationLinkId ?? this.binding.linkId)
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
     if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]

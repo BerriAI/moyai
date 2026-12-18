@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
+import { slackBotScopes, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { ManagedApps } from "./managed.js"
@@ -803,6 +803,18 @@ export class SlackWorkspace {
     return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
   }
 
+  async notifyCredentialHandoff(session: Session, original: Run, message: string) {
+    const thread = await this.threadFor(session)
+    if (!thread || !original.initiatorUserId) return
+    const source = (await this.store.turnStart(session.id, original.id))?.source as Record<string, string> | undefined
+    const userId = source?.kind === "slack" ? source.senderId : thread.senderId
+    const profile = await this.messages.linkedSender(thread.installation, { userId: original.initiatorUserId, teamId: session.teamId }, userId)
+    if (!profile || !userId) return
+    const bot = await this.botClient(thread.installation)
+    if (!thread.channel.startsWith("D")) await checkMembership(bot, thread.channel, userId)
+    await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message)
+  }
+
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
@@ -955,7 +967,6 @@ export class SlackWorkspace {
     if (!verified) return this.dispatch(request, settings)
     const linkId = await this.messages.profileId(settings.installation, userId)
     if (isChannelReply) {
-      if (!linkId) return slackDecision(telemetry, "ignored", "sender_unlinked")
       if (!threadTs) return filter("invalid_event")
       // Leave unrelated channel traffic out of the inbox. A starting mention
       // can still be waiting on another replica before its binding exists.
@@ -1069,6 +1080,8 @@ export class SlackWorkspace {
       admitted: admission?.admitted,
       onDecision,
       route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
+      anonymousRoute: !direct && threadTs ? () => this.steering.anonymousRoute(request, settings.workspaceId!) : undefined,
+      promptAnonymousLink: async () => { await this.offerProfileLink(settings.workspaceId!, request) },
       onQueued,
       notifyTurn: async (runId, notice) => {
         if (notice === "started") {

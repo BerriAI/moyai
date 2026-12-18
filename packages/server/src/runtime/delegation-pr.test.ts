@@ -10,6 +10,7 @@ import { GitHubAccess, MOYAI_PR_ATTRIBUTION } from "../github.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Run, Session } from "@moyai/shared"
+import { SecretBox } from "../workspace/messages.js"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString()
@@ -125,6 +126,8 @@ async function setup(options: {
   await store.createSession(session)
 
   const run: Run = {
+    initiatorUserId: session.userId,
+    initiatorSource: "web",
     id: "run-pr-test",
     sessionId: session.id,
     operationKey: "op-pr-test",
@@ -140,6 +143,9 @@ async function setup(options: {
     finishedAt: options.runFinished ? new Date().toISOString() : null,
   }
   await store.createRun(run)
+  const key = `workspace:github:link:${session.userId}`
+  const box = new SecretBox(baseConfigValues.MOYAI_SESSION_SECRET, "moyai-github-v1")
+  await store.updateGatewayGrant(key, async () => box.seal(key, { clientId: baseConfigValues.GITHUB_USER_APP_CLIENT_ID, login: "requester", token: scoped }))
 
   const targetOrg = options.foreignRepo ? "ForeignOrg" : "Example"
 
@@ -244,6 +250,8 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   assert.equal(push.sessionId, "sess-pr-test")
   assert.equal(push.writerEpoch, 3)
   assert.equal(push.runId, "run-pr-test")
+  assert.equal(push.token, undefined)
+  assert.match((push.relay as { url: string }).url, /\/api\/internal\/git\/Example\/project\.git$/)
   const tracked = await store.getSessionPullRequest(prInput.repository, 42)
   assert.equal(tracked?.sessionId, run.sessionId)
   assert.equal(tracked?.headSha, prInput.commit)

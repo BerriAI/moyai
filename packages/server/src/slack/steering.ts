@@ -59,8 +59,7 @@ function permission(thread: Thread, owner: SenderProfile, participant: SenderPro
   if (owner.allowOrganization) return owner.policyId
 }
 
-// A grant authorizes input to one thread. It never creates a conversation
-// binding for the teammate or changes the session's credential principal.
+// A grant authorizes input to one thread, not access to the owner's credentials.
 export class SlackSteering {
   constructor(
     private readonly store: Store,
@@ -323,5 +322,23 @@ export class SlackSteering {
       || owner.linkId !== source.linkId || participant.linkId !== source.participantLinkId
       || !source.permissionId || permission(thread, owner, participant, ts) !== source.permissionId) return false
     return true
+  }
+
+  async anonymousRoute(request: SlackRequest, workspaceId: string): Promise<ConversationRoute | undefined> {
+    const { installation, channel, threadTs, ts, userId } = request
+    if (!threadTs || threadTs === ts || request.command || this.sessionCommands.isChatCommand(request.message.text)) return
+    const id = key(installation, channel, threadTs)
+    const thread = await this.read(id)
+    if (!thread || ignoresReply(thread, ts) || thread.owner.senderId === userId || thread.access[userId]) return
+    const owner = await this.otherProfile(installation, thread.owner.senderId)
+    if (!owner || !isOwner(thread.owner, owner) || !owner.allowOrganization) return
+    const allowed = async () => {
+      if (!await this.members(installation, workspaceId, channel, owner.senderId, userId)) return false
+      const [latest, profile] = await Promise.all([this.read(id), this.otherProfile(installation, owner.senderId)])
+      return !!latest && !!profile && isOwner(latest.owner, profile) && profile.linkId === owner.linkId
+        && profile.policyId === owner.policyId && profile.allowOrganization && !latest.access[userId] && !ignoresReply(latest, ts)
+    }
+    if (!await allowed()) return
+    return { owner, source: { ownerId: owner.senderId }, allowed }
   }
 }

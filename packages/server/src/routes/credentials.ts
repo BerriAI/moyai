@@ -1,0 +1,72 @@
+import { Readable } from "node:stream"
+import type { FastifyInstance } from "fastify"
+import { z } from "zod"
+import { getRequestUser } from "../auth/auth.js"
+import type { AppConfig } from "../config.js"
+import type { CredentialBroker } from "../credentials/broker.js"
+import { GitHubAccessError } from "../github.js"
+
+const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
+const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
+
+export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
+  const path = "/api/settings/secrets"
+  app.get(path, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send()
+    reply.header("cache-control", "no-store")
+    return { names: Object.keys(await broker.secrets(user.id)).sort() }
+  })
+  app.put(path, { bodyLimit: 32_768 }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send()
+    const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() })
+      .strict().safeParse(request.body)
+    if (!parsed.success) return reply.code(400).send({ error: "Invalid secret name or value." })
+    await broker.changeSecret(user.id, parsed.data.name, parsed.data.value)
+    return { ok: true }
+  })
+
+  void app.register(async routes => {
+    for (const service of ["git-upload-pack", "git-receive-pack"]) {
+      routes.addContentTypeParser(`application/x-${service}-request`, { parseAs: "buffer" }, (_request, payload, done) => done(null, payload))
+    }
+    for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
+      routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
+        method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? 64 * 1024 * 1024 : 4_194_304,
+        async handler(request, reply) {
+          const token = request.headers.authorization
+          if (!token?.startsWith("Bearer ")) return reply.code(401).send()
+          const repository = GitRepository.safeParse(`${request.params.owner}/${request.params.repo}`)
+          const receive = method === "GET" ? request.query.service === "git-receive-pack" : service === "git-receive-pack"
+          const operation = receive ? "git-receive-pack" : "git-upload-pack"
+          if (!repository.success || (method === "GET" ? request.query.service !== operation
+            : request.headers["content-type"] !== `application/x-${operation}-request` || !Buffer.isBuffer(request.body))) {
+            return reply.code(400).send()
+          }
+          const headers = new Headers()
+          if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
+          if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
+          try {
+            const signal = AbortSignal.timeout(120_000)
+            const repo = repository.data.slice(0, -4)
+            const response = receive ? await broker.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
+              : await broker.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
+              method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
+              signal,
+            })
+            if (!response) return reply.code(403).send()
+            if (!response.ok || !response.body) {
+              await response.body?.cancel()
+              return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
+            }
+            reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
+            return reply.send(Readable.fromWeb(response.body))
+          } catch (error) {
+            return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
+          }
+        },
+      })
+    }
+  })
+}
