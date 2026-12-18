@@ -3,6 +3,7 @@
 {{- $prepullName := printf "%s-sandbox-prepull" (include "moyai.fullname" . | trunc 47 | trimSuffix "-") }}
 {{- if $prepull.enabled }}
 {{- $defaultImage := include "moyai.sandboxImage" . }}
+{{- $defaultPullSecrets := default .Values.imagePullSecrets $prepull.imagePullSecrets }}
 {{- $pools := $prepull.pools | default list }}
 {{- if and $pools (or $prepull.nodeSelector $prepull.affinity $prepull.tolerations $prepull.extraImages) }}
 {{- fail "sandboxImagePrepull.pools replaces the single-pool fields: move nodeSelector, affinity, tolerations, and extraImages into pool entries" }}
@@ -30,6 +31,10 @@
 {{- range $reference := $pool.images }}
 {{- $images = append $images (include "moyai.imageReference" (dict "root" $root "reference" $reference)) }}
 {{- end }}
+{{- $pullSecrets := $defaultPullSecrets }}
+{{- if hasKey $pool "imagePullSecrets" }}{{- $pullSecrets = $pool.imagePullSecrets | default list }}{{- end }}
+{{- $resources := $prepull.resources | default dict }}
+{{- if hasKey $pool "resources" }}{{- $resources = $pool.resources | default dict }}{{- end }}
 {{- $entries = append $entries (dict
       "name" (printf "%s-%s" $prepullName $name)
       "component" (printf "sandbox-image-prepull-%s" $name)
@@ -38,7 +43,9 @@
       "tolerations" ($pool.tolerations | default list)
       "images" ($images | default (list $defaultImage))
       "startupTaintKey" $taintKey
-      "priorityClassName" $priority) }}
+      "priorityClassName" $priority
+      "imagePullSecrets" $pullSecrets
+      "resources" $resources) }}
 {{- end }}
 {{- else }}
 {{- $images := list }}
@@ -53,7 +60,9 @@
       "tolerations" ($prepull.tolerations | default list)
       "images" (append $images $defaultImage)
       "startupTaintKey" ($prepull.startupTaintKey | default "")
-      "priorityClassName" ($prepull.priorityClassName | default "")) }}
+      "priorityClassName" ($prepull.priorityClassName | default "")
+      "imagePullSecrets" $defaultPullSecrets
+      "resources" ($prepull.resources | default dict)) }}
 {{- end }}
 {{- $needsTaintRbac := false }}
 {{- range $index, $entry := $entries }}
@@ -87,7 +96,7 @@ spec:
       {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 0
-      {{- with include "moyai.imagePullSecrets" (default .Values.imagePullSecrets $prepull.imagePullSecrets) }}
+      {{- with include "moyai.imagePullSecrets" $entry.imagePullSecrets }}
       {{- . | nindent 6 }}
       {{- end }}
       {{- with $entry.nodeSelector }}
@@ -144,7 +153,7 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -236,7 +245,7 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -249,7 +258,7 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}

@@ -143,10 +143,11 @@ sandboxImagePrepull:
   # Cache images on several sandbox node groups, each with its own placement and
   # image list. Each entry renders its own DaemonSet. When pools is set it
   # replaces the single-pool nodeSelector, affinity, tolerations, and extraImages
-  # fields above, which must stay empty. Entries inherit imagePullSecrets,
-  # resources, priorityClassName, and startupTaintKey from this block; a field
-  # set on the entry overrides it (an explicit empty startupTaintKey opts the
-  # pool out). A pool with no nodeSelector, affinity, or tolerations defaults to
+  # fields above, which must stay empty. Entries inherit resources,
+  # priorityClassName, and startupTaintKey from this block unless overridden.
+  # imagePullSecrets defaults to this block's non-empty list or the chart-wide
+  # list; an explicit empty pool list disables both fallbacks. A pool with no
+  # nodeSelector, affinity, or tolerations defaults to
   # the reference sandbox NodePool placement described above.
   pools: []
   #   - name: amd64
