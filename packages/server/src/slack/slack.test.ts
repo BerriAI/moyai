@@ -1489,7 +1489,8 @@ test("signing back in rewrites the private prompt in place and starts the held m
   assert.deepEqual(responses, [rewritten])
   assert.equal(dms().length, 0)
 
-  // The press can reach Moyai after the browser has confirmed.
+  // The press can reach Moyai after the browser has confirmed. Another prompt's press is never used for it.
+  await (await mention("another message", "1700.666")).press()
   const late = await mention("check status", "1700.777")
   await signIn("third")
   assert.deepEqual((await late.confirm()).json(), { ok: true, resuming: true })
@@ -1516,7 +1517,7 @@ test("signing back in rewrites the private prompt in place and starts the held m
 
 test("a rewritten prompt is posted to Slack only and replaces the button with the text", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => new Response("ok"))
-  await respondToInteraction("https://hooks.slack.com/actions/T1/9/abc?next=1", "Signed in", true)
+  await respondToInteraction("https://elsewhere.example/actions/T1/9/abc?next=1", "Signed in", true)
   const [url, request] = fetched.mock.calls[0].arguments
   assert.equal(url, "https://hooks.slack.com/actions/T1/9/abc")
   assert.deepEqual(JSON.parse(String(request?.body)), {
