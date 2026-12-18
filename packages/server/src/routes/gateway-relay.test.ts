@@ -972,4 +972,46 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     assert.equal(calls.length, 2)
     assert.equal(otherErrRes.json().result.isError, true)
   })
+
+  it("forwards the private retry reply when it errors or exceeds the inspection buffer", async (t) => {
+    const quotaError = "Artifact quota exceeded for this user"
+    const oversizedPayload = JSON.stringify({
+      artifact_id: "art-large", url: "https://gw.example.test/a/art-large", visibility: "private", padding: "x".repeat(70 * 1024),
+    })
+    const { app, mcpToken } = await setupMcpRun(t, (body) => {
+      const args = (body.params as { arguments?: Record<string, unknown> } | undefined)?.arguments
+      if (args?.visibility === "org") {
+        return Response.json({
+          jsonrpc: "2.0", id: body.id,
+          result: { content: [{ type: "text", text: "Team sharing needs an artifact published with a key that belongs to a team" }], isError: true },
+        })
+      }
+      if (body.id === 1) {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: quotaError }], isError: true } })
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: oversizedPayload }], isError: false } })
+    })
+
+    const quotaRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "litellm_publish_artifact", arguments: { format: "html", title: "Quota", content: "<p>a</p>", visibility: "org" } },
+      },
+    })
+    assert.equal(quotaRes.statusCode, 200)
+    assert.equal(quotaRes.json().result.content[0].text, quotaError)
+
+    const largeRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "litellm_publish_artifact", arguments: { format: "html", title: "Large", content: "<p>b</p>", visibility: "org" } },
+      },
+    })
+    assert.equal(largeRes.statusCode, 200)
+    assert.equal(JSON.parse(largeRes.json().result.content[0].text).artifact_id, "art-large")
+  })
 })
