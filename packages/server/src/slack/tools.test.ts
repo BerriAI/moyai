@@ -605,12 +605,12 @@ function mention(workspace: SlackWorkspace, ts: string, text: string) {
 test("sleep blocks tool posts only to the paused thread until a new tag", async t => {
   const { workspace, start, sends, call } = await fixture(t)
   await start(false)
-  await mention(workspace, "1700.124", "/model")
+  await mention(workspace, "1700.124", "!model")
   await mention(workspace, "1700.125", "sleep")
   const post = (id: number, threadTs: string) => call(id, "send_message", { channel: "C1", threadTs, text: "Update" })
   assert.ok((await post(1, "1700.123")).isError)
   assert.equal((await post(2, "1700.999")).isError, undefined)
-  await mention(workspace, "1700.126", "/help")
+  await mention(workspace, "1700.126", "!help")
   assert.equal((await post(1, "1700.123")).isError, undefined)
   assert.deepEqual(sends.map(sent => sent.thread_ts), ["1700.999", "1700.123"])
 })
@@ -625,7 +625,7 @@ test("sleep defers a pending approval until resume and delivers it once", async 
   const { worker, other, privateNotices } = recovery(t, store, sessions)
   await worker.recover()
   assert.equal(privateNotices.length, 0)
-  await mention(workspace, "1700.125", "/help")
+  await mention(workspace, "1700.125", "!help")
   await other.recover()
   await worker.recover()
   assert.equal(privateNotices.length, 1)
@@ -1503,7 +1503,7 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /narration after the opening acknowledgement/)
     assert.match(turn.prompt, /caveat that changes what the reader should do/)
     assert.match(turn.prompt, /Before your first tool call on a task, first tell the user what you’ll do in one short line/)
-    for (const command of ["/model", "/agent", "/harness", "/allow", "/revoke", "/help", "/commands"]) {
+    for (const command of ["!model", "!agent", "!harness", "!allow", "!revoke", "!help", "!commands"]) {
       assert.ok(turn.prompt.includes(command), `Slack turn prompt missing ${command}`)
     }
     for (const target of [{}, { channel: "D1" }, { channel: "C5" }, { threadTs: "1700.123" }]) {

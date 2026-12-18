@@ -1,6 +1,7 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
+import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -125,7 +126,14 @@ export function SessionView({
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
-  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const trimmed = message.trim()
+  const leading = prompt.length - prompt.trimStart().length
+  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const command = composerCommand(trimmed, mentions, harnesses)
+  // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
+  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
+  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing",
+    queuesFollowUps: local ? true : queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
@@ -167,7 +175,6 @@ export function SessionView({
   const delegate = useDelegateTask()
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
-    const trimmed = message.trim()
     if (awaitingModels) return
     if (!acceptsSubmission(message, flags, background)) {
       const reason = submissionRefusal(message, flags, background)
@@ -177,17 +184,35 @@ export function SessionView({
       }
       return
     }
+    // !model and !agent mirror the dropdowns' rules: unavailable in a bot chat
+    // (those sessions always run the bot's configured agent and model), and no
+    // agent switch while a turn is running or Computer is open. Naming the
+    // current agent switches nothing, so it stays allowed like !model.
+    if (session && command && (command.action === "model" || command.action === "agent")) {
+      if (session.isBotChat) {
+        setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
+        return
+      }
+      if (command.action === "agent" && command.harnessId && !harnesses.length) {
+        setSubmissionError("The agent list is unavailable. Wait for it to load or reload the page.")
+        return
+      }
+      if (command.action === "agent" && command.harnessId && (running || desktopBusy)
+        && findHarness(harnesses, command.harnessId)?.id !== selectedHarness) {
+        setSubmissionError(desktopBusy
+          ? "Close Computer before switching agents."
+          : "Wait for the running task to finish before switching agents.")
+        return
+      }
+    }
     setSubmitting(true)
     setSubmissionError("")
     setRefusal(null)
     try {
-      const leading = prompt.length - prompt.trimStart().length
-      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
-      if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
+      if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
-      if (background && session?.isBotChat && session.botId && !isFeedback) {
+      if (background && session?.isBotChat && session.botId && !local) {
         await delegate(session.botId, trimmed, session.id, mentions, batch)
       } else {
         await onSubmitPrompt(trimmed, mentions, batch)
