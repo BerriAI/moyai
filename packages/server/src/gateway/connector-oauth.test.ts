@@ -191,15 +191,29 @@ describe("connector OAuth", () => {
     await store.deleteSession(live)
   })
 
-  it("catches a card posted after completion without waking twice on a delivery replay", async () => {
-    const { gateway, calls } = fakeGateway({ status: () => ({ has_credential: true, is_expired: false }) })
+  it("recovers late Slack delivery despite a failed wake and unavailable status, without duplicates", async t => {
+    let available = true
+    const { gateway, calls } = fakeGateway({ status: () => {
+      if (!available) throw new Error("Status unavailable")
+      return { has_credential: false, is_expired: false }
+    } })
     const store = new MemoryStore()
     const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
     await waitingSession(store, "session-1")
+    // A previous sign-in should not authorize a new card after disconnection.
     await flow.begin("user-1", "linear-1")
     await flow.complete("user-1", "code", calls.authorize[0]!.state)
-    await flow.notePending("user-1", "linear-1", card())
-    await flow.notePending("user-1", "linear-1", card())
+    const prepared = await flow.prepareCard("user-1", "Linear")
+    assert.ok(prepared?.completion)
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[1]!.state)
+    available = false
+    t.mock.method(store, "saveWake", async () => { throw new Error("busy") }, { times: 1 })
+    const delivered = () => flow.notePending("user-1", "linear-1", card(), prepared.completion, "Linear")
+    await assert.rejects(delivered(), /busy/)
+    await delivered()
+    await delivered()
+    await flow.notePending("user-1", "linear-1", card({ ts: "101.0" }), prepared.completion, "Linear")
     assert.equal((await store.sessionWakes({ sessionId: "session-1" })).length, 1)
   })
 

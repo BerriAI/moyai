@@ -2,7 +2,7 @@ import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
@@ -42,6 +42,9 @@ interface SessionViewProps {
   modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
+  homeFolders?: SessionFolder[]
+  homeFolderId?: string | null
+  onChangeHomeFolder?: (id: string | null) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -62,6 +65,8 @@ interface SessionViewProps {
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  hasRuns: boolean
+  onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -79,6 +84,9 @@ export function SessionView({
   modelsLoading = false,
   selectedHarness,
   selectedModel,
+  homeFolders = [],
+  homeFolderId,
+  onChangeHomeFolder,
   queued = false,
   activeRunId = null,
   queuesFollowUps,
@@ -96,6 +104,8 @@ export function SessionView({
   onChangeHarness,
   onChangeModel,
   onSubmitPrompt,
+  hasRuns,
+  onStartBacklog,
   onInterrupt,
   onCheckpoint,
   onSwitchHarness,
@@ -149,7 +159,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+    document.title = session ? `${session.title} · Commit` : "New session · Commit"
   }, [session])
 
   React.useEffect(() => {
@@ -277,6 +287,11 @@ export function SessionView({
             <Layers size={14} />Run in background
           </Button>
         ) : <div className="composer-selects">
+          {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
+            disabled={blocked} options={[
+              { value: "", label: "No project" },
+              ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
+            ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
           {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
@@ -299,6 +314,8 @@ export function SessionView({
   </>
 
   const { files, filesTruncated } = timeline
+  const backlogDraft = session?.latestEventSeq === 0 && !hasRuns && timeline.items.length === 0
+    ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
       <div className="home-content">
@@ -400,7 +417,17 @@ export function SessionView({
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
-          <div className="composer-wrap">{composer}</div>
+          <div className="composer-wrap">
+            {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
+              <div className="backlog-draft-header">
+                <h2>Backlog draft</h2>
+                <Button type="button" size="sm" disabled={blocked || running || session.status === "archived"}
+                  onClick={() => void perform(() => onStartBacklog(backlogDraft))}>Start task</Button>
+              </div>
+              <p>{backlogDraft.content}</p>
+            </section>}
+            {composer}
+          </div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}

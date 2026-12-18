@@ -238,7 +238,7 @@ export function IntegrationsPanel({
             <summary>Deployment setup</summary>
             <p>Allow the public HTTPS hook through your access proxy. Set
               {selectedTrigger === "slack" ? <> <code>SLACK_SIGNING_SECRET</code> to your Slack signing secret</>
-                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Moyai.</p>
+                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Commit.</p>
             <p><code>MOYAI_PUBLIC_URL</code> sets the request address.</p>
             {selectedTrigger === "slack" && <a className="integration-doc-link" href={SLACK_SIGNATURE_DOCS} target="_blank" rel="noreferrer">
               Verify requests <ExternalLink size={13} /></a>}

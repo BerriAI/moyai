@@ -84,6 +84,17 @@ export class ConnectorOAuth {
     return this.decorateAuthStatus(userId, await this.gateway.listMcpServers(userId))
   }
 
+  /** Snapshot completion before checking status, then carry it across the Slack post. */
+  async prepareCard(userId: string, connector: string) {
+    const servers = await this.gateway.listMcpServers(userId)
+    const server = servers.find(item => item.id === connector)
+      ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
+    if (!server) return
+    const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
+    await this.decorateAuthStatus(userId, [server])
+    return { server, completion }
+  }
+
   authStatusOf(status: McpAuthStatus | null): GatewayMcpServer["authStatus"] {
     if (!status) return undefined
     if (!status.has_credential) return "needs_auth"
@@ -135,7 +146,7 @@ export class ConnectorOAuth {
       throw new ConnectorOAuthError("This connector sign-in link expired. Start again from the Connect button.")
     }
     if (state.userId !== userId) {
-      throw new ConnectorOAuthError("This connector sign-in belongs to a different Moyai account.", 403)
+      throw new ConnectorOAuthError("This connector sign-in belongs to a different Commit account.", 403)
     }
     if (!await this.store.recordWebhookDelivery(`connector-oauth:${state.nonce}`, "connector-oauth")) {
       throw new ConnectorOAuthError("This connector sign-in link was already used. Start again from the Connect button.")
@@ -149,67 +160,76 @@ export class ConnectorOAuth {
     const server = await this.visibleServer(userId, state.serverId).catch(() => undefined)
       ?? { id: state.serverId, name: state.serverId }
     // Honor cards that were still live when the user started this sign-in.
-    await this.resume(userId, server, state.expires - stateTtlMs)
+    const pending = await this.finishCards(userId, server.id, state.expires - stateTtlMs)
+    await this.notify({ userId, server: { id: server.id, name: server.name }, pending })
     return { server: { id: server.id, name: server.name } }
   }
 
-  private async resume(userId: string, server: Pick<GatewayMcpServer, "id" | "name">, startedAt: number) {
-    const pending = await this.queuePending(userId, server.id, startedAt)
-    const event: ConnectorConnected = { userId, server: { id: server.id, name: server.name }, pending }
+  private async notify(event: ConnectorConnected) {
     for (const handler of this.handlers) {
       await handler(event).catch(() => console.warn("A connector-connected handler failed."))
     }
   }
 
-  /** Remembers a posted Connect card so completion can flip it and wake its session. */
-  async notePending(userId: string, serverId: string, card: PendingConnectorCard): Promise<void> {
+  private async pending(tx: Store, key: string) {
+    const value = (await tx.getSetting(key))?.value
+    const cards: PendingConnectorCard[] = Array.isArray(value?.cards) ? value.cards : []
+    const completion = typeof value?.completion === "string" ? value.completion : null
+    return { cards, completion }
+  }
+
+  /** Commit the Slack receipt together with either a pending card or its wake. */
+  async notePending(userId: string, serverId: string, card: PendingConnectorCard,
+    observed: string | null = null, name = serverId): Promise<void> {
     const key = pendingKey(userId, serverId)
-    const recorded = await this.store.withDirectoryLock(async tx => {
-      const receipt = JSON.stringify([card.installation, card.channel, card.ts])
-      if (!await tx.recordWebhookDelivery("connector-card:" + receipt, "connector-card")) return false
-      // An in-flight OAuth callback can still claim a card for one state lifetime.
-      const current = await this.readPending(tx, key, Date.now() - stateTtlMs)
-      const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
-      await tx.putSetting(key, { cards: [...kept, card] })
-      return true
+    const resumed = await this.store.withDirectoryLock(async tx => {
+      const receipt = "connector-card:" + JSON.stringify([card.installation, card.channel, card.ts])
+      if (await tx.hasWebhookDelivery(receipt)) return false
+      const { cards, completion } = await this.pending(tx, key)
+      const completedDuringPost = completion !== null && completion !== observed
+      // A concurrent callback handles all earlier cards. This post can only claim its own.
+      const queued = completedDuringPost && await this.queueWake(tx, userId, serverId, card, completion)
+      if (!completedDuringPost) {
+        const since = Date.now() - stateTtlMs
+        await tx.putSetting(key, { completion, cards: [...cards.filter(c => c.expiresAt > since), card] })
+      }
+      await tx.recordWebhookDelivery(receipt, "connector-card")
+      return queued
     })
-    if (!recorded) return
-    // Consent may finish between the initial status check and Slack confirming the post.
-    // Check after committing the card so either this path or the callback will consume it.
-    const status = await this.gateway.mcpAuthStatus(userId, serverId).catch(() => null)
-    if (this.authStatusOf(status) === "connected") {
-      const server = await this.visibleServer(userId, serverId).catch(() => undefined)
-      await this.resume(userId, server ?? { id: serverId, name: serverId }, Date.now())
-    }
+    if (resumed) await this.notify({ userId, server: { id: serverId, name }, pending: [card] })
   }
 
-  private async readPending(tx: Store, key: string, since: number): Promise<PendingConnectorCard[]> {
-    const stored = await tx.getSetting(key)
-    const cards = (stored?.value as { cards?: PendingConnectorCard[] } | null)?.cards
-    return Array.isArray(cards) ? cards.filter(card => card && card.expiresAt > since) : []
+  private async queueWake(tx: Store, userId: string, serverId: string, card: PendingConnectorCard, completion: string) {
+    // Hold the row until the wake is committed. A deleted session cannot satisfy the foreign key.
+    const session = await tx.getSession(card.sessionId, "update")
+    if (!session || session.status === "archived" || session.userId !== userId || session.teamId !== card.teamId) return false
+    // Multiple posts for the same session may land on either side of the callback.
+    const receipt = `connector-wake:${completion}:${card.sessionId}`
+    if (await tx.hasWebhookDelivery(receipt)) return true
+    await tx.saveWake({
+      id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
+      originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
+      prompt: "The requested connector is now authorized. Continue the task that was waiting for it.",
+      dueAt: new Date().toISOString(),
+    })
+    await tx.recordWebhookDelivery(receipt, "connector-wake")
+    return true
   }
 
-  // Enqueue and consume in one transaction. Never hold a database lock during a Slack request.
-  private async queuePending(userId: string, serverId: string, startedAt: number): Promise<PendingConnectorCard[]> {
+  // Publish a new completion marker even when Slack has yet to return the first card receipt.
+  private async finishCards(userId: string, serverId: string, startedAt: number): Promise<PendingConnectorCard[]> {
     const key = pendingKey(userId, serverId)
     return this.store.withDirectoryLock(async tx => {
-      const cards = await this.readPending(tx, key, startedAt)
-      const sessions = new Set<string>()
-      for (const card of cards.toReversed()) {
+      const { cards } = await this.pending(tx, key)
+      const completion = randomUUID()
+      const eligible = cards.filter(card => card.expiresAt > startedAt)
+      const sessions = new Map<string, boolean>()
+      for (const card of eligible.toReversed()) {
         if (sessions.has(card.sessionId)) continue
-        // Hold the row until the wake is committed. A missing session cannot satisfy the foreign key.
-        const session = await tx.getSession(card.sessionId, "update")
-        if (!session || session.status === "archived" || session.userId !== userId || session.teamId !== card.teamId) continue
-        sessions.add(card.sessionId)
-        await tx.saveWake({
-          id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
-          originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
-          prompt: "The requested connector is now authorized. Continue the task that was waiting for it.",
-          dueAt: new Date().toISOString(),
-        })
+        sessions.set(card.sessionId, await this.queueWake(tx, userId, serverId, card, completion))
       }
-      await tx.putSetting(key, null)
-      return cards.filter(card => sessions.has(card.sessionId))
+      await tx.putSetting(key, { completion, cards: [] })
+      return eligible.filter(card => sessions.get(card.sessionId))
     })
   }
 }

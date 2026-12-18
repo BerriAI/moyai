@@ -31,7 +31,7 @@ function connectorAuthBlocks(name: string, url: string) {
     },
     {
       type: "context",
-      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Moyai account." }],
+      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Commit account." }],
     },
   ]
 }
@@ -117,10 +117,9 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       }).strict(),
     }, ({ connector }, extra) => result(async () => {
       const { userId, teamId, installation, linkId, senderId } = access.binding
-      const servers = await connectors.serversFor(userId)
-      const match = servers.find(item => item.id === connector)
-        ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
-      if (!match) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
+      const prepared = await connectors.prepareCard(userId, connector)
+      if (!prepared) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
+      const { server: match, completion } = prepared
       if (!mcpAuthTypeNeedsUserOAuth(match.authType) || !match.authStatus) {
         throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Integrations.")
       }
@@ -145,7 +144,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
           installation, channel: receipt.channel, ts: receipt.ts, threadTs: dest.threadTs,
           sessionId: access.sessionId, originRunId: access.runId, teamId, linkId, senderId,
           expiresAt: Date.now() + connectorCardTtlMs,
-        })
+        }, completion, match.name)
       }
       return { connector: match.name, status: "requested", note: "Connect button posted. The session resumes automatically once they authorize; don't poll." }
     }))

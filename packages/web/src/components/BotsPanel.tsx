@@ -302,7 +302,7 @@ export function BotSlack({ botId, sessionId }: { botId: string; sessionId: strin
   async function add() {
     setBusy(true)
     try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Moyai first.")
+      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
       const result = await api.addBotToSlack(botId, sessionId)
       if ("url" in result) window.location.assign(result.url)
       else setStatus({ ...status, name: result.name })

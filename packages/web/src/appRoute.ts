@@ -1,4 +1,4 @@
-import type { BoardScope } from "./components/kanbanState"
+import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
   "profile", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
@@ -11,7 +11,7 @@ export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; q: string; agent: string | null }
+  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string }
   | { tab: "automations"; filter: AutomationFilter; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
@@ -23,7 +23,7 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "view", view: "all" }, q: "", agent: null }
+    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "" }
     case "automations": return { tab, filter: "all", q: "" }
     case "skills": return { tab, skillName: null, q: "" }
@@ -68,8 +68,8 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const view = params.get("view")
       const scope: BoardScope = folderId ? { kind: "project", folderId }
         : view === "unassigned" ? { kind: "unassigned" }
-        : { kind: "view", view: view === "active" || view === "attention" ? view : "all" }
-      return { tab: page, scope, q, agent: params.get("agent") || null }
+        : { kind: "all" }
+      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
     }
     case "bots": return { tab: page, q }
     case "automations": {
@@ -98,7 +98,7 @@ export function appRouteUrl(
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      else if (route.scope.view !== "all") params.set("view", route.scope.view)
+      if (route.layout === "list") params.set("layout", "list")
       break
     case "automations": if (route.filter !== "all") params.set("filter", route.filter); break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
