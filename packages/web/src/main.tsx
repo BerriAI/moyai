@@ -35,7 +35,7 @@ import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
-import { composerCommand, composerCommandHelp, type ComposerCommand } from "./composerCommands"
+import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -484,7 +484,11 @@ function App({ account, onAccountChange }: {
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
 
   const resolveCommandModel = (wanted: string) => {
-    if (!models.length) throw new Error("The model catalog hasn’t loaded yet — try again in a moment.")
+    if (!models.length) {
+      throw new Error(modelsLoading
+        ? "The model catalog is still loading — try again in a moment."
+        : "No models are available — reload the page or check the gateway connection.")
+    }
     const match = models.find(m => m.id.toLowerCase() === wanted.toLowerCase())
       ?? models.find(m => m.id.toLowerCase().split("/").at(-1) === wanted.toLowerCase())
     if (!match) throw new Error(`Couldn’t find model “${wanted}” in your catalog. Pick one from the Model dropdown.`)
@@ -520,8 +524,7 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice(`${current} Available agents: ${available}.`)
       return
     }
-    const wanted = command.harnessId.toLowerCase()
-    const target = harnesses.find(h => [h.id, h.slug, h.name].some(name => name.toLowerCase() === wanted))
+    const target = findHarness(harnesses, command.harnessId)
     if (!target) throw new Error(`Unknown agent “${command.harnessId}”. Available agents: ${available}.`)
     const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
     if (!activeSessionId) {

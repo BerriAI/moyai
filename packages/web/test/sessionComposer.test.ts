@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import test from "node:test"
 import React, { act } from "react"
 import { createServer } from "vite"
-import type { Session } from "@moyai/shared"
+import type { HarnessEntry, Session } from "@moyai/shared"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string) => { window: Window & typeof globalThis }
@@ -92,9 +92,17 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
     lastActiveAt: "2026-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
     ...over,
   })
-  const render = (current: Session) => act(() => root.render(React.createElement(SessionView, {
+  const claude: HarnessEntry = {
+    id: "claude", slug: "claude", name: "Claude Code", version: "1", adapterType: "acp",
+    command: "claude", args: [], nativeStatePaths: [], certified: true, description: "",
+    capabilities: {
+      acpVersion: "1", supportsLoadSession: true, supportsResume: true, supportsInterrupt: true,
+      supportsPermissions: true, supportsStreaming: true, supportsComputerUse: false,
+    },
+  }
+  const render = (current: Session, harnesses: HarnessEntry[] = []) => act(() => root.render(React.createElement(SessionView, {
     session: current, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [],
-    harnesses: [], models: [{ id: "test-model", provider: "test" }], modelsLoading: false,
+    harnesses, models: [{ id: "test-model", provider: "test" }], modelsLoading: false,
     selectedHarness: "claude", selectedModel: "test-model", mentionsEnabled: false,
     onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
     onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
@@ -124,15 +132,17 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   assert.equal(submit.mock.callCount(), 1)
 
   // While a turn runs, agent switches are refused like the disabled dropdown;
-  // model changes and the bare info form stay available.
+  // model changes, the bare info form, and the current agent (no switch — it
+  // only sets the model, like !model) stay available.
   submit.mock.resetCalls()
-  await render(session({ status: "running" }))
+  await render(session({ status: "running" }), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 0)
   assert.match(notice(), /running task/)
   await sendPrompt("!agent")
   await sendPrompt("!model test-model")
-  assert.equal(submit.mock.callCount(), 2)
+  await sendPrompt("!agent claude test-model")
+  assert.equal(submit.mock.callCount(), 3)
 
   // Idle non-bot sessions take both commands.
   submit.mock.resetCalls()

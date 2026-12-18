@@ -14,6 +14,15 @@ export type ComposerCommand =
 const keywords = new Set(["model", "agent", "harness", "help", "commands", "profile", "profiles", "allow", "revoke"])
 const slackOnly = new Set(["profile", "profiles", "allow", "revoke"])
 
+/** Resolves a typed agent name against the catalog by id, slug, or display name. */
+export function findHarness<H extends { id: string; slug: string; name: string }>(
+  harnesses: readonly H[],
+  wanted: string,
+): H | undefined {
+  const lowered = wanted.toLowerCase()
+  return harnesses.find(h => [h.id, h.slug, h.name].some(name => name.toLowerCase() === lowered))
+}
+
 export const composerCommandHelp = [
   "Composer commands (prefix with ! or /):",
   "!model — show the session’s agent and model · !model <model-id> — use another model from the next turn",

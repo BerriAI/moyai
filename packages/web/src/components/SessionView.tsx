@@ -1,7 +1,7 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { feedbackCommand } from "@moyai/shared"
-import { composerCommand } from "../composerCommands"
+import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -177,14 +177,16 @@ export function SessionView({
     const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
     // !model and !agent mirror the dropdowns' rules: unavailable in a bot chat
     // (those sessions always run the bot's configured agent and model), and no
-    // agent switch while a turn is running or Computer is open.
+    // agent switch while a turn is running or Computer is open. Naming the
+    // current agent switches nothing, so it stays allowed like !model.
     const command = composerCommand(trimmed, mentions)
     if (session && command && (command.action === "model" || command.action === "agent")) {
       if (session.isBotChat) {
         setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
         return
       }
-      if (command.action === "agent" && command.harnessId && (running || desktopBusy)) {
+      if (command.action === "agent" && command.harnessId && (running || desktopBusy)
+        && findHarness(harnesses, command.harnessId)?.id !== selectedHarness) {
         setSubmissionError(desktopBusy
           ? "Close Computer before switching agents."
           : "Wait for the running task to finish before switching agents.")
