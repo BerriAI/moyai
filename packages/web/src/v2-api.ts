@@ -328,6 +328,8 @@ export const api = {
     req<{ ok: boolean }>(`/api/automations/wakes/${id}`, { method: "DELETE" }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
+  deleteAutomation: (id: string) =>
+    req<{ ok: boolean }>(`/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>

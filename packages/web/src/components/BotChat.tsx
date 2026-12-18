@@ -1,0 +1,161 @@
+import React from "react"
+import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
+import type { Bot, BotActivity, Session } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
+import { api } from "../v2-api"
+import { AutomationsPanel } from "./AutomationsPanel"
+import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
+import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
+import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
+
+type BotView = "work" | "needs-you" | "settings"
+const settingsTabs = ["General", "Slack", "Automations"] as const
+function returningFromSlack() {
+  const query = new URLSearchParams(window.location.search)
+  return query.has("bot_slack") || query.has("bot_slack_error")
+}
+
+export function useBotChatView(botId: string | undefined, revision: string) {
+  const [bot, setBot] = React.useState<Bot>()
+  const [activity, setActivity] = React.useState<BotActivity>()
+  const [error, setError] = React.useState("")
+  const [botError, setBotError] = React.useState("")
+  const [loadingMore, setLoadingMore] = React.useState(false)
+  const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack() ? "settings" : null)
+  const interacted = React.useRef(false)
+  const request = React.useRef(0)
+  const select = (next: BotView | null) => { interacted.current = true; setView(next) }
+  const refresh = React.useCallback(async (offset = 0) => {
+    if (!botId) return
+    const id = ++request.current
+    setLoadingMore(offset > 0)
+    try {
+      const data = await api.botActivity(botId, offset)
+      if (request.current !== id) return
+      setActivity(old => offset && old ? { ...data, work: [...new Map([...old.work, ...data.work].map(row => [row.id, row])).values()] } : data)
+      if (data.workCount && !interacted.current) {
+        interacted.current = true
+        setView(current => current ?? "work")
+      }
+      setError("")
+    } catch (cause) { if (request.current === id) setError(errorMessage(cause)) }
+    finally { if (request.current === id) setLoadingMore(false) }
+  }, [botId])
+  const loadBot = React.useCallback(async () => {
+    if (!botId) return
+    try {
+      const found = (await api.listBots()).bots.find(item => item.id === botId)
+      if (!found) throw new Error("Bot not found.")
+      setBot(found)
+      setBotError("")
+    } catch (cause) { setBotError(errorMessage(cause)) }
+  }, [botId])
+  React.useEffect(() => { void loadBot() }, [loadBot])
+  React.useEffect(() => {
+    if (!botId) return
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 10000)
+    return () => { window.clearInterval(timer); request.current++ }
+  }, [botId, revision, refresh])
+  return { bot, setBot, activity, view, select, refresh, loadBot, error, botError, loadingMore }
+}
+
+type BotChatView = ReturnType<typeof useBotChatView>
+
+export function BotChatControls({ model }: { model: BotChatView }) {
+  return <div className="bot-chat-controls">
+    <Button variant={model.view === "work" ? "secondary" : "ghost"} size="sm" aria-expanded={model.view === "work"}
+      onClick={() => model.select(model.view === "work" ? null : "work")}><ClipboardList />Work{model.activity && <span className="bot-count">{model.activity.workCount}</span>}</Button>
+    <Button variant={model.view === "needs-you" ? "secondary" : "ghost"} size="sm" aria-expanded={model.view === "needs-you"}
+      onClick={() => model.select(model.view === "needs-you" ? null : "needs-you")}><CheckCircle2 />Needs you{model.activity && <span className="bot-count">{model.activity.pendingApprovals.length}</span>}</Button>
+    <Button variant="ghost" size="sm" onClick={() => model.select("settings")}><Settings />Settings</Button>
+  </div>
+}
+
+export function BotChatSurface({ model, session, sessions, onOpenSession, onReview }: {
+  model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
+  onReview: (sessionId: string, approvalId: string) => void
+}) {
+  const { activity, bot, error, view, select, refresh } = model
+  const [filter, setFilter] = React.useState<WorkFilter>("all")
+  const [task, setTask] = React.useState(false)
+  if (!view) return null
+  if (view === "settings") return <BotSettings model={model} session={session} sessions={sessions} onOpenSession={onOpenSession} />
+  const work = filterBotWork(activity?.work ?? [], filter)
+  const needsYou = view === "needs-you"
+  const title = needsYou ? "Needs you" : "Work"
+  return <aside className="bot-work-panel" aria-label={title}>
+    <div className="bot-work-heading"><h2>{title}</h2>
+      {!needsYou && bot?.enabled && bot.maxChildSessions > 0 && <Button size="sm" onClick={() => setTask(true)}><Plus />New task</Button>}
+    </div>
+    {(error || model.botError) && <ErrorNotice>{error ? `${needsYou ? "Couldn’t load approvals" : "Couldn’t load work"}. ${error}` : model.botError}
+      <Button variant="ghost" size="sm" onClick={() => { void refresh(); void model.loadBot() }}>Retry</Button>
+    </ErrorNotice>}
+    {!activity && !error ? <p className="management-muted" role="status">{needsYou ? "Loading approvals…" : "Loading work…"}</p> : activity && (needsYou
+      ? activity.pendingApprovals.length ? <ul className="bot-work-list">{activity.pendingApprovals.map(approval => <li key={approval.id}>
+        <div><strong>{approval.summary}</strong><small>{approval.sessionTitle}</small></div>
+        <Button variant="outline" size="sm" onClick={() => { select(null); onReview(approval.sessionId, approval.id) }}>Review approval</Button>
+      </li>)}</ul> : <EmptyState icon={CheckCircle2} title="Nothing needs your approval" description="Requests from this bot and its work appear here." />
+      : <>
+        <div className="management-filters" role="group" aria-label="Filter work">
+          {(["all", "working", "done"] as const).map(value => <button key={value} aria-pressed={filter === value}
+            onClick={() => setFilter(value)}>{value === "all" ? "All" : value === "working" ? "Working" : "Done"}</button>)}
+        </div>
+        {work.length ? <ul className="bot-work-list">{work.map(item => <li key={item.id}>
+          <div><strong>{item.title.replace(/^\[Auto\] /, "")}</strong><small>{item.automationId && "Automation · "}{workStatus[item.status]}</small></div>
+          <Button variant="outline" size="sm" onClick={() => onOpenSession(item.id)}>Open</Button>
+        </li>)}</ul> : <EmptyState icon={ClipboardList} title={activity.workCount ? "No work matches this filter" : "No work yet"}
+          description={activity.workCount ? "Try another filter or load more work." : "Message the bot or start a task."} />}
+        {activity.work.length < activity.workCount && <Button variant="outline" disabled={model.loadingMore} onClick={() => void refresh(activity.work.length)}>Load more</Button>}
+      </>)}
+    {task && bot && <BotTaskDialog bot={bot} sessionId={session.id} onClose={() => setTask(false)} onStarted={() => { void refresh() }} />}
+  </aside>
+}
+
+function BotSettings({ model, session, sessions, onOpenSession }: {
+  model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
+}) {
+  const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack() ? "Slack" : "General")
+  const [edit, setEdit] = React.useState(false)
+  const [confirm, setConfirm] = React.useState(false)
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const { bot, setBot, select } = model
+  const owner = bot?.ownerId === session.userId
+  function saved(next: Bot) {
+    setBot(next)
+    window.dispatchEvent(new Event("moyai:bots-updated"))
+  }
+  async function archive() {
+    if (!bot || busy) return
+    setBusy(true); setError("")
+    try { saved((await api.updateBot(bot, { enabled: false })).bot); setConfirm(false) }
+    catch (cause) { setError(errorMessage(cause)) }
+    finally { setBusy(false) }
+  }
+  return <>
+    <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
+      onOpenChange={open => { if (!open) select(null) }} footer={<Button variant="outline" onClick={() => select(null)}>Back to bot</Button>}>
+      <div className="management-filters" role="group" aria-label="Bot settings">
+        {settingsTabs.map(label => <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
+      </div>
+      {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
+        : <p className="management-muted" role="status">Loading settings…</p>
+        : tab === "General" ? <div className="bot-general">
+          <dl><dt>Name</dt><dd>{bot.name}</dd><dt>Description</dt><dd>{bot.description || "No description"}</dd>
+            <dt>Instructions</dt><dd className="bot-instructions-preview">{bot.systemPrompt || "No instructions"}</dd></dl>
+          {owner ? <div className="bot-empty-actions"><Button onClick={() => setEdit(true)}>Edit general settings</Button>
+            {bot.enabled && <Button variant="outline" onClick={() => setConfirm(true)}>Archive bot</Button>}</div>
+            : <p className="management-muted">Only the owner can edit this bot.</p>}
+          {!bot.enabled && <p className="management-muted">This bot is archived. Restore it from All Bots.</p>}
+        </div> : tab === "Slack" ? <BotSlack botId={bot.id} sessionId={session.id} owner={owner} />
+        : <AutomationsPanel scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
+    </ManagementDialog>
+    {edit && bot && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}
+    {confirm && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setConfirm(false) }}
+      footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void archive()}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>
+      <p>This stops new work. Existing sessions and the Slack app stay in place.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
+    </ManagementDialog>}
+  </>
+}

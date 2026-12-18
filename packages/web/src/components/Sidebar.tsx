@@ -21,7 +21,7 @@ import "./sidebar.css"
 const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
-  ["bots", "Bots", Bot],
+  ["bots", "All Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
   ["integrations", "Integrations", Plug],
@@ -269,7 +269,7 @@ export function Sidebar({
         onOrganized={onOrganized}
       />
     </SidebarPane>}
-    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
+    {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
