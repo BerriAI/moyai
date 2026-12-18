@@ -222,18 +222,18 @@ export function SessionView({
     // current agent switches nothing, so it stays allowed like !model.
     if (session && command && (command.action === "model" || command.action === "agent")) {
       if (session.isBotChat) {
-        setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
+        setSubmissionError(`!${command.action === "agent" ? "harness" : command.action} is unavailable here — this bot chat always uses the bot’s configured harness and model. Change them in the bot’s settings.`)
         return
       }
       if (command.action === "agent" && command.harnessId && !harnesses.length) {
-        setSubmissionError("The agent list is unavailable. Wait for it to load or reload the page.")
+        setSubmissionError("The harness list is unavailable. Wait for it to load or reload the page.")
         return
       }
       if (command.action === "agent" && command.harnessId && (running || desktopBusy)
         && findHarness(harnesses, command.harnessId)?.id !== selectedHarness) {
         setSubmissionError(desktopBusy
-          ? "Close Computer before switching agents."
-          : "Wait for the running task to finish before switching agents.")
+          ? "Close Computer before switching harnesses."
+          : "Wait for the running task to finish before switching harnesses.")
         return
       }
     }
@@ -307,8 +307,8 @@ export function SessionView({
               { value: "", label: "No project" },
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
-          {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
-            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
+          {harnesses.length > 0 && <SearchSelect compact label="Harness" value={session?.harnessId ?? selectedHarness}
+            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching harnesses" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}

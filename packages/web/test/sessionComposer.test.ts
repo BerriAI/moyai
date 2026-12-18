@@ -211,6 +211,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 0)
   assert.match(notice(), /bot chat/)
+  assert.match(notice(), /!harness .* configured harness and model/)
   await sendPrompt("!help")
   assert.equal(submit.mock.callCount(), 1)
 
@@ -234,7 +235,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await render(session({}))
   await sendPrompt("!agent Custom ACP Harness")
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /agent list is unavailable/)
+  assert.match(notice(), /harness list is unavailable/)
   await render(session({}), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 1)

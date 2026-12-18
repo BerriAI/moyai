@@ -8,7 +8,7 @@ Connect your LiteLLM gateway to give Moyai models and MCP tools.
 2. Give the team access to the models and [register and grant access to MCP servers](https://docs.litellm.ai/docs/mcp) in LiteLLM. Choose a model the team can access under **Settings → Session defaults**, or set `gateway.defaultModel` at install time.
 3. Sign in to Moyai. Check the model picker in a new chat, then open **Integrations → Connectors** to verify the MCP servers. Try a tool in a chat with a harness that supports HTTP MCP.
 
-Automations run with the owner's gateway access. The default agent can use the owner's connected MCP tools. To limit an automation to specific tools, choose a bot and select **Settings → Tools → Manual** in that bot's chat. The selection applies to your chats, delegated tasks and automations with that bot, including **Run now**, schedules and webhooks. Clearing the selection disables gateway MCP tools for the bot.
+Automations run with the owner's gateway access. The default harness can use the owner's connected MCP tools. To limit an automation to specific tools, choose a bot and select **Settings → Tools → Manual** in that bot's chat. The selection applies to your chats, delegated tasks and automations with that bot, including **Run now**, schedules and webhooks. Clearing the selection disables gateway MCP tools for the bot.
 
 To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-url` with the install script). For a shared key, create a Kubernetes Secret with a scoped `LITELLM_API_KEY` and set `gateway.existingSecret` to its name; the script does this when `LITELLM_API_KEY` is set in its environment.
 

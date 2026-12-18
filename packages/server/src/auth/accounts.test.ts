@@ -315,7 +315,7 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["warp"] })).statusCode, 400)
     const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "custom"] })
     assert.equal(everything.statusCode, 400)
-    assert.match(everything.json().error, /At least one agent harness must stay enabled\./)
+    assert.match(everything.json().error, /At least one harness must stay enabled\./)
     const duplicated = await call("PUT", path, admin,
       { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "custom", "claude-code"] })
     assert.equal(duplicated.statusCode, 400)
