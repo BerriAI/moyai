@@ -41,3 +41,10 @@ test("prompts and skill invocations never become composer commands", () => {
   assert.deepEqual(composerCommand("/model x", [{ kind: "connector", start: 0, name: "model" }]),
     { action: "model", modelId: "x" })
 })
+
+test("agent display names can include spaces with or without a model", () => {
+  const agents = [{ id: "claude", slug: "claude", name: "Claude Code" }]
+  assert.deepEqual(composerCommand("!agent Claude Code", [], agents), { action: "agent", harnessId: "claude" })
+  assert.deepEqual(composerCommand("/harness claude code test/model", [], agents),
+    { action: "agent", harnessId: "claude", modelId: "test/model" })
+})

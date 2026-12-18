@@ -106,7 +106,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
     },
   }
   const render = (current: Session, harnesses: HarnessEntry[] = []) => act(() => root.render(React.createElement(SessionView, {
-    session: current, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [],
+    session: current, queuesFollowUps: false, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [],
     harnesses, models: [{ id: "test-model", provider: "test" }], modelsLoading: false,
     selectedHarness: "claude", selectedModel: "test-model", mentionsEnabled: false,
     onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
@@ -146,8 +146,10 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   assert.match(notice(), /running task/)
   await sendPrompt("!agent")
   await sendPrompt("!model test-model")
-  await sendPrompt("!agent claude test-model")
-  assert.equal(submit.mock.callCount(), 3)
+  await sendPrompt("!agent Claude Code test-model")
+  await sendPrompt("/help")
+  await sendPrompt("ordinary follow-up")
+  assert.equal(submit.mock.callCount(), 4)
 
   // Idle non-bot sessions take both commands.
   submit.mock.resetCalls()

@@ -579,7 +579,7 @@ function App({ account, onAccountChange }: {
       return
     }
     // !model, !agent and !help act on this session instead of starting a turn.
-    const command = composerCommand(prompt, mentions)
+    const command = composerCommand(prompt, mentions, harnesses)
     if (command) {
       await runComposerCommand(command)
       return

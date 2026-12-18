@@ -122,7 +122,14 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const trimmed = prompt.trim()
+  const leading = prompt.length - prompt.trimStart().length
+  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const command = composerCommand(trimmed, mentions, harnesses)
+  // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
+  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
+  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing",
+    queuesFollowUps: local ? true : queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(prompt, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
@@ -164,7 +171,6 @@ export function SessionView({
   const delegate = useDelegateTask()
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
-    const trimmed = prompt.trim()
     if (awaitingModels) return
     if (!acceptsSubmission(prompt, flags, background)) {
       const reason = submissionRefusal(prompt, flags, background)
@@ -174,13 +180,10 @@ export function SessionView({
       }
       return
     }
-    const leading = prompt.length - prompt.trimStart().length
-    const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
     // !model and !agent mirror the dropdowns' rules: unavailable in a bot chat
     // (those sessions always run the bot's configured agent and model), and no
     // agent switch while a turn is running or Computer is open. Naming the
     // current agent switches nothing, so it stays allowed like !model.
-    const command = composerCommand(trimmed, mentions)
     if (session && command && (command.action === "model" || command.action === "agent")) {
       if (session.isBotChat) {
         setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
