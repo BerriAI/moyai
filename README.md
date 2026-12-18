@@ -301,6 +301,8 @@ In the web composer, type `!help` or `/help` to see the available commands. Both
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 
+To continue a web chat in Slack, open the session’s **… → Sync with Slack** menu. Choose **Direct message (you)** or a workspace channel you and Moyai both belong to. Moyai posts the session title and link. Reply in that thread to continue with the same context. Use **View Slack conversation** to return to the thread.
+
 Web chat stays private, even in a session you started in Slack. To share something, ask Moyai to post in a channel you and the bot both belong to. With LiteLLM sign-in, you can enable personal Gateway tools when you link Slack.
 
 Ask Moyai to find a phrase or filename in a channel or thread. From a workspace channel, it can also search public channels in that workspace that you and the bot both belong to. From a DM or web chat, you can also search private channels you share with the bot. Slack Connect requests stay in the original channel. Moyai does not index your workspace or search DMs.

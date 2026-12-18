@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
@@ -151,6 +152,22 @@ export interface SlackThreadPage {
   /** Turn IDs keyed by Slack timestamp for sessions created before message attribution. */
   turns?: Record<string, string>
 }
+
+// Slack turns can resume personal chats, but cannot run as a bot or a background task.
+// A saved backlog draft is excluded: a Slack reply would start the task without it.
+export function canSyncToSlack(session: Session) {
+  return session.status !== "archived" && !session.botId && !session.isBotChat &&
+    !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
+}
+
+export const SlackSyncRequest = z.object({
+  channel: z.union([z.literal("dm"), z.string().regex(/^[CG][A-Z0-9]{1,31}$/)]),
+}).strict()
+export type SlackSyncRequest = z.infer<typeof SlackSyncRequest>
+export type SlackSync =
+  | { state: "setup" | "link" }
+  | { state: "synced"; url: string }
+  | { state: "ready"; title: string; workspace: string; allowOrganization: boolean; channels: Array<{ id: string; name: string }> | null }
 
 export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | "clientSecretSet" | "signingSecretSet" | "deploymentCredentials">) {
   const secretField = (saved: boolean) => ({

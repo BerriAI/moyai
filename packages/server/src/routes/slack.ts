@@ -6,7 +6,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
-import { managerCallback } from "@moyai/shared"
+import { managerCallback, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
@@ -162,6 +162,20 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack/threads", async request => ({
       sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
     }))
+    const sync = "/api/integrations/slack/threads/:id/sync"
+    routes.get<{ Params: { id: string } }>(sync, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      if (!slack) return { state: "setup" }
+      return slack.sessionSync(getRequestUser(request, config)!, request.params.id)
+    })
+    routes.post<{ Params: { id: string } }>(sync, {
+      bodyLimit: 1024, config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+    }, async request => {
+      if (!slack) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+      const parsed = SlackSyncRequest.safeParse(request.body)
+      if (!parsed.success) throw new WorkspaceError("Choose your direct messages or a Slack channel.")
+      return slack.sessionSync(getRequestUser(request, config)!, request.params.id, parsed.data)
+    })
     const managerCookie = "moyai_bot_slack_state"
     routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
       if (!slack) return { available: false }
