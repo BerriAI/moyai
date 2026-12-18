@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -91,6 +91,15 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     if (!body.success) return reply.status(400).send({ error: "Enter a GitHub webhook signing secret or explicitly clear it." })
     await service.saveWebhookSecret(body.data.secret)
     return { configured: body.data.secret !== null, url: `${requestOrigin(request, config)}${webhookPath}` }
+  })
+
+  app.post(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const secret = randomBytes(32).toString("hex")
+    await service.saveWebhookSecret(secret)
+    return reply.header("Cache-Control", "no-store").send({ configured: true, url: `${requestOrigin(request, config)}${webhookPath}`, secret })
   })
 
   app.get("/api/github/install/start", async (request, reply) => {

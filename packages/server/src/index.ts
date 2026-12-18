@@ -34,6 +34,7 @@ import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerCredentialRoutes } from "./routes/credentials.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -154,7 +155,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       (userId, revision) => gateway.listModels(userId, revision, "sender"),
     )
     : undefined
-  if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
+  if (slack) {
+    tools = new SlackTools(store, config.sessionSecret, slack)
+    orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+  }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
     : undefined
@@ -269,6 +273,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
+import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
@@ -30,6 +31,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
+  const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
@@ -59,8 +61,50 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
-  return { window, container, form, render, renderCatalog, submit, startBacklog }
+  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
+  return { window, container, form, render, renderCatalog, renderGitHub, submit, startBacklog }
 }
+
+test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
+  let configured = false
+  let generated: string | undefined
+  const url = "https://moyai.example.test/hooks/github"
+  const copied = t.mock.fn(async (_value: string) => {})
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (!path.endsWith("/github/webhook")) return Response.json({ installed: false, available: false })
+    if (init?.method !== "POST") return Response.json({ configured, url })
+    configured = true
+    generated = randomBytes(32).toString("hex")
+    return Response.json({ configured, url, secret: generated })
+  })
+  const { window, renderGitHub } = await sessionView(t)
+  const clipboard = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: Object.assign(window.navigator, { clipboard: { writeText: copied } }) })
+  t.after(() => clipboard ? Object.defineProperty(globalThis, "navigator", clipboard) : Reflect.deleteProperty(globalThis, "navigator"))
+  const click = async (name: string) => {
+    const button = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === name || button.getAttribute("aria-label") === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+  const secret = () => document.querySelector<HTMLInputElement>('input[aria-label="Generated signing secret"]')
+  await renderGitHub()
+  await click("Set up webhook")
+  assert.equal(secret(), null)
+  assert.equal(document.querySelector("details summary")?.textContent, "Use an existing secret")
+  await click("Generate secret")
+  assert.ok(generated && secret()?.value === generated)
+  await click("Copy generated signing secret")
+  assert.ok(copied.mock.calls[0]?.arguments[0] === generated)
+  await click("Done")
+  assert.equal(secret(), null)
+  await click("Manage webhook")
+  assert.equal(secret(), null)
+  const previous = generated
+  await click("Rotate secret")
+  assert.ok(generated !== previous && secret()?.value === generated)
+  await click("Close dialog")
+  assert.equal(secret(), null)
+})
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))

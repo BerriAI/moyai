@@ -135,6 +135,9 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
+  changeSecret: (name: string, value: string | null) =>
+    req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
@@ -191,6 +194,9 @@ export const api = {
     method: "PUT", body: JSON.stringify(credentials),
   }),
   githubWebhookSettings: () => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook"),
+  generateGitHubWebhookSecret: () => req<{ configured: true; url: string; secret: string }>("/api/admin/integrations/github/webhook", {
+    method: "POST",
+  }),
   saveGitHubWebhookSecret: (secret: string | null) => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook", {
     method: "PUT", body: JSON.stringify({ secret }),
   }),

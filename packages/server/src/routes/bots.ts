@@ -209,6 +209,7 @@ export function registerBotRoutes(
     const selection = await skills.select(user.id, task.prompt, mentions)
     const result = await orchestrator.startTask({
       ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,
+      initiator: { source: "web", userId: user.id },
     })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
