@@ -1520,7 +1520,15 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   team = "team-one"
   const third = await login.identify(await signIn())
   const refused = /linked to your Slack profile/
-  await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
+  // Another account's request heals the link just after this confirmation first reads
+  // it. That request is refused, and the person's own confirmation still succeeds.
+  const readGrant = store.getGatewayGrant.bind(store)
+  const reads = t.mock.method(store, "getGatewayGrant", async (key: string) => {
+    const row = await readGrant(key)
+    reads.mock.restore()
+    await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
+    return row
+  })
   assert.equal(await workspace.messages.confirmSignIn(installation, token, third), "U2")
   await mention("after confirming")
   assert.equal(starts.length, 4)
@@ -1528,9 +1536,28 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
 
   // A working link never moves: a newer sign-in under another team cannot take it over.
   team = "team-two"
-  await assert.rejects(workspace.messages.confirmSignIn(installation, token, await login.identify(await signIn())), refused)
+  const other = await login.identify(await signIn())
+  await assert.rejects(workspace.messages.confirmSignIn(installation, token, other), refused)
   await mention("still the first team")
   assert.equal(starts.at(-1)?.teamId, "team-one")
+
+  // The first team's sign-in lapses once more. The confirmation heals the link while
+  // a mention is about to do the same: the mention still runs instead of asking again.
+  rejected = true
+  now += 550_000
+  await mention("lapsed a third time")
+  const latest = delivered.at(-1)!.text.match(/slack_sign_in=([\w.-]+)/)![1]
+  rejected = false
+  const writeGrant = store.updateGatewayGrant.bind(store)
+  const writes = t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof writeGrant>) => {
+    if (args[0].includes(":sender:")) {
+      writes.mock.restore()
+      assert.equal(await workspace.messages.confirmSignIn(installation, latest, other), "U2")
+    }
+    return writeGrant(...args)
+  })
+  await mention("racing the confirmation")
+  assert.equal(starts.at(-1)?.teamId, "team-two")
 })
 
 test("signed Slack requests distinguish an expired sign-in from an account replaced in flight", async t => {
