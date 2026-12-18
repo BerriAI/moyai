@@ -367,6 +367,13 @@ describe("inbound trigger verification", () => {
     const service = new AutomationService(config, store, scheduler)
     const updated = await service.update("alice", legacy.id, { name: "Legacy hook renamed" })
     assert.equal(updated.webhookToken, null)
+    await service.update("alice", legacy.id, { webhookProvider: "slack" })
+    const converted = await service.update("alice", legacy.id, { webhookProvider: "webhook" })
+    assert.ok(converted.webhookToken)
+    assert.ok(service.webhookUrl(converted)?.endsWith("/hooks/automations/" + legacy.id))
+    const paused = await service.update("alice", legacy.id, { enabled: false })
+    assert.equal(paused.webhookToken, null)
+    assert.ok((await store.getAutomation(legacy.id))?.webhookToken === converted.webhookToken)
   })
 
   it("releases scoped webhook deduplication and returns 503 when background trigger returns null", async () => {
@@ -377,8 +384,12 @@ describe("inbound trigger verification", () => {
     const scheduler = {
       schedule: async () => {},
       unschedule: async () => {},
-      trigger: async () => {
+      trigger: async (...args: Parameters<AutomationScheduler["trigger"]>) => {
         attempts += 1
+        if (attempts === 3) {
+          args[5]?.()
+          return null
+        }
         return attempts === 1 ? null : "session-retry-after-null"
       },
     } as unknown as AutomationScheduler
@@ -415,6 +426,15 @@ describe("inbound trigger verification", () => {
       assert.equal(second.statusCode, 200)
       assert.equal(second.json().deduplicated, false)
       assert.deepEqual(second.json().triggeredSessions, ["session-retry-after-null"])
+      const busy = () => app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "busy" },
+        payload: { event: "deploy" },
+      })
+      assert.equal((await busy()).statusCode, 200)
+      assert.equal((await busy()).json().deduplicated, true)
+      assert.equal(attempts, 3)
     } finally { await app.close() }
   })
 

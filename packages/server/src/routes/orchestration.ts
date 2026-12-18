@@ -209,7 +209,7 @@ export function registerOrchestration(
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         const automation = await automations.update(caller.userId, id, patch)
-        return { automation }
+        return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
 
       registerTool("delete_automation", {

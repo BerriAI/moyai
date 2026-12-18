@@ -345,33 +345,24 @@ export function registerIntegrationRoutes(
       // A newline cannot appear in an HTTP delivery header, so a shared
       // webhook ID can never occupy a scoped delivery's receipt.
       const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
-      const isNew = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
-      if (!isNew) {
-        return reply.status(200).send({ ok: true, deduplicated: true, deliveryId: rawDelivery })
+      if (await store.hasWebhookDelivery(deliveryKey)) {
+        return { ok: true, deduplicated: true, deliveryId: rawDelivery }
       }
       if (!matchesAutomationTrigger(auto, "webhook", body)) {
+        await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
         return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
       }
-      try {
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
-        if (!sessionId) {
-          await store.deleteWebhookDelivery(deliveryKey)
-          return reply.status(503).send({
-            ok: false,
-            deduplicated: false,
-            deliveryId: rawDelivery,
-            triggeredSessions: [],
-          })
-        }
-        return {
-          ok: true,
-          deduplicated: false,
-          deliveryId: rawDelivery,
-          triggeredSessions: [sessionId],
-        }
-      } catch (error) {
-        await store.deleteWebhookDelivery(deliveryKey)
-        throw error
+      // Admission serializes identical operation keys across replicas. Only
+      // acknowledge a duplicate after the original task has committed.
+      let busy = false
+      const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, () => { busy = true })
+      if (!sessionId && !busy) {
+        return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
+      }
+      const first = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+      return {
+        ok: true, deduplicated: !first, deliveryId: rawDelivery,
+        triggeredSessions: first && sessionId ? [sessionId] : [],
       }
     })
   })

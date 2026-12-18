@@ -938,7 +938,11 @@ export class SessionOrchestrator {
       const admission = await admitTask(store, { ...input, teamId })
       if (admission !== "admitted") {
         if (admission === "concurrency" && automation) {
+          input.onConcurrencySkip?.()
+          const current = await store.getAutomation(automation.id)
+          const pending = current?.lastRunStatus === "running" || current?.lastRunStatus === "skipped_concurrency"
           await store.recordAutomationOutcome(automation.id, {
+            lastRunSessionId: pending ? current.lastRunSessionId : null,
             attempt: input.automationAttempt,
             lastRunStatus: "skipped_concurrency",
             lastRunError: "Skipped because a previous run is still active.",
@@ -997,7 +1001,8 @@ export class SessionOrchestrator {
         await store.recordAutomationOutcome(automation.id, {
           lastRunAt: new Date().toISOString(),
           lastRunSessionId: session.id,
-          attempt: input.automationAttempt,
+          // Allocate the run's sequence here, under the admission lock. A
+          // slow login may have let a later request reach admission first.
           lastRunStatus: "running",
           lastRunError: null,
         })

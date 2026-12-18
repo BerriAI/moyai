@@ -10,6 +10,7 @@ export interface TaskRequest {
   parentRunId?: string
   bot?: Bot
   automation?: Automation
+  onConcurrencySkip?: () => void
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean

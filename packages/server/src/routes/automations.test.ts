@@ -360,6 +360,18 @@ describe("automation management", () => {
     }
   })
 
+  it("keeps a pending completion linked across a skip and a failed start", async t => {
+    const context = setup(async () => { throw new SignInRequired() })
+    t.after(context.close)
+    const auto = automation({ lastRunStatus: "skipped_concurrency", lastRunSessionId: "finishing" })
+    await context.store.upsertAutomation(auto)
+    await context.scheduler.trigger(auto, undefined, "retry", true)
+    await context.store.recordAutomationOutcome(auto.id, { expectedSessionId: "finishing", lastRunStatus: "succeeded" })
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "succeeded")
+    assert.match(saved?.lastStartError ?? "", /Sign in/)
+  })
+
   it("keeps a newer completed run when an earlier start fails late", async t => {
     const auto = automation()
     const context = setup(async () => {

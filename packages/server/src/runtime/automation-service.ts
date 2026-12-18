@@ -204,7 +204,8 @@ export class AutomationService {
     const saved = await this.save(auto, current)
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
-    return saved
+    // Disclose a newly issued credential once, never on ordinary edits.
+    return needsToken && !wasWebhook ? saved : { ...saved, webhookToken: null }
   }
 
   async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
