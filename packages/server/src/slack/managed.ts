@@ -29,6 +29,7 @@ type Installation = { claim: string; expires: number; app: ManagedApp | null }
 type InstallResult = { name: string; appId: string } | { url: string }
 
 const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
+const claimPollInterval = 250
 const purpose = "slack:manager-oauth"
 
 export class ManagedApps {
@@ -219,7 +220,7 @@ export class ManagedApps {
     // Reserve across replicas, but never hold a database transaction during Slack calls.
     const pending: Installation = { claim: randomUUID(), expires: 0, app: null }
     let migrate = false
-    const waitUntil = Date.now() + 5_000
+    let waitUntil: number | undefined
     while (true) {
       let contended = false
       await this.store.updateGatewayGrant(key, async raw => {
@@ -227,6 +228,7 @@ export class ManagedApps {
         if (raw && !current) throw new WorkspaceError("Couldn’t read this bot’s Slack setup.")
         if (current && "claim" in current && current.expires > Date.now()) {
           if (!waitForMigration) throw new WorkspaceError("This bot is already being added to Slack. Try again shortly.", 409)
+          waitUntil ??= current.expires + claimPollInterval
           contended = true
           return raw
         }
@@ -237,8 +239,10 @@ export class ManagedApps {
         return this.box.seal(key, pending)
       })
       if (!contended) break
-      if (Date.now() >= waitUntil) throw new WorkspaceError("This bot’s Slack update is still running. Try again shortly.", 409)
-      await delay(250)
+      if (waitUntil !== undefined && Date.now() >= waitUntil) {
+        throw new WorkspaceError("This bot’s Slack update is still running. Try again shortly.", 409)
+      }
+      await delay(claimPollInterval)
     }
     if (pending.app?.botToken && !migrate) return { name: pending.app.name, appId: pending.app.appId }
     const save = (done: boolean) => this.store.updateGatewayGrant(key, async raw => {

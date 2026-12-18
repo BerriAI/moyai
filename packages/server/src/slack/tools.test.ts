@@ -2407,6 +2407,7 @@ test("legacy managed manifest migration preserves Slack settings and only reinst
 
 test("opening Slack settings and reauthorizing share one in-flight managed migration", async t => {
   const { store, workspace, sessions, controls } = await fixture(t)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
@@ -2441,6 +2442,23 @@ test("opening Slack settings and reauthorizing share one in-flight managed migra
   const start = workspace.managed.start(owner, bot.id, chat.id)
   const nonce = new URL(auth.url).searchParams.get("state")!
   const callback = workspace.managed.complete(owner, "example-local", nonce, auth.cookie)
+  let firstPoll!: () => void
+  const polling = new Promise<void>(resolve => { firstPoll = resolve })
+  let secondPoll!: () => void
+  const repolling = new Promise<void>(resolve => { secondPoll = resolve })
+  let attempts = 0
+  const updateGrant = store.updateGatewayGrant.bind(store)
+  t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof updateGrant>) => {
+    try {
+      await updateGrant(...args)
+    } finally {
+      if (args[0] === key) {
+        attempts++
+        if (attempts === 1) firstPoll()
+        if (attempts === 2) secondPoll()
+      }
+    }
+  })
   const remoteCallback = replica.managed.complete(owner, "example-remote", nonce, auth.cookie)
   const results = Promise.all([start, callback, remoteCallback])
   const settled = Promise.race([start, callback, remoteCallback]).then(() => true, () => true)
@@ -2450,6 +2468,9 @@ test("opening Slack settings and reauthorizing share one in-flight managed migra
     assert.equal((await workspace.managed.status(owner, bot.id)).migrating, true)
     assert.equal((await replica.managed.status(owner, bot.id, true)).migrating, true)
     assert.equal(await Promise.race([settled, delay(0, false)]), false)
+    assert.equal(await Promise.race([settled, polling.then(() => false)]), false)
+    t.mock.timers.tick(6_000)
+    assert.equal(await Promise.race([settled, repolling.then(() => delay(0, false))]), false)
   } finally {
     release()
   }
