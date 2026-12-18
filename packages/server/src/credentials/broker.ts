@@ -165,15 +165,20 @@ export class CredentialBroker {
     const operation = this.pullRequestOperation(input)
     const id = createHash("sha256").update(JSON.stringify([run.id, original.initiatorUserId, operation])).digest("hex")
     const key = `pr-handoff:${run.sessionId}:${id}`
-    const createdAt = Date.now()
-    const action = { id, requestingRunId: run.id, userId: original.initiatorUserId!, input, createdAt, expires: createdAt + 15 * 60_000 }
     let created = false
+    let pending = false
     await this.store.updateGatewayGrant(key, async raw => {
-      if (raw) return raw
+      const existing = this.box.open<PendingPullRequest>(key, raw)
+      if (raw && (!existing || existing.consumed)) return raw
+      pending = true
+      const createdAt = Date.now()
+      if (existing && existing.expires > createdAt) return raw
       created = true
-      return this.box.seal(key, action)
+      return this.box.seal(key, {
+        id, requestingRunId: run.id, userId: original.initiatorUserId!, input, createdAt, expires: createdAt + 15 * 60_000,
+      })
     })
-    return { id, created }
+    return { id, created, pending }
   }
 
   async pendingPullRequests(run: Run) {

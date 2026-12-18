@@ -2140,6 +2140,35 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(submitted.orchestration, undefined)
   })
 
+  it("retries a failed handoff notice without duplicating the requested action", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the requester's account")
+    const [original] = await server.store.listRuns(sessionId)
+    const session = (await server.store.getSession(sessionId))!
+    const run = await server.store.createRun({
+      ...original, id: "participant-run", operationKey: "participant-operation", status: "running",
+      initiatorUserId: "participant", initiatorSource: "slack", finishedAt: null,
+      startedAt: new Date(Date.parse(original.startedAt) + 1).toISOString(),
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    })
+    const notices: string[] = []
+    server.orchestrator.notifyCredentialHandoff = async (_session, target, message) => {
+      assert.equal(target.id, original.id)
+      notices.push(message)
+      if (notices.length === 1) throw new Error("Slack delivery failed")
+    }
+    const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
+      baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
+    const first = await server.orchestrator.openPullRequestFromRun(run, input)
+    assert.ok("actionId" in first)
+    assert.deepEqual(await server.orchestrator.openPullRequestFromRun(run, input), first)
+    assert.equal(notices.length, 2)
+    assert.equal(notices[1], notices[0])
+    assert.ok(notices[1].endsWith(`approve pr ${first.actionId}`))
+    const events = await server.store.listEvents(sessionId)
+    assert.equal(events.filter(event => event.payload.code === "credential_handoff_required").length, 1)
+  })
+
   it("stores legacy progress-only completions without final segment metadata", async t => {
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Inspect the repo")

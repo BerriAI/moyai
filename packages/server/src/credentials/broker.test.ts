@@ -143,4 +143,15 @@ test("handoff requires the target's fresh authored approval and consumes only on
   now += 16 * 60_000
   const late = await turn("late", "alice", `approve pr ${expired.id}`, new Date(now).toISOString())
   assert.equal(await broker.consumePullRequest(late, expired.id, operation), undefined)
+  now += 1000
+  assert.deepEqual(await broker.requestPullRequestHandoff(requester, original, operation), { id, created: false, pending: false })
+  const renewed = await broker.requestPullRequestHandoff(another, original, operation)
+  assert.deepEqual(renewed, { id: expired.id, created: true, pending: true })
+  assert.deepEqual(await broker.requestPullRequestHandoff(another, original, operation), { ...renewed, created: false })
+  assert.equal(await broker.consumePullRequest(late, renewed.id, operation), undefined)
+  await finish(late.id)
+  const fresh = await turn("fresh", "alice", `approve pr ${renewed.id}`, new Date(now + 1000).toISOString())
+  assert.deepEqual(await broker.pendingPullRequests(fresh), [{ id: renewed.id, ...operation }])
+  assert.deepEqual(await broker.consumePullRequest(fresh, renewed.id, operation), operation)
+  assert.equal(await broker.consumePullRequest(fresh, renewed.id, operation), undefined)
 })

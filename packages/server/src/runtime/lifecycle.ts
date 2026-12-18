@@ -1554,11 +1554,12 @@ export class SessionOrchestrator {
       if (original.initiatorUserId !== run.initiatorUserId) {
         if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
         const action = await this.credentials.requestPullRequestHandoff(run, original, input)
+        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
+        const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
         if (action.created) {
-          const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
           await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
-          await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
         }
+        await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
