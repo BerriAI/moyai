@@ -916,6 +916,11 @@ export class SessionOrchestrator {
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      const receipt = input.webhookDelivery
+      if (receipt && await store.hasWebhookDelivery(receipt.key)) {
+        receipt.result = "duplicate"
+        return null
+      }
       const previous = await store.findTask(key)
       if (previous) {
         if (input.child && !sameChildSettings(previous, input.child)) {
@@ -938,7 +943,10 @@ export class SessionOrchestrator {
       const admission = await admitTask(store, { ...input, teamId })
       if (admission !== "admitted") {
         if (admission === "concurrency" && automation) {
-          input.onConcurrencySkip?.()
+          if (receipt) {
+            await store.recordWebhookDelivery(receipt.key, "automation_webhook")
+            receipt.result = "skipped"
+          }
           const current = await store.getAutomation(automation.id)
           const pending = current?.lastRunStatus === "running" || current?.lastRunStatus === "skipped_concurrency"
           await store.recordAutomationOutcome(automation.id, {
@@ -1001,11 +1009,15 @@ export class SessionOrchestrator {
         await store.recordAutomationOutcome(automation.id, {
           lastRunAt: new Date().toISOString(),
           lastRunSessionId: session.id,
-          // Allocate the run's sequence here, under the admission lock. A
-          // slow login may have let a later request reach admission first.
+          attempt: input.automationAttempt,
           lastRunStatus: "running",
           lastRunError: null,
         })
+      }
+      // The receipt and task commit together under the automation lock.
+      if (receipt) {
+        await store.recordWebhookDelivery(receipt.key, "automation_webhook")
+        receipt.result = "started"
       }
       return { session, run, event, actor, deduplicated: false }
     })

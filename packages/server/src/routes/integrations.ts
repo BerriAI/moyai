@@ -354,15 +354,14 @@ export function registerIntegrationRoutes(
       }
       // Admission serializes identical operation keys across replicas. Only
       // acknowledge a duplicate after the original task has committed.
-      let busy = false
-      const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, () => { busy = true })
-      if (!sessionId && !busy) {
+      const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[5]> = { key: deliveryKey }
+      const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, receipt)
+      if (!sessionId && !receipt.result) {
         return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
       }
-      const first = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
       return {
-        ok: true, deduplicated: !first, deliveryId: rawDelivery,
-        triggeredSessions: first && sessionId ? [sessionId] : [],
+        ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
+        triggeredSessions: sessionId ? [sessionId] : [],
       }
     })
   })

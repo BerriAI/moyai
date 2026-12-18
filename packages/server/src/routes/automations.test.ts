@@ -360,6 +360,27 @@ describe("automation management", () => {
     }
   })
 
+  it("tracks a late admission and preserves a later request's failure in either order", async () => {
+    for (const failureFirst of [true, false]) {
+      const store = new MemoryStore()
+      const auto = automation()
+      await store.upsertAutomation(auto)
+      const earlier = await store.nextAutomationAttempt()
+      const later = await store.nextAutomationAttempt()
+      const start = () => store.recordAutomationOutcome(auto.id, {
+        attempt: earlier, lastRunSessionId: "live", lastRunStatus: "running",
+      })
+      if (!failureFirst) await start()
+      await store.recordAutomationOutcome(auto.id, failureFirst
+        ? { attempt: later, lastRunStatus: "failed", lastRunError: "Unavailable" }
+        : { attempt: later, lastRunStatus: "running", lastStartError: "Unavailable" })
+      if (failureFirst) await start()
+      const saved = await store.getAutomation(auto.id)
+      assert.equal(saved?.lastRunSessionId, "live")
+      assert.equal(saved?.lastStartError, "Unavailable")
+    }
+  })
+
   it("keeps a pending completion linked across a skip and a failed start", async t => {
     const context = setup(async () => { throw new SignInRequired() })
     t.after(context.close)

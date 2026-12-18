@@ -452,6 +452,18 @@ export class PostgresStore implements Store {
     }
     if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
     if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
+    // The lock orders admitted sessions. A slow earlier request can start
+    // after a newer one failed, so keep that failure alongside the live run.
+    if (outcome.lastRunStatus === "running" && outcome.lastRunSessionId && outcome.attempt !== undefined) {
+      await this.db.update(automationsTable).set({
+        ...patch,
+        lastAttempt: sql`greatest(last_attempt, ${outcome.attempt})`,
+        lastStartError: sql`CASE WHEN last_attempt > ${outcome.attempt}
+          THEN coalesce(last_start_error, CASE WHEN last_run_session_id IS NULL OR last_run_status = 'skipped_concurrency'
+            THEN last_run_error END) END`,
+      }).where(eq(automationsTable.id, id))
+      return
+    }
     // A completion belongs to its session. A new attempt supersedes only
     // older attempts, even when workers finish in the opposite order.
     if (!outcome.expectedSessionId) {
@@ -2183,9 +2195,15 @@ export class MemoryStore implements Store {
     if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
     if (!outcome.expectedSessionId) {
       const attempt = outcome.attempt ?? ++this.attempt
-      if (attempt <= (this.lastAttempts.get(id) ?? 0)) return
-      this.lastAttempts.set(id, attempt)
-      auto.lastStartError = outcome.lastStartError ?? null
+      if (attempt <= (this.lastAttempts.get(id) ?? 0)) {
+        if (outcome.lastRunStatus !== "running" || !outcome.lastRunSessionId) return
+        if (!auto.lastRunSessionId || auto.lastRunStatus === "skipped_concurrency") {
+          auto.lastStartError ??= auto.lastRunError
+        }
+      } else {
+        this.lastAttempts.set(id, attempt)
+        auto.lastStartError = outcome.lastStartError ?? null
+      }
     }
     if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
     if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId

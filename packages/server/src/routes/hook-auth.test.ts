@@ -21,7 +21,13 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   for (const provider of ["slack", "webhook"] as const) {
     await store.upsertAutomation(AutomationSchema.parse({ id: `auto-${provider}`, name: provider, ownerId: "user-dev", triggerType: "webhook", webhookProvider: provider, prompt: "Handle this event", createdAt: timestamp, updatedAt: timestamp }))
   }
-  const scheduler = { trigger: async (auto: Automation) => { triggered.push(auto.id); return `session-${auto.id}` } } as unknown as AutomationScheduler
+  const scheduler = {
+    trigger: async (...[auto, , , , , receipt]: Parameters<AutomationScheduler["trigger"]>) => {
+      if (receipt) await store.recordWebhookDelivery(receipt.key)
+      triggered.push(auto.id)
+      return `session-${auto.id}`
+    },
+  } as unknown as AutomationScheduler
   const app = Fastify()
   registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
   // A sibling route must retain normal JSON parsing after the hook parser is installed.
@@ -387,7 +393,9 @@ describe("inbound trigger verification", () => {
       trigger: async (...args: Parameters<AutomationScheduler["trigger"]>) => {
         attempts += 1
         if (attempts === 3) {
-          args[5]?.()
+          const receipt = args[5]!
+          await store.recordWebhookDelivery(receipt.key)
+          receipt.result = "skipped"
           return null
         }
         return attempts === 1 ? null : "session-retry-after-null"
