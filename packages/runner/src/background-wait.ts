@@ -1,8 +1,7 @@
-import { randomBytes } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { openAttachment } from "./attachments.js"
 
@@ -139,32 +138,11 @@ function waitMcp(workspace: string, signal: AbortSignal) {
 }
 
 export function registerBackgroundWait(app: FastifyInstance, workspace: string) {
-  let current: { token: string; done: AbortController; signal: AbortSignal; server: () => McpServer } | undefined
-  app.post("/background-wait/mcp", async (request, reply) => {
-    if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
-      return reply.code(403).send()
-    }
-    const server = current.server()
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
-  })
+  const mcp = registerTurnMcp(app, "/background-wait/mcp")
   return {
     begin(abort: AbortSignal) {
-      const address = app.server.address()
-      if (!address || typeof address === "string") return
-        const done = new AbortController()
-        const signal = AbortSignal.any([abort, done.signal])
-        const token = randomBytes(32).toString("hex")
-        current?.done.abort()
-      current = { done, signal, token, server: () => waitMcp(workspace, signal) }
-      return { url: `http://localhost:${address.port}/background-wait/mcp`, token }
+      return mcp.begin(abort, signal => waitMcp(workspace, signal))
     },
-    end() {
-      current?.done.abort()
-      current = undefined
-    },
+    end: mcp.end,
   }
 }
