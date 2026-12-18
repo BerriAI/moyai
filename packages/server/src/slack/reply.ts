@@ -210,8 +210,12 @@ export async function replyInPlace(
         await renew()
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
-      // A muted answer stays in the session. The owner must learn that their own message was not shared.
-      if (watch.webMessages && !sent.ts) await recordReplyRefusal(store, session, run.id, watch, "thread_paused", seq)
+      // A muted answer stays in the session. The owner must learn that their own message was not shared,
+      // and none of its later parts may follow.
+      if (watch.webMessages && !sent.ts) {
+        await recordReplyRefusal(store, session, run.id, watch, "thread_paused", seq)
+        return false
+      }
       if (sent.ts && target.threadTs) {
         await store.withSession(session.id, async tx => {
           if (await tx.recordWebhookDelivery(key, "slack")) {

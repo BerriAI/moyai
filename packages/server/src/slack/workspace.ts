@@ -477,9 +477,10 @@ export class SlackWorkspace {
       () => postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id)),
       () => validate(this.store))
     if (!ts) throw new WorkspaceError("Couldn’t confirm the Slack thread.", 409)
+    // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
+    if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     const bound = await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id, async tx => {
       await validate(tx)
-      if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId, tx)
       await tx.updateGatewayGrant(consent, async raw => {
         // Another attempt for this session bound a thread first.
         if (raw !== granted) throw changed()

@@ -480,6 +480,12 @@ test("a paused Slack thread keeps web messages in Moyai, tells the owner and sha
   const run = await queue("while paused")
   await queue("still paused", session.id, run)
   await workspace.recover()
+  // A long message is sent in parts. A thread resumed after the first part gets none of them.
+  let checks = 0
+  const resumed = t.mock.method(workspace.steering, "asleep", async () => !checks++)
+  await queue("x".repeat(4000))
+  await workspace.recover()
+  resumed.mock.restore()
   assert.equal(posts.length, 1)
   await send(reply("1700.104", "wake up"))
   // Recovery can run a message twice. It stays in Moyai, with one notice.
@@ -489,7 +495,7 @@ test("a paused Slack thread keeps web messages in Moyai, tells the owner and sha
   await workspace.recover()
   assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter the mention"])
   const paused = (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
-  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused"])
+  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused", "thread_paused"])
   assert.match(String(paused[0].payload.message), /paused/)
 })
 
