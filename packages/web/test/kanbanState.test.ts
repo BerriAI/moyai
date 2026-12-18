@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { SessionSchema } from "@moyai/shared"
+import { ManualBoardStageSchema, SessionSchema, SessionStatusSchema } from "@moyai/shared"
 import {
   boardTasks,
+  canMoveToStage,
   columnForSession,
+  defaultFolderForNewTask,
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
@@ -24,6 +26,27 @@ const base = SessionSchema.parse({
   createdAt: "2026-12-17T10:00:00Z",
   updatedAt: "2026-12-17T10:00:00Z",
   lastActiveAt: "2026-12-17T10:00:00Z",
+})
+
+test("manual stage moves are available only for idle or paused sessions", () => {
+  for (const status of SessionStatusSchema.options) {
+    for (const stage of ManualBoardStageSchema.options) {
+      assert.equal(canMoveToStage({ ...base, status }, stage), status === "idle" || status === "paused", `${status} -> ${stage}`)
+    }
+  }
+})
+
+test("all merged or all closed PRs prevent only a manual move to review", () => {
+  const pr = (prNumber: number, status: string) => ({ repository: "example/web", prNumber, branch: "work", status })
+  for (const status of ["merged", "closed"]) {
+    const session = { ...base, pullRequests: [pr(1, status), pr(2, status)] }
+    assert.equal(canMoveToStage(session, "in_review"), false)
+    assert.equal(canMoveToStage(session, "backlog"), true)
+    assert.equal(canMoveToStage(session, "done"), true)
+  }
+  assert.equal(canMoveToStage({ ...base, pullRequests: [] }, "in_review"), true)
+  assert.equal(canMoveToStage({ ...base, pullRequests: [pr(1, "open"), pr(2, "closed")] }, "in_review"), true)
+  assert.equal(canMoveToStage({ ...base, pullRequests: [pr(1, "merged"), pr(2, "closed")] }, "in_review"), true)
 })
 
 test("columnForSession prioritizes every runtime status over manual stages", () => {
@@ -154,9 +177,17 @@ test("resolveBoardScope falls back to all projects when a project is deleted", (
   assert.equal(scopeHeading({ kind: "unassigned" }, folders), "No project")
 })
 
-test("staleness begins at 24 hours and only applies to tasks needing input", () => {
+test("new tasks use the default only from All projects, not from No project", () => {
+  const folders = [{ id: "chosen", name: "Selected project" }, { id: "default", name: "Default project", isDefault: true }]
+  assert.equal(defaultFolderForNewTask({ kind: "project", folderId: "chosen" }, folders), "chosen")
+  assert.equal(defaultFolderForNewTask({ kind: "all" }, folders), "default")
+  assert.equal(defaultFolderForNewTask({ kind: "unassigned" }, folders), null)
+  assert.equal(defaultFolderForNewTask({ kind: "all" }, []), null)
+})
+
+test("staleness begins 24 hours after activity, even if a task's metadata was edited since", () => {
   const [blocked, working] = boardTasks([
-    { ...base, id: "blocked", status: "failed" },
+    { ...base, id: "blocked", status: "failed", updatedAt: "2026-12-18T09:00:00Z" },
     { ...base, id: "working", status: "running" },
   ], [], new Set())
   assert.equal(isStaleNeedsInput(blocked, new Date("2026-12-18T09:59:59Z")), false)
