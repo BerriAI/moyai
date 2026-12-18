@@ -271,4 +271,31 @@ describe("roles and permissions", () => {
     const res = await queuedPatch
     assert.equal(res.statusCode, 403, `Expected 403 after grant revocation, got ${res.statusCode}: ${res.body}`)
   })
+
+  it("rejects queued mutations when the caller account is deleted before acquiring the directory lock", async (t) => {
+    const { call, signIn, admin, addUser, store } = await moyai(t)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "Role manager", description: "", permissions: ["roles.manage"] })).statusCode, 201)
+    const ritaUser = await addUser("Rita", "role-role-manager")
+    const rita = await signIn("rita@example.test", memberPassword)
+
+    let releaseLock!: () => void
+    let lockHeld!: () => void
+    const held = new Promise<void>(resolve => { lockHeld = resolve })
+    const holding = store.withDirectoryLock(async tx => {
+      lockHeld()
+      await new Promise<void>(resolve => { releaseLock = resolve })
+      await tx.deleteUser(ritaUser.id)
+    })
+    await held
+
+    const queuedCreate = call("POST", "/api/admin/roles", rita,
+      { name: "Ghost", description: "", permissions: [] })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    releaseLock()
+    await holding
+
+    const res = await queuedCreate
+    assert.equal(res.statusCode, 403, `Expected 403 after account deletion, got ${res.statusCode}: ${res.body}`)
+  })
 })

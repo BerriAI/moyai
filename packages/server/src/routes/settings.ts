@@ -52,11 +52,9 @@ export function registerSettingsRoutes(
      */
     const resolveCallerInLock = async (tx: Store, requestUser: AuthUser): Promise<AuthUser> => {
       const row = await findDirectoryUser(tx, directoryId(requestUser))
-      if (row) {
-        if (row.disabled) throw new RoleError("Your Commit account is disabled. Ask an admin to restore access.", 403)
-        return { ...requestUser, role: row.role, permissions: await resolveRolePermissions(tx, row.role) }
-      }
-      return { ...requestUser, permissions: await resolveRolePermissions(tx, requestUser.role) }
+      if (!row) throw new RoleError("Your Commit account is no longer active.", 403)
+      if (row.disabled) throw new RoleError("Your Commit account is disabled. Ask an admin to restore access.", 403)
+      return { ...requestUser, role: row.role, permissions: await resolveRolePermissions(tx, row.role) }
     }
 
     /** A change may only touch permissions its author holds, so roles never escalate anyone. */

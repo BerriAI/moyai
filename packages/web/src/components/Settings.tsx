@@ -281,7 +281,7 @@ function TeamSettings() {
   const { data: roleList } = useLoad(loadRoles)
   const [search, setSearch] = React.useState("")
   const shown = team?.members.filter(member =>
-    `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
+    `${member.name} ${member.email} ${member.role} ${roleLabel(member.role, roleList)}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   return <section className="settings-section">
     <PanelHeader title="Team members">{team?.id && <span className="management-muted">
       {team.alias ?? team.id}{team.alias && <> · {team.id}</>}
@@ -323,14 +323,18 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
 }) {
   const { data: roles, error, refresh } = useLoad(loadRoles)
   const [dialog, setDialog] = React.useState<RoleDialog | null>(null)
-  const duplicateRole = (role: RoleView) => setDialog({
-    kind: "new",
-    initial: {
-      name: `${role.name} copy`,
-      description: role.description,
-      permissions: role.permissions.filter(id => !BASELINE_PERMISSIONS.includes(id) && held.includes(id)),
-    },
-  })
+  const duplicateRole = (role: RoleView) => {
+    const suffix = " copy"
+    const name = `${role.name.slice(0, 60 - suffix.length).trimEnd()}${suffix}`
+    setDialog({
+      kind: "new",
+      initial: {
+        name,
+        description: role.description,
+        permissions: role.permissions.filter(id => !BASELINE_PERMISSIONS.includes(id) && held.includes(id)),
+      },
+    })
+  }
   const handleSaved = () => {
     setDialog(null)
     void refresh()
