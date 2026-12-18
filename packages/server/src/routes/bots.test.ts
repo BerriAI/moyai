@@ -4,7 +4,7 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
 import { ApprovalSchema, RunSchema, botAvatarPresets, type RunnerTurnRequest, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -404,8 +404,9 @@ describe("bot customization and delegation", () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.ok((await store.getRun(runId))?.finishedAt)
     const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
-    assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
-    assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+    const binding = { runId, sessionId: alex.id, userId: alex.userId, sandboxId: "sbx-alex", writerEpoch: 1 }
+    assert.equal((await tool(internalMcpAccess(config, "delegation", { ...binding, runId: "another-run" }).token)).statusCode, 401)
+    assert.equal((await tool(internalMcpAccess(config, "delegation", binding).token)).statusCode, 403)
   })
 
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
@@ -448,7 +449,8 @@ describe("bot customization and delegation", () => {
       const session = await orchestrator.createSession(options)
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
-      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review",
+        initiator: { source: "web", userId: session.userId } })
       await new Promise(resolve => setImmediate(resolve))
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
@@ -461,7 +463,7 @@ describe("bot customization and delegation", () => {
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
-  it("exposes PR publishing but not delegation to a task-result follow-up", async t => {
+  it("withholds both PR publishing and delegation from a task-result follow-up", async t => {
     const { app, store, orchestrator, close } = await fixture()
     t.after(close)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
@@ -488,12 +490,9 @@ describe("bot customization and delegation", () => {
     for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 2))
     }
-    assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
-    assert.doesNotMatch(payloadSent.prompt, /update_bot_instructions/)
-    assert.equal(listed?.statusCode, 200)
-    assert.match(listed.body, /"name":"open_pull_request"/)
-    assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
-    assert.doesNotMatch(listed.body, /"name":"update_bot_instructions"/)
+    assert.equal(payloadSent?.initiatorUserId, null)
+    assert.equal(payloadSent.delegation, undefined)
+    assert.equal(listed, undefined)
   })
 
   it("saves instructions the owner teaches in chat and keeps the tool out of other users' chats", async t => {
@@ -534,7 +533,8 @@ describe("bot customization and delegation", () => {
     const turn = async (userId: string, operationKey?: string) => {
       const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey,
+        initiator: operationKey ? undefined : { source: "web", userId } })
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
       }
@@ -552,13 +552,13 @@ describe("bot customization and delegation", () => {
     // A wake turn carries untrusted event text: no tool and no hint for it.
     await turn(bot.ownerId, wakePrefix + "scheduled-check")
     assert.doesNotMatch(prompts[1], /update_bot_instructions/)
-    assert.doesNotMatch(listings[1], /"name":"update_bot_instructions"/)
+    assert.equal(listings.length, 1)
 
     await turn("sam")
     assert.doesNotMatch(prompts[2], /update_bot_instructions/)
     assert.match(prompts[2], /Review release notes weekly\. Lead with breaking changes\./)
     // Another user's chat on a chat-only bot gets no delegation server at all.
-    assert.equal(listings.length, 2)
+    assert.equal(listings.length, 1)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

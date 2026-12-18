@@ -8,6 +8,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { signInNotice } from "./sign-in-notice.js"
+import { pullRequestApprovalId } from "../credentials/broker.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -157,6 +158,8 @@ export interface WorkspaceContext {
   signal: AbortSignal
   followUpOnly?: boolean
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
+  anonymousRoute?(): Promise<ConversationRoute | undefined>
+  promptAnonymousLink?(): Promise<void>
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
@@ -859,7 +862,9 @@ export class WorkspaceMessages {
       } else if (author && context.profileLinkRefresh && context.linkId !== (link?.linkId ?? null)) {
         context.onDecision?.("profile_refreshed", "handled")
       }
-      if (!author) {
+      const anonymous = !author && context.profileLinkRefresh !== "resumed"
+        ? await context.anonymousRoute?.() : undefined
+      if (!author && !anonymous) {
         if (context.followUpOnly || context.profileLinkRefresh === "resumed") return context.onDecision?.("sender_unlinked", "ignored")
         if (!await dedupe()) return context.onDecision?.("duplicate_message", "deduped")
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) {
@@ -884,7 +889,8 @@ export class WorkspaceMessages {
           return instruction
         }
       }
-      const route = context.route ? await context.route(author) : { owner: author }
+      if (!author && !anonymous) return
+      const route = anonymous ?? (author && (context.route ? await context.route(author) : { owner: author }))
       if (!route || typeof route === "string") return route
       const { owner } = route
       ownerId = owner.senderId
@@ -1023,19 +1029,22 @@ export class WorkspaceMessages {
             }
             if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
-              ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
+              ...(author && message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
             const text = source && route.source ? workspaceDirection(source, prompt) : prompt
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
+              initiator: { source: "slack" as const, userId: author?.account.userId ?? null },
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
               message: authored, userAuthored: !!authored,
-              prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
-              interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
+              prompt: [author && threadContext, author && message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
+              interactive: Boolean(this.login && (direct ? author?.allowTools : author?.allowChannelTools)),
+              loginRevision: author?.account.revision,
             }
-            if (existing && !session.botId && authored && this.sessions.steerTurn) {
+            if (author && existing && !session.botId && authored && !pullRequestApprovalId(prompt) && this.sessions.steerTurn) {
               const outcome = await this.sessions.steerTurn({
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
+                initiatorUserId: turn.initiator.userId,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
               })
               if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
@@ -1043,6 +1052,7 @@ export class WorkspaceMessages {
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }
             started = await this.sessions.startTurn(turn)
+            if (anonymous) await context.promptAnonymousLink?.().catch(() => {})
             break
           } catch (error) {
             if (!waiter || !(error instanceof SessionBusy)) throw error

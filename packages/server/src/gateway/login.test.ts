@@ -214,7 +214,11 @@ describe("delegated LiteLLM sign-in", () => {
     })
     const { revision, user } = await sessions.account("user-pat")
     const gateway = new LiteLLMGateway(config, sessions)
-    assert.equal((await gateway.runnerAccess(user.id, "password-run", "trace", true)).gatewayScriptToken, undefined)
+    const passwordAccess = await gateway.runnerAccess(user.id, "password-run", "trace", true)
+    assert.equal(passwordAccess.gatewayScriptToken, undefined)
+    assert.equal(passwordAccess.gatewayImageToken, undefined)
+    assert.ok(passwordAccess.gatewayMcpToken)
+    assert.ok(passwordAccess.skills?.token)
     assert.equal(user.teamId, "team-a")
     assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
     await store.updateUser("user-pat", { teamId: "team-b" })
@@ -379,9 +383,11 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await app.inject({ method: "POST", url: `${url}/messages`, cookies, payload: { content: "hello" } })).statusCode, 404)
     assert.equal((await app.inject({ method: "DELETE", url, cookies })).statusCode, 404)
     assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 200)
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-1", sessionId: session.id, operationKey: "op-1", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
@@ -441,9 +447,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "relay-disconnect", sessionId: session.id, operationKey: "relay-disconnect", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace")
@@ -487,7 +495,8 @@ describe("delegated LiteLLM sign-in", () => {
     for (const options of [{ interactive: true }, { interactive: true, botId: "bot" }, {}]) {
       const session = await orchestrator.createSession({ userId, botId: options.botId })
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: options.interactive,
+        initiator: options.interactive ? { source: "web", userId } : undefined })
       for (let retry = 0; retry < 100 && (await store.getRun(run.id))?.status !== "completed"; retry++) {
         await new Promise(resolve => setTimeout(resolve, 1))
       }
@@ -583,16 +592,27 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId, modelId: "chat" })
+    await store.updateSession(session.id, { sandboxId: "script-sandbox" })
     const run = await store.createRun({
       id: "script-run", sessionId: session.id, operationKey: "script", status: "running", prompt: "test",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "script-sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
     const settings = new GatewaySettings(config, store)
     await settings.save({ url: issuer, method: "service-account", token: "deployment-key" })
     const shared = new LiteLLMGateway(config, sessions, settings)
-    assert.equal((await shared.runnerAccess(user.id, run.id, "trace", true)).gatewayScriptToken, undefined)
+    const sharedAccess = await shared.runnerAccess(user.id, run.id, "trace", true)
+    assert.equal(sharedAccess.gatewayScriptToken, undefined)
+    assert.ok(sharedAccess.gatewayImageToken)
+    assert.ok(sharedAccess.gatewayMcpToken)
+    assert.ok(sharedAccess.skills?.token)
+    const systemAccess = await gateway.runnerAccess(null, run.id, "trace", true)
+    assert.equal(systemAccess.gatewayScriptToken, undefined)
+    assert.ok(!("gatewayImageToken" in systemAccess))
+    assert.ok(!("gatewayMcpToken" in systemAccess))
+    assert.ok(!("skills" in systemAccess))
     const key = access.gatewayScriptToken!
     const prefix = "/api/internal/gateway/scripts/v1/"
     const headers = (credential: string) => ({ authorization: "Bearer " + credential, "x-moyai-team-id": "spoofed" })
@@ -717,9 +737,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await signIn()
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId, modelId: "chat" })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "image",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
@@ -971,10 +993,12 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     for (const id of ["chat", "other"]) {
       await store.createRun({
         id, sessionId: session.id, operationKey: id, status: "running", prompt: "hello",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        initiatorUserId: user.id, initiatorSource: "web",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
     }
@@ -1009,12 +1033,13 @@ describe("delegated LiteLLM sign-in", () => {
     const denied = await relay("tools/call", handle)
     assert.equal(denied.statusCode, 403)
     assert.doesNotMatch(denied.body, /private denial/)
+    assert.equal((await relay("DELETE")).statusCode, 404)
+    assert.equal((await relay("DELETE", handle)).statusCode, 204)
     await store.updateRun("chat", { status: "waiting_approval" })
     assert.equal((await relay("tools/call", handle)).statusCode, 403)
     await store.updateRun("chat", { status: "completed" })
     assert.equal((await relay("tools/list", handle)).statusCode, 403)
-    assert.equal((await relay("DELETE")).statusCode, 404)
-    assert.equal((await relay("DELETE", handle)).statusCode, 204)
+    assert.equal((await relay("DELETE", handle)).statusCode, 403)
     await login.revokeGrant(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
@@ -1061,7 +1086,8 @@ describe("delegated LiteLLM sign-in", () => {
     const session = await orchestrator.createSession({ userId: user.id })
     await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: endpoint, status: "running" })
     const run = await store.createRun({
-      id: "run", sessionId: session.id, operationKey: "op", status: "running", prompt: "write",
+      id: "run", sessionId: session.id, operationKey: "op", status: "waiting_approval", prompt: "write",
+      initiatorUserId: session.userId, initiatorSource: "web",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
@@ -1110,9 +1136,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-long", sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")
@@ -1164,9 +1192,11 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, modelId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date(now).toISOString(), finishedAt: null,
     })
     await store.enqueue({ id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }, user.id, session.teamId)
@@ -1298,9 +1328,11 @@ describe("delegated LiteLLM Skills Hub", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "one", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: session.userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
@@ -1402,10 +1434,12 @@ describe("delegated LiteLLM Skills Hub", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-err", sessionId: session.id, operationKey: "op-err", status: "running", prompt: "hi",
+      initiatorUserId: session.userId, initiatorSource: "web",
       harnessId: session.harnessId, modelId: "bedrock/us.anthropic.claude-fable-5-2",
-      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace")

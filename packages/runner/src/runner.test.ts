@@ -1336,7 +1336,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // Start a turn that never finishes (gateway accepts but never responds).
@@ -1401,7 +1401,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // Start a turn so both same-active-run pushes can pass the isRunActive check.
@@ -1450,7 +1450,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // GREEN: computer is busy (passive viewer watching) but no human control.
