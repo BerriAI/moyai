@@ -117,10 +117,6 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {session.isBotChat && !items.length && !running && <div className="bot-welcome">
-          <h2>What should {session.title} work on?</h2>
-          <p>Start with a question or describe a task. You can come back to this chat anytime.</p>
-        </div>}
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}

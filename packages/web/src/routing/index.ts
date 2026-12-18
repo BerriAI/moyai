@@ -1,9 +1,12 @@
 export {
   SETTINGS_SECTIONS,
+  clearSlackReturn,
   consumePendingRoute,
   isSettingsSection,
   parseRoute,
   parseSessionId,
+  parseSlackReturn,
+  readSlackReturn,
   routePath,
   savePendingRoute,
   sessionPath,

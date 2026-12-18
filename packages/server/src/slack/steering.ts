@@ -3,7 +3,7 @@ import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
+import { ownerSignIn, WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
@@ -265,7 +265,7 @@ export class SlackSteering {
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return
       if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
-        return "The session owner needs to sign in to Moyai again."
+        return ownerSignIn
       }
       return "The owner needs to reconnect this session."
     }

@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -42,6 +42,7 @@ type Actions = {
   selected: string | null
   onOpen(id: string): void
   onDelete(session: Session): void
+  onTogglePin(session: Session): void
   onAction(action: OrganizationAction): void
 }
 
@@ -56,7 +57,7 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete, onAction }: Actions & {
+function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
   const Source = child ? GitBranch : isSlack ? Slack : MessageSquare
@@ -76,6 +77,10 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       </span>
       <span className="session-title">{title}</span>
       {preview && <span className="session-preview">{preview}</span>}
+    </button>
+    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
+      aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
+      {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
     <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
@@ -110,14 +115,31 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
 }) {
   if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} {...actions} />
+  const byId = new Map(rows.map(row => [row.session.id, row]))
+  const isPinnedBranch = (row: Row): boolean => {
+    const seen = new Set<string>()
+    let current: Row | undefined = row
+    while (current && !seen.has(current.session.id)) {
+      if (current.session.pinned) return true
+      seen.add(current.session.id)
+      current = current.session.parentSessionId ? byId.get(current.session.parentSessionId) : undefined
+    }
+    return false
+  }
+  const pinned: Row[] = []
   const groups = new Map(folders.map(folder => [folder.id, [] as Row[]]))
   const recent: Row[] = []
   for (const row of rows) {
+    if (isPinnedBranch(row)) {
+      pinned.push(row)
+      continue
+    }
     const group = row.session.folderId && groups.get(row.session.folderId)
     if (group) group.push(row)
     else recent.push(row)
   }
   return <>
+    {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
     <DayGroups rows={recent} {...actions} />
   </>
@@ -133,7 +155,13 @@ function DayGroups({ rows, flat, ...rowProps }: Actions & { rows: Row[]; flat?: 
   const listed = new Set(rows.map(row => row.session.id))
   const children = new Map<string, Row[]>()
   const days = new Map<string, Row[]>()
+  // Pinned sessions surface in their own group, above the day groups and outside child nesting.
+  const pinned: Row[] = []
   for (const row of rows) {
+    if (!flat && row.session.pinned) {
+      pinned.push(row)
+      continue
+    }
     const parentId = row.session.parentSessionId
     if (!flat && parentId && parentId !== row.session.id && listed.has(parentId)) {
       if (!children.has(parentId)) children.set(parentId, [])
@@ -149,9 +177,13 @@ function DayGroups({ rows, flat, ...rowProps }: Actions & { rows: Row[]; flat?: 
     seen.add(id)
     return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
   }
-  return <>{Array.from(days, ([day, items]) => (
-    <details className="session-day" key={day} open>
-      <summary>{labels.get(day) ?? day}<ChevronDown size={12} aria-hidden /></summary>
+  const groups: [string, Row[]][] = [
+    ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
+    ...Array.from(days, ([day, items]) => [labels.get(day) ?? day, items] as [string, Row[]]),
+  ]
+  return <>{groups.map(([label, items]) => (
+    <details className="session-day" key={label} open>
+      <summary>{label}<ChevronDown size={12} aria-hidden /></summary>
       {items.map(row => {
         const nested = descendants(row.session.id, new Set())
         return <React.Fragment key={row.session.id}>

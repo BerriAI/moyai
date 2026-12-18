@@ -5,6 +5,7 @@ import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { BotSchema, RunSchema } from "@moyai/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRequestError, WebClient } from "@slack/web-api"
+import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -15,7 +16,7 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { deliverSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { deliverSlackReply, formatSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -138,7 +139,6 @@ async function setup(
   })
   const delivered: Array<{ botToken: string; target: SlackTarget; text: string; blocks?: unknown[] }> = []
   const responses: Array<{ url: string; text: string }> = []
-  let refreshes = 0
   const makeWorkspace = () => new SlackWorkspace(
     store,
     workspaceConfig,
@@ -149,10 +149,7 @@ async function setup(
       return { workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }
     },
     async () => oauthToken,
-    async ({ refreshToken }) => {
-      refreshes += 1
-      return { botToken: `rotated-${refreshes}`, refreshToken: `${refreshToken}-next`, expiresIn: 43_200 }
-    },
+    undefined,
     async (botToken, target, text, _link, blocks) => {
       delivered.push({ botToken, target, text, blocks })
     },
@@ -177,7 +174,7 @@ async function setup(
     return delivered.length > before ? delivered.at(-1)!.text : undefined
   }
   const link = (code: string, allowTools: boolean) => workspace.messages.link(installation, code, user, allowTools)
-  return { store, login, sessions, turns, starts, signIn, send, link, workspace, makeWorkspace, delivered, responses, status, getRefreshes: () => refreshes }
+  return { store, login, sessions, turns, starts, signIn, send, link, workspace, makeWorkspace, delivered, responses, status }
 }
 
 test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
@@ -401,7 +398,7 @@ test("Slack discovery reports workspace support unavailable when no Slack worksp
   assert.deepEqual(response.json(), { available: false, bot: null, workspace: null, linked: false })
 })
 
-test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async () => {
+test("operator-provided credentials start Slack OAuth directly and the callback stores the installation", async t => {
   const devConfig = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
@@ -415,14 +412,15 @@ test("operator-provided credentials start Slack OAuth directly and the callback 
   const workspace = new SlackWorkspace(
     store, devConfig, sessions, undefined,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
-    async ({ clientId, clientSecret, code, redirectUri }) => {
-      assert.equal(clientId, appCreds.clientId)
-      assert.equal(clientSecret, appCreds.clientSecret)
-      assert.equal(code, "install-code")
-      assert.equal(redirectUri, workspace.redirectUrl)
-      return { botToken: "bot-token-from-oauth" }
-    },
   )
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, grant: Record<string, unknown>) => {
+    assert.equal(method, "oauth.v2.access")
+    assert.equal(grant.client_id, appCreds.clientId)
+    assert.equal(grant.client_secret, appCreds.clientSecret)
+    assert.equal(grant.code, "install-code")
+    assert.equal(grant.redirect_uri, workspace.redirectUrl)
+    return { ok: true, access_token: "bot-token-from-oauth" }
+  })
   const app = Fastify({ logger: false })
   await app.register(fastifyCookie)
   registerSlackRoutes(app, devConfig, workspace)
@@ -502,27 +500,73 @@ test("saving a new Slack app requires both secrets and cannot reuse deployment s
   assert.equal((await deployment.current())?.signingSecret, signingSecret)
 })
 
-test("automatically rotates expiring OAuth bot tokens using refresh_token", async () => {
-  const { send, link, signIn, delivered, getRefreshes, workspace } = await setup({
+test("Slack OAuth rotates a legacy bot token once across replicas and persists the new grant", async t => {
+  const refresh = t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
+    assert.equal(method, "oauth.v2.access")
+    assert.equal(args.grant_type, "refresh_token")
+    assert.equal(args.refresh_token, "refresh-token-1")
+    assert.equal(args.client_id, appCreds.clientId)
+    return { ok: true, token_type: "bot", access_token: "rotated-1", refresh_token: "refresh-token-2", expires_in: 43_200 }
+  })
+  const { send, link, signIn, delivered, makeWorkspace, workspace } = await setup({
     botToken: "expiring-bot-token",
     refreshToken: "refresh-token-1",
     expiresIn: 60, // Within the 5-minute refresh buffer
   })
   try {
     await signIn("first")
-    const code = (await send(slackEvent("link")))!.split("`")[1]
-    assert.equal(getRefreshes(), 1)
+    const replica = makeWorkspace()
+    t.after(() => replica.close())
+    const { installation } = (await workspace.current())!
+    const [response, client] = await Promise.all([send(slackEvent("link")), replica.botClient(installation)])
+    const code = response!.split("`")[1]
+    assert.equal(client.token, "rotated-1")
+    assert.equal((await workspace.current())?.refreshToken, "refresh-token-2")
+    assert.equal(refresh.mock.callCount(), 1)
     assert.equal(delivered.at(-1)?.botToken, "rotated-1")
     await link(code, false)
     assert.equal(await send(slackEvent("hello")), undefined)
-    assert.equal(getRefreshes(), 1)
+    assert.equal(refresh.mock.callCount(), 1)
     assert.equal(delivered.at(-1)?.botToken, "rotated-1")
   } finally {
     await workspace.close()
   }
 })
 
-test("signed HTTP Events API verifies signatures, answers url_verification, and deduplicates dual DM events", async () => {
+test("overlapping in-process Slack refreshes share one grant transaction", async t => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const refresh = t.mock.method(WebClient.prototype, "apiCall", async () => {
+    await gate
+    return { ok: true, token_type: "bot", access_token: "rotated-shared", refresh_token: "refresh-next", expires_in: 43_200 }
+  })
+  const { store, workspace } = await setup({ botToken: "old", refreshToken: "single-use", expiresIn: 10 })
+  t.after(() => workspace.close())
+  const { installation } = (await workspace.current())!
+  const updates = t.mock.method(store, "updateGatewayGrant")
+  const pending = Promise.all([
+    workspace.botClient(installation),
+    workspace.botClient(installation),
+    workspace.botClient(installation),
+  ])
+  await new Promise(resolve => setImmediate(resolve))
+  release()
+  const clients = await pending
+  assert.deepEqual(clients.map(c => c.token), ["rotated-shared", "rotated-shared", "rotated-shared"])
+  assert.equal(updates.mock.callCount(), 1)
+  assert.equal(refresh.mock.callCount(), 1)
+})
+
+test("a failed Slack SDK refresh cannot return a stale token or overwrite the installation", async t => {
+  t.mock.method(WebClient.prototype, "apiCall", async () => { throw new Error("refresh failed") })
+  const { workspace } = await setup({ botToken: "old", refreshToken: "single-use", expiresIn: 10 })
+  t.after(() => workspace.close())
+  const before = (await workspace.current())!
+  await assert.rejects(workspace.botClient(before.installation), /Could not refresh/)
+  assert.deepEqual(await workspace.current(), before)
+})
+
+test("signed HTTP Events API verifies signatures, answers url_verification, and deduplicates dual DM events", async t => {
   const devConfig = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: "false",
@@ -574,10 +618,15 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     const pending = await workspace.saveApp(null, appCreds)
     assert.equal(pending.state, "pending")
     const challengeBody = JSON.stringify({ type: "url_verification", challenge: "verify-123" })
+    const reads = t.mock.method(workspace, "current")
     const unsigned = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: { "content-type": "application/json" }, payload: challengeBody })
     assert.equal(unsigned.statusCode, 401)
     const stale = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, challengeBody, Math.floor(Date.now() / 1000) - 600), payload: challengeBody })
     assert.equal(stale.statusCode, 401)
+    const future = signSlackBody(appCreds.signingSecret, challengeBody, Math.floor(Date.now() / 1000) + 600)
+    assert.equal((await app.inject({ method: "POST", url: "/hooks/slack/events", headers: future, payload: challengeBody })).statusCode, 401)
+    assert.equal(reads.mock.callCount(), 0)
+    reads.mock.restore()
     const verified = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, challengeBody), payload: challengeBody })
     assert.equal(verified.statusCode, 200)
     assert.deepEqual(verified.json(), { challenge: "verify-123" })
@@ -602,7 +651,12 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
     const sharedTs = "1700000000.000100"
     const body1 = JSON.stringify(slackEvent("<@U1> hello", "im", "U2", { ts: sharedTs, type: "app_mention" }))
     const body2 = JSON.stringify(slackEvent("<@U1> hello", "im", "U2", { ts: sharedTs, type: "message" }))
-    const res1 = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, body1), payload: body1 })
+    const post = () => app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, body1), payload: body1 })
+    const failed = t.mock.method(store, "recordWebhookDelivery", async () => { throw new Error("DB unavailable") })
+    assert.equal((await post()).statusCode, 500)
+    assert.equal(starts.length, 0)
+    failed.mock.restore()
+    const res1 = await post()
     const res2 = await app.inject({ method: "POST", url: "/hooks/slack/events", headers: signSlackBody(appCreds.signingSecret, body2), payload: body2 })
     assert.equal(res1.statusCode, 200)
     assert.equal(res2.statusCode, 200)
@@ -677,10 +731,15 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       },
     },
   })
+  let dmFails = false
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body?: Record<string, unknown>) => {
     if (method === "users.info") return usersInfoHandler(body)
+    if (dmFails && body?.channel === "U2") throw new Error("messages_tab_disabled")
     return { ok: true }
   })
+  const dms = () => calls.mock.calls.map(call => call.arguments)
+    .filter(([method, body]) => method === "chat.postMessage" && body?.channel === "U2").map(([, body]) => body)
+  const warned = t.mock.method(console, "warn", () => {})
   const app = Fastify()
   const unauthenticated = Fastify()
   registerSlackRoutes(app, devConfig, workspace)
@@ -749,6 +808,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.deepEqual((await post(app, preview, token)).json(), { slackUserId: "U2", workspace: "Workspace" })
     const usersInfoCountBeforeRedeem = calls.mock.calls.filter(call => call.arguments[0] === "users.info").length
     assert.equal(starts.length, 0)
+    assert.deepEqual(dms(), [])
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
     assert.deepEqual(redemption.find(result => result.statusCode === 200)?.json(), { ok: true, resuming: true })
@@ -757,6 +817,10 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)
     await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(dms(), [{
+      channel: "U2", text: "✅ You’re successfully connected to Moyai.", unfurl_links: false, unfurl_media: false,
+    }])
+    assert.equal(warned.mock.callCount(), 0)
     assert.equal(starts.length, 1)
     assert.equal(starts[0].userId, "user-dev")
     assert.equal(starts[0].interactive, false)
@@ -770,8 +834,12 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     revision = "password:1:team-default"
     const replacement = await offer("U2", "1700.400", "1700.400")
     assert.equal(starts.length, 1)
+    dmFails = true
     assert.equal((await post(app, redeem, replacement)).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
+    dmFails = false
+    assert.equal(dms().length, 2)
+    assert.deepEqual(warned.mock.calls.map(call => call.arguments), [["Slack link confirmation failed"]])
     assert.equal(starts.length, 2)
     assert.equal(starts[1].loginRevision, revision)
     assert.match(starts[1].prompt, /first prompt/)
@@ -788,9 +856,14 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       conversation: { id: "D1" }, signal: new AbortController().signal,
     }, true)
     assert.ok(typeof code === "string")
+    const wrong = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
+      payload: { code: `U2.${"0".repeat(32)}`, allowTools: false } })
+    assert.equal(wrong.statusCode, 400)
+    assert.equal(dms().length, 2)
     const relink = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
       payload: { code: code.split("`")[1], allowTools: false } })
     assert.deepEqual(relink.json(), { ok: true, allowOrganization: false })
+    assert.equal(dms().length, 3)
 
     const next = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
@@ -1192,7 +1265,7 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
   rejected = true
   now += 86400 * 1000
   await mention("provider rejected renewal")
-  assert.match(delivered.at(-1)!.text, /still linked.*sign in to Moyai/i)
+  assert.match(delivered.at(-1)!.text, /still linked.*sign in to Moyai.*#slack_sign_in=/i)
   assert.equal(await replica.messages.isLinked(installation, account.id), true)
   assert.equal(await replica.messages.profile(installation, "U2"), undefined)
   assert.equal(await replica.messages.issueProfileLink(installation, "U2", now + 60_000), undefined)
@@ -1209,6 +1282,61 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
   await mention("after unlink")
   assert.equal(starts.length, 3)
   assert.equal(await replica.messages.isLinked(installation, account.id), false)
+})
+
+test("only the original linked Slack sender gets a DM after signing back in", async t => {
+  const { workspace, send, link, signIn, login, store, delivered, starts, makeWorkspace } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  const unauthenticated = Fastify()
+  registerSlackRoutes(app, { ...config, authMode: "dev" }, replica)
+  registerSlackRoutes(unauthenticated, config, workspace)
+  t.after(async () => { await app.close(); await unauthenticated.close(); await workspace.close(); await replica.close() })
+  const endpoint = "/api/integrations/slack/sign-in"
+  const confirm = (token: string, identity = user) => app.inject({
+    method: "POST", url: endpoint, payload: { token },
+    headers: { authorization: `Bearer ${signSessionToken({ ...identity, email: "member@example.test", name: "Member", role: "member" }, config.sessionSecret)}` },
+  })
+  const prompt = async () => {
+    const text = await send(slackEvent("yo", "channel"))
+    const href = formatSlackReply(text!).match(/<([^|]+)\|Sign in to Moyai>/)?.[1]
+    assert.ok(href)
+    const url = new URL(href)
+    assert.equal(url.origin, config.publicUrl)
+    assert.equal(url.search, "")
+    const token = new URLSearchParams(url.hash.slice(1)).get("slack_sign_in")
+    assert.ok(token)
+    return token
+  }
+  const connect = async () => link((await send(slackEvent("link")))!.split("`")[1], true)
+  await signIn("first")
+  await connect()
+  await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+    user, revision: "first", expires: 0, awaitingSignIn: true,
+  }))
+  const token = await prompt()
+  const stale = await prompt()
+  assert.equal((await unauthenticated.inject({ method: "POST", url: endpoint, payload: { token } })).statusCode, 401)
+  assert.equal((await confirm(token)).statusCode, 403)
+  await signIn("second")
+  assert.equal((await confirm(token, { ...user, id: "someone-else" })).statusCode, 403)
+  assert.equal((await confirm(token, { ...user, teamId: "other-team" })).statusCode, 403)
+  assert.equal((await confirm("invalid")).statusCode, 400)
+  const dms = () => delivered.filter(reply => reply.target.channel === "U2")
+  assert.equal(dms().length, 0)
+  const results = await Promise.all([confirm(token), confirm(token)])
+  assert.deepEqual(results.map(result => result.statusCode), [200, 200])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(dms().length, 1)
+  assert.match(dms()[0].text, /signed back in.*resend/i)
+  assert.equal(dms()[0].target.threadTs, undefined)
+  await connect()
+  assert.equal((await confirm(stale)).statusCode, 403)
+  const later = Date.now() + 301_000
+  t.mock.method(Date, "now", () => later)
+  assert.equal((await confirm(token)).statusCode, 400)
+  assert.equal(dms().length, 1)
+  assert.equal(starts.length, 0)
 })
 
 test("a mention explains a lapsed sign-in and heals the link after a team switch", async t => {
@@ -1258,7 +1386,7 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   await mention("lapsed")
   assert.equal(starts.length, 1)
   assert.match(delivered.at(-1)!.text, /still linked/i)
-  assert.match(delivered.at(-1)!.text, /stopped working because the gateway ended it on \d{4}-\d{2}-\d{2}/)
+  assert.match(delivered.at(-1)!.text, /stopped working because the gateway ended it on \d{4}-\d{2}-\d{2}\..*#slack_sign_in=/)
 
   // The user does what the message says, but their default team changed, which
   // lands the sign-in on a new team-scoped account. The next mention heals the
@@ -1276,6 +1404,28 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   await mention("again")
   assert.equal(starts.length, 3)
   assert.equal(starts.at(-1)?.userId, second.id)
+
+  // The sign-in lapses again and this time lands back on the first team. Opening
+  // the private link confirms it: the browser heals the link as a mention does.
+  rejected = true
+  now += 550_000
+  await mention("lapsed again")
+  const token = delivered.at(-1)!.text.match(/slack_sign_in=([\w.-]+)/)![1]
+  rejected = false
+  team = "team-one"
+  const third = await login.identify(await signIn())
+  const refused = /linked to your Slack profile/
+  await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
+  assert.equal(await workspace.messages.confirmSignIn(installation, token, third), "U2")
+  await mention("after confirming")
+  assert.equal(starts.length, 4)
+  assert.equal(starts.at(-1)?.teamId, "team-one")
+
+  // A working link never moves: a newer sign-in under another team cannot take it over.
+  team = "team-two"
+  await assert.rejects(workspace.messages.confirmSignIn(installation, token, await login.identify(await signIn())), refused)
+  await mention("still the first team")
+  assert.equal(starts.at(-1)?.teamId, "team-one")
 })
 
 test("signed Slack requests distinguish an expired sign-in from an account replaced in flight", async t => {
@@ -2713,7 +2863,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   }))
   const notices: Array<{ target: SlackTarget; text: string }> = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
-    async () => assert.fail("Unexpected public delivery"),
+    async (_, target) => assert.equal(target.channel, "U3", "Unexpected public delivery"),
     async (_, target, text) => { notices.push({ target, text }) }, async () => {})
   const app = Fastify()
   registerSlackRoutes(app, config, replica)
@@ -2762,6 +2912,33 @@ test("a teammate’s failed sign-in renewal does not prompt the owner to link", 
     return account(...args)
   })
   assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /teammate is linked.*sign in/i)
+})
+
+test("an expired sign-in sends its link only to the person who has to sign in", async t => {
+  const { send, reply, turns, login, teammate } = await sharedThread(t)
+  let teammateFailure: Error | undefined
+  const account = login.account.bind(login)
+  t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
+    if (teammateFailure && args[0] === teammate.id) throw teammateFailure
+    return account(...args)
+  })
+  t.mock.method(turns, "startTurn", async () => { throw new SignInRequired() })
+  assert.equal(await send(reply("1701.101", "continue", "U3")), "The session owner needs to sign in to Moyai again.")
+  assert.equal(await send(reply("1701.102", "more detail", "U3", "message")), undefined)
+  assert.match((await send(reply("1701.103", "continue", "U2")))!, /still linked.*#slack_sign_in=/)
+  // The owner's sign-in ends and the teammate's own check fails for another reason: still no link.
+  t.mock.method(turns, "startTurn", async () => {
+    teammateFailure = new Error("renewal unavailable")
+    throw new SignInRequired()
+  })
+  assert.equal(await send(reply("1701.104", "continue", "U3")), "The session owner needs to sign in to Moyai again.")
+  teammateFailure = undefined
+  // The teammate's own sign-in ends while their message waits on the owner's session.
+  t.mock.method(turns, "startTurn", async () => {
+    teammateFailure = new SignInRequired()
+    throw new SignInRequired()
+  })
+  assert.match((await send(reply("1701.105", "continue", "U3")))!, /still linked.*#slack_sign_in=/)
 })
 
 test("legacy threads skip archived sessions and stale timeline entries when choosing an owner", async t => {

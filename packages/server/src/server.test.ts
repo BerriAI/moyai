@@ -784,6 +784,39 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   }
 
+  for (const databaseUrl of database ? [undefined, database] : [undefined]) {
+    it(`pins and unpins sessions (${databaseUrl ? "postgres" : "memory"})`, async t => {
+      const server = await createServer({
+        config: loadConfig({ DATABASE_URL: databaseUrl, MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+      })
+      let sessionId: string | undefined
+      t.after(async () => {
+        if (sessionId) await server.store.deleteSession(sessionId)
+        await server.close()
+      })
+      const { session } = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json()
+      sessionId = session.id
+
+      const pin = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { pinned: true } })
+      assert.equal(pin.statusCode, 200, pin.body)
+      assert.equal(pin.json().session.pinned, true)
+      assert.equal(pin.json().session.sandboxEndpoint, null)
+      const listed = (await server.app.inject("/api/sessions")).json().sessions
+      assert.equal(listed.find((s: Session) => s.id === session.id)?.pinned, true)
+
+      const unpin = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { pinned: false } })
+      assert.equal(unpin.statusCode, 200, unpin.body)
+      assert.equal(unpin.json().session.pinned, false)
+
+      assert.equal((await server.app.inject({
+        method: "PATCH", url: `/api/sessions/${session.id}`, payload: { pinned: "yes" },
+      })).statusCode, 400)
+      assert.equal((await server.app.inject({
+        method: "PATCH", url: "/api/sessions/sess-missing", payload: { pinned: true },
+      })).statusCode, 404)
+    })
+  }
+
   it("uses the fake gateway even when claude-code-acp is on PATH", async t => {
     const bin = await mkdtemp(join(tmpdir(), "moyai-fixture-bin-"))
     const path = process.env.PATH

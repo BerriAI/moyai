@@ -90,9 +90,11 @@
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-actions { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
-.sidebar-session:is(:hover, :focus-within) .session-actions { width: 30px; }
+.session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
+.sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }
 .session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
+.sidebar-session-pin:hover { color: var(--ui-accent); }
+.sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
 .new-folder { display: grid; place-items: center; flex: none; width: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
 .folder-link { flex: 1; min-width: 0; }
 .folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -123,6 +125,6 @@
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link { min-height: 44px; }
-  .sidebar-session .session-actions { width: 44px; height: 44px; }
+  .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

@@ -6,20 +6,13 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
-type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor">
-const TEMPLATES: Array<BotDraft & { id: string }> = [
-  { id: "custom", name: "", description: "", avatarIcon: "moyai", avatarColor: "original", systemPrompt: "" },
-  { id: "engineer", name: "Product Engineer", description: "Build and test a change.", avatarIcon: "fox", avatarColor: "original", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
-  { id: "reviewer", name: "Code Reviewer", description: "Review a pull request for regressions.", avatarIcon: "owl", avatarColor: "original", systemPrompt: "Review changes for correctness, security, and regressions. Read the surrounding code and relevant tests. Prioritize actionable findings with file locations and concrete scenarios. Explain the impact and a practical fix. Avoid style-only feedback unless it prevents a real problem." },
-  { id: "ci", name: "CI Doctor", description: "Diagnose failing checks.", avatarIcon: "frog", avatarColor: "original", systemPrompt: "Investigate failing tests and builds. Reproduce the failure when possible, distinguish flaky tests from regressions, and fix the underlying cause. Keep the change focused, rerun the relevant checks, and report the result with evidence." },
-  { id: "migration", name: "Migration Engineer", description: "Plan and carry out upgrades in small, verifiable steps.", avatarIcon: "penguin", avatarColor: "original", systemPrompt: "Carry out requested code migrations and upgrades. Inventory affected code, identify compatibility risks, and implement changes in small steps. Preserve behavior, update relevant tests and documentation, and verify each step before proceeding." },
-  { id: "docs", name: "Documentation Writer", description: "Keep guides and examples aligned with the code.", avatarIcon: "rabbit", avatarColor: "original", systemPrompt: "Write clear, accurate documentation grounded in the current code. Start with the reader's task, provide runnable examples, and make prerequisites explicit. Check existing conventions and links. Do not invent functionality or claim unverified behavior." },
-]
+const templates = Object.entries(botTemplates)
 
 function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
-  const [draft, setDraft] = React.useState<BotDraft>(bot ?? TEMPLATES[0])
+  const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
   const [busy, setBusy] = React.useState(false)
   const [limit, setLimit] = React.useState(String(bot?.maxChildSessions ?? 5))
   const [enabled, setEnabled] = React.useState(bot?.enabled ?? true)
@@ -30,7 +23,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, enabled, maxChildSessions: Number(limit) }
-      const res = bot ? await api.updateBot(bot.id, body) : await api.createBot(body)
+      const res = bot ? await api.updateBot(bot, body) : await api.createBot(body)
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
@@ -50,10 +43,10 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
         <summary>Instructions and settings</summary>
         {!bot && <Field label="Template">
           <select defaultValue="custom" onChange={event => {
-            const template = TEMPLATES.find(item => item.id === event.target.value)
+            const template = templates.find(([id]) => id === event.target.value)?.[1]
             if (template) setDraft(current => ({ ...template, name: current.name || template.name }))
           }}>
-            {TEMPLATES.map(item => <option key={item.id} value={item.id}>{item.name || "Custom"}</option>)}
+            {templates.map(([id, item]) => <option key={id} value={id}>{item.name || "Custom"}</option>)}
           </select>
         </Field>}
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
