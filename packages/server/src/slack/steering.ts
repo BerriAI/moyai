@@ -168,6 +168,19 @@ export class SlackSteering {
       : `<@${target}> can no longer steer this thread.`
   }
 
+  // Sleep sends no reply; a 💤 reaction on the sleep message confirms the thread is muted.
+  private async confirmSleep(request: SlackRequest) {
+    const { installation, channel, ts } = request
+    try {
+      const bot = await this.client(installation)
+      await bot.reactions.add({ channel, timestamp: ts, name: "zzz" })
+    } catch (error) {
+      // Installations predating reactions:write, and Slack's redelivered events
+      // (already_reacted), must still mute the thread silently.
+      if (!(error instanceof WebAPIPlatformError)) throw error
+    }
+  }
+
   async asleep(installation: string, channel: string, threadTs?: string) {
     if (!threadTs || channel.startsWith("D")) return false
     return isAsleep(await this.read(key(installation, channel, threadTs)))
@@ -229,8 +242,11 @@ export class SlackSteering {
     if (!isMention && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
     if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
-      await this.recordMention(request, current)
-      if (command?.action === "sleep") return
+      const recorded = await this.recordMention(request, current)
+      if (command?.action === "sleep") {
+        if (recorded === true) await this.confirmSleep(request)
+        return
+      }
       if (command?.action === "help") return slackCommandHelp
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
@@ -246,7 +262,11 @@ export class SlackSteering {
         const canSteer = owner && permissionId
           && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
           && await this.recordMention(request, current, { owner, sender, permissionId }) === true
-        if (command?.action === "sleep") return canSteer ? undefined : denied
+        if (command?.action === "sleep") {
+          if (!canSteer) return denied
+          await this.confirmSleep(request)
+          return
+        }
       }
     } catch (error) {
       // Help remains available even when the separate permission check fails.
