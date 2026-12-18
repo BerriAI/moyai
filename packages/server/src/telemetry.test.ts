@@ -379,6 +379,8 @@ describe("@moyai/server end-to-end OTel traces", () => {
         cronExpression: "0 * * * *",
         timezone: "UTC",
         webhookProvider: null,
+        triggerFilter: null,
+        webhookToken: null,
         prompt: "run automated check",
         harnessId: "direct-test",
         blueprintId: "portable-default",

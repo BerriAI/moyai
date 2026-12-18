@@ -109,6 +109,13 @@ export const AutomationRunStatusSchema = z.enum([
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
+export const AutomationTriggerFilterSchema = z.object({
+  channelId: z.string().trim().min(1).optional(),
+  eventType: z.string().trim().min(1).optional(),
+  textContains: z.string().trim().min(1).optional(),
+})
+export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -118,6 +125,8 @@ export const AutomationSchema = z.object({
   cronExpression: z.string().nullable().default(null),
   timezone: z.string().trim().min(1).default("UTC"),
   webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
+  webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),

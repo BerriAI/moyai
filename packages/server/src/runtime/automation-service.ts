@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
 import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
@@ -13,6 +13,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   cronExpression: true,
   timezone: true,
   webhookProvider: true,
+  triggerFilter: true,
   prompt: true,
   harnessId: true,
   blueprintId: true,
@@ -95,6 +96,11 @@ export class AutomationService {
     return this.scheduler.nextRun(auto.id, auto)
   }
 
+  webhookUrl(auto: Automation): string | null {
+    if (auto.triggerType !== "webhook" || auto.webhookProvider !== "webhook") return null
+    return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
+  }
+
   async listForUser(ownerId: string): Promise<{
     automations: Automation[]
     schedulerTimezone: string
@@ -106,7 +112,9 @@ export class AutomationService {
       this.store.sessionWakes({ userId: ownerId }),
       this.store.listSessions(ownerId),
     ])
-    const automations = all.filter((auto) => auto.ownerId === ownerId)
+    const automations = all
+      .filter((auto) => auto.ownerId === ownerId)
+      .map((auto) => ({ ...auto, webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
       .filter((w) => titles.has(w.sessionId))
@@ -136,15 +144,19 @@ export class AutomationService {
   ): Promise<Automation> {
     const now = new Date().toISOString()
     const fallbackHarness = defaults?.harnessId ?? (await resolveSessionDefaults(this.store, this.config)).harnessId
+    const triggerType = body.triggerType ?? "cron"
+    const webhookProvider = body.webhookProvider ?? null
     const parsed = AutomationSchema.safeParse({
       id: `auto-${randomUUID()}`,
       name: body.name,
       ownerId,
       botId: body.botId ?? null,
-      triggerType: body.triggerType ?? "cron",
+      triggerType,
       cronExpression: body.cronExpression ?? null,
       timezone: body.timezone ?? "UTC",
-      webhookProvider: body.webhookProvider ?? null,
+      webhookProvider,
+      triggerFilter: body.triggerFilter ?? null,
+      webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
@@ -173,7 +185,20 @@ export class AutomationService {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
-    const auto: Automation = { ...current, ...parsed.data, updatedAt: revision }
+    const triggerFilter = parsed.data.triggerFilter === undefined
+      ? current.triggerFilter
+      : parsed.data.triggerFilter === null
+        ? null
+        : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
+    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
+    const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
+    const auto: Automation = {
+      ...merged,
+      webhookToken: needsToken
+        ? (wasWebhook ? current.webhookToken : randomBytes(24).toString("hex"))
+        : null,
+    }
     const error = validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
     const saved = await this.save(auto, current)
