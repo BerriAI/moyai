@@ -161,7 +161,7 @@ export function useComputer(session: Session | null, supported = true) {
   }, [supported, state?.request?.id])
 
   function show(value: boolean) {
-    if (!supported) return
+    if (value && !supported) return
     setOpen(value)
     setExpanded(false)
     setError("")
