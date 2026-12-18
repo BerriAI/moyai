@@ -3,7 +3,7 @@ import type { Mention } from "@moyai/shared"
 /**
  * A session command typed into the web composer. Both the `!` and `/`
  * prefixes work here — the web does not have to fight Slack's own slash
- * commands — and `!flag`//`/flag` is parsed separately by feedbackCommand.
+ * commands — and `!flag` or `/flag` is parsed separately by feedbackCommand.
  */
 export type ComposerCommand =
   | { action: "model"; modelId?: string }

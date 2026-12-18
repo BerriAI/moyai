@@ -508,16 +508,22 @@ describe("OpenSandbox warm capacity", () => {
     assert.equal(create.mock.callCount(), 0)
   })
 
-  it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
+  it("defaults to two, permits disabling, and allows larger capacities", () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
     assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMin, 0)
     assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMax, 0)
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "20" }).openSandboxWarmPoolMin, 20)
+    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "20" }).openSandboxWarmPoolMax, 20)
+    assert.equal(loadConfig({
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "20", MOYAI_OPENSANDBOX_WARM_POOL_MAX: "20",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "16",
+    }).openSandboxWarmPoolMaxConcurrentCreates, 16)
     assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3" }).openSandboxWarmPoolMin, 3)
     assert.equal(loadConfig({
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3", MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
     }).openSandboxWarmPoolMin, 0)
+    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MIN: "-1" }))
     assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MIN: "4", MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3" }))
     assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "0" }))
   })

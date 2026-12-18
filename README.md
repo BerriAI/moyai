@@ -255,9 +255,9 @@ MOYAI_TEST_DATABASE_URL=postgresql://localhost:5432/moyai_test \
   MOYAI_TEST_TEMPORAL_ADDRESS=127.0.0.1:7233 npm test -w @moyai/server
 ```
 
-OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`MOYAI_OPENSANDBOX_WARM_POOL_MIN` and `MOYAI_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, must be between 0 and 10, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; legacy 0 alone still disables the pool.
+OpenSandbox renews active leases every minute, including during permission waits. The idle reaper uses the blueprint timeout after activity stops. The server prewarms the default blueprint; other blueprints start on demand. Set `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` in Helm (`MOYAI_OPENSANDBOX_WARM_POOL_MIN` and `MOYAI_OPENSANDBOX_WARM_POOL_MAX` in the environment). They default to 2 and 10, accept any non-negative integer with `warmPoolMin <= warmPoolMax`, and can both be set to 0 to disable prewarming. The legacy `warmPoolSize` / `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` still sets the minimum if no explicit minimum is set; when `warmPoolMax` is unset, legacy 0 disables the pool and values above 10 also raise `warmPoolMax` to match.
 
-The pool's refill target rises by one per default-blueprint allocation in the last minute, up to the maximum. As demand falls, refills retire ready idle sandboxes above the target without counting in-progress reservations as ready. The `opensandbox.warmPoolMaxConcurrentCreates` / `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, range 1–10). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share the pool's demand and capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
+The pool's refill target rises by one per default-blueprint allocation in the last minute, up to the maximum. As demand falls, refills retire ready idle sandboxes above the target without counting in-progress reservations as ready. The `opensandbox.warmPoolMaxConcurrentCreates` / `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` setting caps background creates per replica (default 3, minimum 1). Replicas using the same PostgreSQL database and `MOYAI_INTERNAL_URL` share the pool's demand and capacity, including in-progress reservations. Without PostgreSQL, the pool is local to the server process.
 
 Moyai's approval button selects an offered one-time permission. The runner cancels requests that offer only persistent access.
 
@@ -269,6 +269,12 @@ Outside Helm, set `MOYAI_AUTH_MODE=litellm`, `LITELLM_API_URL`, `MOYAI_PUBLIC_UR
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
+### Calling other models from scripts
+
+In an interactive session with delegated LiteLLM access, the harness keeps its selected chat model. Scripts can use `MOYAI_LITELLM_BASE_URL` (already includes `/v1`) and `MOYAI_LITELLM_API_KEY` as a bearer token. These connect to a runner-local relay that checks the current turn and the user's model list for each request. A shared service account or a password login cannot grant script access.
+
+Use `GET /models` to discover available models. The relay accepts `POST` requests to `/responses`, `/chat/completions`, `/messages`, `/embeddings`, `/images/generations`, `/images/edits` and `/audio/transcriptions`. Use multipart form data for edits and transcriptions. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
+
 ## Slack workspace bot
 
 Open **Settings → Slack → Connect Slack** and follow [Connect Slack](docs/connect-slack.md) to install and test the workspace bot.
@@ -279,13 +285,15 @@ Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
-Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
+Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Either way, Moyai confirms the connection in a DM. Send `unlink` in a DM to disconnect.
+
+If your profile is already linked and Moyai asks you to sign in again, open the private link within five minutes. Sign in with the same Moyai account. The browser and a Slack DM confirm you’re signed back in. Resend your message in the original conversation.
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-A thread's session also takes `!`-prefixed commands, bare or in a mention. `@Moyai !model` shows the session's agent and model, `@Moyai !model <model-id>` uses another model from the next turn, and `@Moyai !agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai !help` lists the commands. The `!` prefix avoids Slack's own slash commands, which intercept bare forms like `/model`; `/`-prefixed text goes to the coding agent as a prompt. Only the session owner can change the agent or model; other prefixed text still reaches the coding agent as a prompt.
+In a Slack thread, send `!model` or `@Moyai !model` to see the current agent and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!agent <agent> [model-id]` to continue the thread in a linked session with another coding agent. Only the session owner can change the agent or model. Send `!help` for the full list. Slack may intercept slash commands. Moyai passes slash text it receives to the coding agent as a prompt.
 
-The web composer takes the same commands with either prefix — Slack isn't in the way there — so `!model <model-id>`, `!agent <agent> [model-id]`, `!flag <what you expected>` and `!help` (or their `/` forms) work in any session's chat. `!profile`, `!allow` and `!revoke` stay Slack thread commands.
+In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!agent` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 

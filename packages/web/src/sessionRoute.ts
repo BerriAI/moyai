@@ -50,3 +50,27 @@ export function consumePendingSessionId(pathname: string, storage: RouteStorage 
     return null
   }
 }
+
+const SLACK_RETURN_KEY = "moyai:slack-return"
+
+export function parseSlackReturn(fragment: string) {
+  const params = new URLSearchParams(fragment)
+  const signIn = params.get("slack_sign_in")
+  const token = signIn || params.get("slack_profile_link")
+  return token ? { signIn: !!signIn, token } : null
+}
+
+// A private Slack link stays in this tab through the sign-in redirect, a reload
+// or a failed attempt, until its page clears it.
+export function readSlackReturn(fragment: string, storage: RouteStorage | null = defaultStorage()) {
+  const opened = parseSlackReturn(fragment)
+  try {
+    if (!opened) return parseSlackReturn(storage?.getItem(SLACK_RETURN_KEY) ?? "")
+    storage?.setItem(SLACK_RETURN_KEY, fragment)
+  } catch { /* Storage is optional. */ }
+  return opened
+}
+
+export function clearSlackReturn(storage: RouteStorage | null = defaultStorage()): void {
+  try { storage?.removeItem(SLACK_RETURN_KEY) } catch { /* Storage is optional. */ }
+}

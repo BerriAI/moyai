@@ -24,6 +24,7 @@ import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
 import { BotSlack, HomeBots, useDelegateTask } from "./BotsPanel"
+import { BotWelcome } from "./BotWelcome"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
 
@@ -372,11 +373,14 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat">
-          <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
-            harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
-            followUpRuns={followUpRuns} activeRunId={runningRunId}
-            compactionStartedAt={compactionStartedAt}
-            onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />
+          {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
+            ? <BotWelcome key={session.id} session={session} busy={busy || submitting} perform={perform}
+                focusComposer={() => (editor.current ?? promptRef.current)?.focus()} />
+            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+                harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
+                followUpRuns={followUpRuns} activeRunId={runningRunId}
+                compactionStartedAt={compactionStartedAt}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
           <div className="composer-wrap">{composer}</div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
