@@ -9,7 +9,7 @@ import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { AutomationScheduler } from "./automations.js"
-import { signSessionToken } from "../auth/auth.js"
+import { signSessionToken, type AuthUser } from "../auth/auth.js"
 
 function fixture() {
   return createServer({
@@ -19,6 +19,39 @@ function fixture() {
 }
 
 describe("bot customization and delegation", () => {
+  it("shares a team bot whose SSO owner signs in with a team-scoped identity", async t => {
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+    const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const owner = { id: "oidc-owner-alpha", subject: "oidc-owner", email: "owner@example.test", name: "Owner", teamId: "alpha", role: "member" } satisfies AuthUser
+    type SsoUser = AuthUser & { subject: string }
+    const teammate = { ...owner, id: "oidc-teammate-alpha", subject: "oidc-teammate", email: "teammate@example.test" }
+    const other = { ...owner, id: "oidc-other-beta", subject: "oidc-other", email: "other@example.test", teamId: "beta" }
+    const now = new Date().toISOString()
+    const add = (user: SsoUser) => store.createUser({
+      ...user, id: user.subject, passwordHash: null, disabled: false, sessionEpoch: 0,
+      grantIds: [user.id], createdAt: now, lastSignInAt: null,
+    })
+    await add(owner)
+    await add(teammate)
+    const call = (user: SsoUser, method: "GET" | "POST" | "PATCH", url: string, payload?: object) =>
+      app.inject({ method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload })
+    assert.equal(await store.getUser(owner.id), null)
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
+    await add(other)
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
+    const created = await call(owner, "POST", "/api/bots", { name: "Team scout" })
+    assert.equal(created.statusCode, 201)
+    const { bot } = created.json()
+    const path = `/api/bots/${bot.id}`
+    assert.equal((await call(owner, "PATCH", path, { visibility: "team" })).statusCode, 200)
+    assert.equal((await call(teammate, "GET", "/api/bots")).json().bots[0].id, bot.id)
+    assert.equal((await call(teammate, "POST", path + "/chat")).statusCode, 200)
+    assert.equal((await call(other, "GET", path)).statusCode, 404)
+    await store.updateUser(owner.subject, { disabled: true })
+    assert.equal((await call(teammate, "GET", path)).statusCode, 404)
+  })
+
   it("defaults to private and only shares discovery and chat within the selected audience", async t => {
     const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
     const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })

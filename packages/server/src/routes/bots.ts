@@ -8,6 +8,7 @@ import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
 import { canUseBot } from "../runtime/bot-access.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
@@ -80,10 +81,13 @@ export function registerBotRoutes(
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
     bot.ownerId === userId ? bot : { ...bot, systemPrompt: "" }
-  const canShareWithTeam = async (user: AuthUser, directory: Store = store) =>
-    config.authMode !== "proxy" && !!user.teamId &&
-      (await directory.listUsers()).some(account =>
-        account.id !== user.id && !account.disabled && account.teamId !== user.teamId)
+  const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
+    if (config.authMode === "proxy" || !user.teamId) return false
+    const owner = await findDirectoryUser(directory, user.id)
+    if (!owner?.teamId || owner.disabled) return false
+    return (await directory.listUsers()).some(account =>
+      account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
+  }
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
