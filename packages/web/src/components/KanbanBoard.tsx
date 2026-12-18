@@ -542,8 +542,13 @@ export function KanbanBoard({
   modelError,
   signedIn,
   scope,
+  search,
+  harnessFilter,
   sidebarCollapsed,
   onSelectScope,
+  onSearchChange,
+  onHarnessFilterChange,
+  onClearFilters,
   onOpenSession,
   onOrganized,
   onAction,
@@ -558,16 +563,19 @@ export function KanbanBoard({
   modelError: string
   signedIn: boolean
   scope: BoardScope
+  search: string
+  harnessFilter: string | null
   sidebarCollapsed: boolean
   onSelectScope: (scope: BoardScope) => void
+  onSearchChange: (search: string) => void
+  onHarnessFilterChange: (agent: string | null) => void
+  onClearFilters: () => void
   onOpenSession: (id: string) => void
   onOrganized: () => Promise<void>
   onAction: (action: OrganizationAction) => void
   onDeleteSession: (session: Session) => void
 }) {
   const slack = React.useContext(SlackSessions)
-  const [search, setSearch] = React.useState("")
-  const [harnessFilter, setHarnessFilter] = React.useState<string | null>(null)
   const [filtersOpen, setFiltersOpen] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
   const [startedTask, setStartedTask] = React.useState<Session | null>(null)
@@ -669,11 +677,11 @@ export function KanbanBoard({
 
       {showToolbar && (
         <div className="kanban-toolbar">
-          <SearchField value={search} onChange={setSearch} placeholder="Search tasks" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search tasks" />
 
           {filterHarnessIds.length > 1 && (
             <div className="kanban-harness-filters" role="group" aria-label="Filter by agent">
-              <button type="button" aria-pressed={harnessFilter === null} onClick={() => setHarnessFilter(null)}>
+              <button type="button" aria-pressed={harnessFilter === null} onClick={() => onHarnessFilterChange(null)}>
                 All agents
               </button>
               {filterHarnessIds.map(id => (
@@ -681,7 +689,7 @@ export function KanbanBoard({
                   key={id}
                   type="button"
                   aria-pressed={harnessFilter === id}
-                  onClick={() => setHarnessFilter(current => current === id ? null : id)}
+                  onClick={() => onHarnessFilterChange(harnessFilter === id ? null : id)}
                 >
                   <HarnessLogo harnessId={id} size={12} />
                   <span>{harnessDisplayName(id, harnesses)}</span>
@@ -694,7 +702,7 @@ export function KanbanBoard({
             <button
               type="button"
               className="kanban-clear-filters"
-              onClick={() => { setSearch(""); setHarnessFilter(null) }}
+              onClick={onClearFilters}
             >
               <X size={13} aria-hidden />Clear
             </button>
@@ -720,7 +728,7 @@ export function KanbanBoard({
               title="No matching tasks"
               description="Try a different search term or clear your agent filter."
             >
-              <Button variant="secondary" onClick={() => { setSearch(""); setHarnessFilter(null) }}>
+              <Button variant="secondary" onClick={onClearFilters}>
                 Clear filters
               </Button>
             </EmptyState>
