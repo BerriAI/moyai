@@ -342,7 +342,9 @@ export function registerIntegrationRoutes(
       if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
       const body = request.body
       const rawDelivery = String(request.headers["x-webhook-id"] ?? request.headers["x-delivery-id"] ?? randomUUID())
-      const deliveryKey = `hook:automation:${auto.id}:${rawDelivery}`
+      // A newline cannot appear in an HTTP delivery header, so a shared
+      // webhook ID can never occupy a scoped delivery's receipt.
+      const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
       const isNew = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
       if (!isNew) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId: rawDelivery })

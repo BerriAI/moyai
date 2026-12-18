@@ -197,6 +197,12 @@ describe("inbound trigger verification", () => {
       updatedAt: timestamp,
     }))
     try {
+      await store.recordWebhookDelivery("pre-upgrade")
+      const replay = await app.inject({
+        method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": "pre-upgrade" }, payload: {},
+      })
+      assert.equal(replay.json().deduplicated, true)
+      assert.deepEqual(triggered, [])
       // Slack filter: wrong channel does not trigger auto-slack-eng (only legacy unfiltered auto-slack)
       await app.inject({
         method: "POST",
@@ -264,7 +270,7 @@ describe("inbound trigger verification", () => {
       await app.inject({
         method: "POST",
         url: "/hooks/webhook",
-        headers: { "x-webhook-id": "auto-hook-a:scoped-3" },
+        headers: { "x-webhook-id": "hook:automation:auto-hook-a:scoped-3" },
         payload: { event: "release" },
       })
       const scopedAfterShared = await app.inject({
