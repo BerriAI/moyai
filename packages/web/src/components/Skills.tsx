@@ -95,6 +95,7 @@ function SkillPreview({ name, onBack, onUse, actions, done }: { actions: string[
     const controller = new AbortController()
     const { signal } = controller
     setError("")
+    setDetail(undefined)
     void api.skill(name, signal)
       .then(result => { if (!signal.aborted) setDetail(result) })
       .catch(err => { if (!signal.aborted) setError(errorMessage(err)) })
@@ -104,6 +105,7 @@ function SkillPreview({ name, onBack, onUse, actions, done }: { actions: string[
   return <>
     <Button className="skill-back" variant="ghost" onClick={onBack}><ArrowLeft /> All skills</Button>
     <PanelHeader title={name} description={detail?.skill.description}>
+      {detail && <Button variant="ghost" size="icon" aria-label="Refresh skill" title="Refresh skill" onClick={refresh}><RefreshCw /></Button>}
       {actions.includes("download") && <Button variant="outline" disabled={!detail} onClick={() => show("options")}>Manage</Button>}
       {actions.includes("replace_archive") && detail?.skill.updatedAt && <Button variant="outline" onClick={() => show("edit")}>Edit</Button>}
       <Button disabled={!detail} onClick={() => detail && onUse(detail.skill)}>Use in chat</Button>

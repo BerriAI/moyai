@@ -78,23 +78,31 @@ export function SkillSubmissions({ actions, done, close }: Props) {
   const [loadError, setLoadError] = React.useState("")
   const [selected, select] = React.useState<Submission>()
   const [reason, setReason] = React.useState("")
-  const { busy, error, run } = useGatewayTask()
+  const { busy, error, run, clearError } = useGatewayTask()
+  const [attempt, reload] = React.useReducer(n => n + 1, 0)
   React.useEffect(() => {
     const controller = new AbortController()
     setPage(undefined)
+    setLoadError("")
     void skillAction<NonNullable<typeof page>>({ action: "submissions", offset, limit }, controller.signal)
-      .then(setPage).catch(e => { if (!controller.signal.aborted) setLoadError(errorMessage(e)) })
+      .then(data => { if (!controller.signal.aborted) setPage(data) }).catch(e => { if (!controller.signal.aborted) setLoadError(errorMessage(e)) })
     return () => controller.abort()
-  }, [offset])
+  }, [offset, attempt])
   const review = (item: Submission, action: "approve" | "reject" | "withdraw") => run(async () => {
     await skillAction({ action, submission_id: item.id, expected_revision: item.revision,
       ...(action === "reject" && reason.trim() ? { reason: reason.trim() } : {}) })
     done(action === "approve" ? "Skill approved." : action === "reject" ? "Submission rejected." : "Submission withdrawn.")
   })
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }} title="Submissions">
-    {(error || loadError) && <ErrorNotice>{error || loadError}</ErrorNotice>}
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {loadError && <ErrorNotice>{loadError}
+      {offset > 0 && <Button variant="ghost" onClick={() => setOffset(offset - limit)}>Previous</Button>}
+      <Button variant="ghost" onClick={reload}>Retry</Button>
+    </ErrorNotice>}
     {selected ? <div className="gateway-form">
-      <Button variant="ghost" size="sm" onClick={() => { select(undefined); setReason("") }}>Back to submissions</Button>
+      <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
+        select(undefined); setReason(""); clearError(); setPage(undefined); reload()
+      }}>Back to submissions</Button>
       <strong>{selected.skill_name} · {selected.status.replaceAll("_", " ")}</strong>
       <p>{selected.proposal.description}</p>
       <small>Submitted by {selected.submitted_by} · Revision {selected.revision}</small>
@@ -153,7 +161,7 @@ export function SkillOptions({ detail, actions, done, close }: Props & { detail:
           {v.content_kind === "stored_archive" && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(async () => {
             await skillAction({ action: "download_version", name, version_id: v.id })
           })}>Download</Button>}
-          {actions.includes("restore") && <Button size="sm" variant="ghost" onClick={() => setConfirm(v)}>Restore</Button>}
+          {v.content_kind === "stored_archive" && actions.includes("restore") && <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(v)}>Restore</Button>}
         </div>)}
         {offset !== null && <Button variant="outline" disabled={busy} onClick={() => void load()}>{offset ? "More versions" : "Version history"}</Button>}
         {offset === null && !versions.length && <p>No previous versions.</p>}
