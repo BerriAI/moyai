@@ -126,9 +126,11 @@ const UserInstallationsSchema = z.object({
 
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
+  repositories?: string[]
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
+  revalidate?: () => Promise<void>
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
@@ -295,10 +297,11 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
-  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean) {
+  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean, gitRead = false) {
     const settings = await this.connections.settings()
     const link = await this.connections.token(userId, this.connections.client(settings))
     const app = this.connections.app(settings)
+    if (write && !link) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
     if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
@@ -315,18 +318,18 @@ export class GitHubAccess {
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
         throw pullRequestError(404)
       }
-      if (write && (permission(installation.data.permissions.contents) !== "write" ||
-          permission(installation.data.permissions.pull_requests) !== "write")) {
-        throw new GitHubAccessError("The GitHub App needs Contents and Pull requests write access for this repository.", 403)
-      }
-      if (!write && permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
+      if (gitRead ? !hasContentsAccess(installation.data) : permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
       return this.createInstallationToken(app!, installation.data.id, {
-        repositories: [name!], permissions: write ? { contents: "write", pull_requests: "write" } : { pull_requests: "read" },
+        repositories: [name!], permissions: gitRead ? { contents: "read" } : { pull_requests: "read" },
       })
     }
     const token = link?.token ?? await installationToken()
     const prUrl = (number: number) => ({ url: `https://github.com/${owner}/${name}/pull/${number}` })
     return { link, repoPath, token, prUrl, owner: owner! }
+  }
+
+  async gitReadAccess(userId: string, repository: string) {
+    return (await this.sessionPullRequestAccess(userId, repository, false, true)).token
   }
 
   private async openPullRequestsForHead(repoPath: string, token: string, owner: string, branch: string, base?: string) {
@@ -429,7 +432,17 @@ export class GitHubAccess {
     }
   }
 
-  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
+  async gitWriteAccess(userId: string, repository: string, branch: string) {
+    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
+    const response = await this.request(repoPath, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const repo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() }).parse(await this.readJson(response))
+    if (repo.permissions?.push !== true || repo.archived || repo.default_branch === branch
+      || `${repo.owner.login}/${repo.name}`.toLowerCase() !== repository.toLowerCase()) return
+    return token
+  }
+
+  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>, assertActive?: () => Promise<void>) {
     const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
@@ -462,6 +475,7 @@ export class GitHubAccess {
             throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
           }
           await push(token)
+          await assertActive?.()
           const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
           if (!patched.ok) throw pullRequestError(patched.status)
         } else {
@@ -481,6 +495,7 @@ export class GitHubAccess {
       if (parsedBranch.data.name !== base) throw missingBase()
     }
     await push(token)
+    await assertActive?.()
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
       title: input.title, body, head: input.branch, base, draft: input.draft ?? false,
     }))
@@ -493,6 +508,7 @@ export class GitHubAccess {
             if (existing.base.ref !== base) {
               throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
             }
+            await assertActive?.()
             const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
             if (!patched.ok) throw pullRequestError(patched.status)
           }
@@ -708,18 +724,30 @@ export class GitHubAccess {
     const coAuthor = app && identity?.name.toLowerCase() === `${app.slug}[bot]`.toLowerCase()
       ? identity
       : app && token && identity ? await this.botGitIdentity(app, token) : undefined
+    const revalidate = async () => {
+      const linkedTokenChanged = await access.validateLocal?.()
+      if (this.now() - authorizationStartedAt < runnerGitHubAuthorizationMaxAgeMs &&
+        !linkedTokenChanged && !needsTokenRefresh(access.linkedExpires, this.now())) return access
+      const current = await this.repositoryAccess(userId, true, false)
+      if (current.authorization !== access.authorization ||
+        repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
+        needsTokenRefresh(current.linkedExpires, this.now()) || await current.validateLocal?.()) {
+        throw this.changedRunnerAuthorization()
+      }
+      return current
+    }
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
         "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
-        "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
-        "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit your changes, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
+        "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
+        "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
         `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
+        "To open a pull request, use only open_pull_request on the moyai MCP server. Do not use gh pr create or other paths to push or publish. GitHub access from the shell is read-only.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
@@ -728,23 +756,14 @@ export class GitHubAccess {
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
         : line).join("\n") : "",
+      repositories: repositories.map(repo => repo.fullName),
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
+        revalidate: async () => { await revalidate() },
         credentialsForRunner: async () => {
-          const linkedTokenChanged = await access.validateLocal?.()
-          let current = access
-          if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
-            linkedTokenChanged || needsTokenRefresh(access.linkedExpires, this.now())) {
-            current = await this.repositoryAccess(userId, true, false)
-            if (current.authorization !== access.authorization ||
-              repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
-              needsTokenRefresh(current.linkedExpires, this.now())) {
-              throw this.changedRunnerAuthorization()
-            }
-            if (await current.validateLocal?.()) throw this.changedRunnerAuthorization()
-          }
+          const current = await revalidate()
           const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
@@ -774,7 +793,7 @@ export class GitHubAccess {
       const session = run && await this.store.getSession(run.sessionId)
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
-        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
+        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && run.initiatorUserId === access.userId &&
         (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
     }
     if (!await active()) return null
@@ -792,7 +811,7 @@ export class GitHubAccess {
     if (!parsed?.success || parsed.data.suspended_at || String(parsed.data.app_id) !== app.id ||
         installationAuthorization(parsed.data) !== scope.authorization) return null
     const credential = await this.mintInstallationToken(app, scope.installationId, {
-      repository_ids: [scope.repositoryId], permissions: scope.permissions,
+      repository_ids: [scope.repositoryId], permissions: { contents: "read" },
     })
     const checked = await this.repositoriesForToken(credential.token, "/installation/repositories", parsed.data.account.login)
     if (checked.length !== 1 || checked[0]?.fullName.toLowerCase() !== repository || Number(checked[0].id) !== scope.repositoryId) return null

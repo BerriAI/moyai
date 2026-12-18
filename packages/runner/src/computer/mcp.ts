@@ -168,7 +168,7 @@ const desktopInput = z.object({
 
 async function native(display: Display, { action, ...args }: z.infer<typeof desktopInput>) {
   if (action === "open_editor") {
-    await display.launch("mousepad", ["--disable-server"])
+    await display.launchAgentApp("mousepad", ["--disable-server"])
     return text("Opened Mousepad. Inspect it with get_app_state before editing.")
   }
   const result = await display.native(action, action === "get_app_state" ? { ...args, include_screenshot: false } : args)
