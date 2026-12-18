@@ -602,24 +602,38 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   method: request.method, headers: retryHeaders, body: publishFallback.retryBody,
                   signal: abort.signal,
                 }, access.revision))
-                if (retryResponse.ok && retryResponse.body) {
+                response = retryResponse
+                relaySpan.setAttribute("http.response.status_code", retryResponse.status)
+                if (!retryResponse.ok) {
+                  const rawError = await readGatewayErrorText(retryResponse.body)
+                  const parsedErr = sanitizeGatewayError(rawError)
+                  const fallback = "LiteLLM could not complete this MCP request."
+                  const safeMessage = parsedErr.message || fallback
+                  console.error(
+                    `[moyai-gateway] MCP request failed (HTTP ${retryResponse.status}) run=${run.id} model=${modelId} path=${path}: ${safeMessage}`,
+                  )
+                  relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${retryResponse.status}: ${safeMessage}` })
+                  endSpan()
+                  return reply.code(retryResponse.status).send({ error: fallback })
+                }
+                if (!retryResponse.body) {
+                  bufferedBody = undefined
+                } else {
                   const retryContentType = retryResponse.headers.get("content-type") || "application/json"
                   const retryIsSse = retryContentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
                   const retryRead = await readBoundedBytes(retryResponse.body, MAX_MCP_FALLBACK_BYTES)
                   if ("stream" in retryRead) {
-                    retryRead.stream.destroy()
+                    bufferedBody = undefined
+                    passthroughStream = retryRead.stream
                   } else {
                     const retryParsed = parseMcpResponsePayload(retryRead.complete, retryIsSse)
                     const retryResult = retryParsed ? mcpToolResult(retryParsed.payload) : undefined
-                    if (retryParsed && retryResult && !retryResult.isError) {
-                      response = retryResponse
-                      bufferedBody = retryParsed.encode(
+                    bufferedBody = retryParsed && retryResult && !retryResult.isError
+                      ? retryParsed.encode(
                         withVisibilityFallbackNote(retryParsed.payload, publishFallback.requestedVisibility, refusal),
                       )
-                    }
+                      : retryRead.complete
                   }
-                } else {
-                  await retryResponse.body?.cancel().catch(() => {})
                 }
               }
             }
