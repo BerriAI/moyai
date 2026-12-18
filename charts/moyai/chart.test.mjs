@@ -26,6 +26,7 @@ function renderDeployment(sets) {
 
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
+  assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.match(renderDeployment(["a2a.advertisedBaseUrl=http://moyai.internal:8787"]),
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })

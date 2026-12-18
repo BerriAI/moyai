@@ -139,7 +139,7 @@ spec:
               {{- end }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
-            {{- with .Values.a2a.advertisedBaseUrl }}
+            {{- with (.Values.a2a | default dict).advertisedBaseUrl }}
             - name: MOYAI_A2A_ADVERTISED_BASE_URL
               value: {{ . | quote }}
             {{- end }}
