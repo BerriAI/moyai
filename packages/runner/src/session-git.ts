@@ -441,12 +441,13 @@ export async function exportLocalHandoff(root: string, input: LocalHandoffInput)
             if (error.code === 1) return false
             throw error
           })) throw new GitPatchError("The base must be the full SHA of an available ancestor commit of HEAD.", 422)
-        const { stdout } = await exec("git", ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"], {
+        const command = await gitCommand(bare, ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"])
+        const { stdout } = await exec(command.executable, command.args, {
           cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.commandMs,
           maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
         })
         return stdout
-      }, signal)
+      }, signal, "diff")
       await assertHead()
       if (!bytes.length) throw new GitPatchError("There are no committed changes between the base and HEAD.", 422)
       return bytes
