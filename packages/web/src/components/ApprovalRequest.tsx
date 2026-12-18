@@ -77,7 +77,7 @@ export function ApprovalRequest({ approval, onDecide }: {
   const title = /^edit( file)?$/i.test(toolName) ? "Apply this edit?"
     : /^(bash|shell|run command)$/i.test(toolName) ? "Run this command?" : toolName
   const description = summary !== input.kind && summary !== toolName && summary !== "Harness requested tool permission"
-  return <section className="approval-request" aria-label="Approval required">
+  return <section className="approval-request" id={`approval-${approval.id}`} tabIndex={-1} aria-label="Approval required">
     <div>
       <h2>{title}</h2>
       {description && <p>{summary}</p>}

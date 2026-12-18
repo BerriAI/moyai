@@ -1,5 +1,5 @@
 import React from "react"
-import type { Automation, Bot } from "@moyai/shared"
+import type { Automation, Bot, Session } from "@moyai/shared"
 import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -47,18 +47,22 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
+const accountBrief = { name: "Weekly account brief", frequency: "weekly" as const, prompt: "Prepare a brief for my upcoming customer conversations. Summarize recent updates, open questions, commitments, and next steps. Link to the sources and call out missing context." }
+
 export function AutomationsPanel({
-  search, filter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations,
+  search = "", filter = "all", onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations, scopedBot, sessions = [],
 }: {
-  search: string
-  filter: AutomationFilter
-  onSearchChange: (search: string) => void
-  onFilterChange: (filter: AutomationFilter) => void
-  onClearFilters: () => void
+  search?: string
+  filter?: AutomationFilter
+  onSearchChange?: (search: string) => void
+  onFilterChange?: (filter: AutomationFilter) => void
+  onClearFilters?: () => void
   onOpenSession: (id: string) => void
   initialTrigger?: "slack" | "webhook"
   onInitialTriggerConsumed?: () => void
   onNavigateIntegrations?: () => void
+  scopedBot?: Bot
+  sessions?: Session[]
 }) {
   const [items, setItems] = React.useState<Automation[]>([])
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -80,6 +84,10 @@ export function AutomationsPanel({
   const [cron, setCron] = React.useState("0 9 * * 1-5")
   const [saving, setSaving] = React.useState(false)
   const [formError, setFormError] = React.useState("")
+  const [removing, setRemoving] = React.useState<Automation>()
+  const [removeBusy, setRemoveBusy] = React.useState(false)
+  const [removeError, setRemoveError] = React.useState("")
+  const [history, setHistory] = React.useState<Automation>()
   const [botsError, setBotsError] = React.useState("")
   const errorRef = React.useRef<HTMLDivElement>(null)
   const formId = React.useId()
@@ -93,17 +101,17 @@ export function AutomationsPanel({
   const load = React.useCallback(async () => {
     try {
       const result = await api.listAutomations()
-      setItems(result.automations)
+      setItems(result.automations.filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"))
       setTimezone(result.schedulerTimezone ?? "")
       setNextRuns(result.nextRuns ?? {})
       setError("")
     } catch (cause) { setError(errorMessage(cause)) }
     finally { setLoading(false) }
-  }, [])
+  }, [scopedBot?.id])
   React.useEffect(() => { void load() }, [load])
   React.useEffect(() => {
-    void api.listBots().then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default agent."))
-  }, [])
+    if (!scopedBot) void api.listBots().then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default agent."))
+  }, [scopedBot?.id])
   React.useEffect(() => { if (formError) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formError])
 
   const openEditor = React.useCallback((auto?: Automation, preset?: "slack" | "webhook") => {
@@ -147,7 +155,7 @@ export function AutomationsPanel({
     setSaving(true)
     setFormError("")
     const body = {
-      name: name.trim(), prompt: prompt.trim(), botId: botId || null,
+      name: name.trim(), prompt: prompt.trim(), botId: scopedBot?.id ?? (botId || null),
       triggerType: trigger === "schedule" ? "cron" as const : "webhook" as const,
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : null,
@@ -176,6 +184,16 @@ export function AutomationsPanel({
     } catch (cause) { setError(errorMessage(cause)) }
     finally { setBusy(undefined) }
   }
+  async function remove() {
+    if (!removing || removeBusy) return
+    setRemoveBusy(true); setRemoveError("")
+    try {
+      await api.deleteAutomation(removing.id)
+      setItems(items => items.filter(item => item.id !== removing.id))
+      setRemoving(undefined)
+    } catch (cause) { setRemoveError(errorMessage(cause)) }
+    finally { setRemoveBusy(false) }
+  }
   async function run(item: Automation) {
     setBusy({ id: item.id, action: "run" })
     setError("")
@@ -195,11 +213,10 @@ export function AutomationsPanel({
     botOptions.push({ value: botId, label: "Unavailable bot", disabled: true })
   }
 
-  return <div className="management-panel">
+  return <div className={scopedBot ? "bot-scoped-automations" : "management-panel"}>
     <div className="panel-content">
-      <PanelHeader title="Automations">
-        <Button onClick={() => openEditor()}><Plus />New automation</Button>
-      </PanelHeader>
+      {scopedBot ? <div className="bot-work-heading"><h2>Schedules</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New schedule</Button></div>
+        : <PanelHeader title="Automations"><Button onClick={() => openEditor()}><Plus />New automation</Button></PanelHeader>}
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
@@ -212,9 +229,9 @@ export function AutomationsPanel({
             </button>)}
         </div>
       </div>}
-      {loading ? <p className="management-muted" role="status">Loading automations…</p>
-        : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
-          description="Run a task on a schedule, Slack mention, or webhook." />
+      {loading ? <p className="management-muted" role="status">{scopedBot ? "Loading schedules…" : "Loading automations…"}</p>
+        : !items.length && !error ? <EmptyState icon={CalendarClock} title={scopedBot ? "No schedules yet" : "No automations yet"}
+          description={scopedBot ? "Set this bot to run automatically." : "Run a task on a schedule, Slack mention, or webhook."} />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
             <Button variant="outline" onClick={onClearFilters}>Clear filters</Button>
           </EmptyState>
@@ -237,7 +254,7 @@ export function AutomationsPanel({
               </details>
             </div>
             <div className="management-actions">
-              <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run(item)}>
+              <Button variant="ghost" size="sm" disabled={Boolean(busy) || scopedBot?.enabled === false} onClick={() => void run(item)}>
                 {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
               </Button>
               <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
@@ -246,34 +263,36 @@ export function AutomationsPanel({
               </Button>
               <Button size="icon" variant="ghost" title="Edit automation" aria-label={`Edit ${item.name}`}
                 onClick={() => openEditor(item)}><Pencil /></Button>
+              {scopedBot && <><Button variant="ghost" size="sm" onClick={() => setHistory(item)}>View runs</Button>
+                <Button variant="ghost" size="sm" onClick={() => { setRemoveError(""); setRemoving(item) }}>Remove</Button></>}
             </div>
           </article>
         })}</div>}
     </div>
     <ManagementDialog open={open} onOpenChange={value => { if (!saving) setOpen(value) }}
-      title={editing ? "Edit automation" : "New automation"}
+      title={scopedBot ? editing ? "Edit schedule" : "New schedule" : editing ? "Edit automation" : "New automation"}
       footer={<>
         <Button type="button" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>Cancel</Button>
         <Button type="submit" form={formId} disabled={saving}>
-          {saving ? "Saving…" : editing ? "Save changes" : "Create automation"}
+          {saving ? "Saving…" : editing ? "Save changes" : scopedBot ? "Create schedule" : "Create automation"}
         </Button>
       </>}>
       <form id={formId} className="management-form" onSubmit={save}>
         {!editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
           <summary>Use a template</summary>
-          <div className="automation-starters">{STARTERS.map(starter =>
+          <div className="automation-starters">{(scopedBot ? [accountBrief, ...STARTERS] : STARTERS).map(starter =>
             <Button variant="ghost" type="button" key={starter.name} onClick={() => {
               setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency)
             }}>{starter.name}</Button>)}</div>
         </details>}
         <Field label="Name"><input required maxLength={160} autoComplete="off" placeholder="Daily project update"
           value={name} onChange={event => setName(event.target.value)} /></Field>
-        <Field label="Trigger">
+        {!scopedBot && <Field label="Trigger">
           <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
             { value: "schedule", label: "Schedule" }, { value: "slack", label: "Slack mention" },
             { value: "webhook", label: "Webhook" },
           ]} />
-        </Field>
+        </Field>}
         {trigger === "schedule" ? <div className="automation-schedule">
           <div>
             <Field label="Repeat">
@@ -297,16 +316,27 @@ export function AutomationsPanel({
             View setup
           </button>}
         </div>}
-        <Field label="Instructions"><textarea required rows={4} placeholder="What should run?"
+        <Field label={scopedBot ? "What should run?" : "Instructions"}><textarea required rows={4} placeholder="What should run?"
           value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>
-        <Field label="Run with">
+        {!scopedBot && <Field label="Run with">
           <SearchSelect label="Run with" value={botId} onChange={setBotId}
             options={[{ value: "", label: "Default agent" }, ...botOptions]} />
-        </Field>
+        </Field>}
         {botsError && <small role="status">{botsError}</small>}
         {formError && <div ref={errorRef}><ErrorNotice>{formError}</ErrorNotice></div>}
         {editing && !editing.enabled && <small>Saving keeps this automation paused.</small>}
       </form>
     </ManagementDialog>
+    {history && <ManagementDialog open title={`Runs for ${history.name}`} onOpenChange={open => { if (!open) setHistory(undefined) }}>
+      {sessions.some(session => session.automationId === history.id) ? <ul className="bot-work-list">
+        {sessions.filter(session => session.automationId === history.id).map(session => <li key={session.id}>
+          <span>{dateLabel(session.createdAt)}</span><Button variant="outline" size="sm" onClick={() => onOpenSession(session.id)}>Open session</Button>
+        </li>)}</ul> : <p className="management-muted">No runs yet.</p>}
+    </ManagementDialog>}
+    {removing && <ManagementDialog open title="Remove schedule?" onOpenChange={open => { if (!open && !removeBusy) setRemoving(undefined) }}
+      footer={<><Button variant="ghost" disabled={removeBusy} onClick={() => setRemoving(undefined)}>Cancel</Button>
+        <Button variant="destructive" disabled={removeBusy} onClick={() => void remove()}>{removeBusy ? "Removing…" : "Remove schedule"}</Button></>}>
+      <p>Existing runs will stay in your session history.</p>{removeError && <ErrorNotice>{removeError}</ErrorNotice>}
+    </ManagementDialog>}
   </div>
 }

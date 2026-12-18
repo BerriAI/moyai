@@ -1,6 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
-import { feedbackCommand } from "@moyai/shared"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
@@ -9,7 +8,7 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
-import { SessionStatus, sessionStatus } from "./SessionStatus"
+import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
@@ -22,8 +21,10 @@ import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
-import { BotSlack, HomeBots, useDelegateTask } from "./BotsPanel"
-import { BotWelcome } from "./BotWelcome"
+import { HomeBots } from "./BotsPanel"
+import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
+import { useApprovalTarget } from "./useApprovalTarget"
+import { BotAvatar } from "./BotAvatar"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
 
@@ -109,6 +110,9 @@ export function SessionView({
   onDecideApproval,
   onSendNow,
 }: SessionViewProps) {
+  const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
+    `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`)
+  const approvalTarget = useApprovalTarget(session?.id, approvals, onSelectSession)
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
@@ -122,6 +126,9 @@ export function SessionView({
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
+  React.useEffect(() => {
+    if (session?.isBotChat && !approvalTarget.active) (editor.current ?? promptRef.current)?.focus()
+  }, [session?.id])
   // The transcript echoes sent messages with a delay, so remember the newest one locally too.
   const sent = React.useRef<{ sessionId?: string; text: string }>(null)
   const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
@@ -170,13 +177,12 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id])
 
-  const delegate = useDelegateTask()
-  const submit = async (e?: React.FormEvent, background = false) => {
+  const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
     const trimmed = prompt.trim()
     if (awaitingModels) return
-    if (!acceptsSubmission(prompt, flags, background)) {
-      const reason = submissionRefusal(prompt, flags, background)
+    if (!acceptsSubmission(prompt, flags)) {
+      const reason = submissionRefusal(prompt, flags)
       if (reason) {
         setSubmissionError("")
         setRefusal({ message: reason, runId: activeRunId })
@@ -189,11 +195,7 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
-        await delegate(session.botId, trimmed, session.id, mentions)
-      } else {
-        await onSubmitPrompt(trimmed, mentions)
-      }
+      await onSubmitPrompt(trimmed, mentions)
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
@@ -243,11 +245,7 @@ export function SessionView({
           <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
             onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
         </div>}
-        {session?.isBotChat ? (
-          <Button type="button" variant="ghost" size="sm" disabled={blocked || !prompt.trim()} onClick={() => void submit(undefined, true)}>
-            <Layers size={14} />Run in background
-          </Button>
-        ) : <div className="composer-selects">
+        {!session?.isBotChat && <div className="composer-selects">
           {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
             disabled={blocked} options={[
               { value: "", label: "No project" },
@@ -294,9 +292,6 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
-  const childSessions = sessions
-    .filter(item => item.parentSessionId === session.id)
-    .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const isSlack = slack.has(session.id)
   return (
     <div className="conversation">
@@ -309,8 +304,9 @@ export function SessionView({
           </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title}
-          </h1>
+            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
+        </h1>
+          {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (
@@ -328,21 +324,9 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotSlack key={session.id} botId={session.botId} sessionId={session.id} />}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
-          {childSessions.length > 0 && <details key={`children-${session.id}`} className="changed-files child-sessions session-activity">
-            <summary><GitBranch size={15} aria-hidden />{childSessions.length} child session{childSessions.length === 1 ? "" : "s"}</summary>
-            <ul aria-label="Child sessions">
-              {childSessions.map(child => <li key={child.id}>
-                <button type="button" onClick={() => onSelectSession(child.id)}>
-                  <span className="session-state" data-status={child.status} aria-hidden />
-                  <span className="session-title">{child.title}</span>
-                  <small>{sessionStatus[child.status]}</small>
-                </button>
-              </li>)}
-            </ul>
-          </details>}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
             <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
             <ul aria-label="Changed files">
@@ -370,9 +354,13 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat">
+          {approvalTarget.handled && <p className="bot-approval-notice management-muted" role="status">This approval was already handled.</p>}
           {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
-            ? <BotWelcome key={session.id} session={session} busy={busy || submitting} perform={perform}
-                focusComposer={() => (editor.current ?? promptRef.current)?.focus()} />
+            ? <div className="bot-chat-welcome">
+                {botChat.bot && <BotAvatar bot={botChat.bot} />}
+                <h2>What should this bot take care of?</h2>
+                <p>It can start separate tasks and report back here.</p>
+              </div>
             : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
@@ -390,6 +378,8 @@ export function SessionView({
             {composer}
           </div>
         </div>
+        {session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
+          onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
