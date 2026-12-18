@@ -2107,7 +2107,16 @@ export class PostgresStore implements Store {
 
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     const rows = await this.db.select().from(sandboxPluginsTable).orderBy(asc(sandboxPluginsTable.id))
-    return rows.map(row => SandboxPluginSchema.parse(row.plugin))
+    const plugins: SandboxPlugin[] = []
+    for (const row of rows) {
+      const parsed = SandboxPluginSchema.safeParse(row.plugin)
+      if (parsed.success) {
+        plugins.push(parsed.data)
+      } else {
+        console.warn(`Skipping invalid sandbox plugin row '${row.id}': ${parsed.error.issues[0]?.message ?? "invalid schema"}`)
+      }
+    }
+    return plugins
   }
 
   async getSandboxPlugin(id: string): Promise<SandboxPlugin | null> {

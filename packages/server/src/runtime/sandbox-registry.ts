@@ -1,4 +1,5 @@
 import {
+  DEFAULT_BLUEPRINTS,
   DEFAULT_SANDBOX_PLUGINS,
   SandboxPluginSchema,
   normalizePluginSecurity,
@@ -29,6 +30,7 @@ const DEFAULT_REFRESH_TTL_MS = 5_000
 export class SandboxRegistry {
   private readonly builtins = new Map<string, SandboxPlugin>()
   private readonly custom = new Map<string, SandboxPlugin>()
+  private readonly reservedIds = new Set<string>(DEFAULT_BLUEPRINTS.map(bp => bp.id))
   private lastLoadedAt = 0
   private inflightLoad: Promise<void> | null = null
 
@@ -49,7 +51,7 @@ export class SandboxRegistry {
       const stored = await this.store.listSandboxPlugins()
       this.custom.clear()
       for (const plugin of stored) {
-        if (!this.builtins.has(plugin.id)) {
+        if (!this.builtins.has(plugin.id) && !this.reservedIds.has(plugin.id)) {
           this.custom.set(plugin.id, plugin)
         }
       }
@@ -96,8 +98,8 @@ export class SandboxRegistry {
 
   async create(input: CreateSandboxPluginInput, actorId: string): Promise<SandboxPlugin> {
     await this.load()
-    if (this.builtins.has(input.id)) {
-      throw Object.assign(new Error(`'${input.id}' is a built-in sandbox template ID. Choose a different ID.`), {
+    if (this.builtins.has(input.id) || this.reservedIds.has(input.id)) {
+      throw Object.assign(new Error(`'${input.id}' is a reserved built-in sandbox ID. Choose a different ID.`), {
         statusCode: 409,
       })
     }
@@ -208,8 +210,8 @@ export class SandboxRegistry {
       subpath: input.subpath,
     })
     const id = input.id ?? loaded.manifest.id
-    if (this.builtins.has(id)) {
-      throw Object.assign(new Error(`'${id}' is a built-in template ID. Pass an override 'id' to install this plugin.`), {
+    if (this.builtins.has(id) || this.reservedIds.has(id)) {
+      throw Object.assign(new Error(`'${id}' is a reserved built-in sandbox ID. Pass an override 'id' to install this plugin.`), {
         statusCode: 409,
       })
     }

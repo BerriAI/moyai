@@ -1266,7 +1266,7 @@ export class SessionOrchestrator {
     const diagnosis = await this.sandboxes.diagnoseFailure(session.sandboxId, signal).catch(() => undefined)
     signal?.throwIfAborted()
     if (diagnosis?.kind !== "oom") return undefined
-    const configured = this.blueprints.get(session.blueprintId)?.memoryLimit
+    const configured = this.findBlueprint(session.blueprintId)?.memoryLimit
     const limit = diagnosis.memoryLimit ? ` (${diagnosis.memoryLimit} limit)`
       : configured ? ` (configured limit: ${configured})` : ""
     return `Sandbox ran out of memory${limit}; the process was killed.`
