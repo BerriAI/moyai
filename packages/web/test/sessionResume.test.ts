@@ -271,6 +271,21 @@ test("the session choice initializes once per session and survives same-session 
   assert.equal(choices.length, 5)
 })
 
+test("a completed bot chat switch supersedes an in-flight snapshot", () => {
+  const initialized = { current: "chat" }
+  const applied = { current: 0 }
+  const before = { id: "chat", isBotChat: true, harnessId: "codex", modelId: "model-a" }
+  const after = { ...before, modelId: "model-b" }
+  let choice = { harnessId: before.harnessId, modelId: before.modelId }
+  const accept = (revision: number, session: typeof before) => applySessionRevision(revision, applied, () =>
+    initializeSessionChoice(initialized, session, next => { choice = next }))
+  accept(2, after)
+  accept(1, before)
+  assert.equal(choice.modelId, "model-b")
+  accept(3, { ...after, modelId: "model-c" })
+  assert.equal(choice.modelId, "model-c")
+})
+
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
   const run: Run = {
     id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",

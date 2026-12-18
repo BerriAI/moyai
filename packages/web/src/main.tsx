@@ -577,9 +577,11 @@ function App({ account, onAccountChange }: {
       : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
     if (activeSessionIdRef.current === activeSessionId) {
       if (session.id === activeSessionId) {
-        setActiveSession(current => current?.id === session.id
-          ? { ...session, botPersonalTools: current.botPersonalTools } : current)
-        setSessionChoice({ harnessId: session.harnessId, modelId: session.modelId })
+        applySessionRevision(++sessionRefreshRef.current, appliedSessionRevision, () => {
+          setActiveSession(current => current?.id === session.id
+            ? { ...session, botPersonalTools: current.botPersonalTools } : current)
+          setSessionChoice({ harnessId: session.harnessId, modelId: session.modelId })
+        })
       } else {
         navigateSession(session.id)
       }
@@ -881,8 +883,12 @@ function App({ account, onAccountChange }: {
                 setSessionError("Could not pause this session. Stop any active work and close Computer in other tabs.")
                 return
               }
+              const revision = ++sessionRefreshRef.current
               const fresh = await api.getSession(activeSessionId, true)
-              setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current)
+              if (activeSessionIdRef.current === activeSessionId) {
+                applySessionRevision(revision, appliedSessionRevision, () =>
+                  setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current))
+              }
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {
