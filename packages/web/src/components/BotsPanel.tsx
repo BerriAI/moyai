@@ -10,7 +10,7 @@ import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
 const templates = [
-  [botTemplates.custom, "Describe your bot’s job in chat."],
+  [botTemplates.engineer, "Build and test product changes."],
   [botTemplates.reviewer, "Catch regressions in pull requests."],
   [botTemplates.ci, "Diagnose failing tests and builds."],
   [botTemplates.account, "Prepare for a customer call."],
@@ -32,21 +32,19 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
-    footer={draft && <>{!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}<Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
-      {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
-    </Button></>}>
+    footer={draft ? <>
+      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
+      <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
+        {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
+      </Button>
+    </> : <Button onClick={() => setDraft(botTemplates.custom)}><Plus aria-hidden />Start from scratch</Button>}>
     {!draft ? <div className="bot-template-grid">
-      {templates.map(([template, summary]) => {
-        const name = template.name || "Custom bot"
-        return <article className="bot-template" key={name} aria-label={name}>
-          <BotAvatar bot={template} />
-          <h3>{name}</h3>
-          <p>{summary}</p>
-          <Button variant="outline" onClick={() => setDraft(template)}>
-            {template.name ? "Use template" : "Start from scratch"}
-          </Button>
-        </article>
-      })}
+      {templates.map(([template, summary]) => <article className="bot-template" key={template.name} aria-label={template.name}>
+        <BotAvatar bot={template} />
+        <h3>{template.name}</h3>
+        <p>{summary}</p>
+        <Button variant="outline" onClick={() => setDraft(template)}>Use template</Button>
+      </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="bot-identity">
