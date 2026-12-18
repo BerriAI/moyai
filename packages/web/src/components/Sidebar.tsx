@@ -15,6 +15,7 @@ import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
+import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
@@ -25,8 +26,6 @@ const destinations = [
   ["skills", "Skills", BookOpen],
   ["integrations", "Integrations", Plug],
 ] as const
-
-export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -209,7 +208,6 @@ export function Sidebar({
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
-    onSelectTab("sessions")
   }
 
   async function remove() {
@@ -245,11 +243,6 @@ export function Sidebar({
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
-                const recent = id === "bots" && sessions.find(session => session.isBotChat)
-                if (recent) {
-                  if (collapsed) onToggle()
-                  return open(recent.id)
-                }
                 onSelectTab(id)
               }}>
               <Icon size={18} />

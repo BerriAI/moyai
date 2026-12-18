@@ -11,7 +11,7 @@ function fakeDeps(overrides: Partial<SessionRecoveryDeps> = {}) {
     options: ssoOptions,
     search: "",
     startOidcLogin: async () => ({ url: "https://idp.example.test/authorize?state=s" }),
-    savePendingSessionId: () => { calls.saved++ },
+    savePendingRoute: () => { calls.saved++ },
     replace: url => { calls.replaced.push(url) },
     showLogin: () => { calls.logins++ },
     ...overrides,
