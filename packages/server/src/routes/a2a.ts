@@ -3,6 +3,7 @@ import { z } from "zod"
 import type { Bot, Run, Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { createAuthenticator, type Authenticator } from "../auth/auth.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 
@@ -104,9 +105,9 @@ function authorize(config: AppConfig, request: FastifyRequest, reply: FastifyRep
   return false
 }
 
-async function enabledBot(store: Store, botId: string): Promise<Bot | null> {
+async function enabledBot(store: Store, botId: string, userId?: string): Promise<Bot | null> {
   const bot = await store.getBot(botId)
-  return bot?.enabled ? bot : null
+  return bot?.enabled && bot.ownerId === userId ? bot : null
 }
 
 export function registerA2ARoutes(
@@ -114,13 +115,14 @@ export function registerA2ARoutes(
   config: AppConfig,
   store: Store,
   orchestrator: Pick<SessionOrchestrator, "startTask">,
+  authenticate: Authenticator = createAuthenticator(config),
 ): void {
   let baseUrl = config.a2aAdvertisedBaseUrl ?? config.publicUrl
   while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
 
   app.get<{ Params: { botId: string } }>("/a2a/bots/:botId/.well-known/agent-card.json", async (request, reply) => {
     if (!authorize(config, request, reply)) return reply
-    const bot = await enabledBot(store, request.params.botId)
+    const bot = await enabledBot(store, request.params.botId, (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
     return {
       protocolVersion: A2A_PROTOCOL_VERSION,
@@ -148,7 +150,7 @@ export function registerA2ARoutes(
       return reply.status(400).send(jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Expected a JSON-RPC 2.0 request."))
     }
     const { id = null, method, params } = envelope.data
-    const bot = await enabledBot(store, request.params.botId)
+    const bot = await enabledBot(store, request.params.botId, (await authenticate(request))?.id)
     if (!bot) return reply.status(404).send(jsonRpcError(id, A2A_TASK_NOT_FOUND, "Bot not found"))
 
     if (method === "message/send") {
@@ -180,7 +182,7 @@ export function registerA2ARoutes(
       const parsed = TaskQueryParams.safeParse(params)
       if (!parsed.success) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "tasks/get requires a task id.")
       const session = await store.getSession(parsed.data.id)
-      if (!session || session.botId !== bot.id || !session.taskKey) {
+      if (!session || session.userId !== bot.ownerId || session.botId !== bot.id || !session.taskKey) {
         return jsonRpcError(id, A2A_TASK_NOT_FOUND, "Task not found")
       }
       return { ...(await taskResult(store, session)), id }

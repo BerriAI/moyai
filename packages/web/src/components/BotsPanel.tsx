@@ -119,7 +119,6 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: 
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
-  const [scope, setScope] = React.useState<"mine" | "all">("mine")
   const [archived, setArchived] = React.useState(false)
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
@@ -136,20 +135,33 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: 
     const revision = ++request.current
     setLoading(true); setError("")
     try {
-      const result = await api.listBots(scope)
+      if (!accountId) { setBots([]); return }
+      const result = await api.listBots()
       if (revision === request.current) setBots(result.bots)
     } catch (e) { if (revision === request.current) setError(errorMessage(e)) }
     finally { if (revision === request.current) setLoading(false) }
-  }, [scope])
+  }, [accountId])
   React.useEffect(() => { void load() }, [load])
   const filtered = bots.filter(b => b.enabled !== archived && `${b.name} ${b.description}`.toLowerCase().includes(search.trim().toLowerCase()))
+  const mine = filtered.filter(bot => bot.ownerId === accountId)
+  const shared = filtered.filter(bot => bot.ownerId !== accountId)
+  const rows = (items: Bot[]) => <div>{items.map(bot => <article key={bot.id} className="management-row bot-row">
+    <BotAvatar bot={bot} />
+    <div className="management-row-copy">
+      <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+      {bot.description && <p>{bot.description}</p>}
+    </div>
+    <div className="management-actions">
+      {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
+        {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
+      </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
+        {restoring === bot.id ? "Restoring…" : "Restore bot"}
+      </Button>}
+    </div>
+  </article>)}</div>
   return <div className="management-panel"><div className="panel-content">
-    <PanelHeader title="All Bots" description="Bots are org-visible in Moyai. Your chats and work stay private."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
+    <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
-      <div className="management-filters" role="group" aria-label="Bot ownership">
-        <button aria-pressed={scope === "mine"} onClick={() => setScope("mine")}>Mine</button>
-        <button aria-pressed={scope === "all"} onClick={() => setScope("all")}>All</button>
-      </div>
       <div className="management-filters" role="group" aria-label="Bot status">
         <button aria-pressed={!archived} onClick={() => setArchived(false)}>Active</button>
         <button aria-pressed={archived} onClick={() => setArchived(true)}>Archived</button>
@@ -161,29 +173,14 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: 
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
     {loading ? <p className="management-muted" role="status">Loading bots…</p>
       : error ? null
-      : !filtered.length ? search.trim() ? <EmptyState icon={Search} title="No bots match your search" description="Try a different name or description." />
-        : archived ? <EmptyState icon={BotIcon} title="No archived bots" description="Archived bots appear here." />
-        : scope === "mine" && !bots.length ? <EmptyState icon={BotIcon} title="You haven’t created any bots yet" description="Give a bot instructions for work you do often.">
-          <div className="bot-empty-actions"><Button onClick={() => setCreating(true)}>New bot</Button><Button variant="outline" onClick={() => setScope("all")}>Show all</Button></div>
-        </EmptyState> : <EmptyState icon={BotIcon} title="No active bots" description="Create a bot or restore one from Archived." />
+      : !filtered.length && search.trim() ? <EmptyState icon={Search} title="No bots match your search" description="Try a different name or description." />
       : <>
-        <div>{filtered.map(bot => <article key={bot.id} className="management-row bot-row">
-          <BotAvatar bot={bot} />
-          <div className="management-row-copy">
-            <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-            {bot.description && <p>{bot.description}</p>}
-            <small className="management-muted">Owner: {accountId === bot.ownerId ? "You" : "Another Moyai member"}</small>
-          </div>
-          <div className="management-actions">
-            {bot.enabled ? <>
-              <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
-                {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
-              </Button>
-            </> : accountId === bot.ownerId && <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
-              {restoring === bot.id ? "Restoring…" : "Restore bot"}
-            </Button>}
-          </div>
-        </article>)}</div>
+        <section className="bot-catalog-section" aria-label="Mine"><h2>Mine</h2>{mine.length ? rows(mine)
+          : archived ? <EmptyState icon={BotIcon} title="No archived bots" description="Archived bots appear here." />
+          : <EmptyState icon={BotIcon} title="No active bots of your own" description="Give a bot instructions for work you do often.">
+            <Button onClick={() => setCreating(true)}>New bot</Button>
+          </EmptyState>}</section>
+        {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
       </>}
     {creating && <BotEditor open onClose={() => setCreating(false)}
       onSaved={saved => {
@@ -203,7 +200,7 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
     const load = () => {
       const request = ++revision
       setBots(undefined)
-      void api.listBots().then(({ bots }) => {
+      void api.listBots("mine").then(({ bots }) => {
         if (request === revision) setBots(bots.filter(b => b.enabled).slice(0, 6))
       }).catch(() => { if (request === revision) setBots(null) })
     }
@@ -242,7 +239,7 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
   const chat = useBotChat(onOpenSession)
   React.useEffect(() => {
     let active = true
-    void api.listBots().then(({ bots }) => {
+    void api.listBots("mine").then(({ bots }) => {
       if (active) setBots(bots.filter(bot => bot.enabled))
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }

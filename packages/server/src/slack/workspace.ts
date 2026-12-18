@@ -1091,7 +1091,7 @@ export class SlackWorkspace {
         source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
         sender: { id: userId }, message, conversation: { id: `${id}/${channel}/${threadTs}` },
-        route: async owner => ({ owner, openingSettings: async () => ({
+        route: async owner => owner.account.userId !== bot.ownerId ? undefined : ({ owner, openingSettings: async () => ({
           botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
         }) }),
         onQueued,

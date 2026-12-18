@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
@@ -38,7 +39,7 @@ function readProfileLink(body: unknown) {
   return parsed.data
 }
 
-export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace) {
+export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace, store?: Store) {
   const baseUrl = stripTrailingSlashes(config.publicUrl)
   const secureCookie = baseUrl.startsWith("https://")
 
@@ -164,11 +165,18 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     }))
     const managerCookie = "moyai_bot_slack_state"
     routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
-      if (!slack) return { available: false }
-      return slack.managed.status(getRequestUser(request, config)!, request.params.id)
+      const user = getRequestUser(request, config)!
+      if (slack) return slack.managed.status(user, request.params.id)
+      if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
+      return { available: false }
     })
     routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
-      if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
+      if (!slack) {
+        if ((await store?.getBot(request.params.id))?.ownerId !== getRequestUser(request, config)!.id) {
+          throw new WorkspaceError("Bot unavailable.", 404)
+        }
+        throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
+      }
       const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
       const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
       if (!("cookie" in result)) return result

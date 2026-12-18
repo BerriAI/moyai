@@ -1687,6 +1687,7 @@ export class PostgresStore implements Store {
           description: b.description,
           avatarIcon: b.avatarIcon,
           avatarColor: b.avatarColor,
+          visibility: b.visibility ?? "private",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
           modelId: b.modelId,
@@ -2685,8 +2686,9 @@ export class MemoryStore implements Store {
   }
 
   async upsertBot(b: Bot): Promise<Bot> {
-    this.bots.set(b.id, { ...b })
-    return { ...b }
+    const saved: Bot = { ...b, visibility: b.visibility ?? "private" }
+    this.bots.set(b.id, saved)
+    return { ...saved }
   }
   async listBots(): Promise<Bot[]> {
     return [...this.bots.values()]

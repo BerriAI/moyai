@@ -29,6 +29,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
@@ -53,7 +54,9 @@ async function sessionView(t: TestContext, initialPath = "/") {
     })),
   ))
   const form = () => container.querySelector("form.composer")!
-  return { window, container, form, render, submit, startBacklog }
+  const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
+    React.createElement(BotsPanel, { accountId: "alex", search: "", onSearchChange: noop, onOpenSession: noop }))))
+  return { window, container, form, render, renderCatalog, submit, startBacklog }
 }
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
@@ -412,4 +415,49 @@ test("bot chat identifies the owner without exposing an account ID or offering a
   assert.doesNotMatch(container.textContent, /Run in background|What should I specialize in/)
   assert.equal(patches.length, 0)
   assert.equal(submit.mock.callCount(), 0)
+})
+
+test("All Bots separates the owner's bots from bots shared with them", async t => {
+  const { bot } = botChat()
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    bots: [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" }],
+  }))
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  assert.match(container.querySelector('[aria-label="Mine"]')!.textContent, new RegExp(bot.name))
+  assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
+  assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
+  assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+})
+
+test("General settings offer only distinct visibility choices, and only to the owner", async t => {
+  const { bot, chat } = botChat()
+  let canShareWithTeam = false
+  let visibility = bot.visibility ?? "private"
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility }], canShareWithTeam })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      visibility = JSON.parse(String(init.body)).visibility
+      return Response.json({ bot: { ...bot, visibility } })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
+  await render(false, chat("alex"))
+  await act(async () => settings().click())
+  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent), ["Private", "Everyone in this workspace"])
+  await render(false, chat("sam"))
+  await act(async () => settings().click())
+  assert.equal(document.querySelector('[role="dialog"] select'), null)
+  canShareWithTeam = true
+  await render(false, chat("alex"))
+  await act(async () => settings().click())
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  assert.deepEqual([...select.options].map(item => item.textContent), ["Private", "My team", "Everyone in this workspace"])
+  await act(async () => {
+    select.value = "team"
+    select.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.equal(visibility, "team")
 })
