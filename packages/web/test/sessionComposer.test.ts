@@ -215,6 +215,10 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
   const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
   const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label^='Profile,']")!
+  await show(true, null, [claude], false, [], choices)
+  assert.equal(picker().disabled, true)
+  await show(false, null, [claude], false, [], { ...choices, models: [] })
+  assert.equal(picker().disabled, true)
   for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
     await show(false, current, [claude], false, [], choices)
     assert.equal(picker().disabled, false)

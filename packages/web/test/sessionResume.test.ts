@@ -237,7 +237,7 @@ test("the session choice initializes once per session and survives same-session 
   const initialized: { current: string | null } = { current: null }
   const choices: { harnessId: string; modelId: string }[] = []
   const snapshot = (id: string, modelId: string, isBotChat = false) =>
-    ({ id, isBotChat, harnessId: "claude-code", modelId })
+    ({ id, isBotChat, harnessId: isBotChat ? "codex" : "claude-code", modelId })
   const apply = (session: ReturnType<typeof snapshot>) => initializeSessionChoice(initialized, session, c => choices.push(c))
 
   // The first valid snapshot initializes the choice, even when an earlier load attempt failed.
@@ -260,10 +260,10 @@ test("the session choice initializes once per session and survives same-session 
   apply(snapshot("A", "model-a"))
   assert.equal(choices.length, 3)
 
-  // A bot chat is marked initialized without touching the choice.
   initialized.current = null
   apply(snapshot("C", "model-c", true))
-  assert.equal(choices.length, 3)
+  assert.deepEqual(choices.at(-1), { harnessId: "codex", modelId: "model-c" })
+  assert.equal(choices.length, 4)
   assert.equal(initialized.current, "C")
 })
 

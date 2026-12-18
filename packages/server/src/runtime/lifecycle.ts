@@ -2763,6 +2763,10 @@ export class SessionOrchestrator {
             current.latestEventSeq !== session.latestEventSeq) {
           throw new SessionBusy()
         }
+        if (fork?.switchChat && (current.harnessId !== session.harnessId || current.blueprintId !== session.blueprintId ||
+            current.modelId !== session.modelId || current.botChatModelOverride !== session.botChatModelOverride)) {
+          throw new SessionBusy()
+        }
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
@@ -2937,6 +2941,7 @@ export class SessionOrchestrator {
     sessionId: string
     harnessId: string
     modelId?: string
+    fallbackModelId?: string
     blueprintId?: string
     userId: string
     loginRevision?: string
@@ -3013,14 +3018,20 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
-  private async switchBotChat(source: Session, params: { userId: string; harnessId: string; modelId?: string; blueprintId?: string }) {
+  private async switchBotChat(source: Session, params: {
+    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
+  }) {
     const botId = source.botId!
     const harness = this.getHarness(params.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId ?? source.blueprintId)
-    const modelId = params.modelId ?? source.modelId
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
-    const patch = { harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, modelId,
-      botChatModelOverride: params.modelId !== undefined || source.botChatModelOverride === true }
+    const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
+    const patchFor = (bot: { harnessId: string; modelId: string }) => ({
+      harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+      modelId: params.modelId ?? (!botChatModelOverride && bot.harnessId === harness.id
+        ? bot.modelId
+        : (harness.id !== source.harnessId ? params.fallbackModelId : undefined) ?? source.modelId),
+    })
     const authorize = async (store: Store, current: Session) => {
       const bot = await store.getBot(botId)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
@@ -3028,19 +3039,20 @@ export class SessionOrchestrator {
       }
       if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
       await assertHarnessEnabled(store, harness.id)
+      return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
       message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
     })
     if (changingRuntime && source.sandboxId) {
-      await authorize(this.store, source)
+      const patch = patchFor(await authorize(this.store, source))
       await this.checkpointAndRelease(source.id, { source, switchChat: patch, publish: async (store, current) => {
         await authorize(store, current)
         await publish(store, current)
       } })
     } else {
       await this.store.withSession(source.id, async (store, current) => {
-        await authorize(store, current)
+        const bot = await authorize(store, current)
         if (current.status !== source.status || current.harnessId !== source.harnessId || current.blueprintId !== source.blueprintId ||
             current.latestEventSeq !== source.latestEventSeq || current.writerEpoch !== source.writerEpoch ||
             current.sandboxId !== source.sandboxId || current.latestCheckpointKey !== source.latestCheckpointKey ||
@@ -3053,7 +3065,7 @@ export class SessionOrchestrator {
           await publish(store, current)
         }
         await store.updateSession(source.id, {
-          ...patch,
+          ...patchFor(bot),
           ...(changingRuntime && { nativeSessionId: null, checkpointNativeSessionId: null }),
         })
       })

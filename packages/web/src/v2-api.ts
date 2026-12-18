@@ -292,10 +292,10 @@ export const api = {
     req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
       method: "POST",
     }),
-  switchHarness: (sessionId: string, harnessId: string, modelId?: string) =>
+  switchHarness: (sessionId: string, harnessId: string, modelId?: string, fallbackModelId?: string) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
-      body: JSON.stringify({ harnessId, modelId }),
+      body: JSON.stringify({ harnessId, modelId, fallbackModelId }),
     }),
   decideApproval: (approvalId: string, approved: boolean) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {

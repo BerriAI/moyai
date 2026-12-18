@@ -240,7 +240,7 @@ function App({ account, onAccountChange }: {
   }
   const setSelectedModel = async (modelId: string) => {
     if (activeSession?.isBotChat) {
-      await switchSessionHarness(selectedHarness, modelId)
+      await switchSessionHarness(activeSession.harnessId, modelId)
       return
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
@@ -569,9 +569,12 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
-  async function switchSessionHarness(harnessId: string, modelId = modelFor(harnessId)) {
+  async function switchSessionHarness(harnessId: string, modelId?: string) {
     if (!activeSessionId) return
-    const { session } = await api.switchHarness(activeSessionId, harnessId, modelId)
+    const fallbackModelId = modelId === undefined ? modelFor(harnessId) : undefined
+    const { session } = activeSession?.isBotChat
+      ? await api.switchHarness(activeSessionId, harnessId, modelId, fallbackModelId)
+      : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
     if (activeSessionIdRef.current === activeSessionId) {
       if (session.id === activeSessionId) {
         setActiveSession(current => current?.id === session.id

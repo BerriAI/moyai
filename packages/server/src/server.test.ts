@@ -2008,6 +2008,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
+  it("does not overwrite a bot chat model changed during the switch activity probe", async t => {
+    let checkpointCalls = 0
+    const { server, send } = await harnessSwitchFixture(t, async () => { checkpointCalls++ })
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+    const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+    await send(session.id, "Start on Claude Code")
+    const sandboxes = server.orchestrator["sandboxes"]
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let reach!: () => void
+    let release!: () => void
+    const reached = new Promise<void>(resolve => { reach = resolve })
+    const proceed = new Promise<void>(resolve => { release = resolve })
+    t.mock.method(sandboxes, "checkActivity", async (...args: Parameters<typeof checkActivity>) => {
+      const activity = await checkActivity(...args)
+      reach()
+      await proceed
+      return activity
+    })
+    const path = `/api/sessions/${session.id}/switch-harness`
+    const switching = post(path, { harnessId: "codex" })
+    try {
+      await Promise.race([reached, switching.then(response => assert.fail(response.body))])
+      const updated = await post(path, { harnessId: "claude-code", modelId: "test/concurrent" })
+      assert.equal(updated.statusCode, 200, updated.body)
+    } finally {
+      release()
+    }
+    const rejected = await switching
+    assert.equal(rejected.statusCode, 409, rejected.body)
+    assert.equal(checkpointCalls, 0)
+    const current = await server.store.getSession(session.id)
+    assert.deepEqual([current?.harnessId, current?.modelId, current?.botChatModelOverride], ["claude-code", "test/concurrent", true])
+  })
+
   it("does not checkpoint a memory session changed by a concurrent turn during the activity probe", async t => {
     let checkpointCalls = 0
     const { server, createSource, send } = await harnessSwitchFixture(t, async () => { checkpointCalls++ })

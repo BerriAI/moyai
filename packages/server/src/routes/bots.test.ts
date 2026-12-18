@@ -601,6 +601,14 @@ describe("bot customization and delegation", () => {
     const { session: next } = (await post(nextChat)).json()
     await store.appendEvent(next.id, null, "status", { message: "Existing transcript" })
     const nextPath = `/api/sessions/${next.id}`
+    const agentOnly = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", fallbackModelId: "test/claude" })
+    assert.equal(agentOnly.statusCode, 200, agentOnly.body)
+    assert.equal(agentOnly.json().session.modelId, "test/claude")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
+    const returned = await post(`${nextPath}/switch-harness`, { harnessId: "codex", fallbackModelId: "test/codex" })
+    assert.equal(returned.statusCode, 200, returned.body)
+    assert.equal(returned.json().session.modelId, "test/default")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
     const switched = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", modelId: "test/new" })
     assert.equal(switched.statusCode, 200, switched.body)
     const reopened = (await post(nextChat)).json().session

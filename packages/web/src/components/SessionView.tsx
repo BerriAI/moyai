@@ -305,7 +305,8 @@ export function SessionView({
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
           {profiles && onApplyProfile && Object.keys(profiles).length > 0 && <SearchSelect compact label="Profile" value=""
-            disabled={blocked || running || desktopBusy}
+            disabled={blocked || running || desktopBusy || modelsLoading || models.length === 0}
+            title={modelsLoading ? "Loading models…" : models.length === 0 ? "No models available" : undefined}
             options={Object.entries(profiles).sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, profile]) => ({
               value: name, label: name, icon: <HarnessLogo harnessId={profile.harnessId} size={15} />,
             }))} onChange={name => void perform(() => onApplyProfile(profiles[name]))} />}

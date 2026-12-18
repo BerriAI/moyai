@@ -506,6 +506,7 @@ export function registerSessionRoutes(
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
       preserveBotChat: true,

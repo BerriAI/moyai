@@ -367,7 +367,7 @@ export function initializeSessionChoice(
 ) {
   if (initialized.current === session.id) return
   initialized.current = session.id
-  if (!session.isBotChat) setChoice({ harnessId: session.harnessId, modelId: session.modelId })
+  setChoice({ harnessId: session.harnessId, modelId: session.modelId })
 }
 
 export async function applySubmittedRun(
