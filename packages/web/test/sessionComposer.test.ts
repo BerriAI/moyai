@@ -58,7 +58,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   ))
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", search: "", onSearchChange: noop, onOpenSession: noop }))))
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
   return { window, container, form, render, renderCatalog, submit, startBacklog }
 }
 
@@ -431,6 +431,33 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
   assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+})
+
+test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
+  let connected = true
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [] })
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }] })
+    return connected ? Response.json({ tools: [{ name: "Files-read" }, { name: "Files-list" }] })
+      : Response.json({ error: "Connection failed" }, { status: 502 })
+  })
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  await clickButton(document, "Start from scratch")
+  await clickButton(document, "Manual")
+  const dialog = document.querySelector('[role="dialog"]')!
+  const toggle = () => act(async () => dialog.querySelector<HTMLButtonElement>(".bot-connector-heading")!.click())
+  await toggle()
+  await clickButton(dialog, "Select all")
+  await toggle()
+  connected = false
+  await toggle()
+  assert.match(dialog.textContent, /Connection failed/)
+  assert.doesNotMatch(dialog.textContent, /Unavailable/)
+  assert.match(dialog.textContent, /2 tools selected/)
+  await clickButton(dialog, "Clear all")
+  assert.match(dialog.textContent, /No MCP tools selected/)
 })
 
 test("General settings offer only distinct visibility choices, and only to the owner", async t => {

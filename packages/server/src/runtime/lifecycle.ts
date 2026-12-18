@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, sign } from "node:crypto"
+import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
@@ -1784,12 +1784,22 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const selection = access.gatewayMcpToken && connectors.size
+    const manual = Array.isArray(bot?.mcpAccess) ? bot.mcpAccess : undefined
+    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
+    const gatewayMcpScope = gatewayMcpToken && manual
+      ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
+    const selection = gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
+    // A resumed harness may only announce removed tools, omitting the ones still selected.
+    const tools = gatewayMcpToken && manual ? JSON.stringify(manual.flatMap(entry => entry.tools)) : undefined
+    const discovery = tools
+      ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
+        + "For connector requests, look up the selected tool with ToolSearch when available."
+      : undefined
     const reply = workspaceReply(source)
-    const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
+    const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
     let workspacePreparation
@@ -1886,7 +1896,7 @@ export class SessionOrchestrator {
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayScriptToken: access.gatewayScriptToken,
-      gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
+      gatewayMcpToken, gatewayMcpScope, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env,

@@ -76,6 +76,7 @@ describe("bot customization and delegation", () => {
     assert.equal(created.statusCode, 201)
     const { bot } = created.json()
     assert.equal(bot.visibility, "private")
+    assert.equal(bot.mcpAccess, "all")
     const botPath = `/api/bots/${bot.id}`
     assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 400)
@@ -92,8 +93,13 @@ describe("bot customization and delegation", () => {
     }
     assert.equal((await call(teammate, "POST", botPath + "/chat")).statusCode, 404)
     const ownerChat = (await call(owner, "POST", botPath + "/chat")).json().session
-    assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 200)
+    const mcpAccess = [{ serverId: "drive", tools: ["drive-read"] }]
+    assert.equal((await call(owner, "PATCH", botPath, { visibility: "team", mcpAccess })).statusCode, 200)
+    assert.deepEqual((await call(owner, "GET", botPath)).json().bot.mcpAccess, mcpAccess)
     assert.equal((await call(teammate, "GET", "/api/bots")).json().bots[0].id, bot.id)
+    assert.equal((await call(teammate, "GET", "/api/bots")).json().bots[0].mcpAccess, undefined)
+    assert.equal((await call(teammate, "GET", botPath)).json().bot.mcpAccess, undefined)
+    assert.equal((await call(teammate, "PATCH", botPath, { mcpAccess: "all" })).statusCode, 404)
     assert.equal((await call(teammate, "GET", botPath)).json().bot.systemPrompt, "")
     await addUser(other)
     for (const user of [other, unteamed]) {
@@ -116,6 +122,21 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "private" })).statusCode, 200)
     const formerChat = (await store.listSessions(teammate.id))[0]
     assert.equal((await call(teammate, "POST", `/api/sessions/${formerChat.id}/messages`, { content: "Review this" })).statusCode, 404)
+  })
+
+  it("keeps an empty manual MCP selection separate from all connected tools", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader", mcpAccess: [] } })
+    const { bot } = created.json()
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload })
+    assert.deepEqual((await patch({ description: "Read reports" })).json().bot.mcpAccess, [])
+    for (const mcpAccess of [null, [{ serverId: "files,mail", tools: ["read"] }],
+      [{ serverId: "files", tools: ["mcp_tool_call"] }], [{ serverId: "files", tools: [] }]]) {
+      assert.equal((await patch({ mcpAccess })).statusCode, 400)
+    }
+    assert.deepEqual((await store.getBot(bot.id))?.mcpAccess, [])
+    assert.equal((await patch({ mcpAccess: "all" })).json().bot.mcpAccess, "all")
   })
 
   it("posts scheduled automation results to the same chat the owner opens", async t => {

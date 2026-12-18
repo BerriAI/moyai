@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -1043,6 +1043,63 @@ describe("delegated LiteLLM sign-in", () => {
     await login.revokeGrant(cookie)
     assert.equal((await relay("initialize", undefined, other.gatewayMcpToken)).statusCode, 401)
     assert.equal(proofs.size, 5)
+  })
+
+  it("filters bot MCP discovery and rechecks tool calls on the same run after edits", async t => {
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const read = { name: "files-read", inputSchema: { type: "object" } }
+    const listed = { id: 1, jsonrpc: "2.0", result: { nextCursor: "next", tools: [read, { ...read, name: "files-write" }] } }
+    const scopes: (string | null)[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      assert.equal(url, `${issuer}/mcp`)
+      scopes.push(new Headers(init.headers).get("x-mcp-servers"))
+      if (scopes.length === 1) return new Response(`: keepalive\n\ndata: ${JSON.stringify(listed)}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })
+      return Response.json(listed)
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const now = new Date().toISOString()
+    const bot = await store.upsertBot(BotSchema.parse({
+      id: "reader", name: "Reader", ownerId: userId, createdAt: now, updatedAt: now,
+      mcpAccess: [{ serverId: "files", tools: ["files-read"] }, { serverId: "mail", tools: ["mail-search"] }],
+    }))
+    const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
+    const sandboxId = "sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "read", sessionId: session.id, operationKey: "read", status: "running", prompt: "Read",
+      initiatorUserId: userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: now, finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    const relay = (method: string, name?: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}`, "x-mcp-servers": "other" },
+      payload: { id: 1, jsonrpc: "2.0", method, params: { name } },
+    })
+    for (const format of ["sse", "json"]) {
+      assert.deepEqual((await relay("tools/list")).json().result, { nextCursor: "next", tools: [read] }, format)
+    }
+    assert.equal((await relay("tools/call", "files-write")).statusCode, 403)
+    assert.equal((await relay("resources/read")).statusCode, 403)
+    assert.equal((await relay("tools/call", read.name)).statusCode, 200)
+    for (const payload of [{ tools: [{ type: "mcp", server_url: "litellm_proxy" }] }, { mcp_servers: [{ name: "files" }] }]) {
+      const inline = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/responses", headers: { authorization: `Bearer ${access.gatewayApiKey}` }, payload,
+      })
+      assert.equal(inline.statusCode, 403)
+    }
+    await store.upsertBot({ ...bot, mcpAccess: [] })
+    assert.equal((await relay("tools/call", read.name)).statusCode, 403)
+    assert.equal((await relay("tools/list")).statusCode, 403)
+    assert.deepEqual(scopes, ["files,mail", "files,mail", "files"])
   })
 
   it("preserves sign-in errors from the delegated MCP registry", async (t) => {
