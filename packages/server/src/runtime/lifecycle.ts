@@ -2188,6 +2188,25 @@ export class SessionOrchestrator {
                   })
                 }
               }
+              if (event.type === "approval_expired") {
+                const expired = await this.writeRun(run, recovery, store =>
+                  this.expireRunnerApproval(store, session, run.id, event.approvalId))
+                if (!expired) throw new Error("Runner approval expiry could not be committed")
+                // Keep the event replayable until the runner has acknowledged the commit.
+                const ack = await fetch(
+                  `${endpoint}/turns/${run.id}/approvals/${encodeURIComponent(event.approvalId)}/acknowledge-expiry`, {
+                    method: "POST",
+                    headers: injectTraceHeaders(headers),
+                    redirect: "error",
+                    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+                  },
+                )
+                if (!ack.ok) throw new Error(`Runner rejected approval expiry acknowledgement (${ack.status})`)
+                if (recovery) await this.writeRun(run, recovery, async store => {
+                  if (store instanceof PostgresStore) await store.advanceCursor(run.id)
+                })
+                continue
+              }
               await this.writeRun(run, recovery, async store => {
                 const { type, ...payload } = event
                 if (event.type === "status" && event.code === "checkpoint_missing" && session.latestCheckpointKey) {
@@ -2406,6 +2425,23 @@ export class SessionOrchestrator {
     return res.ok && (await res.json() as { ok: boolean }).ok
   }
 
+  private async expireRunnerApproval(store: Store, session: Session, runId: string, approvalId: string): Promise<boolean> {
+    let approval = await store.getApproval(approvalId)
+    while (approval?.runId === runId && approval.sessionId === session.id) {
+      if (approval.status === "expired") return true
+      if (await store.changeApproval(approval, session, { status: "expired", decidedBy: null, decidedAt: null })) {
+        await this.record(store, session.id, runId, "approval_expired", { approvalId })
+        return true
+      }
+      const current = await store.getApproval(approvalId)
+      // A concurrent decision or rollback can change the status before our compare-and-set.
+      // If the decision did not change, the run or sandbox binding is no longer active.
+      if (current?.status === approval.status && current.decidedAt === approval.decidedAt) return false
+      approval = current
+    }
+    return false
+  }
+
   async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
     return withSpan(
       "moyai.approval.decide",
@@ -2450,6 +2486,7 @@ export class SessionOrchestrator {
           decidedAt: new Date().toISOString(),
         })
         if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
+        let decisionStatus: number | undefined
         try {
           const res = await fetch(approveUrl, {
             method: "POST",
@@ -2457,9 +2494,14 @@ export class SessionOrchestrator {
             redirect: "error",
             body: JSON.stringify({ approvalId, approved, reason }),
           })
+          decisionStatus = res.status
           if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
         } catch (error) {
-          await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+          if (decisionStatus === 404) {
+            await this.expireRunnerApproval(this.store, session, approval.runId, approvalId)
+          } else {
+            await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+          }
           throw error
         }
         await this.emitEvent(session.id, approval.runId, "approval_decision", {
@@ -2531,7 +2573,7 @@ export class SessionOrchestrator {
           })
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)
-          if (!approval || approval.runId !== run.id || approval.status === "pending") return
+          if (!approval || approval.runId !== run.id || approval.status === "pending" || approval.status === "expired") return
           const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
             ...options,
             headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),

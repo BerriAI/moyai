@@ -493,6 +493,7 @@ export function gatewayMcpServers(
 // Only the runner can supply these endpoints, after parsing the wire request.
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
+  onApprovalExpiry?: (approvalId: string, acknowledge?: () => void) => void
   steering?: TurnSteering
   inputImages?: InputImage[]
   computer?: LocalServer
@@ -1438,8 +1439,9 @@ export class AcpBridge {
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
+        const isHermes = req.harness.command === "hermes"
         const useGatewayRelay = isAntigravity || Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
+          (moyaiGateway && (!turnScoped || isHermes))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1562,6 +1564,7 @@ export class AcpBridge {
           }
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
+          const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }
           let thoughtEmitted = ""
           let thoughtTimer: NodeJS.Timeout | undefined
@@ -1657,6 +1660,19 @@ export class AcpBridge {
               if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
+              if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+                const approval = hermesApprovals.get(callId)
+                if (approval && this.resolveApproval(approval.id, false)) {
+                  const approvalId = approval.id
+                  approval.expired = true
+                  const span = activeApprovalSpans.get(approvalId)
+                  activeApprovalSpans.delete(approvalId)
+                  span?.setStatus({ code: SpanStatusCode.ERROR, message: "ACP permission request expired" })
+                  span?.end()
+                  req.onApprovalExpiry?.(approvalId, approval.release)
+                  emit({ type: "approval_expired", approvalId })
+                }
+              }
               const computerName = computerToolName(
                 typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
                 { rawInput: update.rawInput },
@@ -1775,6 +1791,11 @@ export class AcpBridge {
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
               pending.add(approvalId)
+              const callId = params.toolCall.toolCallId
+              // Hermes can resume on its own timeout before its ACP failure notification arrives.
+              const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),
+                expired: false } : undefined
+              if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
               const approvalSpan = getRunnerTracer().startSpan(
                 "moyai.runner.approval",
@@ -1803,6 +1824,10 @@ export class AcpBridge {
                   ? { outcome: "selected", optionId: once.optionId }
                   : { outcome: "cancelled" } }
               } finally {
+                if (tracked) {
+                  if (hermesApprovals.get(callId) === tracked) hermesApprovals.delete(callId)
+                  if (!tracked.expired) tracked.release?.()
+                }
                 pending.delete(approvalId)
                 if (pending.size === 0) resetPromptTimeout()
               }

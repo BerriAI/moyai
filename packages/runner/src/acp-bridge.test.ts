@@ -14,6 +14,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
@@ -234,6 +235,27 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (text.endsWith("stop before recovery completes")) {
       reply({ stopReason: "max_tokens" })
       return
+    }
+    const resumeAfterExpiry = text.endsWith("resume-after-expiry")
+    if (text === "expired-edit-approval" || resumeAfterExpiry) {
+      const update = toolCallId => send({ method: "session/update", params: {
+        sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "failed" },
+      } })
+      send({ id: "expired-edit", method: "session/request_permission", params: {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: "edit-approval-1", title: "Approve edit: notes.txt", kind: "edit", status: "pending" },
+        options: [{ optionId: "allow_once", name: "Allow edit", kind: "allow_once" }],
+      } })
+      update("unrelated-tool")
+      update("edit-approval-1")
+      if (resumeAfterExpiry) {
+        const response = await fetch(process.env.CUSTOM_BASE_URL + "/chat/completions", {
+          method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+        })
+        if (!response.ok) return send({ id, error: { code: -32603, message: "Gateway request failed" } })
+        await response.text()
+      }
+      return reply({ stopReason: "end_turn" })
     }
     if (text.startsWith("approve:")) {
       approval = id
@@ -2638,6 +2660,93 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await messages()).slice(mark).map(line => line.method), ["moyai/health", "session/prompt"])
     await turn(bridge, { ...req, runId: "after-timeout", nativeSessionId })
     assert.notEqual((await messages()).at(-1)!.pid, pid)
+  })
+
+  it("expires a pending Hermes approval when its ACP tool update closes it", async t => {
+    const bridge = new AcpBridge()
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), harness: hermes, prompt: "expired-edit-approval" },
+      root, new AbortController().signal, event => events.push(event))
+    const requested = events.find(event => event.type === "approval_request")
+    assert.ok(requested)
+    assert.deepEqual(events.filter(event => event.type !== "approval_request" && "approvalId" in event),
+      [{ type: "approval_expired", approvalId: requested.approvalId }])
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.status.message, "ACP permission request expired")
+  })
+
+  it("holds the next Hermes model request until expiry is acknowledged", async t => {
+    const hermes = DEFAULT_HARNESSES.find(harness => harness.id === "hermes")!
+    const executable = join(root, hermes.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(async () => { await app.close(); await rm(executable) })
+    const runner = await app.listen({ host: "127.0.0.1", port: 0 })
+    let committed = false
+    const gateway = createServer((_req, res) => {
+      res.writeHead(committed ? 200 : 403).end("{}")
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    const port = (gateway.address() as { port: number }).port
+    const req = { ...request(), harness: hermes, prompt: "resume-after-expiry",
+      gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` }
+    const forwarded: boolean[] = []
+    const fetchOriginal = globalThis.fetch
+    t.mock.method(globalThis, "fetch", (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (url === req.gatewayBaseUrl + "/chat/completions") forwarded.push(committed)
+      return fetchOriginal(url, init)
+    })
+    let received!: () => void
+    const relayRequest = new Promise<void>(resolve => { received = resolve })
+    const handle = AcpRelaySession.prototype.handle
+    t.mock.method(AcpRelaySession.prototype, "handle", function (this: AcpRelaySession, ...args: Parameters<typeof handle>) {
+      const result = handle.apply(this, args)
+      if (args[0] === "gateway/v1/chat/completions") received()
+      return result
+    })
+    const response = await fetch(runner + "/turns", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req),
+      signal: AbortSignal.timeout(10_000),
+    })
+    assert.equal(response.status, 200)
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+    let buffer = ""
+    const events: RunnerStreamEvent[] = []
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const lines = (buffer + value).split("\n")
+      buffer = lines.pop()!
+      for (const line of lines.filter(Boolean)) {
+        const event = RunnerStreamEventSchema.parse(JSON.parse(line))
+        events.push(event)
+        if (event.type !== "approval_expired") continue
+        await Promise.race([relayRequest, delay(3000, undefined, { ref: false })
+          .then(() => assert.fail("Hermes did not reach the local model relay"))])
+        assert.deepEqual(forwarded, [])
+        const decided = await app.inject({ method: "POST", url: `/approvals/${event.approvalId}/decide`, payload: { approved: true } })
+        assert.equal(decided.statusCode, 404)
+        const acknowledge = (runId: string) => app.inject({
+          method: "POST", url: `/turns/${runId}/approvals/${event.approvalId}/acknowledge-expiry`,
+        })
+        assert.equal((await acknowledge("unrelated-run")).statusCode, 404)
+        assert.deepEqual(forwarded, [])
+        committed = true
+        assert.equal((await acknowledge(req.runId)).statusCode, 204)
+        assert.equal((await acknowledge(req.runId)).statusCode, 204)
+      }
+    }
+    assert.equal(events.at(-1)?.type, "complete")
+    assert.deepEqual(forwarded, [true])
   })
 
   it("keeps active prompts alive past promptTimeoutMs, pauses during approval, and enforces maxPromptDurationMs", async t => {

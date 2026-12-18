@@ -423,7 +423,7 @@ function App({ account, onAccountChange }: {
       onTimeline: setTimeline,
       onEvent: (evt) => {
         changed(evt)
-        if (evt.kind === "approval_decision" && typeof evt.payload.approvalId === "string") {
+        if ((evt.kind === "approval_decision" || evt.kind === "approval_expired") && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
         // A queued turn can still look idle when the user message arrives.
@@ -442,6 +442,7 @@ function App({ account, onAccountChange }: {
           evt.kind === "sandbox_checkpointed" ||
           evt.kind === "sandbox_released" ||
           evt.kind === "approval_request" ||
+          evt.kind === "approval_expired" ||
           evt.kind === "error"
         ) {
           if (isTerminalRunEvent(evt) && evt.runId) {
