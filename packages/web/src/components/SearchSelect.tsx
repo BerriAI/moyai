@@ -3,7 +3,21 @@ import { Check, ChevronDown, Search } from "lucide-react"
 import { Popover } from "radix-ui"
 import "./search-select.css"
 
-type Choice<T extends string> = { value: T; label: string; icon?: React.ReactNode; disabled?: boolean }
+type Choice<T extends string> = {
+  value: T
+  label: string
+  icon?: React.ReactNode
+  badge?: { label: string; icon?: React.ReactNode }
+  disabled?: boolean
+}
+
+function choiceLabel(choice: Choice<string>) {
+  return choice.badge ? `${choice.label} (${choice.badge.label})` : choice.label
+}
+
+function ChoiceBadge({ label, icon }: NonNullable<Choice<string>["badge"]>) {
+  return <span className="select-badge">{icon}{label}</span>
+}
 
 interface SearchSelectProps<T extends string> {
   label: string
@@ -24,7 +38,8 @@ export function SearchSelect<T extends string>({
   const list = React.useId()
   const current = options.find(option => option.value === value)
   const selected = current?.label ?? value
-  const filtered = options.filter(option => option.label.toLowerCase().includes(query.trim().toLowerCase()))
+  const selectedLabel = current ? choiceLabel(current) : value
+  const filtered = options.filter(option => choiceLabel(option).toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = filtered.filter(option => !option.disabled)
   const active = enabled.find(option => option.value === highlight) ?? enabled[0]
   const activeId = active && `${list}-${filtered.indexOf(active)}`
@@ -58,7 +73,7 @@ export function SearchSelect<T extends string>({
     setOpen(next)
   }}>
     <Popover.Trigger type="button" className={`search-select${compact ? " compact" : ""}`}
-      aria-label={`${label}, ${selected || "No options"}`} title={title ?? selected}
+      aria-label={`${label}, ${selectedLabel || "No options"}`} title={title ?? selectedLabel}
       disabled={disabled || !options.length}
       onKeyDown={event => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -67,7 +82,9 @@ export function SearchSelect<T extends string>({
         }
       }}>
       {current?.icon && <span className="select-icon" aria-hidden>{current.icon}</span>}
-      <span>{selected || label}</span><ChevronDown size={14} aria-hidden />
+      <span>{selected || label}</span>
+      {current?.badge && <ChoiceBadge {...current.badge} />}
+      <ChevronDown size={14} aria-hidden />
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Content className="menu select-menu" aria-label={label} sideOffset={5} align="start" collisionPadding={10}>
@@ -88,7 +105,8 @@ export function SearchSelect<T extends string>({
               onMouseDown={event => event.preventDefault()} onClick={() => choose(option)}>
               <span className="select-label">
                 {option.icon && <span className="select-icon" aria-hidden>{option.icon}</span>}
-                {option.label}
+                <span>{option.label}</span>
+                {option.badge && <ChoiceBadge {...option.badge} />}
               </span>
               {option.value === value && <Check size={15} aria-hidden />}
             </button>
