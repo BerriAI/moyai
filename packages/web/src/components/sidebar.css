@@ -74,16 +74,16 @@
   font-size: 14px; line-height: 20px; font-weight: 525; letter-spacing: -.017em;
 }
 .sidebar-session-link[aria-current] { font-weight: 580; }
-.session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
+.sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
   margin-bottom: 1px; color: var(--ui-muted); flex-wrap: wrap; position: relative;
   font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
 }
-.session-heading time {
+.sidebar-session-heading time {
   color: var(--ui-muted); font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
 }
-.session-heading > svg { flex: none; color: var(--ui-muted); }
-:is(.session-heading, .session-byline) time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
+:is(.sidebar-session-heading, .session-byline) time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .session-state { gap: 5px; }
 .session-byline > svg ~ .session-state { margin-left: 4px; }
 .session-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }

@@ -85,7 +85,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       {showSlackSource && <span className="session-byline">
         <Slack size={11} aria-hidden />Slack{linked}{state}{timestamp}
       </span>}
-      <span className="session-heading">
+      <span className="sidebar-session-heading">
         <span className="session-title">{title}</span>
         {!showSlackSource && <>{linked}{timestamp}</>}
       </span>
