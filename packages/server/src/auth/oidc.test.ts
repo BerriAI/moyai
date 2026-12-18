@@ -1229,7 +1229,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 describe("OIDC recovery during a running turn", () => {
   for (const mode of [
-    "silent", "expired", "rejected", "opaque", "outage", "new-login",
+    "silent", "expired", "gemini-expired", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
@@ -1240,6 +1240,9 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
+      const gemini = mode === "gemini-expired"
+      const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+      const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1257,11 +1260,11 @@ describe("OIDC recovery during a running turn", () => {
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
         if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
-        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        assert.equal(url, gatewayUrl + (gemini ? geminiOperation : "/v1/messages"))
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
-        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+        return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
       const server = await serverWithSso(accountsConfig)
       t.after(() => server.close())
@@ -1288,14 +1291,15 @@ describe("OIDC recovery during a running turn", () => {
       const session = await server.orchestrator.createSession({ userId: user.id })
       const run = await store.createRun({
         id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        harnessId: gemini ? "antigravity" : session.harnessId, modelId: gemini ? "gemini-4-neon" : session.modelId,
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
       const access = await gateway.runnerAccess(user.id, run.id, "trace")
       const post = () => app.inject({
-        method: "POST", url: "/api/internal/gateway/v1/messages",
+        method: "POST", url: "/api/internal/gateway" + (gemini ? geminiOperation : "/v1/messages"),
         headers: { "x-api-key": access.gatewayApiKey },
-        payload: { model: session.modelId, stream: true, messages: [] },
+        payload: gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
       if (mode === "new-login") await signIn(cookie)
       else if (mode !== "upstream-401") now += 601_000
@@ -1308,7 +1312,7 @@ describe("OIDC recovery during a running turn", () => {
         return event
       })
       const result = post().then(response => response)
-      if (["expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+      if (["expired", "gemini-expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
         await waiting
         assert.equal(requests, 0)
         await assert.rejects(oidc.identify(cookie), SignInRequired)
@@ -1339,7 +1343,8 @@ describe("OIDC recovery during a running turn", () => {
         return
       }
       assert.equal(response.statusCode, 200)
-      assert.match(response.body, /data: done/)
+      if (gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+      else assert.match(response.body, /data: done/)
       assert.equal(requests, 1)
       if (mode !== "new-login" && mode !== "silent") {
         const events = await store.listEvents(session.id)
