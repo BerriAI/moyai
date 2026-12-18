@@ -101,6 +101,7 @@ export function registerProxyApiAuthentication(
       "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/avatar",
       "/api/internal/slack/upload", "/api/internal/slack/attachments",
     ].includes(path)) return
+    if (request.method === "POST" && path === "/api/internal/uploads") return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return

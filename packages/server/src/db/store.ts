@@ -234,7 +234,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
@@ -384,7 +384,7 @@ export class PostgresStore implements Store {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
-    this.attachments = new PostgresAttachments(this.pool)
+    this.attachments = new PostgresAttachments(this.pool, this.db)
   }
 
   warmSlots(pool: string) {
@@ -1169,8 +1169,12 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId })
+    const [files, res] = await this.db.transaction(async tx => [
+      await this.attachments.held(tx, id),
+      await tx.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId }),
+    ] as const)
     if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
+    await this.attachments.sweep(files)
     return res.length > 0
   }
 
@@ -1366,6 +1370,15 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
+    if (copied.rowCount && kinds.includes("user_message")) {
+      await this.db.execute(sql`WITH copies AS (
+        INSERT INTO web_uploads (id, session_id, owner_id, team_id, name, size, chunks)
+        SELECT id, ${targetId}, owner_id, team_id, name, size, chunks FROM web_uploads WHERE session_id = ${source.id}
+        RETURNING id, storage_id
+      ) INSERT INTO web_upload_chunks (storage_id, seq, data)
+        SELECT copies.storage_id, c.seq, c.data FROM copies JOIN web_uploads u USING (id)
+        JOIN web_upload_chunks c ON c.storage_id = u.storage_id WHERE u.session_id = ${source.id}`)
+    }
     // Images are deleted with their session. Keep the new transcript self-contained.
     if (copied.rowCount && kinds.includes("generated_image")) {
       await this.db.execute(sql`
@@ -1389,9 +1402,9 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
-        payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
+        payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -2209,7 +2222,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
-    this.attachments.delete(id)
+    this.attachments.delete(id, !existing?.latestEventSeq)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
     return deleted
@@ -2338,6 +2351,7 @@ export class MemoryStore implements Store {
     const target = this.sessions.get(targetId)!
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
+    if (visible.has("user_message")) this.attachments.copyUploads(source.id, targetId)
     const events = this.events.get(source.id) ?? []
     const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
     for (const event of events) {
@@ -2368,7 +2382,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {

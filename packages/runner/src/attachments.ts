@@ -1,10 +1,14 @@
 import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
+import { execFile } from "node:child_process"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
+import { buffer } from "node:stream/consumers"
+import { finished, pipeline } from "node:stream/promises"
+import { promisify } from "node:util"
+import { configuredServer } from "./relay.js"
 import { agentFileMode } from "./agent-isolation.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
@@ -74,11 +78,41 @@ export async function saveAttachment(
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
+
+// The deployment fixes the destination of the runner's credential.
+export function uploadReader(token: string): ReadInput | undefined {
+  const server = configuredServer()
+  if (!server) return
+  return (runId, id, signal) => fetch(server + "/api/internal/uploads", {
+    method: "POST", redirect: "error", signal,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ runId, id }),
+  })
+}
+
 export type InputImage = { type: "image"; data: string; mimeType: string }
 type Prepared = { prompt: string; inputImages: InputImage[] }
 export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>
 
 type Preview = { path: string; mimeType: string; digest: Buffer }
+
+// Feed the encoder through a pipe so it never opens a workspace path.
+const run = promisify(execFile)
+async function imagePreview(bytes: Readable, mimeType: string, allowance: number, signal: AbortSignal) {
+  const codec = mimeType === "image/jpeg" ? "mjpeg" : mimeType.slice("image/".length)
+  const edge = Math.min(2048, Math.floor(Math.sqrt(allowance)))
+  const resize = `scale='min(iw,${edge})':'min(ih,${edge})':force_original_aspect_ratio=decrease`
+  const encoding = run("ffmpeg", [
+    "-v", "error", "-nostdin", "-protocol_whitelist", "pipe", "-f", "image2pipe", "-c:v", codec,
+    "-max_pixels", "50000000", "-i", "pipe:0", "-frames:v", "1", "-vf", resize, "-q:v", "4", "-f", "mjpeg", "pipe:1",
+  ], { encoding: "buffer", maxBuffer: allowance, timeout: 5000, signal })
+  // FFmpeg can close its pipe after the first frame. Finish hashing the whole file.
+  const input = encoding.child.stdin!
+  input.on("error", () => {}).on("close", () => bytes.resume())
+  bytes.pipe(input)
+  const [result] = await Promise.all([encoding, finished(bytes)])
+  return result.stdout
+}
 
 // Choose previews in message order, after all parallel transfers settle.
 // Reserve room for tools and history in each relay request. The full files
@@ -86,20 +120,26 @@ type Preview = { path: string; mimeType: string; digest: Buffer }
 async function inlineImages(workspace: string, candidates: Preview[], signal: AbortSignal) {
   const images: InputImage[] = []
   let remaining = GATEWAY_REQUEST_BYTES / 2
+  let count = candidates.filter(Boolean).length
   for (const candidate of candidates) {
     if (signal.aborted) break
     if (!candidate) continue
+    const allowance = Math.floor(remaining / count--)
     try {
       const { handle, size } = await openAttachment(workspace, candidate.path)
       try {
-        const encoded = 4 * Math.ceil(size / 3)
-        if (!size || encoded > remaining) continue
-        const bytes = Buffer.alloc(size)
-        const { bytesRead } = await handle.read(bytes)
+        if (!size) continue
+        const bytes = handle.createReadStream({ end: size - 1, autoClose: false, signal })
+        const hash = createHash("sha256")
+        bytes.on("data", chunk => hash.update(chunk))
+        const resize = 4 * Math.ceil(size / 3) > allowance
+        const preview = resize ? await imagePreview(bytes, candidate.mimeType, allowance, signal) : await buffer(bytes)
         // A running agent can change a workspace path between staging and delivery.
-        if (bytesRead !== size || !createHash("sha256").update(bytes).digest().equals(candidate.digest)) continue
-        images.push({ type: "image", mimeType: candidate.mimeType, data: bytes.toString("base64") })
-        remaining -= encoded
+        if (!hash.digest().equals(candidate.digest)) continue
+        const data = preview.toString("base64")
+        if (!data || data.length > remaining) continue
+        images.push({ type: "image", mimeType: resize ? "image/jpeg" : candidate.mimeType, data })
+        remaining -= data.length
       } finally { await handle.close() }
     } catch {
       // Missing or replaced previews never invalidate the rest of the prompt.

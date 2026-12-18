@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto"
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { AppConfig } from "../config.js"
 import type { CredentialGrant } from "../credentials/broker.js"
 import { SecretBox } from "../workspace/messages.js"
@@ -24,6 +24,22 @@ export function internalMcpGrant(config: AppConfig, kind: InternalMcpKind, runId
   if (!authorization?.startsWith("Bearer ")) return
   const grant = internalMcpBox(config).open<CredentialGrant>(kind, authorization.slice(7))
   if (grant?.runId === runId && grant.userId) return grant
+}
+
+function validToken(expected: string, authorization?: string) {
+  if (!authorization) return false
+  const expectedHeader = Buffer.from(`Bearer ${expected}`)
+  const supplied = Buffer.from(authorization)
+  return expectedHeader.length === supplied.length && timingSafeEqual(expectedHeader, supplied)
+}
+
+export function uploadToken(config: AppConfig, runId: string) {
+  const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
+  return createHmac("sha256", secret).update(`moyai-uploads-v1:${runId}`).digest("base64url")
+}
+
+export function validUploadAccess(config: AppConfig, runId: string, authorization?: string) {
+  return validToken(uploadToken(config, runId), authorization)
 }
 
 /** Peer bearer token for direct sandbox-to-sandbox ACP calls, fenced by session and writerEpoch. */
