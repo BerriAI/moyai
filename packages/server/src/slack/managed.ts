@@ -64,7 +64,8 @@ export class ManagedApps {
     if (!bot?.enabled) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
     const app = settings && await this.get(settings.installation, botId)
-    return { owner: bot.ownerId === user.id, name: app?.botToken ? app.name : null }
+    return { available: !!(settings?.workspaceId && settings.botToken && this.publicUrl.startsWith("https://")),
+      owner: bot.ownerId === user.id, name: app?.botToken ? app.name : null }
   }
 
   private async context(user: Owner, botId: string, sessionId: string) {

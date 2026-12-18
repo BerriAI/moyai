@@ -165,7 +165,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     const managerCookie = "moyai_bot_slack_state"
     routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
       if (!slack) return { available: false }
-      return { available: true, ...await slack.managed.status(getRequestUser(request, config)!, request.params.id) }
+      return slack.managed.status(getRequestUser(request, config)!, request.params.id)
     })
     routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
       if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
@@ -185,7 +185,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!slack || !query.success) return reply.redirect(back + "?bot_slack_error=Slack+authorization+cancelled")
       try {
         const id = await slack.managed.complete(getRequestUser(request, config)!, query.data.code, query.data.state, request.cookies[managerCookie])
-        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id))
+        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id) + "?bot_slack=connected")
       } catch (error) {
         const message = error instanceof WorkspaceError ? error.message : "Could not add this bot to Slack."
         return reply.redirect(back + "?bot_slack_error=" + encodeURIComponent(message))
