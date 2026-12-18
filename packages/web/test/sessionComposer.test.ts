@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import test from "node:test"
 import React, { act } from "react"
 import { createServer } from "vite"
+import type { Session } from "@moyai/shared"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string) => { window: Window & typeof globalThis }
@@ -58,4 +59,85 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "Keep this draft")
   assert.equal(input.value, "")
+})
+
+test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
+  const { window } = new JSDOM('<div id="root"></div>')
+  const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
+  t.after(async () => {
+    for (const close of cleanup.reverse()) await close()
+  })
+  const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
+  const { createRoot } = await import("react-dom/client")
+  const container = document.querySelector("#root")!
+  const root = createRoot(container)
+  cleanup.push(() => act(() => root.unmount()))
+  const submit = t.mock.fn(async (_prompt: string) => {})
+  const noop = () => {}
+  const session = (over: Partial<Session>): Session => ({
+    id: "s1", title: "Helper", userId: "u1", teamId: null, folderId: null, parentSessionId: null,
+    linkedFromSessionId: null, botId: null, harnessId: "claude", blueprintId: "b1", modelId: "test-model",
+    runtimeProfile: "portable", status: "idle", nativeSessionId: null, sandboxId: null, sandboxEndpoint: null,
+    writerEpoch: 0, latestCheckpointKey: null, latestEventSeq: 0,
+    lastActiveAt: "2026-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    ...over,
+  })
+  const render = (current: Session) => act(() => root.render(React.createElement(SessionView, {
+    session: current, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [],
+    harnesses: [], models: [{ id: "test-model", provider: "test" }], modelsLoading: false,
+    selectedHarness: "claude", selectedModel: "test-model", mentionsEnabled: false,
+    onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
+    onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+    onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
+    onDecideApproval: async () => {},
+  })))
+  const form = () => container.querySelector("form.composer")!
+  const sendPrompt = async (text: string) => {
+    const input = form().querySelector("textarea")!
+    await act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  }
+  const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
+
+  // A bot chat always runs the bot's configured agent and model.
+  await render(session({ isBotChat: true, botId: "bot1" }))
+  await sendPrompt("!model test-model")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!help")
+  assert.equal(submit.mock.callCount(), 1)
+
+  // While a turn runs, agent switches are refused like the disabled dropdown;
+  // model changes and the bare info form stay available.
+  submit.mock.resetCalls()
+  await render(session({ status: "running" }))
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /running task/)
+  await sendPrompt("!agent")
+  await sendPrompt("!model test-model")
+  assert.equal(submit.mock.callCount(), 2)
+
+  // Idle non-bot sessions take both commands.
+  submit.mock.resetCalls()
+  await render(session({}))
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 1)
+  assert.equal(submit.mock.calls[0].arguments[0], "!agent codex")
 })

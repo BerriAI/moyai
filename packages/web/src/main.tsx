@@ -484,7 +484,7 @@ function App({ account, onAccountChange }: {
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
 
   const resolveCommandModel = (wanted: string) => {
-    if (!models.length) return wanted
+    if (!models.length) throw new Error("The model catalog hasn’t loaded yet — try again in a moment.")
     const match = models.find(m => m.id.toLowerCase() === wanted.toLowerCase())
       ?? models.find(m => m.id.toLowerCase().split("/").at(-1) === wanted.toLowerCase())
     if (!match) throw new Error(`Couldn’t find model “${wanted}” in your catalog. Pick one from the Model dropdown.`)

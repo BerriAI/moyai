@@ -173,14 +173,30 @@ export function SessionView({
       }
       return
     }
+    const leading = prompt.length - prompt.trimStart().length
+    const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+    // !model and !agent mirror the dropdowns' rules: unavailable in a bot chat
+    // (those sessions always run the bot's configured agent and model), and no
+    // agent switch while a turn is running or Computer is open.
+    const command = composerCommand(trimmed, mentions)
+    if (session && command && (command.action === "model" || command.action === "agent")) {
+      if (session.isBotChat) {
+        setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
+        return
+      }
+      if (command.action === "agent" && command.harnessId && (running || desktopBusy)) {
+        setSubmissionError(desktopBusy
+          ? "Close Computer before switching agents."
+          : "Wait for the running task to finish before switching agents.")
+        return
+      }
+    }
     setSubmitting(true)
     setSubmissionError("")
     setRefusal(null)
     try {
-      const leading = prompt.length - prompt.trimStart().length
-      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
       if (background && session?.isBotChat && session.botId
-        && feedbackCommand(trimmed, mentions) === undefined && composerCommand(trimmed, mentions) === undefined) {
+        && feedbackCommand(trimmed, mentions) === undefined && command === undefined) {
         await delegate(session.botId, trimmed, session.id, mentions)
       } else {
         await onSubmitPrompt(trimmed, mentions)
