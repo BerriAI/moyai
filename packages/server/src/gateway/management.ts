@@ -105,6 +105,12 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     const text = await response.text()
     if (!text) return { status: response.status === 202 ? "accepted" : "success" }
     const data = JSON.parse(text)
+    if (group === "mcp" && operation.action === "submissions" && Array.isArray(data?.items)) {
+      for (const item of data.items) {
+        const url = typeof item?.url === "string" ? URL.parse(item.url) : null
+        if (item && typeof item === "object") item.host = url?.protocol === "https:" ? url.host : undefined
+      }
+    }
     if (group === "mcp" && (operation.action === "create" || operation.action === "approve")) {
       // Admin registration can succeed while a team-scoped session has no grant.
       return reply.type("application/json").send(JSON.stringify({

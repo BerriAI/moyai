@@ -1,4 +1,6 @@
 import React from "react"
+import { ConnectorControls, ConnectorEditor, ConnectorReviews } from "./ConnectorManagement"
+import { useGatewayActions } from "./gatewayActions"
 import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webhook } from "lucide-react"
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -41,6 +43,16 @@ interface IntegrationsPanelProps {
 export function IntegrationsPanel({
   query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
+  const actions = useGatewayActions()?.mcp
+  const [dialog, show] = React.useState<"add" | "edit" | "requests">()
+  const [notice, setNotice] = React.useState("")
+  const done = (message: string) => {
+    setNotice(message)
+    show(undefined)
+    setSelectedId(null)
+    onCategoryChange("connectors", { clearQuery: true })
+    void refreshTools()
+  }
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
   const [connectUrl, setConnectUrl] = React.useState<string>()
@@ -126,7 +138,10 @@ export function IntegrationsPanel({
       <PanelHeader title="Integrations">
         <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh integrations"
           onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? "spinning" : undefined} /></Button>
-        <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add connector</Button>
+        {actions?.includes("submissions") && <Button variant="outline" onClick={() => show("requests")}>Requests</Button>}
+        {actions ? (actions.includes("create") || actions.includes("request")) && <Button onClick={() => show("add")}>
+          <Plus />{actions.includes("create") ? "Add connector" : "Request connector"}</Button>
+          : <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add connector</Button>}
       </PanelHeader>
       <div>
         <button className="management-row integration-link" onClick={onOpenGitHubSettings}>
@@ -139,6 +154,10 @@ export function IntegrationsPanel({
         <button aria-pressed={connectors} onClick={() => onCategoryChange("connectors")}>Connectors</button>
         <button aria-pressed={!connectors} onClick={() => onCategoryChange("triggers")}>Automation triggers</button>
       </div>
+      {notice && <p className="management-muted" role="status">{notice}</p>}
+      {actions && dialog === "requests" && <ConnectorReviews done={done} close={() => show(undefined)} canReview={actions.includes("approve")} />}
+      {actions && (dialog === "add" || (dialog === "edit" && selectedServer)) && <ConnectorEditor
+        server={dialog === "edit" ? selectedServer : undefined} request={!actions.includes("create")} done={done} close={() => show(undefined)} />}
       {problem && <ErrorNotice>{problem}<Button variant="ghost" onClick={() => void refresh()}>Retry</Button></ErrorNotice>}
       {connectors ? <>
         <div className="management-toolbar">
@@ -152,7 +171,7 @@ export function IntegrationsPanel({
               <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </button>
-            {server.userConnection && (connectionLink(server)
+            {server.byok && actions ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
               ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
                 {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
@@ -188,17 +207,17 @@ export function IntegrationsPanel({
         <p className="management-muted">Return here and refresh after connecting.</p>
       </ManagementDialog>
 
-      <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedId(null) }}
+      <ManagementDialog open={Boolean(selectedServer) && !dialog} onOpenChange={open => { if (!open) setSelectedId(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
         footer={<>
-          <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
-            {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
-          {selectedServer?.userConnection && connectionLink(selectedServer) && <Button asChild>
+          {!actions && <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+            {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}
+          {selectedServer?.userConnection && !(actions && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
             <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
               {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
-          {selectedServer.userConnection === "needed" && <ErrorNotice>
+          {selectedServer.userConnection === "needed" && !(actions && selectedServer.byok) && <ErrorNotice>
             Your gateway account isn't connected to this server, so its tools are left out of sessions.
             {selectedServer.authStatus === "expired" ? " Your sign-in expired. Connect again to continue."
               : selectedServer.authStatus ? " Choose Connect account to sign in."
@@ -209,7 +228,8 @@ export function IntegrationsPanel({
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />
-          <small>Available tools depend on your agent and LiteLLM permissions.</small>
+          {actions ? <ConnectorControls key={selectedServer.id} actions={actions} server={selectedServer} done={done} edit={() => show("edit")} />
+            : <small>Available tools depend on your agent and LiteLLM permissions.</small>}
         </div>}
       </ManagementDialog>
 

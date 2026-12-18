@@ -12,6 +12,7 @@ export const GatewayMcpServerSchema = z.object({
   description: z.string().optional(),
   /** The gateway's auth scheme for this server, e.g. "oauth2", when it reports one. */
   authType: z.string().optional(),
+  byok: z.boolean().optional(),
   /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
   authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
   logoUrl: z.string().optional(),

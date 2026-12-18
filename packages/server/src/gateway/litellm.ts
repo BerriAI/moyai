@@ -478,6 +478,7 @@ export class LiteLLMGateway {
                 id,
                 name,
                 ...(rec.url ? { url: String(rec.url) } : {}),
+                ...(rec.is_byok === true ? { byok: true } : {}),
                 ...(rec.transport ? { transport: String(rec.transport) } : {}),
                 ...(rec.description ? { description: String(rec.description) } : {}),
                 ...(logoUrl ? { logoUrl } : {}),

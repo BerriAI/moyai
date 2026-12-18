@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { manageGateway } from "../gateway/management.js"
-import { GATEWAY_REQUEST_BYTES, SkillName } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"
@@ -51,6 +51,31 @@ export function registerCatalogRoutes(
         tools: async id => await gateway.connectedMcpScope(user.id, revision, id)
           ? gateway.listMcpTools(user.id, id, revision) : [],
       })
+  })
+
+  // BYOK values stay out of the agent action schema, transcripts and tool responses.
+  app.put("/api/integrations/mcps/:id/credential", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    const login = gateway.login
+    if (config.authMode !== "accounts" || !user?.subject || !login?.connectorRequest) {
+      return reply.code(403).send({ error: "Connect a personal gateway account first." })
+    }
+    const { id } = z.object({ id: resourceId }).parse(request.params)
+    const body = z.object({ credential: z.string().trim().min(1).max(8192) }).strict().safeParse(request.body)
+    if (!body.success) return reply.code(400).send({ error: "Enter a connector key." })
+    const { revision } = await login.account(user.id)
+    const response = await login.connectorRequest(user.id, "/v1/mcp/server/" + id + "/user-credential", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ credential: body.data.credential, save: true }), signal: AbortSignal.timeout(10000),
+    }, revision)
+    if (!response.ok) {
+      await response.body?.cancel()
+      return reply.code(403).send({ error: "Gateway rejected this connector key." })
+    }
+    const result = z.object({ server_id: z.literal(id), has_credential: z.literal(true) }).safeParse(await response.json())
+    if (!result.success) return reply.code(502).send({ error: "Couldn’t confirm the saved key." })
+    return { saved: true }
   })
 
   app.get("/api/skills", async (request, reply) => {
