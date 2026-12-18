@@ -3,6 +3,14 @@ import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
+export const BotSlackSetup = z.object({
+  sessionId: z.string().min(1),
+  action: z.enum(["authorize", "install"]).optional(),
+  name: z.string().trim().min(1).max(35).optional(),
+}).strict()
+export type BotSlackSetup = z.infer<typeof BotSlackSetup>
+export const BotSlackDirectory = z.enum(["members", "channels"])
+export type BotSlackDirectory = z.infer<typeof BotSlackDirectory>
 export const BotSlackAccess = z.object({
   revision: z.string().uuid().nullable(),
   audience: z.enum(["owner", "shared"]),
@@ -33,10 +41,14 @@ export interface BotSlackOption {
 export function slackBotRedirectUrl(redirectUrl: string) {
   return redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
 }
-export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
+const messageScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"] as const
+const channelScopes = ["channels:read", "groups:read"] as const
+export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write"]
-export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
+export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write"]
+export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join"] as const
+export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
+export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
 const strings = z.array(z.string()).default([])
 
 // Only inspect the fields Moyai uses. Preserve other app features and permissions on export.
@@ -101,8 +113,7 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   ]
   const replacesEventsUrl = Boolean(urls.eventsUrl && events.request_url && events.request_url !== urls.eventsUrl)
   features.bot_user ??= { display_name: "Moyai" }
-  home.messages_tab_enabled = true
-  home.messages_tab_read_only_enabled = false
+  Object.assign(home, slackAppHome)
   settings.socket_mode_enabled = false
   if (urls.eventsUrl) events.request_url = urls.eventsUrl
   if (urls.interactiveUrl) {

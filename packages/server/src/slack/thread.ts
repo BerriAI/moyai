@@ -1,5 +1,5 @@
 import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
@@ -118,10 +118,14 @@ export class SlackThreadEvents {
   }
 }
 
+export function isLocalTeammate(user: NonNullable<UsersInfoResponse["user"]>, workspaceId: string) {
+  return user.team_id === workspaceId && user.id !== "USLACKBOT" && !user.deleted && !user.is_stranger
+    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+}
+
 export async function localTeammate(client: WebClient, workspaceId: string, id: string) {
   const { user } = await client.users.info({ user: id })
-  return user?.id === id && user.team_id === workspaceId && !user.deleted && !user.is_stranger
-    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+  return user?.id === id && isLocalTeammate(user, workspaceId)
 }
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {

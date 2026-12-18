@@ -1,7 +1,9 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
+import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
+import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
+import { slackClient } from "./client.js"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
@@ -119,7 +121,7 @@ async function lookupSlackUser(
   botToken: string,
   slackUserId: string,
 ): Promise<Pick<SlackProfileLinkPreview, "displayName" | "handle" | "avatarUrl">> {
-  const response = await new WebClient(botToken, { ...slackClientOptions, timeout: 5_000 })
+  const response = await slackClient(botToken, 5_000)
     .users.info({ user: slackUserId })
     .catch(() => null)
   const user = response?.ok ? response.user : undefined
@@ -142,7 +144,6 @@ async function lookupSlackUser(
   }
 }
 
-const slackClientOptions = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
 const threadAccessErrors = new Set([
   "access_denied", "account_inactive", "channel_not_found", "ekm_access_denied", "invalid_auth",
   "missing_scope", "no_permission", "not_allowed_token_type", "not_authed", "not_in_channel",
@@ -151,7 +152,7 @@ const threadAccessErrors = new Set([
 ])
 
 async function oauthAccess(grant: OAuthV2AccessArguments): Promise<SlackOAuthToken> {
-  const response = await new WebClient(undefined, slackClientOptions).oauth.v2.access(grant).catch(() => null)
+  const response = await slackClient().oauth.v2.access(grant).catch(() => null)
   if (!response?.ok || typeof response.access_token !== "string" || !response.access_token) {
     if (grant.grant_type === "refresh_token") {
       throw new WorkspaceError("Could not refresh the Slack bot token. Reinstall the Slack app.", 502)
@@ -166,7 +167,7 @@ async function oauthAccess(grant: OAuthV2AccessArguments): Promise<SlackOAuthTok
 }
 
 async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
-  const client = new WebClient(botToken, slackClientOptions)
+  const client = slackClient(botToken)
   const bot = await client.auth.test().catch(() => null)
   if (!bot?.bot_id || !bot.team_id || !bot.user_id) {
     throw new WorkspaceError("Could not verify the Slack bot token returned by OAuth.")
@@ -202,7 +203,7 @@ export function formatSlackReply(text: string, link?: string) {
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[],
 ): Promise<string | void> {
-  const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
+  const sent = await slackClient(botToken).chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
@@ -213,7 +214,7 @@ export async function deliverSlackReply(
 }
 
 async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[]) {
-  await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
+  await slackClient(botToken).chat.postEphemeral({
     channel: target.channel,
     user: target.senderId,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
@@ -248,7 +249,7 @@ function stripBotMention(text: string, botUserId: string): string {
 }
 
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
-  const client = new WebClient(botToken, { ...slackClientOptions, timeout: 3_000 })
+  const client = slackClient(botToken, 3_000)
   await client.assistant.threads.setStatus({ channel_id: channel, thread_ts: threadTs, status })
 }
 
@@ -505,7 +506,7 @@ export class SlackWorkspace {
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    const client = new WebClient(token, slackClientOptions)
+    const client = slackClient(token)
     await checkMembership(client, channel, senderId)
     if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
@@ -643,6 +644,12 @@ export class SlackWorkspace {
     return this.status()
   }
 
+  installUrl({ clientId, clientSecret }: SlackAppCredentials, nonce: string, options: InstallURLOptions) {
+    // Both callbacks verify the nonce against a sealed, user-bound cookie.
+    const provider = new InstallProvider({ clientId, clientSecret, stateSecret: this.sessionSecret })
+    return provider.generateInstallUrl(options, true, nonce)
+  }
+
   async startOAuth(userId: string): Promise<{ url: string; stateCookie: string }> {
     let settings = await this.current()
     if (!settings && this.providedApp) {
@@ -661,12 +668,8 @@ export class SlackWorkspace {
       revision: settings.revision,
       expiresAt: Date.now() + oauthStateTtlMs,
     }
-    const url = new URL("https://slack.com/oauth/v2/authorize")
-    url.searchParams.set("client_id", settings.clientId)
-    url.searchParams.set("scope", slackInstallScopes.join(","))
-    url.searchParams.set("redirect_uri", this.redirectUrl)
-    url.searchParams.set("state", nonce)
-    return { url: url.toString(), stateCookie: this.box.seal(oauthStateKey, statePayload) }
+    const url = await this.installUrl(settings, nonce, { scopes: slackInstallScopes, redirectUri: this.redirectUrl })
+    return { url, stateCookie: this.box.seal(oauthStateKey, statePayload) }
   }
 
   async completeOAuth(userId: string, code: string, state: string, stateCookie: string | undefined): Promise<SlackStatus> {
@@ -710,7 +713,7 @@ export class SlackWorkspace {
   async botClient(installation: string) {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    return new WebClient(token, slackClientOptions)
+    return slackClient(token)
   }
 
   /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
@@ -1245,7 +1248,7 @@ export class SlackWorkspace {
         ? async () => {
           const botToken = await this.activeBotToken(settings.installation)
           if (botToken) {
-            const client = new WebClient(botToken, { ...slackClientOptions, timeout: 2_000 })
+            const client = slackClient(botToken, 2_000)
             return slackThreadContext(client, channel, threadTs, ts, settings.botUserId!, admission?.resumed ? userId : undefined)
           }
         }

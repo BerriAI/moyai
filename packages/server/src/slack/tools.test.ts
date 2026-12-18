@@ -47,6 +47,7 @@ async function fixture(
   const controls = {
     manifests: [] as unknown[],
     updatedApps: [] as unknown[],
+    permissionsUpdated: false,
     joined: [] as unknown[],
     managedApproval: false,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
@@ -140,7 +141,7 @@ async function fixture(
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
       case "apps.manifest.update":
         controls.updatedApps.push(args.app_id)
-        return { ok: true, app_id: args.app_id }
+        return { ok: true, app_id: args.app_id, permissions_updated: controls.permissionsUpdated }
       case "conversations.join":
         controls.joined.push(args.channel)
         return { ok: true, channel: { id: args.channel } }
@@ -2359,8 +2360,8 @@ test("managed bot installation and signed mentions keep public threads separate 
     oauth_config: { scopes: { bot: string[] } }
   }
   assert.deepEqual(manifest.oauth_config.scopes.bot, [
-    "app_mentions:read", "chat:write", "channels:read", "groups:read", "channels:join",
-    "im:history", "channels:history", "groups:history",
+    "app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history",
+    "channels:read", "groups:read", "channels:join",
   ])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention", "message.im", "message.channels", "message.groups"])
   const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
@@ -2467,6 +2468,9 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   assert.ok("url" in auth)
   const params = new URL(auth.url).searchParams
   assert.equal(params.get("redirect_uri"), "https://moyai.example/api/integrations/slack/bots/callback")
+  assert.equal(params.get("team"), "T1")
+  assert.equal(params.get("user_scope"), "app_configurations:write,managed_apps:install")
+  assert.ok(!params.get("scope"))
   await managed.complete(owner, "example", params.get("state")!, auth.cookie)
   assert.equal((await managed.status(owner, bot.id)).authorized, true)
   assert.equal(controls.manifests.length, 0)
@@ -2493,11 +2497,23 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   await assert.rejects(managed.join(owner, bot.id, "C5"), /public channel/)
   await managed.join(owner, bot.id, "C3")
   assert.deepEqual(controls.joined, ["C3"])
+  controls.managedApproval = true
   await managed.start(owner, bot.id, chat.id, "install", "Docs Helper")
   const status = await managed.status(owner, bot.id)
   assert.equal(status.name, "Docs Helper")
   assert.equal(status.hasJoined, true)
   assert.deepEqual(status.access?.allowedChannels, access.allowedChannels)
+  // A rename can also repair a changed event URL. Slack only reports the change once.
+  controls.permissionsUpdated = true
+  await assert.rejects(managed.start(owner, bot.id, chat.id, "install", "Help Desk"), /admin approval/)
+  assert.equal((await managed.status(owner, bot.id)).needsUpdate, true)
+  controls.permissionsUpdated = false
+  controls.managedApproval = false
+  await managed.start(owner, bot.id, chat.id, "install")
+  const updated = await managed.status(owner, bot.id)
+  assert.equal(updated.needsUpdate, false)
+  assert.equal(updated.name, "Help Desk")
+  assert.deepEqual(updated.access, status.access)
   assert.equal(controls.manifests.length, 0)
 })
 

@@ -7,7 +7,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
-import { BotSlackAccess, managerCallback, SlackSyncRequest } from "@moyai/shared"
+import { BotSlackAccess, BotSlackDirectory, BotSlackSetup, managerCallback, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
@@ -193,10 +193,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         }
         throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
       }
-      const input = z.object({
-        sessionId: z.string().min(1), action: z.enum(["authorize", "install"]).optional(),
-        name: z.string().trim().min(1).max(35).optional(),
-      }).strict().safeParse(request.body)
+      const input = BotSlackSetup.safeParse(request.body)
       if (!input.success) throw new WorkspaceError("Choose a valid bot and a Slack name of up to 35 characters.")
       const { sessionId, action, name } = input.data
       const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId, action, name)
@@ -209,7 +206,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get<{ Params: { id: string } }>(`${botSlack}/choices`, async (request, reply) => {
       reply.header("cache-control", "no-store")
       if (!slack) throw new WorkspaceError("Connect Slack first.", 409)
-      const query = z.object({ kind: z.enum(["members", "channels"]) }).safeParse(request.query)
+      const query = z.object({ kind: BotSlackDirectory }).safeParse(request.query)
       if (!query.success) throw new WorkspaceError("Choose channels or members.")
       return slack.managed.choices(getRequestUser(request, config)!, request.params.id, query.data.kind)
     })

@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto"
-import { WebClient, type AppsManifestCreateArguments, type ConversationsListResponse, type UsersListResponse } from "@slack/web-api"
-import { managerCallback, slackManagerScopes, type BotSlackAccess, type BotSlackOption, type BotSlackStatus, type Session } from "@moyai/shared"
+import { WebAPIPlatformError, type AppsManifestCreateArguments, type ConversationsListResponse, type UsersListResponse } from "@slack/web-api"
+import {
+  managerCallback, slackAppHome, slackBotEvents, slackManagedBotScopes, slackManagerScopes,
+  type BotSlackAccess, type BotSlackDirectory, type BotSlackOption, type BotSlackSetup, type BotSlackStatus, type Session,
+} from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
 import { localRoom } from "./access.js"
-import { localTeammate } from "./thread.js"
+import { slackClient, slackTimeout } from "./client.js"
+import { isLocalTeammate, localTeammate } from "./thread.js"
 import type { SlackSettings, SlackWorkspace } from "./workspace.js"
 
 type Owner = Pick<AuthUser, "id" | "teamId">
@@ -29,7 +33,6 @@ interface ManagedApp {
 
 type Installation = { claim: string; expires: number; app: ManagedApp | null }
 
-const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
 const purpose = "slack:manager-oauth"
 const initialAccess: BotSlackAccess = { revision: null, audience: "shared", members: [], allowedChannels: [] }
 
@@ -42,15 +45,10 @@ function botManifest(name: string, requestUrl: string): AppsManifestCreateArgume
     display_information: { name },
     features: {
       bot_user: { display_name: name, always_online: false },
-      app_home: { messages_tab_enabled: true, messages_tab_read_only_enabled: false },
+      app_home: slackAppHome,
     },
-    oauth_config: { scopes: { bot: [
-      "app_mentions:read", "chat:write", "channels:read", "groups:read", "channels:join",
-      "im:history", "channels:history", "groups:history",
-    ] } },
-    settings: { event_subscriptions: {
-      request_url: requestUrl, bot_events: ["app_mention", "message.im", "message.channels", "message.groups"],
-    } },
+    oauth_config: { scopes: { bot: [...slackManagedBotScopes] } },
+    settings: { event_subscriptions: { request_url: requestUrl, bot_events: [...slackBotEvents] } },
   }
 }
 
@@ -69,15 +67,11 @@ export class ManagedApps {
     return state && "claim" in state ? state.app : state
   }
 
-  // Explicit shares grant Slack access only. The session always belongs to the
-  // linked sender, never the bot owner's private chat or workspace credentials.
-  private canMessage(app: ManagedApp, ownerId: string, userId: string, senderId: string) {
-    return ownerId === userId || (app.access?.audience === "shared" && app.access.members.includes(senderId))
-  }
-
+  // Slack's apps.managed.permissions.set is Enterprise-only and pre-install only.
+  // Enforce editable shares for the linked sender at intake, execution and delivery.
   async admit(settings: SlackSettings, app: ManagedApp, ownerId: string, userId: string, senderId: string) {
     if (ownerId === userId) return true
-    if (!settings.workspaceId || !this.canMessage(app, ownerId, userId, senderId)) return false
+    if (!settings.workspaceId || app.access?.audience !== "shared" || !app.access.members.includes(senderId)) return false
     return localTeammate(await this.workspace.botClient(settings.installation), settings.workspaceId, senderId)
   }
 
@@ -91,12 +85,12 @@ export class ManagedApps {
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
     const bot = await this.store.getBot(id)
-    if (!bot?.enabled || !this.canMessage(app, bot.ownerId, session.userId, source.senderId)) return
+    if (!bot?.enabled || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
       installation, source.senderId, managedConversation(id, source.channel, source.threadTs), session,
     )) return
-    return { bot, sender, client: new WebClient(app.botToken, options), installation }
+    return { bot, sender, client: slackClient(app.botToken), installation }
   }
 
   private async ownedBot(user: Owner, botId: string) {
@@ -133,10 +127,10 @@ export class ManagedApps {
     if (!settings?.botToken || !settings.workspaceId) throw new WorkspaceError("Connect a Slack workspace first.", 409)
     const app = await this.get(settings.installation, botId)
     if (!app?.botToken || !app.messagesEnabled) throw new WorkspaceError("Add or update this bot in Slack first.", 409)
-    return { app, installation: settings.installation, workspaceId: settings.workspaceId, client: new WebClient(app.botToken, options) }
+    return { app, installation: settings.installation, workspaceId: settings.workspaceId, client: slackClient(app.botToken) }
   }
 
-  async choices(user: Owner, botId: string, kind: "channels" | "members") {
+  async choices(user: Owner, botId: string, kind: BotSlackDirectory) {
     const { client, installation, workspaceId } = await this.installed(user, botId)
     const sender = await this.workspace.messages.linkedSender(installation, { userId: user.id, teamId: user.teamId })
     if (!sender) throw new WorkspaceError("Link your Slack account to browse this workspace.", 409)
@@ -157,8 +151,7 @@ export class ManagedApps {
       const pages: AsyncIterable<UsersListResponse> = directory.paginate("users.list", { limit: 200 })
       for await (const page of pages) {
         for (const member of page.members ?? []) {
-          if (!member.id || member.id === sender.senderId || member.team_id !== workspaceId || member.deleted || member.is_bot || member.is_app_user
-            || member.is_restricted || member.is_ultra_restricted || member.id === "USLACKBOT") continue
+          if (!member.id || member.id === sender.senderId || !isLocalTeammate(member, workspaceId)) continue
           items.push({ id: member.id, name: member.profile?.display_name || member.real_name || member.name || member.id })
         }
       }
@@ -220,7 +213,7 @@ export class ManagedApps {
     return { bot, settings, sender, managerKey, token }
   }
 
-  async start(user: Owner, botId: string, sessionId: string, action?: "authorize" | "install", name?: string):
+  async start(user: Owner, botId: string, sessionId: string, action?: BotSlackSetup["action"], name?: string):
     Promise<{ name: string } | { url: string; cookie: string }> {
     const ctx = await this.context(user, botId, sessionId)
     const { settings, sender, token } = ctx
@@ -232,12 +225,10 @@ export class ManagedApps {
       nonce: randomUUID(), expires: Date.now() + 600_000, botId, sessionId, userId: user.id,
       installation: settings.installation, linkId: sender.linkId, authorizeOnly: action === "authorize",
     }
-    const url = new URL("https://slack.com/oauth/v2/authorize")
-    url.search = new URLSearchParams({
-      client_id: settings.clientId, team: settings.workspaceId!, redirect_uri: this.publicUrl + managerCallback,
-      user_scope: slackManagerScopes.join(","), state: state.nonce,
-    }).toString()
-    return { url: url.href, cookie: this.box.seal(purpose, state) }
+    const url = await this.workspace.installUrl(settings, state.nonce, {
+      scopes: [], userScopes: slackManagerScopes, teamId: settings.workspaceId, redirectUri: this.publicUrl + managerCallback,
+    })
+    return { url, cookie: this.box.seal(purpose, state) }
   }
 
   returnSession(user: Owner, cookie?: string) {
@@ -255,7 +246,7 @@ export class ManagedApps {
     if (state.linkId !== sender.linkId || state.installation !== settings.installation) {
       throw new WorkspaceError("Your Slack connection changed. Try again.")
     }
-    const auth = await new WebClient(undefined, options).oauth.v2.access({
+    const auth = await slackClient().oauth.v2.access({
       client_id: settings.clientId, client_secret: settings.clientSecret, code, redirect_uri: this.publicUrl + managerCallback,
     }).catch(() => null)
     if (!auth?.authed_user?.access_token || auth.is_enterprise_install || auth.team?.id !== settings.workspaceId
@@ -268,7 +259,7 @@ export class ManagedApps {
 
   private async install({ settings, bot, managerKey }: Awaited<ReturnType<ManagedApps["context"]>>, token: string, requestedName?: string) {
     const key = this.key(settings.installation, bot.id)
-    const client = new WebClient(token, options)
+    const client = slackClient(token)
     // Reserve across replicas, but never hold a database transaction during Slack calls.
     const pending: Installation = { claim: randomUUID(), expires: 0, app: null }
     await this.store.updateGatewayGrant(key, async raw => {
@@ -279,7 +270,7 @@ export class ManagedApps {
       }
       pending.app = current && "claim" in current ? current.app : current
       if (pending.app?.botToken && pending.app.messagesEnabled && (!requestedName || requestedName === pending.app.name)) return raw
-      pending.expires = Date.now() + 6 * options.timeout
+      pending.expires = Date.now() + 6 * slackTimeout
       return this.box.seal(key, pending)
     })
     if (!pending.expires && pending.app) return { name: pending.app.name }
@@ -300,17 +291,21 @@ export class ManagedApps {
         // Persist the app before approval and make the callback signing key available.
         await save(false)
       } else {
-        await client.apps.manifest.update({ app_id: pending.app.appId, manifest })
+        const updated = await client.apps.manifest.update({ app_id: pending.app.appId, manifest })
         pending.app.name = name
+        // Slack applies changed scopes and event subscriptions only on reinstall.
+        // Remember this even if a retry sees an already up-to-date manifest.
+        if (updated.permissions_updated) pending.app.messagesEnabled = false
         if (pending.app.botToken && pending.app.messagesEnabled) {
           await save(true)
           return { name }
         }
+        await save(false)
       }
       const result = await client.apps.managedInstall({ app_id: pending.app.appId, team_id: settings.workspaceId })
       const botToken = result.api_access_tokens?.bot_access_token
       if (result.team_id !== settings.workspaceId || typeof botToken !== "string" || !botToken) throw new Error()
-      const identity = await new WebClient(botToken, options).auth.test()
+      const identity = await slackClient(botToken).auth.test()
       if (!identity.user_id || identity.team_id !== settings.workspaceId) throw new Error()
       pending.app = {
         ...pending.app, botToken, botUserId: identity.user_id, messagesEnabled: true,
@@ -321,7 +316,7 @@ export class ManagedApps {
     } catch (error) {
       // Keep any created app for retries, even if the first database write failed.
       await save(true).catch(() => {})
-      const reason = (error as { data?: { error?: string } })?.data?.error
+      const reason = error instanceof WebAPIPlatformError ? error.data.error : undefined
       if (reason?.startsWith("app_approval_request_")) {
         throw new WorkspaceError("Slack requires admin approval. Ask your admin to approve this app, then try again.")
       }

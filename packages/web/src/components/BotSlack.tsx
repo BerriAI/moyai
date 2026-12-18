@@ -1,8 +1,9 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { Check, Pencil, Slack } from "lucide-react"
-import { slackManagerScopes, type Bot, type BotSlackAccess } from "@moyai/shared"
+import { slackManagerScopes, type Bot, type BotSlackAccess, type BotSlackSetup } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { appRouteUrl } from "../appRoute"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
@@ -38,15 +39,9 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   React.useEffect(() => {
     const params = new URLSearchParams(location.search)
     if (!params.has("bot_slack_error") && !params.has("bot_slack")) return
-    params.delete("bot_slack_error")
-    params.delete("bot_slack")
-    navigate({ pathname: location.pathname, search: params.toString(), hash: location.hash }, { replace: true })
-  }, [location, navigate])
-  React.useEffect(() => {
-    if (!status?.available || status.authorized) return
-    window.addEventListener("focus", refresh)
-    return () => window.removeEventListener("focus", refresh)
-  }, [status?.available, status?.authorized, refresh])
+    const back = appRouteUrl({ tab: "sessions", sessionId }, location, ["bot_slack", "bot_slack_error"])
+    navigate(back, { replace: true })
+  }, [location, navigate, sessionId])
 
   const access = status?.access
   const name = status?.name || bot.name
@@ -61,14 +56,9 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     catch (cause) { setError(errorMessage(cause)); await refresh() }
     finally { setBusy(false) }
   }
-  async function connect(action: "authorize" | "install", newName?: string) {
-    const result = await api.addBotToSlack(bot.id, sessionId, action, newName)
-    if ("url" in result) {
-      const popup = window.open(result.url, "_blank")
-      if (popup) popup.opener = null
-      else window.location.assign(result.url)
-      return
-    }
+  async function connect(action: BotSlackSetup["action"], name?: string) {
+    const result = await api.addBotToSlack(bot.id, { sessionId, action, name })
+    if ("url" in result) return window.location.assign(result.url)
     setRename(false)
     await refresh()
   }
@@ -132,7 +122,6 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
         <p><span>@{name}</span> What changed in the latest release?</p></div>
     </>}
     {picker && access && <SlackPicker botId={bot.id} kind={picker} access={access} save={save}
-      onJoined={() => setData(current => current && { ...current, hasJoined: true })}
       onClose={() => { setPicker(undefined); void refresh() }} />}
     {rename && <ManagementDialog open title="Edit Slack name" onOpenChange={open => { if (!busy) setRename(open) }}>
       <form className="management-form" onSubmit={event => {
@@ -148,9 +137,9 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   </section>
 }
 
-function SlackPicker({ botId, kind, access, save, onJoined, onClose }: {
+function SlackPicker({ botId, kind, access, save, onClose }: {
   botId: string; kind: Picker; access: BotSlackAccess; save: (next: BotSlackAccess) => Promise<void>
-  onJoined: () => void; onClose: () => void
+  onClose: () => void
 }) {
   const members = kind === "members"
   const joining = kind === "join"
@@ -172,7 +161,6 @@ function SlackPicker({ botId, kind, access, save, onJoined, onClose }: {
           await api.joinBotSlackChannel(botId, channel)
           setData(items => items?.map(item => item.id === channel ? { ...item, joined: true } : item))
           setSelected(previous => previous.filter(id => id !== channel))
-          onJoined()
         }
       }
       onClose()

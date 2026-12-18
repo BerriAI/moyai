@@ -5,7 +5,9 @@ import type {
   Bot,
   BotActivity,
   BotSlackAccess,
+  BotSlackDirectory,
   BotSlackOption,
+  BotSlackSetup,
   BotSlackStatus,
   Connection,
   ComputerAction,
@@ -300,9 +302,9 @@ export const api = {
     }),
 
   botSlack: (id: string) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack`),
-  addBotToSlack: (id: string, sessionId: string, action: "authorize" | "install", name?: string) => req<{ url: string } | { name: string }>(
-    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId, action, name }) }),
-  botSlackChoices: (id: string, kind: "channels" | "members") =>
+  addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
+  botSlackChoices: (id: string, kind: BotSlackDirectory) =>
     req<BotSlackOption[]>(`/api/bots/${encodeURIComponent(id)}/slack/choices?kind=${kind}`),
   saveBotSlackAccess: (id: string, access: BotSlackAccess) => req<BotSlackAccess>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
