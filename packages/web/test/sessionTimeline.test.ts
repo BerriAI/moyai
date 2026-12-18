@@ -796,3 +796,35 @@ test("recalls the newest prompt the user sent from this UI", () => {
   timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
   assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
 })
+
+test("a published gateway artifact appears once and republishing updates it in place", () => {
+  const artifact = {
+    artifactId: "30cee653-60ee-447f-a5b5-4645b8487b0c",
+    url: "https://gateway.example.test/ui/artifact?id=30cee653-60ee-447f-a5b5-4645b8487b0c",
+    title: "Lens mockup",
+    visibility: "team",
+  }
+  const published = event("gateway_artifact", artifact)
+  const timeline = createSessionTimeline([
+    event("tool_call", { callId: "a", name: "litellm_publish_artifact" }),
+    published,
+    event("tool_result", { callId: "a", output: "Published" }),
+    event("assistant_message", { text: "Done" }),
+  ])
+  let { items, artifacts } = timeline.snapshot()
+  assert.deepEqual(items.map(entry => entry.kind), ["activity", "artifact", "message"])
+  assert.deepEqual(items[1], { kind: "artifact", id: published.id, artifact })
+  assert.deepEqual(artifacts, [artifact])
+
+  // Republishing the same page keeps one card and shows the latest title.
+  const updated = { ...artifact, title: "Lens mockup v2", visibility: "org" }
+  timeline.append(event("gateway_artifact", updated))
+  ;({ items, artifacts } = timeline.snapshot())
+  assert.deepEqual(items.filter(entry => entry.kind === "artifact"), [{ kind: "artifact", id: published.id, artifact: updated }])
+  assert.deepEqual(artifacts, [updated])
+
+  // Malformed or non-HTTP payloads never render.
+  timeline.append(event("gateway_artifact", { artifactId: "x", url: "javascript:alert(1)", title: "bad" }))
+  timeline.append(event("gateway_artifact", { url: "https://gateway.example.test/ui/artifact?id=1" }))
+  assert.equal(timeline.snapshot().artifacts.length, 1)
+})

@@ -647,3 +647,58 @@ describe("gateway-relay SSE stream timing", () => {
     assert.equal(relaySpan, undefined)
   })
 })
+
+it("records a gateway artifact event when the relayed MCP publish succeeds", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const artifactUrl = "https://gateway.example.test/ui/artifact?id=30cee653-60ee-447f-a5b5-4645b8487b0c"
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    return Response.json({
+      jsonrpc: "2.0", id: 3,
+      result: { content: [{ type: "text", text: `Published: ${artifactUrl}` }] },
+    })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  const run = await store.createRun({
+    id: "artifact-run", sessionId: session.id, operationKey: "artifact", status: "running", prompt: "publish",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  const res = await app.inject({
+    method: "POST", url: "/api/internal/gateway/mcp",
+    headers: { authorization: `Bearer ${access.gatewayMcpToken}`, "content-type": "application/json" },
+    payload: {
+      jsonrpc: "2.0", id: 3, method: "tools/call",
+      params: { name: "litellm_publish_artifact", arguments: {
+        litellm_tool_target: "litellm_artifacts", format: "html", content: "<p>demo</p>",
+        title: "Lens mockup", visibility: "team",
+      } },
+    },
+  })
+  assert.equal(res.statusCode, 200, res.body)
+  assert.match(res.body, /ui\/artifact/)
+  // The capture is recorded after the relayed body finishes streaming.
+  let artifactEvent
+  for (let attempt = 0; attempt < 50 && !artifactEvent; attempt++) {
+    artifactEvent = (await store.listEvents(session.id)).find(event => event.kind === "gateway_artifact")
+    if (!artifactEvent) await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.ok(artifactEvent, "expected a gateway_artifact session event")
+  assert.equal(artifactEvent.runId, run.id)
+  assert.deepEqual(artifactEvent.payload, {
+    artifactId: "30cee653-60ee-447f-a5b5-4645b8487b0c",
+    url: artifactUrl,
+    title: "Lens mockup",
+    visibility: "team",
+  })
+})

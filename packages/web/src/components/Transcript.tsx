@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
-import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
+import type { Approval, ComputerMedia, GatewayArtifact, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { Markdown } from "./Markdown"
@@ -51,6 +51,17 @@ function CompactionBanner({ startedAt }: { startedAt: string }) {
       </span>
     </div>
   )
+}
+
+// A page the run published to the LiteLLM gateway. Moyai links to it; the
+// gateway decides whether the viewer may open it, same as any gateway page.
+function GatewayArtifactCard({ artifact }: { artifact: GatewayArtifact }) {
+  return <article className="message gateway-artifact" aria-label="Published artifact">
+    <small>Gateway artifact{artifact.visibility ? ` · ${artifact.visibility}` : ""}</small>
+    <a href={artifact.url} target="_blank" rel="noreferrer">
+      <strong>{artifact.title}</strong> <ArrowUpRight size={14} aria-hidden />
+    </a>
+  </article>
 }
 
 function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }) {
@@ -123,6 +134,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
           if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
+          if (item.kind === "artifact") return <GatewayArtifactCard key={item.id} artifact={item.artifact} />
           const { event, event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)

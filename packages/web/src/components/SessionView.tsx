@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, ArrowUpRight, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Globe, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
@@ -409,6 +409,18 @@ export function SessionView({
             <ul aria-label="Changed files">
               {files.map(path => <li key={path}><code>{path}</code></li>)}
               {filesTruncated && <li>Additional files omitted.</li>}
+            </ul>
+          </details>}
+          {timeline.artifacts.length > 0 && <details key={`artifacts-${session.id}`} className="changed-files gateway-artifacts session-activity">
+            <summary><Globe size={15} aria-hidden />{timeline.artifacts.length} artifact{timeline.artifacts.length === 1 ? "" : "s"}</summary>
+            <ul aria-label="Published gateway artifacts">
+              {timeline.artifacts.map(artifact => <li key={artifact.artifactId}>
+                <a href={artifact.url} target="_blank" rel="noreferrer">
+                  <span className="session-title">{artifact.title}</span>
+                  {artifact.visibility && <small>{artifact.visibility}</small>}
+                  <ArrowUpRight size={14} aria-hidden />
+                </a>
+              </li>)}
             </ul>
           </details>}
           {(!session.isBotChat || session.botPersonalTools) && <SessionGit key={`git-${session.id}`} session={session}

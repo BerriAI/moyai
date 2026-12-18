@@ -1,6 +1,6 @@
 import {
-  GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
-  type PlanEntry, type SessionEvent, type ToolActivityDetails,
+  GatewayArtifactSchema, GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  type GatewayArtifact, type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
 export interface ToolStep {
@@ -27,7 +27,9 @@ interface Activity {
 }
 
 type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
-type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
+type Entry = Activity | Message
+  | { kind: "image"; id: string; sessionId: string; name: string }
+  | { kind: "artifact"; id: string; artifact: GatewayArtifact }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -171,6 +173,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let tail: string | undefined
   const compactions = new Map<string, { callId: string; startedAt: string; sessionId: string }>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
+  // Republishing updates a page in place; keep one card per artifact, latest publish wins.
+  const artifacts = new Map<string, { entryKey: string; entryId: string; artifact: GatewayArtifact }>()
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
@@ -247,7 +251,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -271,6 +275,20 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
       if (!name.success) return false
       insert(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
+      return true
+    }
+    if (kind === "gateway_artifact") {
+      const parsed = GatewayArtifactSchema.safeParse(payload)
+      if (!parsed.success) return false
+      const existing = artifacts.get(parsed.data.artifactId)
+      if (existing) {
+        existing.artifact = parsed.data
+        items.set(existing.entryKey, { kind: "artifact", id: existing.entryId, artifact: parsed.data })
+      } else {
+        const entryKey = messageKey(event.id)
+        artifacts.set(parsed.data.artifactId, { entryKey, entryId: event.id, artifact: parsed.data })
+        insert(entryKey, { kind: "artifact", id: event.id, artifact: parsed.data })
+      }
       return true
     }
     if (kind === "tool_call" || kind === "tool_result") {
@@ -415,6 +433,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
     return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+      artifacts: [...artifacts.values()].map(entry => entry.artifact),
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

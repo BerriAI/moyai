@@ -114,6 +114,7 @@ export const SessionEventKindSchema = z.enum([
   "tool_call",
   "tool_result",
   "generated_image",
+  "gateway_artifact",
   "approval_request",
   "approval_decision",
   "approval_expired",
@@ -126,6 +127,16 @@ export const SessionEventKindSchema = z.enum([
   "error",
 ])
 export type SessionEventKind = z.infer<typeof SessionEventKindSchema>
+
+// A page the run published to the LiteLLM gateway's artifact store. Moyai only
+// links to it: the gateway enforces who may view the page when it is opened.
+export const GatewayArtifactSchema = z.object({
+  artifactId: z.string().min(1).max(128),
+  url: z.string().max(2048).refine(value => /^https?:\/\//i.test(value), "Artifact links must be HTTP(S) URLs."),
+  title: z.string().min(1).max(200),
+  visibility: z.enum(["private", "team", "org", "everyone", "public"]).optional(),
+})
+export type GatewayArtifact = z.infer<typeof GatewayArtifactSchema>
 
 export const SessionEventSchema = z.object({
   id: z.string(),

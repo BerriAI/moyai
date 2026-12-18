@@ -70,6 +70,14 @@
 /* Markdown body styles live in markdown.css (Markdown.tsx primitives). */
 .generated-image { margin: 0; width: fit-content; max-width: 100%; }
 .generated-image img { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
+.gateway-artifact {
+  width: fit-content; max-width: 100%; padding: 11px 15px;
+  border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-secondary);
+}
+.gateway-artifact small { display: block; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
+.gateway-artifact a { display: inline-flex; align-items: center; gap: 6px; color: var(--ui-accent); overflow-wrap: anywhere; }
+.gateway-artifact a strong { font-weight: 550; }
+.gateway-artifact a svg { flex: none; }
 .copy-response {
   display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 8px;
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
@@ -122,6 +130,15 @@
   border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .changed-files li { padding-block: 4px; }
+.gateway-artifacts ul { padding: 6px; }
+.gateway-artifacts li { padding-block: 0; }
+.gateway-artifacts li a {
+  display: flex; align-items: center; gap: 9px; width: 100%; min-height: 32px; padding: 0 8px;
+  border-radius: 7px; font-size: 13px; color: var(--ui-foreground);
+}
+.gateway-artifacts li a:hover { background: var(--ui-hover); }
+.gateway-artifacts li .session-title { flex: 1; max-width: 32ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.gateway-artifacts li small { flex: none; font-size: 12px; color: var(--ui-muted); }
 .child-sessions ul { padding: 6px; }
 .child-sessions li { padding-block: 0; }
 .child-sessions li button {

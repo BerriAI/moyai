@@ -18,6 +18,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
+import { artifactPublishCall, observeArtifactPublish } from "./mcp-artifacts.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
@@ -229,6 +230,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
+        const publish = mcp && !closing ? artifactPublishCall(rpc) : undefined
         const selection = bot?.bot.mcpAccess
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         const servers = manual && botMcpServers(manual, rpc)
@@ -457,9 +459,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = Readable.fromWeb(response.body)
-          const stream = path === "/v1/messages" && isEventStream
+          let stream = path === "/v1/messages" && isEventStream
             ? observeAnthropicSse(source, relaySpan)
             : source
+          if (publish) {
+            // Surface the published gateway artifact in the session timeline. The
+            // link is only a pointer: the gateway checks the viewer when opened.
+            stream = observeArtifactPublish(stream, isEventStream, publish, artifact => {
+              store.appendEvent(session.id, run.id, "gateway_artifact", { ...artifact }).catch(err =>
+                console.warn(`[moyai-gateway] could not record published artifact run=${run.id}: ${err instanceof Error ? err.message : String(err)}`))
+            })
+          }
           stream.once("end", () => {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
