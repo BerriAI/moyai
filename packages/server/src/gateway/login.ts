@@ -106,7 +106,7 @@ interface Grant extends GrantIdentity {
 }
 export interface LoginRef { userId: string; revision: string }
 
-export type AccountScope = "sender" | "task"
+export type AccountScope = "sender" | "task" | "queue"
 
 // Browser authentication always checks the session deadline. A linked sender
 // or sealed run carries a revision. Scheduled and delegated tasks have their
@@ -155,9 +155,13 @@ export interface SessionLogin {
 
 export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  /** Send with the user's own grant only. Shared credentials are never eligible. */
+  connectorRequest?(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
+  readonly gatewayUiRoot?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string }>
+  account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string; queuedRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
@@ -254,6 +258,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   // Use the browser-facing issuer, which can differ from the API address.
   get skillsHubUrl() { return this.issuer + "/ui/skills" }
   get mcpDashboardUrl() { return this.issuer + "/ui/mcp-servers" }
+  get mcpConnectUrl() { return this.issuer + "/ui/connect" }
+  get gatewayUiRoot() { return this.issuer }
 
   private async registration(): Promise<Registration> {
     if (this.configured) return this.configured
@@ -458,9 +464,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
     const signal = onUpstreamRequest?.() ?? init.signal
-    // Only "manual" callers (the connector OAuth hand-off) may observe a redirect; never follow one.
-    const redirect = init.redirect === "manual" ? "manual" : "error"
-    return fetch(this.root + path, { ...init, headers, signal, redirect })
+    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
   }
 
   private async revoke(grant: Grant) {

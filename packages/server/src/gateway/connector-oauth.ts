@@ -6,7 +6,6 @@ import type { DelegatedGatewayLogin } from "./login.js"
 
 const statePurpose = "mcp-oauth"
 const stateTtlMs = 10 * 60_000
-const pendingTtlMs = 30 * 60_000
 const pendingLimit = 5
 const statusConcurrency = 4
 
@@ -98,6 +97,7 @@ export class ConnectorOAuth {
       for (const server of queue) {
         const status = await this.gateway.mcpAuthStatus(userId, server.id).catch(() => null)
         server.authStatus = this.authStatusOf(status)
+        if (server.authStatus) server.userConnection = server.authStatus === "connected" ? "connected" : "needed"
       }
     }
     await Promise.all(Array.from({ length: statusConcurrency }, worker))
@@ -111,7 +111,7 @@ export class ConnectorOAuth {
   async begin(userId: string, serverId: string): Promise<string> {
     const server = await this.visibleServer(userId, serverId)
     if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
-    if (server.authType && !mcpAuthTypeNeedsUserOAuth(server.authType)) {
+    if (!mcpAuthTypeNeedsUserOAuth(server.authType) || !/^[a-zA-Z0-9_-]+$/.test(serverId)) {
       throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
     }
     const verifier = randomBytes(32).toString("base64url")
@@ -148,7 +148,7 @@ export class ConnectorOAuth {
     }
     const server = await this.visibleServer(userId, state.serverId).catch(() => undefined)
       ?? { id: state.serverId, name: state.serverId }
-    const pending = await this.takePending(userId, state.serverId)
+    const pending = await this.queuePending(userId, state.serverId)
     const event: ConnectorConnected = { userId, server: { id: server.id, name: server.name }, pending }
     for (const handler of this.handlers) {
       await handler(event).catch(() => console.warn("A connector-connected handler failed."))
@@ -159,22 +159,38 @@ export class ConnectorOAuth {
   /** Remembers a posted Connect card so completion can flip it and wake its session. */
   async notePending(userId: string, serverId: string, card: PendingConnectorCard): Promise<void> {
     const key = pendingKey(userId, serverId)
-    const current = await this.readPending(key)
-    const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
-    await this.store.putSetting(key, { cards: [...kept.slice(-(pendingLimit - 1)), card] })
+    await this.store.withDirectoryLock(async tx => {
+      const current = await this.readPending(tx, key)
+      const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
+      await tx.putSetting(key, { cards: [...kept.slice(-(pendingLimit - 1)), card] })
+    })
   }
 
-  private async readPending(key: string): Promise<PendingConnectorCard[]> {
-    const stored = await this.store.getSetting(key)
+  private async readPending(tx: Store, key: string): Promise<PendingConnectorCard[]> {
+    const stored = await tx.getSetting(key)
     const cards = (stored?.value as { cards?: PendingConnectorCard[] } | null)?.cards
     const now = Date.now()
-    return Array.isArray(cards) ? cards.filter(card => card && typeof card.expiresAt === "number" && card.expiresAt > now) : []
+    return Array.isArray(cards) ? cards.filter(card => card && card.expiresAt > now) : []
   }
 
-  private async takePending(userId: string, serverId: string): Promise<PendingConnectorCard[]> {
+  // Enqueue and consume in one transaction. Never hold a database lock during a Slack request.
+  private async queuePending(userId: string, serverId: string): Promise<PendingConnectorCard[]> {
     const key = pendingKey(userId, serverId)
-    const cards = await this.readPending(key)
-    if (cards.length) await this.store.putSetting(key, null)
-    return cards
+    return this.store.withDirectoryLock(async tx => {
+      const cards = await this.readPending(tx, key)
+      const sessions = new Set<string>()
+      for (const card of cards) {
+        if (sessions.has(card.sessionId)) continue
+        sessions.add(card.sessionId)
+        await tx.saveWake({
+          id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
+          originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
+          prompt: "The requested connector is now authorized. Continue the task that was waiting for it.",
+          dueAt: new Date().toISOString(),
+        })
+      }
+      if (cards.length) await tx.putSetting(key, null)
+      return cards
+    })
   }
 }

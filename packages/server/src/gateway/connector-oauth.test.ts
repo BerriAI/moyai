@@ -141,6 +141,21 @@ describe("connector OAuth", () => {
     assert.deepEqual(servers.map(server => server.authStatus), ["connected", "expired", "needs_auth", undefined, undefined])
   })
 
+  it("queues concurrent cards once per session, even across simultaneous completions", async () => {
+    const { gateway, calls } = fakeGateway()
+    const store = new MemoryStore()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    await Promise.all(["first", "second"].map(async sessionId => {
+      await flow.notePending("user-1", "linear-1", card({ sessionId, ts: sessionId }))
+      await flow.begin("user-1", "linear-1")
+    }))
+    await Promise.all(calls.authorize.map(({ state }) => flow.complete("user-1", "code", state)))
+    for (const sessionId of ["first", "second"]) {
+      const wakes = await store.sessionWakes({ sessionId })
+      assert.deepEqual(wakes.map(wake => wake.connectorId), ["linear-1"])
+    }
+  })
+
   it("drops expired pending cards and keeps at most five", async () => {
     const { gateway } = fakeGateway()
     const store = new MemoryStore()

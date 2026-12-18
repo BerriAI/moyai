@@ -1,5 +1,5 @@
 import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { SlackDestination as target, mcpAuthTypeNeedsUserOAuth, slackVisibleText } from "@moyai/shared"
 import { z } from "zod"
@@ -109,7 +109,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   } else {
     server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
-  if (connectors && access.fromSlack && access.origin) {
+  if (connectors && access.fromSlack && access.origin && access.requesterIds.length === 1) {
     server.registerTool("request_connector_auth", {
       description: "Post a Connect button in this Slack conversation for a gateway connector (MCP server) that needs the person's own OAuth sign-in. Use when a requested connector is configured on the gateway but not yet authorized. After they authorize, the session resumes automatically with the connector's tools.",
       inputSchema: z.object({
@@ -121,8 +121,8 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       const match = servers.find(item => item.id === connector)
         ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
       if (!match) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
-      if (match.authType && !mcpAuthTypeNeedsUserOAuth(match.authType)) {
-        throw new WorkspaceError("This connector does not use a per-user OAuth sign-in, so there is nothing to connect.")
+      if (!mcpAuthTypeNeedsUserOAuth(match.authType) || !match.authStatus) {
+        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Integrations.")
       }
       if (match.authStatus === "connected") {
         return { connector: match.name, status: "connected", note: "Already authorized. Its tools attach on the next turn." }
@@ -158,11 +158,6 @@ export function registerSlackTools(app: FastifyInstance, tools: SlackTools, conn
   app.post("/api/internal/slack", async (request, reply) => {
     const access = await tools.access(request.headers.authorization).catch(() => null)
     if (!access) return reply.code(403).send()
-    const server = slackServer(access, connectors)
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
+    return serveMcp(slackServer(access, connectors), request, reply)
   })
 }

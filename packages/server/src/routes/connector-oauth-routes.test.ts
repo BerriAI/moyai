@@ -2,11 +2,12 @@ import assert from "node:assert/strict"
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { describe, it, type TestContext } from "node:test"
+import { AccountLogin } from "../auth/account-login.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 
-const adminPassword = "correct horse battery"
+const adminPassword = "example-admin-password"
 const gatewayKey = ["deployment", "gateway", "credential"].join("-")
 
 /** A stand-in LiteLLM gateway covering the MCP catalog and per-user OAuth endpoints. */
@@ -15,11 +16,11 @@ function fakeGateway() {
     connected: false,
     exchanges: [] as URLSearchParams[],
     stored: [] as unknown[],
-    authorizations: [] as URL[],
   }
   const server = createHttpServer((request: IncomingMessage, response: ServerResponse) => {
-    const url = new URL(request.url ?? "/", "http://gateway.local")
-    if (request.headers.authorization !== `Bearer ${gatewayKey}`) {
+    const url = new URL(request.url ?? "/", "http://gateway.example")
+    const catalog = url.pathname === "/v1/mcp/server" || url.pathname.endsWith("/user-credentials")
+    if (request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : "Bearer example-delegated-grant")) {
       response.writeHead(401).end()
       return
     }
@@ -29,20 +30,12 @@ function fakeGateway() {
     }
     if (url.pathname === "/v1/mcp/server") {
       return send(200, [
-        { server_id: "linear-1", alias: "Linear", url: "http://gateway.local/mcp", transport: "http", auth_type: "oauth2" },
+        { server_id: "linear-1", alias: "Linear", url: "http://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
         { server_id: "docs-1", alias: "Docs", transport: "http" },
       ])
     }
     if (url.pathname === "/v1/mcp/server/linear-1/oauth-user-credential/status") {
       return send(200, { server_id: "linear-1", has_credential: state.connected, is_expired: false })
-    }
-    if (url.pathname === "/v1/mcp/server/oauth/linear-1/authorize") {
-      state.authorizations.push(url)
-      // The real gateway forwards to the provider and later redirects the
-      // browser to redirect_uri with a code. The test plays the browser.
-      response.writeHead(302, { location: `http://provider.local/consent?state=${encodeURIComponent(url.searchParams.get("state") ?? "")}` })
-      response.end()
-      return
     }
     if (url.pathname === "/v1/mcp/server/oauth/linear-1/token" && request.method === "POST") {
       let body = ""
@@ -68,7 +61,7 @@ function fakeGateway() {
   return { server, state }
 }
 
-async function moyai(t: TestContext) {
+async function moyai(t: TestContext, delegated = true) {
   const { server: gateway, state } = fakeGateway()
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
   t.after(() => new Promise(resolve => gateway.close(resolve)))
@@ -81,6 +74,12 @@ async function moyai(t: TestContext) {
     LITELLM_API_URL: `http://127.0.0.1:${port}`,
     LITELLM_API_KEY: gatewayKey,
     MOYAI_TEMPORAL_ENABLED: "false",
+  })
+  // Only the stand-in delegated identity may call credential endpoints.
+  if (delegated) t.mock.method(AccountLogin.prototype, "exchange", async (_id: string, path: string, init: RequestInit) => {
+    const headers = new Headers(init.headers)
+    headers.set("authorization", "Bearer example-delegated-grant")
+    return fetch(config.litellmApiUrl + path, { ...init, headers, redirect: "error" })
   })
   const server = await createServer({ config, store: new MemoryStore() })
   t.after(() => server.close())
@@ -97,6 +96,15 @@ async function moyai(t: TestContext) {
 }
 
 describe("connector OAuth routes", () => {
+  it("does not authorize personal connectors using a shared deployment credential", async t => {
+    const { call, admin, state } = await moyai(t, false)
+    const list = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.equal(list.mcps[0].authStatus, undefined)
+    const start = await call("GET", "/api/integrations/connectors/linear-1/oauth/start", admin)
+    assert.equal(start.headers.location, undefined)
+    assert.equal(state.exchanges.length, 0)
+  })
+
   it("walks sign-in from needs_auth to connected through the gateway hand-off", async (t) => {
     const { call, admin, state } = await moyai(t)
 
@@ -106,11 +114,10 @@ describe("connector OAuth routes", () => {
 
     const start = await call("GET", "/api/integrations/connectors/linear-1/oauth/start", admin)
     assert.equal(start.statusCode, 302)
-    const consent = new URL(start.headers.location as string)
-    assert.equal(consent.origin + consent.pathname, "http://provider.local/consent")
-    const sealedState = consent.searchParams.get("state")!
+    const authorize = new URL(start.headers.location as string)
+    assert.equal(authorize.pathname, "/v1/mcp/server/oauth/linear-1/authorize")
+    const sealedState = authorize.searchParams.get("state")!
     assert.ok(sealedState)
-    const authorize = state.authorizations[0]!
     assert.equal(authorize.searchParams.get("redirect_uri"), "https://moyai.example.test/api/integrations/connectors/oauth/callback")
     assert.equal(authorize.searchParams.get("code_challenge_method"), "S256")
     assert.ok(authorize.searchParams.get("code_challenge"))
@@ -143,8 +150,8 @@ describe("connector OAuth routes", () => {
     const start = await call("GET", "/api/integrations/connectors/linear-1/oauth/start", admin)
     const sealedState = new URL(start.headers.location as string).searchParams.get("state")!
 
-    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: "member password 42" })
-    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: "member password 42" }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: "example-member-password" })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: "example-member-password" }), "__Host-moyai_account")
     const foreign = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, member)
     assert.equal(foreign.statusCode, 403)
