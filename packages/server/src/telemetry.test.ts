@@ -385,6 +385,10 @@ describe("@moyai/server end-to-end OTel traces", () => {
         maxConcurrency: 1,
         enabled: true,
         lastRunAt: null,
+        lastRunSessionId: null,
+        lastRunStatus: null,
+        lastRunError: null,
+        lastStartError: null,
         createdAt: now,
         updatedAt: now,
       }
