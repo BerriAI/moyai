@@ -52,6 +52,18 @@ sequenceDiagram
 
 ## Residual risk
 
+### Runner filesystem trust boundary
+
+| Surface | Boundary in the isolated sandbox |
+| --- | --- |
+| Checkout Git (status, diffs, repository inspection and checkpoint index discovery) | Runs as UID 1001. A checkout-specific `safe.directory` permits runner-owned worktrees only at this lower privilege. Config-triggered subprocesses are included in the UID reset. System and global Git configs are disabled for runner-initiated checkout commands. |
+| Git push and shallow metadata | The runner initializes a fresh, runner-private bare repository without templates, external hooks or global/system Git config. It uses the checkout object database as data, not the checkout config. UID 1001 reads shallow metadata from a bounded regular file without following a leaf symlink; the runner accepts only object IDs. Patch generation uses a separate bare repository readable by UID 1001, and no privileged command subsequently uses it. |
+| Checkpoints and injected workspace files | Archive creation and extraction access the workspace as UID 1001. The runner keeps upload/download scratch private and pipes archive bytes across the UID boundary. Server-supplied workspace files are written as UID 1001. Restore markers are created exclusively with runner-only permissions. |
+| Attachments, captures and workspace metadata | An attachment must be a checked regular file, not a symlink or hard link. File previews pin the containing workspace directory and do not follow leaf symlinks. The advisory repository catalog uses the same containment and a bounded read; authority is rechecked by the server. Captures are stored outside the workspace under a private desktop directory. |
+| Setup, credentials and helper executables | ACP harnesses and workspace preparation scripts execute as UID 1001. Generated scripts, Git configuration, lease files and staged skills are in fresh runner-owned directories with group read/traverse, not group write. Desktop and media tools use runner-private profiles and scratch, not workspace configuration. |
+
+Without UID isolation, these process and filesystem boundaries are not available: runner and agent share the same UID.
+
 Non-owner participants cannot use orchestration. Its write tools create or steer sessions and schedule wakes relative to the caller session; granting them to a participant requires separating that authority from the shared thread owner's session. Session lookup still queries the linked run initiator's own sessions.
 
 The workspace persists by design. In the sandbox image the runner uses UID 1000 and the harness uses UID 1001. On principal changes the runner waits for all processes of the agent UID to stop, then wipes its private home before starting the next harness. The sandbox needs an isolated PID namespace and must allow the root-owned runner helper to switch UIDs. A failed reset aborts the next turn. Arbitrary code can still copy a secret into the group-writable workspace, transform it to evade redaction, or send it over the network. Only use personal secrets with trusted workspaces and participants.

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { constants } from "node:fs"
-import { chmod, copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from "node:fs/promises"
+import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
@@ -18,13 +18,14 @@ const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 }
 
-function gitCommand(args: string[], trusted = false) {
+async function gitCommand(cwd: string, args: string[], trusted = false) {
   const command = ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args]
-  return trusted ? { executable: "git", args: command } : isolatedHarness("git", command)
+  if (trusted) return { executable: "git", args: command }
+  return isolatedHarness("git", agentIsolation ? ["-c", `safe.directory=${await realpath(cwd)}`, ...command] : command)
 }
 
 async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = SESSION_GIT_TIMEOUTS.commandMs, signal?: AbortSignal, trusted = false) {
-  const command = gitCommand(args, trusted)
+  const command = await gitCommand(cwd, args, trusted)
   const { stdout } = await exec(command.executable, command.args, {
     cwd, env, timeout, signal, maxBuffer: 2 * 1024 * 1024,
   })
@@ -76,10 +77,19 @@ const CatalogRepository = z.object({ fullName: GitHubRepoName, defaultBranch: z.
 async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {
   const branches = new Map<string, string>()
   try {
-    const file = join(root, ".moyai", "repositories.json")
-    const stats = await lstat(file)
-    if (!stats.isFile() || stats.size > 8 * 1024 * 1024) return branches
-    const catalog = z.object({ repositories: z.unknown().array() }).safeParse(JSON.parse(await readFile(file, "utf8")))
+    const data = await withCheckout(root, ".moyai", async cwd => {
+      const file = await open(join(cwd, "repositories.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try {
+        const stats = await file.stat()
+        if (!stats.isFile() || stats.nlink !== 1 || stats.size > 8 * 1024 * 1024) return
+        const buffer = Buffer.alloc(stats.size)
+        const { bytesRead } = await file.read(buffer)
+        return JSON.parse(buffer.toString("utf8", 0, bytesRead)) as unknown
+      } finally {
+        await file.close()
+      }
+    })
+    const catalog = z.object({ repositories: z.unknown().array() }).safeParse(data)
     if (!catalog.success) return branches
     for (const entry of catalog.data.repositories) {
       const parsed = CatalogRepository.safeParse(entry)
@@ -295,7 +305,7 @@ const RENAME_DIFF_FLAGS = [...PATCH_DIFF_FLAGS.filter(flag => flag !== "--no-ren
 async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: string): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
     try {
-      const command = gitCommand(args)
+      const command = await gitCommand(cwd, args)
       const { stdout } = await exec(command.executable, command.args, {
         cwd, env, timeout: SESSION_GIT_TIMEOUTS.commandMs, signal,
         maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
@@ -335,7 +345,7 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: s
       if (created.length) return created
     }
     throw new GitPatchError("This file has no changes in this checkout.", 404)
-  }, signal)
+  }, signal, "diff")
 }
 
 export async function workspaceFilePatch(root: string, path: string, file: string, from?: string): Promise<Buffer> {
@@ -358,7 +368,7 @@ export class GitPushError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
 }
 
-export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal) {
+export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal, operation: "push" | "diff" = "push") {
   const [objects, format, shallow] = await Promise.all([
     git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], gitEnv, undefined, signal),
     git(cwd, ["rev-parse", "--show-object-format"], gitEnv, undefined, signal),
@@ -366,14 +376,36 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
   ])
   const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
   try {
-    if (agentIsolation) await chmod(bare, agentDirectoryMode)
-    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`], gitEnv, undefined, signal, true)
-    const bareShallow = join(bare, "shallow")
-    await copyFile(shallow.trimEnd(), bareShallow).then(async () => {
-      if (agentIsolation) await chmod(bareShallow, agentFileMode)
-    }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error
+    const objectFormat = format.trim()
+    if (objectFormat !== "sha1" && objectFormat !== "sha256") throw new Error("Unsupported Git object format")
+    await git(bare, ["init", "--bare", "--template=", `--object-format=${objectFormat}`], gitEnv, undefined, signal, true)
+    const reader = isolatedHarness(process.execPath, ["-e", `
+      const fs = require("node:fs")
+      try {
+        const fd = fs.openSync(process.argv[1], fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+        try {
+          const stat = fs.fstatSync(fd)
+          if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024) process.exit(1)
+          const bytes = Buffer.alloc(stat.size)
+          process.stdout.write(bytes.subarray(0, fs.readSync(fd, bytes)))
+        } finally {
+          fs.closeSync(fd)
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error
+      }
+    `, "--", shallow.trimEnd()])
+    const { stdout: boundary } = await exec(reader.executable, reader.args, {
+      env: gitEnv, signal, timeout: SESSION_GIT_TIMEOUTS.commandMs, maxBuffer: 2 * 1024 * 1024,
     })
+    if (boundary) {
+      const hash = new RegExp(`^[a-f0-9]{${objectFormat === "sha1" ? 40 : 64}}$`)
+      if (!boundary.endsWith("\n") || !boundary.slice(0, -1).split("\n").every(line => hash.test(line))) {
+        throw new Error("Invalid Git shallow boundary")
+      }
+      await writeFile(join(bare, "shallow"), boundary, { mode: agentFileMode })
+    }
+    if (agentIsolation && operation === "diff") await chmod(bare, agentDirectoryMode)
     return await use(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
   } finally {
     await rm(bare, { recursive: true, force: true })

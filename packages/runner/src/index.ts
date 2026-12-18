@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
-import { existsSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
@@ -24,7 +25,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, resetAgent } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
@@ -250,7 +251,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     tmpdir(),
     `moyai-restore-pending-${createHash("sha256").update(resolve(workspaceDir)).digest("hex").slice(0, 16)}`,
   )
-  const isRestorePending = () => restorePending || existsSync(restoreMarker)
+  const hasRestoreMarker = () => {
+    const marker = lstatSync(restoreMarker, { throwIfNoEntry: false })
+    return !!marker?.isFile() && (!agentIsolation || marker.uid === process.getuid?.())
+  }
+  const isRestorePending = () => restorePending || hasRestoreMarker()
+  const markRestorePending = async () => {
+    restorePending = true
+    if (!hasRestoreMarker()) await writeFile(restoreMarker, "1", { flag: "wx", mode: 0o600 })
+  }
 
   const activityState = () => {
     const state = activity.getActivity()
@@ -818,15 +827,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 await mkdir(workspaceDir, { recursive: true })
                 const existing = await readdir(workspaceDir)
                 if (existing.length === 0) {
-                  restorePending = true
-                  await writeFile(restoreMarker, "1", "utf8")
+                  await markRestorePending()
                 }
                 const restore = async (extract?: () => Promise<void>) => {
                   controller.signal.throwIfAborted()
                   workspaceGeneration++
                   if (!restorePending) {
-                    restorePending = true
-                    await writeFile(restoreMarker, "1", "utf8")
+                    await markRestorePending()
                   }
                   await clearWorkspace(workspaceDir, options.removeWorkspaceEntry)
                   await extract?.()
@@ -857,10 +864,28 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               "moyai.runner.workspace_files",
               { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
               async () => {
-                for (const [relPath, content] of files) {
-                  const fullPath = resolve(wsRoot, relPath)
-                  await mkdir(dirname(fullPath), { recursive: true })
-                  await writeFile(fullPath, content, "utf8")
+                if (agentIsolation) {
+                  const writer = isolatedHarness(process.execPath, ["-e", `
+                    const fs = require("node:fs")
+                    const path = require("node:path")
+                    for (const [file, content] of JSON.parse(fs.readFileSync(0, "utf8"))) {
+                      fs.mkdirSync(path.dirname(file), { recursive: true })
+                      fs.writeFileSync(file, content)
+                    }
+                  `])
+                  await new Promise<void>((resolve, reject) => {
+                    const child = execFile(writer.executable, writer.args, {
+                      cwd: wsRoot, env: {}, signal: controller.signal,
+                    }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
+                    child.stdin?.on("error", reject)
+                    child.stdin?.end(JSON.stringify(files))
+                  })
+                } else {
+                  for (const [relPath, content] of files) {
+                    const fullPath = resolve(wsRoot, relPath)
+                    await mkdir(dirname(fullPath), { recursive: true })
+                    await writeFile(fullPath, content, "utf8")
+                  }
                 }
               },
             )

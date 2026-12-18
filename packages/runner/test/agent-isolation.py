@@ -85,16 +85,48 @@ rm filter.uid
 """, cwd=checkout)
     run_as_runner("node", "--input-type=module", "-e", """
 import assert from "node:assert/strict"
-import { checkoutChanges, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { openAttachment } from "/app/packages/runner/dist/attachments.js"
+import { checkoutChanges, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
 import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
 const root = process.argv[1]
+const exec = promisify(execFile)
+const git = (...args) => exec("git", args, { cwd: root })
+const agent = (binary, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", binary, ...args])
+await git("init", "-q")
+await git("remote", "add", "origin", "https://github.com/example/root.git")
+assert.equal((await workspaceRepositories(root, ".")).repositories[0]?.repository, "example/root")
 assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty, true)
 assert.ok(await checkoutChanges(root, "repo"))
 assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
-await createWorkspaceBundle(root, [], async () => {})
+const checkout = join(root, "repo")
+const privateDir = join(root, "runner-only")
+await mkdir(privateDir, { mode: 0o700 })
+const privateFile = join(privateDir, "file")
+await writeFile(privateFile, "runner-only fixture")
+await withIsolatedGitObjects(checkout, async bare => {
+  const config = join(bare, "config")
+  const original = await readFile(config)
+  await assert.rejects(agent("/bin/touch", config))
+  assert.deepEqual(await readFile(config), original)
+})
+const shallow = join(checkout, ".git", "shallow")
+await agent("/bin/ln", "-s", privateFile, shallow)
+await assert.rejects(withIsolatedGitObjects(checkout, async () => assert.fail("must not copy a symlink")))
+await agent("/bin/rm", shallow)
+await symlink(privateFile, join(root, "attachment-link"))
+await assert.rejects(openAttachment(root, "attachment-link"))
+await createWorkspaceBundle(root, [], async bundle => {
+  const { stdout } = await exec("tar", ["-tzf", bundle.path])
+  assert.doesNotMatch(stdout, /runner-only[/]file/)
+})
 """, restore)
     uid = Path(checkout) / "filter.uid"
     assert not uid.exists() or uid.read_text().strip() == "1001"
 print("UID 1001 can run Git in a restored checkout without a safe.directory override")
 print("UID 1001 can read files downloaded by the runner")
 print("Git executed against an agent checkout cannot run filters as UID 1000")
+print("Runner-owned checkout works; agent cannot modify push config or read runner-only files through shallow metadata, attachments, or archives")

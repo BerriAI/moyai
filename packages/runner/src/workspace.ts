@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { promisify } from "node:util"
 import { createReadStream, createWriteStream } from "node:fs"
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
@@ -78,6 +78,7 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
     env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
   const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  if (agentIsolation && !handle) config.push("-c", `safe.directory=${cwd}`)
   const git = (args: string[]) => {
     const command = isolatedHarness("git", [...config, ...args])
     return execFileAsync(command.executable, command.args, options)
@@ -144,6 +145,29 @@ const TAR_FILE_CHANGED_MESSAGE = ": file changed as we read it"
 const BUNDLE_TAR_ATTEMPTS = 3
 const BUNDLE_TAR_RETRY_DELAY_MS = 150
 
+async function archiveAsAgent(args: string[], manifest: Buffer, path: string) {
+  const tar = isolatedHarness("tar", args)
+  const child = spawn(tar.executable, tar.args, {
+    env: { PATH: process.env.PATH, LC_ALL: "C" },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  let stderr = ""
+  child.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
+  child.stdin.on("error", () => {})
+  child.stdin.end(manifest)
+  const exit = new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", code => code === 0 ? resolve() : reject(Object.assign(new Error("Could not archive the workspace"), { code, stderr })))
+  })
+  try {
+    await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }))])
+  } catch (error) {
+    child.kill()
+    await exit.catch(() => {})
+    throw error
+  }
+}
+
 function changedWhileArchiving(error: unknown): boolean {
   const { code, stderr } = error as { code?: unknown; stderr?: unknown }
   return code === 1 && typeof stderr === "string" && stderr.includes(TAR_FILE_CHANGED_MESSAGE)
@@ -166,23 +190,24 @@ export async function createWorkspaceBundle<T>(
   try {
     const tracked = await trackedWorkspacePaths(workspaceDir)
     const manifest = join(scratch, "tracked")
-    await writeFile(manifest, tracked)
+    if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
       "-czf",
-      outPath,
+      agentIsolation ? "-" : outPath,
       ...excludeArgs,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
       // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
-      "--no-recursion", "--null", "-T", manifest, "--recursion",
+      "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ]
     for (let attempt = 1; ; attempt++) {
       const startedAt = performance.now()
       try {
-        await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
+        if (agentIsolation) await archiveAsAgent(tarArgs, tracked, outPath)
+        else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
         break
       } catch (error) {
         // A concurrent write during the snapshot is transient: retry the whole archive
@@ -241,7 +266,7 @@ export async function extractWorkspaceBundle(
   }
   const tar = isolatedHarness("tar", ["-xzf", "-", "-C", workspaceDir,
     "--no-same-owner", "--no-same-permissions", "--no-overwrite-dir", "--mode=g+rwX"])
-  const extracting = execFileAsync(tar.executable, tar.args)
+  const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
   try {
     await Promise.all([extracting, pipeline(createReadStream(bundle.path), extracting.child.stdin!)])
   } catch (error) {
