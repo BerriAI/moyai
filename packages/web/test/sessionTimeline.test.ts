@@ -13,8 +13,8 @@ function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], run
 
 test("shows gateway pages from older replies and promotes republished pages without duplicates", () => {
   const first = crypto.randomUUID(), second = crypto.randomUUID()
-  const old = event("assistant_message", { text: "Done.", segments: ["See /ui/artifact?id=" + first, "Done."] })
-  const publish = event("gateway_artifact", { artifactId: second })
+  const old = event("assistant_message", { text: "Done.", segments: ["See /ui/artifact?id=" + first.toUpperCase(), "Done."] })
+  const publish = event("gateway_artifact", { artifactId: second.toUpperCase() })
   const refresh = event("gateway_artifact", { artifactId: first })
   const timeline = createSessionTimeline([old, publish])
   assert.deepEqual(timeline.snapshot().artifacts, [[second, publish.id], [first, old.id]])

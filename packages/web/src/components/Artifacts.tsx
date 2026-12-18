@@ -1,4 +1,5 @@
 import React from "react"
+import { api } from "../v2-api"
 import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Link, RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
@@ -12,12 +13,6 @@ type Page = Item & {
   shared_with: { user_id: string }[]
 }
 type Library = { artifacts: Item[]; next_offset: number | null }
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch("/api/artifacts" + path, { cache: "no-store", ...init })
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || "Couldn’t open artifacts.")
-  return response.json()
-}
 
 export function ArtifactLibrary({ id, query, open, search }: {
   id: string | null; query: string; open: (id: string | null) => void; search: (query: string) => void
@@ -43,7 +38,7 @@ function LibraryResults({ query, open }: { query: string; open: (id: string) => 
     setLoading(true)
     const timer = window.setTimeout(async () => {
       try {
-        const data = await request<Library>("?" + new URLSearchParams({ search: query, offset: String(offset) }), { signal: ctl.signal })
+        const data = await api.artifact<Library>("?" + new URLSearchParams({ search: query, offset: String(offset) }), { signal: ctl.signal })
         if (ctl.signal.aborted) return
         setRows(old => [...new Map([...old, ...data.artifacts].map(item => [item.artifact_id, item])).values()])
         setNext(data.next_offset)
@@ -93,7 +88,7 @@ function Sharing({ page, close, saved }: { page: Page; close: () => void; saved:
   async function save() {
     setBusy(true)
     try {
-      await request("/" + page.artifact_id, { method: "PATCH", headers: { "content-type": "application/json" },
+      await api.artifact("/" + page.artifact_id, { method: "PATCH", headers: { "content-type": "application/json" },
         body: JSON.stringify({ visibility, expected_updated_at: page.updated_at,
           share_with: people.split(",").map(value => value.trim()).filter(Boolean) }) })
       saved()
@@ -137,7 +132,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     const ctl = new AbortController()
     setError("")
     setPage(undefined)
-    void request<Page>("/" + encodeURIComponent(id), { signal: ctl.signal })
+    void api.artifact<Page>("/" + encodeURIComponent(id), { signal: ctl.signal })
       .then(result => { if (!ctl.signal.aborted) setPage(result) })
       .catch(e => { if (!ctl.signal.aborted) setError(errorMessage(e)) })
     return () => ctl.abort()

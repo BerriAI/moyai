@@ -13,7 +13,7 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
   const [name, setName] = React.useState(server?.name ?? "")
   const [url, setUrl] = React.useState("")
   const [description, setDescription] = React.useState(server?.description ?? "")
-  const [transport, setTransport] = React.useState(server?.transport || "http")
+  const [transport, setTransport] = React.useState(server?.transport === "sse" ? "sse" : "http")
   const [auth, setAuth] = React.useState("none")
   const { busy, error, run } = useGatewayTask()
   const submit = () => run(async () => {

@@ -674,6 +674,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal((await call(check)).json().status, "no_tools_available")
     assert.equal((await call(submit)).statusCode, 403)
     role = "internal_user_viewer"
+    assert.equal((await save({ credential: "example-value" })).statusCode, 403)
     assert.equal((await call(remove)).statusCode, 403)
     assert.equal((await call(upload)).statusCode, 403)
     role = "proxy_admin"

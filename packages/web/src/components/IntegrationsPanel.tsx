@@ -64,6 +64,12 @@ export function IntegrationsPanel({
   const [triggersError, setTriggersError] = React.useState("")
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const selectedServer = mcps.find(server => server.id === selectedId)
+  React.useEffect(() => {
+    if (dialog === "edit" && !toolsLoading && !selectedServer) {
+      show(undefined)
+      setSelectedId(null)
+    }
+  }, [dialog, toolsLoading, selectedServer])
   const canSaveKey = actions?.includes("disconnect")
   const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
     ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`

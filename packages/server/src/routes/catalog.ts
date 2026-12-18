@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { registerArtifacts } from "./artifacts.js"
-import { manageGateway } from "../gateway/management.js"
+import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -67,6 +67,11 @@ export function registerCatalogRoutes(
     const body = z.object({ credential: z.string().trim().min(1).max(8192) }).strict().safeParse(request.body)
     if (!body.success) return reply.code(400).send({ error: "Enter a connector key." })
     const { revision } = await login.account(user.id)
+    const allowed = await gatewayPermissions(
+      (path, init) => login.connectorRequest!(user.id, path, init, revision),
+      { enabled: true, team: Boolean(user.teamId), personalKey: !user.subject },
+    )
+    if (!allowed?.mcp.includes("disconnect")) return reply.code(403).send({ error: "Connector key changes are unavailable." })
     const response = await login.connectorRequest(user.id, "/v1/mcp/server/" + id + "/user-credential", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ credential: body.data.credential, save: true }), signal: AbortSignal.timeout(10000),

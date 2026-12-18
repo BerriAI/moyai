@@ -397,6 +397,9 @@ describe("accounts, roles and settings", () => {
     await call("POST", "/api/admin/users", admin, { name: "Bob", email: "bob@example.test", password: memberPassword, role: "member" })
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
     const configure = (url: string) => call("PUT", settings, admin, { url, method: "personal-key" })
+    assert.equal((await call("PUT", settings, admin, { url: gatewayUrl, method: "service-account", token: randomUUID() })).statusCode, 200)
+    assert.equal((await call("POST", "/api/management", member, { group: "discover" })).statusCode, 403)
+    assert.equal((await call("PUT", "/api/integrations/mcps/mail/credential", member, { credential: randomUUID() })).statusCode, 403)
     assert.equal((await configure("http://gateway.example.test")).statusCode, 200)
     assert.equal((await configure(gatewayUrl)).statusCode, 200)
     const currentRevision = async () => (await call("GET", path, member)).json().revision

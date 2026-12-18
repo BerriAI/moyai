@@ -211,7 +211,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     // Older sessions only have links. Use the same completed segments as the transcript.
     for (const text of parts) {
       for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        if (!artifacts.has(match[1]) && !mentioned.has(match[1])) mentioned.set(match[1], event.id)
+        const id = match[1].toLowerCase()
+        if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
     }
   }
@@ -280,9 +281,10 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       turns.set(turnId, turn)
     }
     if (kind === "gateway_artifact" && typeof payload.artifactId === "string") {
-      mentioned.delete(payload.artifactId)
-      artifacts.delete(payload.artifactId)
-      artifacts.set(payload.artifactId, event.id)
+      const id = payload.artifactId.toLowerCase()
+      mentioned.delete(id)
+      artifacts.delete(id)
+      artifacts.set(id, event.id)
       return true
     }
     if (kind === "generated_image") {

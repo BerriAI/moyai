@@ -185,10 +185,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const connection = await this.gateway?.current()
     if (this.gateway && connection?.method === "personal-key") {
       const password = await this.passwordAccount(userId, revision)
-      if (!password) throw new SignInRequired()
+      if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
       return this.request(userId, path, init, password.revision)
     }
-    if (this.gateway && connection?.method !== "token-exchange") throw new SignInRequired()
+    if (this.gateway && connection?.method !== "token-exchange") {
+      throw new AccountError("Connect a personal gateway account to manage resources.", 403)
+    }
     return this.exchange(userId, path, init, revision)
   }
 
