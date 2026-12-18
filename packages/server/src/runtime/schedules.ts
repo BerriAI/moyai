@@ -14,9 +14,9 @@ export function isInstantExpression(expression: string): boolean {
   return /^\d{4}-\d{2}-\d{2}T/.test(expression)
 }
 
-export function scheduleExpressions(expression: string) {
+export function scheduleExpressions(expression: string, timezone = "UTC") {
   if (isInstantExpression(expression)) {
-    const cron = new Cron(expression, { paused: true })
+    const cron = new Cron(expression, { paused: true, timezone })
     const next = cron.nextRun(new Date(0))
     cron.stop()
     if (!next) return []
@@ -44,6 +44,13 @@ export function scheduleExpressions(expression: string) {
   return [`${time} ${day} ${month} ${weekday} *`]
 }
 
+export function scheduleSpec(expression: string, timezone = "UTC") {
+  return {
+    cronExpressions: scheduleExpressions(expression, timezone),
+    timezone: isInstantExpression(expression) ? "UTC" : timezone,
+  }
+}
+
 export function startScheduleRelay(client: Client, taskQueue: string, store: PostgresStore) {
   async function sync(id: string) {
     const scheduleId = `${taskQueue}:automation:${id}`
@@ -58,12 +65,7 @@ export function startScheduleRelay(client: Client, taskQueue: string, store: Pos
         return
       }
       const desired = {
-        spec: {
-          cronExpressions: scheduleExpressions(auto.cronExpression),
-          timezone: isInstantExpression(auto.cronExpression)
-            ? "UTC"
-            : auto.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
-        },
+        spec: scheduleSpec(auto.cronExpression, auto.timezone),
         action: {
           type: "startWorkflow" as const, workflowType: scheduledAutomation, taskQueue,
           workflowId: scheduleId, args: [id, auto.updatedAt] as [string, string],

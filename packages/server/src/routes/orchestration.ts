@@ -109,12 +109,15 @@ export function registerOrchestration(
     // interactive permissions through steering, peer ACP or a nested child.
     const turn = await store.turnStart(caller.id, run.id)
     const background = turn?.background === true
-    const restricted = background || !!caller.botId
-    // A Slack turn steered by a teammate keeps the owner's userId but records
-    // the teammate in source.ownerId. Such turns must not manage the owner's
-    // account-wide automations (mirrors SessionWakes.edit).
-    const turnSource = turn?.source as Record<string, string> | undefined
-    const foreignActor = Boolean(turnSource?.ownerId)
+    // A live Slack steer leaves the opening event unchanged. Recheck the
+    // participant grants on each MCP request, including calls after tools/list.
+    const source = turn?.source as Record<string, string> | undefined
+    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+      || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+    // Keep delegated turns inside their own subtree so they cannot steer a
+    // root session into exercising the owner's account permissions.
+    const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
+    const restricted = background || !!caller.botId || delegated
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole)
     const server = new McpServer(
@@ -130,7 +133,7 @@ export function registerOrchestration(
       catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
     }
 
-    if (automations) {
+    if (automations && turn && !delegated) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
@@ -139,22 +142,19 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...auto,
+            ...(restricted ? {
+              id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
+              timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
+            } : auto),
             nextRunAt: result.nextRuns[auto.id] ?? null,
           })),
           // Owner-wide wake prompts reveal other sessions' titles and saved
           // instructions, so restricted or teammate-steered turns don't get them.
-          ...(restricted || foreignActor ? {} : { sessionWakes: result.sessionWakes }),
+          ...(restricted || source ? {} : { sessionWakes: result.sessionWakes }),
         }
       }))
 
-      const registerWriteTool = ((...args: unknown[]) => {
-        // Only turns driven by the owner's own account may change automations.
-        if (foreignActor) return undefined
-        return (registerTool as (...a: unknown[]) => unknown)(...args)
-      }) as typeof registerTool
-
-      registerWriteTool("create_automation", {
+      registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
         inputSchema: {
@@ -176,7 +176,7 @@ export function registerOrchestration(
         return { automation, nextRun: automations.nextRun(automation) }
       }))
 
-      registerWriteTool("update_automation", {
+      registerTool("update_automation", {
         title: "Update automation",
         description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
         inputSchema: {
@@ -196,7 +196,7 @@ export function registerOrchestration(
         return { automation }
       }))
 
-      registerWriteTool("delete_automation", {
+      registerTool("delete_automation", {
         title: "Delete automation",
         description: "Delete a standalone automation owned by this user.",
         inputSchema: {
@@ -204,7 +204,7 @@ export function registerOrchestration(
         },
       }, async ({ id }) => scheduled(async () => ({ deleted: await automations.remove(caller.userId, id), id })))
 
-      registerWriteTool("run_automation", {
+      registerTool("run_automation", {
         title: "Run automation now",
         description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works.",
         inputSchema: {

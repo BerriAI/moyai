@@ -5,7 +5,7 @@ import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@mo
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { scheduleExpressions } from "../runtime/schedules.js"
+import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
@@ -30,6 +30,19 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("registers instants in UTC and recurring schedules in their own zone", () => {
+    const zone = "America/New_York"
+    assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {
+      cronExpressions: ["0 30 10 10 2 * 2035"], timezone: "UTC",
+    })
+    assert.deepEqual(scheduleSpec("2035-02-10T10:30:00", zone), {
+      cronExpressions: ["0 30 15 10 2 * 2035"], timezone: "UTC",
+    })
+    assert.deepEqual(scheduleSpec("30 10 * * *", zone), {
+      cronExpressions: ["0 30 10 * * * *"], timezone: zone,
+    })
+  })
+
   it("keeps Croner second and day-of-week semantics for Temporal", () => {
     assert.deepEqual(scheduleExpressions("10 * * * * *"), ["10 * * * * * *"])
     assert.deepEqual(scheduleExpressions("5/20 * * * * *"), ["5,25,45 * * * * * *"])
@@ -61,13 +74,13 @@ describe("automation management", () => {
   })
 
   it("keeps future Croner matches when L is combined with a dynamic day of month", async t => {
-    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(Date.UTC(2026, 1, 10, 12)) })
     const context = setup()
     t.after(context.close)
     const auto = automation({ cronExpression: "0 9 L,? * *" })
     await context.store.upsertAutomation(auto)
     const candidates = scheduleExpressions(auto.cronExpression!)
-    const delivery = new Date(2026, 1, 11, 9)
+    const delivery = new Date(Date.UTC(2026, 1, 11, 9))
     t.mock.timers.setTime(delivery.getTime())
     await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
     assert.equal(context.calls.length, 1)
@@ -75,13 +88,13 @@ describe("automation management", () => {
   })
 
   it("keeps future Croner matches when L is combined with a dynamic day of week", async t => {
-    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(Date.UTC(2026, 1, 10, 12)) })
     const context = setup()
     t.after(context.close)
     const auto = automation({ cronExpression: "0 0 9 L * ?" })
     await context.store.upsertAutomation(auto)
     const candidates = scheduleExpressions(auto.cronExpression!)
-    const delivery = new Date(2026, 1, 11, 9)
+    const delivery = new Date(Date.UTC(2026, 1, 11, 9))
     t.mock.timers.setTime(delivery.getTime())
     await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
     assert.equal(context.calls.length, 1)
