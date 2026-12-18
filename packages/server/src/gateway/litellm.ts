@@ -188,6 +188,9 @@ export class LiteLLMGateway {
     const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
+    if (user.subject && connection?.method === "personal-key") {
+      throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+    }
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
     const perUser = this.config.authMode === "accounts" && (user.subject
       ? connection?.method === "token-exchange"
@@ -414,6 +417,11 @@ export class LiteLLMGateway {
     // Preserve the gateway's aggregate endpoint (including built-ins) when
     // there is nothing to exclude. An empty header would select every server.
     if (ready.size === servers.length) return undefined
+    // Native tools may be absent from the registry. Keep them eligible for
+    // aggregate discovery only, without reselecting a disabled namesake.
+    for (const name of ["artifacts", "lens"]) {
+      if (!servers.some(server => server.name === name || server.id === name)) ready.add(name)
+    }
     return [...ready].join(",")
   }
 
@@ -474,8 +482,7 @@ export class LiteLLMGateway {
               const logoUrl = connectorLogoUrl(rec.mcp_info, gatewayRoot)
               const inactive = revision && rec.approval_status && rec.approval_status !== "active"
               const state = userConnectionState(rec, id, connected)
-              const unverified = revision && (requiresUserOAuth(rec) || rec.is_byok === true) && !state
-              const userConnection = inactive || unverified ? "needed" : state
+              const userConnection = inactive ? "needed" : state
               return {
                 id,
                 name,
@@ -489,7 +496,7 @@ export class LiteLLMGateway {
               } satisfies GatewayMcpServer
             })
           } catch (error) {
-            if (error instanceof SignInRequired) throw error
+            if (error instanceof SignInRequired || error instanceof AccountError) throw error
             // Try the alternate endpoint without exposing gateway response details.
           }
         }

@@ -67,7 +67,7 @@ const write = [
   operation("scan_archive", { archive }),
   operation("scan_source", { source }),
   operation("update", { ...prior, changes: z.object({ ...metadata, source: z.record(z.string()).optional() }).strict() }),
-  operation("replace_archive", { ...named, expected_updated_at: z.string().datetime({ offset: true }), archive, version }),
+  operation("replace_archive", { ...named, expected_updated_at: z.string().trim().min(1), archive, version }),
   operation("refresh", { ...prior, ref: z.string().optional(), version }),
 ] as const
 

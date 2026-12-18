@@ -64,6 +64,7 @@ export function IntegrationsPanel({
   const [triggersError, setTriggersError] = React.useState("")
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const selectedServer = mcps.find(server => server.id === selectedId)
+  const canSaveKey = actions?.includes("disconnect")
   const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
     ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`
     : connectUrl
@@ -171,7 +172,7 @@ export function IntegrationsPanel({
               <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </button>
-            {server.byok && actions ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
+            {server.byok && canSaveKey ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
               ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
                 {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
@@ -212,12 +213,12 @@ export function IntegrationsPanel({
         footer={<>
           {!actions && <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}
-          {selectedServer?.userConnection && !(actions && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
+          {selectedServer?.userConnection && !(canSaveKey && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
             <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
               {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
-          {selectedServer.userConnection === "needed" && !(actions && selectedServer.byok) && <ErrorNotice>
+          {selectedServer.userConnection === "needed" && !(canSaveKey && selectedServer.byok) && <ErrorNotice>
             Your gateway account isn't connected to this server, so its tools are left out of sessions.
             {selectedServer.authStatus === "expired" ? " Your sign-in expired. Connect again to continue."
               : selectedServer.authStatus ? " Choose Connect account to sign in."

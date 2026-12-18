@@ -381,9 +381,11 @@ describe("accounts, roles and settings", () => {
     const first = randomUUID(), second = randomUUID()
     let team = true
     let restricted = false
+    let beforeValidation: (() => Promise<void>) | undefined
     let last = ""
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
       if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
       if (String(url).includes("/user/info")) return Response.json({ user_info: { user_id: "owner", user_role: "internal_user" } })
@@ -399,6 +401,10 @@ describe("accounts, roles and settings", () => {
     const { revision } = (await call("GET", path, member)).json()
     const save = (token: string) => call("PUT", path, member, { action: "save", token, revision })
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
+    for (const url of ["/api/skills", "/api/integrations/mcps"]) {
+      assert.equal((await call("GET", url, member)).statusCode, 403)
+    }
+    assert.equal((await call("POST", "/api/management", member, { group: "discover" })).statusCode, 403)
     assert.equal((await save(randomUUID())).statusCode, 400)
     assert.deepEqual((await save(first)).json(), { connected: true, modelCount: 1 })
     assert.equal((await call("GET", path, admin)).json().connected, false)
@@ -422,13 +428,20 @@ describe("accounts, roles and settings", () => {
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
     assert.ok(String(last) === "Bearer " + second)
-    assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 200)
+    beforeValidation = async () => {
+      beforeValidation = undefined
+      assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 200)
+    }
+    assert.equal((await save(first)).statusCode, 409)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
     await save(first)
     await configure(nextGatewayUrl)
     assert.equal((await save(second)).statusCode, 409)
     assert.equal((await call("GET", path, member)).json().connected, false)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
+    assert.equal((await call("DELETE", "/api/admin/users/" + user.id, admin)).statusCode, 200)
+    assert.equal(await store.getGatewayGrant("personal-gateway:" + user.id), null)
+
   })
 
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
@@ -496,6 +509,10 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/me", before)).json().gatewaySignIn, false)
     const exchange = { url: gatewayUrl, method: "token-exchange" }
     assert.equal((await call("POST", path + "/test", before)).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { url: gatewayUrl, method: "personal-key" })).statusCode, 200)
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    assert.equal((await call("GET", "/api/me", sso)).json().skillsEnabled, false)
+    assert.equal((await call("GET", "/api/models", sso)).statusCode, 403)
     assert.equal((await call("PUT", path, admin, exchange)).statusCode, 200)
     assert.equal((await call("GET", "/api/me", before)).statusCode, 401)
     const alice = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")

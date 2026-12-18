@@ -1,3 +1,4 @@
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
@@ -144,6 +145,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     }
     return reply.type("application/json").send(JSON.stringify(data, group === "mcp" ? mcpResult : publicResult))
   } catch (error) {
+    if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
     if (error instanceof SignInRequired) return reply.code(401).send({ error: "Sign in again." })
     return reply.code(502).send({ error: "Gateway request failed. Check current state before retrying." })
   }

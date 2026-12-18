@@ -3,7 +3,7 @@ import { z } from "zod"
 import type { GatewaySettingsView } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { AccountError } from "../auth/accounts.js"
+import { AccountError, personalKey } from "../auth/accounts.js"
 import { SecretBox } from "../workspace/messages.js"
 import { gatewayRoot } from "./url.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
@@ -21,7 +21,6 @@ export const GatewayInput = z.object({
 })
 type GatewayInput = z.infer<typeof GatewayInput>
 
-const personalKey = (id: string) => "personal-gateway:" + id
 const storedConnection = z.object({
   url: z.string(),
   method,
@@ -137,6 +136,7 @@ export class GatewaySettings {
       await this.store.updateGatewayGrant(id, async () => null)
       return { connected: false }
     }
+    const previous = await this.store.getGatewayGrant(id)
     let modelCount: number
     try {
       const response = await this.request({ ...connection, token }, "/v1/models", { signal: AbortSignal.timeout(5000) })
@@ -149,7 +149,12 @@ export class GatewaySettings {
       throw new AccountError("Couldn’t list models. Check your virtual key and gateway access.", 400)
     }
     const entry = this.box.seal(id, { gateway: revision, revision: randomUUID(), token })
-    await this.store.updateGatewayGrant(id, async () => entry)
+    await this.store.updateGatewayGrant(id, async (current, store) => {
+      const user = await store.getUser(userId)
+      if (!user?.passwordHash || user.disabled) throw new AccountError("Sign in again.", 403)
+      if (current !== previous) throw new AccountError("Your key changed. Reload before saving.", 409)
+      return entry
+    })
     return { connected: true, modelCount }
   }
 

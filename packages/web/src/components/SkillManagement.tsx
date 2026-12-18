@@ -73,6 +73,7 @@ export function SkillEditor({ detail, actions, close, done }: Props & { detail?:
 
 export function SkillSubmissions({ actions, done, close }: Props) {
   const [page, setPage] = React.useState<{ submissions: Submission[]; has_more: boolean }>()
+  const limit = 20
   const [offset, setOffset] = React.useState(0)
   const [loadError, setLoadError] = React.useState("")
   const [selected, select] = React.useState<Submission>()
@@ -81,7 +82,7 @@ export function SkillSubmissions({ actions, done, close }: Props) {
   React.useEffect(() => {
     const controller = new AbortController()
     setPage(undefined)
-    void skillAction<NonNullable<typeof page>>({ action: "submissions", offset }, controller.signal)
+    void skillAction<NonNullable<typeof page>>({ action: "submissions", offset, limit }, controller.signal)
       .then(setPage).catch(e => { if (!controller.signal.aborted) setLoadError(errorMessage(e)) })
     return () => controller.abort()
   }, [offset])
@@ -115,8 +116,8 @@ export function SkillSubmissions({ actions, done, close }: Props) {
         <span className="management-muted">{item.status.replaceAll("_", " ")}</span>
       </button>)}
       {!page.submissions.length && <p>No submissions yet.</p>}
-      {offset > 0 && <Button variant="ghost" onClick={() => setOffset(offset - 20)}>Previous</Button>}
-      {page.has_more && <Button variant="ghost" onClick={() => setOffset(offset + 20)}>Next</Button>}
+      {offset > 0 && <Button variant="ghost" onClick={() => setOffset(offset - limit)}>Previous</Button>}
+      {page.has_more && <Button variant="ghost" onClick={() => setOffset(offset + limit)}>Next</Button>}
     </> : !loadError && <p role="status">Loading submissions…</p>}
   </ManagementDialog>
 }

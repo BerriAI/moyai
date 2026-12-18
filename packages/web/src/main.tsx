@@ -951,7 +951,7 @@ function App({ account, onAccountChange }: {
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
                   personalGateway: settings.method === "personal-key" && !account?.subject,
-                  skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
+                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
