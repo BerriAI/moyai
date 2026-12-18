@@ -33,7 +33,6 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const workPages = React.useRef(1)
   const previousWorkCount = React.useRef<number>(undefined)
   const loadedWorkCount = React.useRef(0)
-  const select = (next: BotView | null) => { interacted.current = true; setView(next) }
   const refresh = React.useCallback(async (loadMore = false) => {
     if (!botId) return
     if (loadMore) workPages.current++
@@ -76,7 +75,15 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
       setBotError("")
     } catch (cause) { setBot(undefined); setBotError(errorMessage(cause)) }
   }, [botId])
-  React.useEffect(() => { void loadBot() }, [loadBot, view === "settings"])
+  function select(next: BotView | null) {
+    interacted.current = true
+    setView(next)
+    if (next === "settings") {
+      setBot(undefined)
+      void loadBot()
+    }
+  }
+  React.useEffect(() => { void loadBot() }, [loadBot])
   React.useEffect(() => {
     if (!botId) return
     void refresh()
@@ -141,6 +148,16 @@ export function BotChatSurface({ model, session, sessions, onOpenSession, onRevi
   </aside>
 }
 
+function BotDetails({ settings, showInstructions }: {
+  settings: NonNullable<Bot["ownerSettings"]>; showInstructions: boolean
+}) {
+  return <dl>
+    <dt>Name</dt><dd>{settings.name}</dd>
+    <dt>Description</dt><dd>{settings.description || "No description"}</dd>
+    {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
+  </dl>
+}
+
 function BotSettings({ model, session, sessions, onOpenSession }: {
   model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
 }) {
@@ -154,6 +171,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
   const { bot, setBot, select } = model
   const owner = bot?.ownerId === session.userId
   const editable = bot && canEditBot(bot, session.userId)
+  const previous = owner && bot?.ownerSettings
   const activeTab = owner ? tab : "General"
   function saved(next: Bot) {
     setBot(next)
@@ -189,20 +207,18 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
         : activeTab === "General" ? <div className="bot-general">
-          <dl><dt>Name</dt><dd>{bot.name}</dd><dt>Description</dt><dd>{bot.description || "No description"}</dd>
-            {editable && <><dt>Instructions</dt><dd className="bot-instructions-preview">{bot.systemPrompt || "No instructions"}</dd></>}</dl>
-          {owner && bot.ownerSettings && <>
+          <BotDetails settings={bot} showInstructions={!!editable} />
+          {previous && <>
             <p>Another member edited this bot. Shared chats use the settings above. Your chats, tasks, Slack replies and automations use your last saved settings.</p>
             <details className="management-details">
               <summary>Your last saved settings</summary>
-              <dl><dt>Name</dt><dd>{bot.ownerSettings.name}</dd><dt>Description</dt><dd>{bot.ownerSettings.description || "No description"}</dd>
-                <dt>Instructions</dt><dd className="bot-instructions-preview">{bot.ownerSettings.systemPrompt || "No instructions"}</dd></dl>
+              <BotDetails settings={previous} showInstructions />
             </details>
             <div className="management-actions">
               <Button disabled={busy} onClick={() => void update({ name: bot.name, description: bot.description, systemPrompt: bot.systemPrompt })}>
                 Use updated settings for my runs
               </Button>
-              <Button variant="outline" disabled={busy} onClick={() => void update(bot.ownerSettings!)}>Restore my settings for everyone</Button>
+              <Button variant="outline" disabled={busy} onClick={() => void update(previous)}>Restore my settings for everyone</Button>
             </div>
           </>}
           {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} />

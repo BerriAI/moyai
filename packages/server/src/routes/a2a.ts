@@ -4,6 +4,7 @@ import type { Bot, Run, Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { createAuthenticator, type Authenticator } from "../auth/auth.js"
+import { forOwnerRun } from "../runtime/bot-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 
@@ -107,7 +108,7 @@ function authorize(config: AppConfig, request: FastifyRequest, reply: FastifyRep
 
 async function enabledBot(store: Store, botId: string, userId?: string): Promise<Bot | null> {
   const bot = await store.getBot(botId)
-  return bot?.enabled && bot.ownerId === userId ? bot : null
+  return bot?.enabled && bot.ownerId === userId ? forOwnerRun(bot) : null
 }
 
 export function registerA2ARoutes(

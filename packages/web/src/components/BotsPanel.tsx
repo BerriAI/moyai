@@ -50,6 +50,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
+      {bot?.ownerSettings && <p className="management-muted">Saving applies these settings to your own chats, tasks, Slack replies and automations.</p>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
