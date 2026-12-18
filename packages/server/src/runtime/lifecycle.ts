@@ -55,7 +55,7 @@ import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1732,7 +1732,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
+    const delegationPayload = (session.isBotChat && (bot?.maxChildSessions || context?.personal)) || repositories.promptPrefix ? delegation : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
@@ -1775,7 +1775,15 @@ export class SessionOrchestrator {
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [
+        repositories.promptPrefix, bot?.systemPrompt,
+        // Only on owner-authored turns: follow-up and wake turns don't get the tool.
+        session.isBotChat && context?.personal
+          && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
+          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
+          : undefined,
+        cloudAccessHint, connectorHint, handoff.prompt,
+      ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
