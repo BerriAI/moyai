@@ -416,6 +416,16 @@ describe("inbound trigger verification", () => {
     registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
     await app.ready()
     try {
+      const pending = "pending:\nhook:automation:auto-null-retry\nnull-retry-1"
+      await store.claimWebhookStart(pending, "first")
+      const overlap = await app.inject({
+        method: "POST", url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(overlap.statusCode, 503)
+      assert.equal(attempts, 0)
+      await store.releaseWebhookStart(pending, "first")
       const first = await app.inject({
         method: "POST",
         url: "/hooks/automations/auto-null-retry",

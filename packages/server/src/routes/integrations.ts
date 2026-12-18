@@ -345,23 +345,35 @@ export function registerIntegrationRoutes(
       // A newline cannot appear in an HTTP delivery header, so a shared
       // webhook ID can never occupy a scoped delivery's receipt.
       const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
-      if (await store.hasWebhookDelivery(deliveryKey)) {
-        return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+      const claim = `pending:\n${deliveryKey}`
+      const owner = randomUUID()
+      if (!await store.claimWebhookStart(claim, owner)) {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        return reply.status(503).send({ ok: false, deliveryId: rawDelivery, pending: true })
       }
-      if (!matchesAutomationTrigger(auto, "webhook", body)) {
-        await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
-        return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
-      }
-      // Admission serializes identical operation keys across replicas. Only
-      // acknowledge a duplicate after the original task has committed.
-      const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[5]> = { key: deliveryKey }
-      const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, receipt)
-      if (!sessionId && !receipt.result) {
-        return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
-      }
-      return {
-        ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
-        triggeredSessions: sessionId ? [sessionId] : [],
+      try {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        if (!matchesAutomationTrigger(auto, "webhook", body)) {
+          await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+          return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+        }
+        // Admission serializes identical operation keys across replicas. Only
+        // acknowledge a duplicate after the original task has committed.
+        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[5]> = { key: deliveryKey }
+        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, receipt)
+        if (!sessionId && !receipt.result) {
+          return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
+        }
+        return {
+          ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
+          triggeredSessions: sessionId ? [sessionId] : [],
+        }
+      } finally {
+        await store.releaseWebhookStart(claim, owner)
       }
     })
   })

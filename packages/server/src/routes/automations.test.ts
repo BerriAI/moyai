@@ -381,6 +381,18 @@ describe("automation management", () => {
     }
   })
 
+  it("does not report a concurrency skip as a start failure", async () => {
+    const store = new MemoryStore()
+    const auto = automation()
+    await store.upsertAutomation(auto)
+    const earlier = await store.nextAutomationAttempt()
+    await store.recordAutomationOutcome(auto.id, { lastRunStatus: "skipped_concurrency", lastRunError: "Busy" })
+    await store.recordAutomationOutcome(auto.id, {
+      attempt: earlier, lastRunStatus: "running", lastRunSessionId: "live",
+    })
+    assert.equal((await store.getAutomation(auto.id))?.lastStartError, null)
+  })
+
   it("keeps a pending completion linked across a skip and a failed start", async t => {
     const context = setup(async () => { throw new SignInRequired() })
     t.after(context.close)

@@ -70,6 +70,10 @@ export class AutomationScheduler {
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     const recordFailure = async (status: "failed" | "auth_required", message: string) => {
       await this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
+        if (webhookDelivery && await store.hasWebhookDelivery(webhookDelivery.key)) {
+          webhookDelivery.result = "duplicate"
+          return
+        }
         const current = await store.getAutomation(auto.id)
         if (!current || current.updatedAt !== auto.updatedAt || current.botId !== auto.botId
           || (background && !current.enabled)) return
