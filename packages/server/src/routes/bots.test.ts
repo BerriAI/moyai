@@ -48,6 +48,41 @@ describe("bot customization and delegation", () => {
     assert.equal((await store.listRuns(chat.id)).length, 0)
   })
 
+  it("uses the authenticated proxy team for scheduled, manual, and webhook bot runs even if the directory team is stale", async t => {
+    const secret = randomUUID()
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret,
+      MOYAI_TEMPORAL_ENABLED: "false", GITHUB_ORGANIZATION: "MoyaiExample",
+    })
+    const { app, store, close, orchestrator } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const headers = { "x-moyai-auth-secret": secret, "x-moyai-user-email": "reviewer@example.org" }
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, headers, payload })
+    const bot = (await post("/api/bots", { name: "Reviewer", maxChildSessions: 3 })).json().bot
+    assert.ok(await store.updateUser(bot.ownerId, { teamId: "stale-team" }))
+    const create = async (payload: object) => {
+      const response = await post("/api/automations", { name: "Review", botId: bot.id, prompt: "Review CI", ...payload })
+      assert.equal(response.statusCode, 201, response.body)
+      return response.json().automation
+    }
+    const auto = await create({ cronExpression: "0 9 * * *", timezone: "America/New_York", maxConcurrency: 2 })
+    const hook = await create({ triggerType: "webhook", webhookProvider: "slack" })
+    const scheduler = new AutomationScheduler(store, orchestrator)
+    await scheduler.fire(auto.id, auto.updatedAt, "scheduled-tick", new Date("2026-01-02T14:00:00Z"))
+    const manual = await post(`/api/automations/${auto.id}/run`)
+    assert.equal(manual.statusCode, 200, manual.body)
+    assert.ok(manual.json().sessionId)
+    assert.ok(await scheduler.trigger(hook, "Event payload"))
+    const chat = (await post(`/api/bots/${bot.id}/chat`)).json().session
+    const tasks = (await store.listSessions(bot.ownerId)).filter(session => session.taskKey)
+    assert.equal(chat.teamId, "github-org:moyaiexample")
+    assert.equal(tasks.length, 3)
+    for (const task of tasks) {
+      assert.equal(task.parentSessionId, chat.id)
+      assert.equal(task.teamId, chat.teamId)
+    }
+  })
+
   for (const mode of ["memory", "postgres"]) it(`scopes bot work and pending approvals to the viewer in ${mode}`, {
     skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
   }, async t => {

@@ -48,6 +48,7 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
+import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
@@ -903,7 +904,9 @@ export class SessionOrchestrator {
     const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
     let teamId = account ? account.user.teamId : input.teamId ?? null
     if (!account && input.teamId === undefined && bot && automation) {
-      teamId = this.config.authMode === "dev" ? "team-default" : (await this.store.getUser(userId))?.teamId ?? null
+      if (this.config.authMode === "proxy") teamId = proxyTeamId(this.config)
+      else if (this.config.authMode === "dev") teamId = "team-default"
+      else teamId = (await this.store.getUser(userId))?.teamId ?? null
     }
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
