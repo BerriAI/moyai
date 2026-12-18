@@ -190,6 +190,10 @@ export const api = {
   saveGitHubApp: (credentials: { clientId: string; clientSecret: string; privateKey: string }) => req<{ ok: true }>("/api/admin/integrations/github", {
     method: "PUT", body: JSON.stringify(credentials),
   }),
+  githubWebhookSettings: () => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook"),
+  saveGitHubWebhookSecret: (secret: string | null) => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook", {
+    method: "PUT", body: JSON.stringify({ secret }),
+  }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),
@@ -318,8 +322,10 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
-  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
+  botSlack: (id: string, checkOnly = false) => req<{
+    available: boolean; owner?: boolean; name?: string | null; appId?: string | null; reauthorize?: boolean; migrating?: boolean
+  }>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
+  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string; appId: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   botActivity: (id: string, offset: number, limit: number) =>

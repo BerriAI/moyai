@@ -138,7 +138,7 @@ for (const when of ["after queueing", "while building the runner request"]) {
     const finished = await store.getRun(run.id)
     assert.equal(finished?.status, "failed")
     assert.ok(finished.finishedAt)
-    assert.equal(finished.error, "The Claude Code agent is disabled by an administrator.")
+    assert.equal(finished.error, "The Claude Code harness is disabled by an administrator.")
     assert.deepEqual(requests, [])
     assert.equal(await store.hasCommand(turn), false)
     assert.equal(runnerAccess.mock.callCount(), when === "after queueing" ? 0 : 1)
@@ -157,7 +157,7 @@ it("recovers an admitted turn but fences it rather than replaying it if the runn
     await sessions.recoverTurn(turn, new AbortController().signal)
     const finished = await store.getRun(run.id)
     assert.equal(finished?.status, started ? "completed" : "failed")
-    assert.equal(finished?.error, started ? null : "The Claude Code agent is disabled by an administrator.")
+    assert.equal(finished?.error, started ? null : "The Claude Code harness is disabled by an administrator.")
     assert.deepEqual(requests.map(request => request.split("?")[0]), [
       `GET /turns/${run.id}/events`, ...(started ? [] : [`POST /turns/${run.id}/interrupt`]),
     ])

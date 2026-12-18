@@ -259,6 +259,21 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
 }
 
+function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: string) {
+  if (name !== "mcp__moyai__open_pull_request" &&
+      textField(update._meta?.claudeCode, "toolName") !== "mcp__moyai__open_pull_request") return
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type !== "content" || block.content?.type !== "text") continue
+    const text = block.content.text
+    if (typeof text !== "string" || !text.trim()) continue
+    const output = new ToolActivityOutput()
+    output.append(text.startsWith("```\n") && text.endsWith("\n```") ? text.slice(4, -4) : text)
+    const preview = output.preview()
+    if (preview?.trim()) return preview
+  }
+}
+
 function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
   details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
 }, permissionDenial?: string) {
@@ -536,6 +551,8 @@ function spawnEnvironment(
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
       ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
+    ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
+      ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
 }
 
@@ -1493,7 +1510,7 @@ export class AcpBridge {
           req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
-          upstreamMcp.map(server => server.name), req.gatewayMcpScope, leaseGit,
+          upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
           turnScoped ? req.runId : undefined,
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
@@ -1785,7 +1802,8 @@ export class AcpBridge {
                 }
                 tool.span.end()
               }
-              const details = denial && !tool?.details?.output ? { ...tool?.details, output: denial } : tool?.details
+              const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
+              const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
