@@ -95,7 +95,7 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
   // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
   assert.equal((await show(left[24])).headers["content-type"], "image/png")
-  if (objects.delete(`/files/uploads/${left[1]}`)) assert.equal((await show(left[1])).statusCode, 500)
+  if (objects.delete(`/files/uploads/${left[1]}`)) assert.deepEqual(await show(left[1]).then(gone => [gone.statusCode, gone.json().error]), [500, "Attachment storage failed (404)."])
   if (store instanceof PostgresStore) {
     // A chat deleted while a Send is attaching one more file takes that file's bytes with it.
     const sending = await store.withSession(shown.session.id, async (tx, chat) => {

@@ -4,7 +4,6 @@ import { Readable } from "node:stream"
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import { getEndpointFromInstructions } from "@smithy/core/endpoints"
-import { Agent } from "undici"
 import type { AppConfig } from "../config.js"
 import { checkpointSecret, signCheckpointUrl } from "./checkpoint-auth.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
@@ -93,35 +92,33 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
   }
 }
 
-// The browser sets the pace of an upload, and S3 answers only once it holds the whole file.
-const uploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
-
 /**
  * Files attached in web chat are kept where checkpoints are: in the bucket with S3, in the database otherwise.
- * The server moves the bytes itself, over the signed URLs runners use for checkpoints.
+ * The server moves the bytes itself. A file goes up as its plain bytes and its length, as a checkpoint does, so a
+ * store that takes checkpoints takes attachments.
  */
 export function createUploadBucket(config: AppConfig) {
   if (checkpointBackend(config) !== "s3") return undefined
-  const client = new S3Client(checkpointS3Config(config))
+  const client = new S3Client({ ...checkpointS3Config(config), requestChecksumCalculation: "WHEN_REQUIRED" })
   const at = (id: string) => ({ Bucket: config.s3Bucket, Key: `uploads/${id}` })
-  const send = async (command: PutObjectCommand | GetObjectCommand | DeleteObjectCommand, init?: RequestInit & { dispatcher?: Agent }) => {
-    const response = await fetch(await getSignedUrl(client, command, { expiresIn: 600 }), init)
-    if (response.ok) return response
-    await response.body?.cancel()
-    throw new Error(`Attachment storage failed (${response.status}).`)
+  // The person sees this, not the bucket's own error text.
+  const failed = (error: { $metadata?: { httpStatusCode?: number } }): never => {
+    throw new Error(`Attachment storage failed (${error.$metadata?.httpStatusCode ?? "no answer"}).`, { cause: error })
   }
   return {
     async put(id: string, size: number, source: AsyncIterable<Buffer>, signal: AbortSignal) {
-      // A file refused while it streams fails with its own reason, not the transfer's.
+      // The SDK keeps waiting on a body that failed. A file refused while it streams stops the request, and fails
+      // with its own reason.
+      const stop = new AbortController()
       let refused: unknown
-      const body = Readable.from(source).once("error", error => { refused = error })
-      const init = { method: "PUT", duplex: "half", signal, dispatcher: uploadDispatcher, headers: { "content-length": String(size) }, body } as const
+      const Body = Readable.from(source).on("error", error => { refused = error; stop.abort() })
       try {
-        await (await send(new PutObjectCommand(at(id)), init).catch(error => { throw refused ?? error })).body?.cancel()
-      } finally { body.destroy() }
+        await client.send(new PutObjectCommand({ ...at(id), Body, ContentLength: size }), { abortSignal: AbortSignal.any([signal, stop.signal]) })
+          .catch(error => { throw refused ?? failed(error) })
+      } finally { Body.destroy() }
     },
     async get(id: string) {
-      const body = Readable.fromWeb((await send(new GetObjectCommand(at(id)))).body!)
+      const body = (await client.send(new GetObjectCommand(at(id))).catch(failed)).Body as Readable
       // The first network read can be shorter than an image signature.
       let head = Buffer.alloc(0)
       for await (const piece of body.iterator({ destroyOnReturn: false })) if ((head = Buffer.concat([head, piece])).length >= 16) break
@@ -129,7 +126,7 @@ export function createUploadBucket(config: AppConfig) {
       return { head, body: Readable.from(read(), { objectMode: false }).once("close", () => body.destroy()) }
     },
     async remove(id: string) {
-      await (await send(new DeleteObjectCommand(at(id)), { method: "DELETE" })).body?.cancel()
+      await client.send(new DeleteObjectCommand(at(id)))
     },
   }
 }
