@@ -82,7 +82,7 @@ export function SearchSelect<T extends string>({
         }
       }}>
       {current?.icon && <span className="select-icon" aria-hidden>{current.icon}</span>}
-      <span>{selected || label}</span>
+      <span className="select-value">{selected || label}</span>
       {current?.badge && <ChoiceBadge {...current.badge} />}
       <ChevronDown size={14} aria-hidden />
     </Popover.Trigger>

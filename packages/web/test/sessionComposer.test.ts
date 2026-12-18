@@ -147,6 +147,7 @@ test("the composer distinguishes auto routers in model options and the selected 
 
   await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
   assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
   assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
 })
 
