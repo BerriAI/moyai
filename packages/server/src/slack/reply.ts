@@ -1,4 +1,4 @@
-import type { Run, Session, SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
@@ -222,13 +222,14 @@ export async function shareWebMessages(
       if (sent.ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
     } catch (error) {
       if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError)) throw error
-      return "Slack did not confirm your web message. It may be missing from the Slack thread."
+      return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
     }
   }
   for (const seq of watch.webMessages?.filter(seq => seq > (watch.through ?? 0)) ?? []) {
-    const text = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload.text
-    // A message with only attachments has no text to share.
-    const kept = typeof text === "string" && text.trim() && await share(seq, text)
+    const { text, uploads } = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
+    // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
+    const typed = typeof text === "string" && !(uploads && text === ATTACHMENT_PROMPT) && text.trim()
+    const kept = typed && await share(seq, typed)
     if (kept) await store.appendEvent(session.id, run.id, "status", { code: "web_message_kept", message: kept })
     watch.through = seq
   }

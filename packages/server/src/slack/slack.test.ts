@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
-import { BotSchema, RunSchema } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient } from "@slack/web-api"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -269,7 +269,7 @@ async function webChat(t: import("node:test").TestContext) {
   const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
     is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
   const posts: Record<string, unknown>[] = []
-  const controls = { offline: false, member: true, limited: false, lost: false }
+  const controls = { offline: false, member: true, gone: false, limited: false, lost: false, posting: undefined as (() => Promise<unknown>) | undefined }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "users.conversations") {
       if (controls.offline) throw new Error("channel list unavailable")
@@ -278,19 +278,22 @@ async function webChat(t: import("node:test").TestContext) {
     }
     // Only the user is in C2, only the bot is in C3, and C4 is shared with another organization.
     if (method === "conversations.info") {
+      if (controls.gone) throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
       return { ok: true, channel: { ...room, id: body.channel, is_member: body.channel !== "C2", is_ext_shared: body.channel === "C4" } }
     }
     if (method === "conversations.members") return { ok: true, members: body.channel === "C3" || !controls.member ? [] : ["U2"] }
     assert.equal(method, "chat.postMessage")
     if (controls.limited) throw new WebAPIRateLimitedError(0)
     posts.push(body)
+    // One-shot: something that commits while this post is in flight.
+    await [controls.posting, controls.posting = undefined][0]?.()
     if (controls.lost) throw new Error("Lost acknowledgement")
     return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
   })
-  // A composer message on a turn that has already finished: the next recovery delivers it.
-  async function queue(text: string, id = session.id, runId?: string) {
+  // A composer message queued without waking the worker: the next recovery pass delivers it.
+  async function queue(text: string, id = session.id, runId?: string, uploads?: object[]) {
     runId ??= (await ctx.turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })).run.id
-    const event = await store.appendEvent(id, runId, "user_message", { text, userId: user.id })
+    const event = await store.appendEvent(id, runId, "user_message", { text, userId: user.id, ...(uploads && { uploads }) })
     await (await workspace.webMessage({ ...session, id }))?.onQueued(store, runId, event.seq)
     return runId
   }
@@ -377,8 +380,8 @@ test("a failed thread registration leaves the session unsynced, and a session wh
   assert.equal(posts.length, 3)
 })
 
-test("new web messages and follow-ups are posted once in the synced DM thread, as typed, without the answers", async t => {
-  const { workspace, replica, store, session, sync, submit, posts, shared, kept } = await webChat(t)
+test("new web messages and follow-ups are posted once in the synced DM thread, as typed, without answers or notices", async t => {
+  const { workspace, replica, store, session, sync, submit, queue, posts, shared, kept, controls, delivered } = await webChat(t)
   await sync("dm")
   const text = "Check <@U3> & <!channel> in `release.md`"
   const first = await submit(text)
@@ -388,7 +391,8 @@ test("new web messages and follow-ups are posted once in the synced DM thread, a
   await new Promise(resolve => setImmediate(resolve))
   const author = "You · Moyai web"
   assert.deepEqual(posts[1], {
-    channel: "D1", thread_ts: "1700.101", text: author, unfurl_links: false, unfurl_media: false,
+    channel: "D1", thread_ts: "1700.101", unfurl_links: false, unfurl_media: false,
+    text: `${author}\nCheck &lt;@U3&gt; &amp; &lt;!channel&gt; in \`release.md\``,
     blocks: [{ type: "context", elements: [{ type: "plain_text", text: author }] }, { type: "section", text: { type: "plain_text", text } }],
   })
 
@@ -398,15 +402,21 @@ test("new web messages and follow-ups are posted once in the synced DM thread, a
   const long = "x".repeat(1501)
   assert.equal((await submit(long)).json().steered, true)
   await submit(long)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((posts[2].blocks as unknown[]).length, 3)
+  // The turn fails with one message waiting, and another commits while that one is being posted.
+  await queue("waiting", session.id, run.id)
+  controls.posting = () => queue("committed during the last delivery", session.id, run.id)
   await store.appendEvent(session.id, run.id, "assistant_message", { text: "private answer" })
-  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  await store.updateRun(run.id, { status: "failed", finishedAt: new Date().toISOString() })
+  const notices = delivered.length
   await Promise.all([workspace.recover(), replica.recover()])
   await workspace.recover()
-  assert.deepEqual(shared(), [text, long])
-  assert.equal((posts[2].blocks as unknown[]).length, 3)
+  assert.deepEqual(shared(), [text, long, "waiting", "committed during the last delivery"])
+  assert.equal(delivered.length, notices)
   assert.doesNotMatch(JSON.stringify(posts), /private answer/)
   const events = await store.listEvents(session.id)
-  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), ["1700.102", "1700.103"])
+  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), ["1700.102", "1700.103", "1700.104", "1700.105"])
   assert.deepEqual(await kept(), [])
   assert.equal(await store.getGatewayGrant(`slack:turn:${run.id}:watch`), null)
   assert.equal((await replica.sessionThread(user, session.id)).webMessages, true)
@@ -422,6 +432,7 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   assert.equal(posts.length, 1)
   controls.limited = false
   await Promise.all([workspace.recover(), replica.recover()])
+  assert.equal(posts[1].text, "Session owner · Moyai web\nafter sync")
   controls.lost = true
   await queue("lost acknowledgement")
   await replica.recover()
@@ -430,7 +441,11 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   controls.member = false
   await queue("left channel")
   await workspace.recover()
-  controls.member = true
+  controls.member = controls.gone = true
+  await queue("channel deleted")
+  await workspace.recover()
+  controls.gone = false
+  await queue(ATTACHMENT_PROMPT, session.id, undefined, [{ id: "upload" }])
   await send(slackEvent("unrelated DM"))
   assert.notEqual(starts.at(-1)!.sessionId, session.id)
   await queue("a session started in Slack", starts.at(-1)!.sessionId)
@@ -449,8 +464,8 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await replica.recover()
   assert.equal(await workspace.webMessage(session), undefined)
   assert.deepEqual(shared(), ["after sync", "lost acknowledgement", "after the mention", "thread moved"])
-  assert.deepEqual((await kept()).map(note => /did not confirm|no longer share|paused/.exec(note)?.[0]),
-    ["did not confirm", "no longer share", "paused", "paused", "no longer share"])
+  assert.deepEqual((await kept()).map(note => /did not accept or confirm|no longer share|paused/.exec(note)?.[0]),
+    ["did not accept or confirm", "no longer share", "did not accept or confirm", "paused", "paused", "no longer share"])
 })
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {

@@ -58,10 +58,12 @@ export async function postSessionThread(bot: WebClient, channel: string, senderI
 }
 
 // plain_text keeps what the owner typed as typed: Slack parses no mention, broadcast or link in it.
+// Notifications and thread readers get the fallback text, where escaping &, < and > does the same.
 export async function postWebMessage(bot: WebClient, { channel, threadTs }: SlackTarget, text: string) {
   const author = `${channel.startsWith("D") ? "You" : "Session owner"} · Moyai web`
+  const escaped = text.slice(0, 3000).replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
   const sent = await bot.chat.postMessage({
-    channel, thread_ts: threadTs, text: author,
+    channel, thread_ts: threadTs, text: `${author}\n${escaped}`,
     blocks: [
       { type: "context", elements: [{ type: "plain_text", text: author }] },
       // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
