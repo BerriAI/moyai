@@ -7,6 +7,8 @@ import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@o
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema } from "@moyai/shared"
 import { generateImage, ImageError } from "../gateway/images.js"
+import { isDirectProvider } from "../gateway/identity.js"
+import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
@@ -23,6 +25,9 @@ interface RunAccess extends LoginRef {
 
 const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
+const geminiPath = "/v1beta/models/:modelOperation"
+const artifactUploadPath = "/public/artifact/upload"
+const gatewayRelayPrefix = "/api/internal/gateway"
 const MAX_UPSTREAM_ERROR_BYTES = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
@@ -109,23 +114,95 @@ export function extractGatewayRelayTraceparent(
   return access.traceparent || undefined
 }
 
+export function rewriteArtifactUploadUrl(url: string) {
+  const path = url.split("?", 1)[0]
+  if (!path.startsWith("/") || path.startsWith("//") || !path.endsWith(artifactUploadPath)) return url
+  const prefix = path.startsWith(gatewayRelayPrefix + "/") ? gatewayRelayPrefix : ""
+  return prefix + artifactUploadPath + url.slice(path.length)
+}
+
+function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGateway) {
+  void app.register(async scope => {
+    scope.removeAllContentTypeParsers()
+    scope.addContentTypeParser("*", (_request, payload, done) => done(null, payload))
+    for (const prefix of ["", gatewayRelayPrefix]) {
+      const path = prefix + artifactUploadPath
+      scope.all<{ Body: Readable }>(path, async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        const requestedPath = request.originalUrl.split("?", 1)[0]
+        if (request.method !== "POST") return reply.header("allow", "POST").code(405).send()
+        const query = request.url.slice(path.length)
+        const ids = new URLSearchParams(query).getAll("upload_id")
+        if (ids.length !== 1 || !/^[a-f0-9]{32}$/.test(ids[0])) {
+          return reply.code(400).send({ error: "Invalid artifact upload ID." })
+        }
+        const contentType = request.headers["content-type"]
+        if (!contentType || contentType.split(";", 1)[0].trim().toLowerCase() !== "multipart/form-data") {
+          return reply.code(415).send({ error: "Expected a multipart artifact upload." })
+        }
+        if (Number(request.headers["content-length"]) > GATEWAY_REQUEST_BYTES) {
+          return reply.code(413).send({ error: "Artifact upload is too large." })
+        }
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        let size = 0
+        async function* upload() {
+          for await (const chunk of request.body.iterator({ destroyOnReturn: false })) {
+            size += chunk.length
+            if (size > GATEWAY_REQUEST_BYTES) throw new Error("Artifact upload is too large.")
+            yield chunk
+          }
+        }
+        try {
+          const { gatewayBaseUrl } = await gateway.endpoints()
+          if (!gatewayBaseUrl || isDirectProvider(gatewayBaseUrl)) return reply.code(404).send({ error: "Artifact uploads are unavailable." })
+          const root = gatewayRoot(gatewayBaseUrl, "LiteLLM gateway", { allowHttp: true })
+          const upstream = new URL(root + artifactUploadPath)
+          if (requestedPath !== path && requestedPath !== prefix + upstream.pathname) {
+            return reply.code(404).send({ error: "Artifact upload path not found." })
+          }
+          upstream.search = query
+          const response = await fetch(upstream, {
+            method: "POST", headers: { "content-type": contentType },
+            body: Readable.toWeb(Readable.from(upload())), duplex: "half", signal: abort.signal, redirect: "error",
+          } as RequestInit)
+          const responseType = response.headers.get("content-type")
+          if (responseType) reply.type(responseType)
+          reply.code(response.status)
+          return response.body ? reply.send(Readable.fromWeb(response.body)) : reply.send()
+        } catch {
+          return size > GATEWAY_REQUEST_BYTES
+            ? reply.code(413).send({ error: "Artifact upload is too large." })
+            : reply.code(502).send({ error: "LiteLLM could not complete the artifact upload." })
+        }
+      })
+    }
+  })
+}
+
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatewayLogin, store: Store, gateway: LiteLLMGateway) {
+  // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
+  registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
   // could outlive the turn and its authorization.
   app.get("/api/internal/gateway/mcp", async (_request, reply) =>
     reply.code(405).header("allow", "POST, DELETE").send())
 
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath, geminiPath]) {
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
+    const gemini = path === geminiPath
     const modelRelay = !mcp && path !== skillsPath && path !== imagesPath
     app.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${path}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
+        if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
+          return reply.code(404).send({ error: "Unknown Gemini operation." })
+        }
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
@@ -155,6 +232,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         if (session.userId !== access.userId) return refuseInactive("user_mismatch")
         if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
         if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")
+        if (gemini && run.harnessId !== "antigravity") {
+          return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
+        }
 
         if (path === skillsPath) {
           reply.header("cache-control", "private, no-store")
@@ -227,7 +307,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {
-          if ((request.body as { stream?: unknown } | undefined)?.stream !== true) return
+          if (!gemini && (request.body as { stream?: unknown } | undefined)?.stream !== true) return
           if (!reply.raw.headersSent) {
             reply.hijack()
             reply.raw.writeHead(200, {
@@ -318,9 +398,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: DelegatedGatew
             const policy = mcp || path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(run.modelId, access.userId, revision)
             abort.signal.throwIfAborted()
+            const upstream = gemini ? `/v1beta/models/${encodeURIComponent(run.modelId)}:streamGenerateContent?alt=sse` : path
             const body = closing ? undefined : JSON.stringify(mcp ? request.body
-              : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
-            return login.request(access.userId, path, {
+              : gemini ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
+                : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: run.modelId }, policy))
+            return login.request(access.userId, upstream, {
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               method: request.method, headers, body, signal: closing ? AbortSignal.timeout(4000) : abort.signal,
             }, revision)

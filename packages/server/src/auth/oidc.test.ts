@@ -238,16 +238,20 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const latest = await login.account(user.id)
     assert.notEqual(latest.revision, revision)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
-    await assert.rejects(oidc.identify(original), SignInRequired)
+    // The earlier browser session stays signed in across the new sign-in, even after its tokens expired.
+    assert.equal((await oidc.identify(original)).id, user.id)
     assert.equal(await login.hasActiveGrant(user.id, revision), false)
 
     await login.logout(replacement)
     await assert.rejects(oidc.identify(replacement), SignInRequired)
+    await assert.rejects(oidc.identify(original), SignInRequired)
     await assert.rejects(login.account(user.id), SignInRequired)
     assert.equal((await messages.profile("test", "U1"))?.account.revision, latest.revision)
     const next = await signIn()
     await login.logout(replacement)
     assert.equal((await oidc.identify(next)).id, user.id)
+    // A sign-in after logout does not revive sessions the logout ended.
+    await assert.rejects(oidc.identify(original), SignInRequired)
     now += 8 * 86400 * 1000
     await assert.rejects(oidc.identify(next), SignInRequired)
     assert.equal(await messages.isLinked("test", user.id), true)
@@ -263,6 +267,66 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await login.revokeGrant(fresh)
     await signIn()
     assert.equal(await messages.isLinked("test", user.id), false, "explicit revocation breaks continuity")
+  })
+
+  it("keeps other browsers signed in across a new sign-in and heals them after token expiry", async (t) => {
+    const key = makeKeyPair("ES256", "ec-browsers")
+    let now = Date.now()
+    let nonce: string | null = null
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/revoke`) return new Response(null, { status: 200 })
+      assert.equal(url, `${idpIssuer}/oauth2/token`)
+      const iat = Math.floor(now / 1000)
+      // A short-lived, non-refreshable bearer, as issued by an IdP without the refresh grant.
+      return Response.json({ id_token: signJwt(key, baseClaims(nonce ?? "", iat, { iat, exp: iat + 3600 })) })
+    })
+    const store = new MemoryStore()
+    const oidc = new OidcLogin(oidcWithGatewayConfig, store)
+    const signIn = async () => {
+      const { url, flow } = await oidc.begin()
+      const params = new URL(url).searchParams
+      nonce = params.get("nonce")
+      return oidc.finish(flow, params.get("state"), "code")
+    }
+
+    // A second browser signs in without ending the first browser's session.
+    const laptop = await signIn()
+    const user = await oidc.identify(laptop)
+    const phone = await signIn()
+    assert.equal((await oidc.identify(laptop)).id, user.id)
+    assert.equal((await oidc.identify(phone)).id, user.id)
+
+    // When the non-refreshable bearer expires every browser signs out, and one new sign-in heals them all.
+    now += 3601_000
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(phone), SignInRequired)
+    const tablet = await signIn()
+    assert.equal((await oidc.identify(laptop)).id, user.id)
+    assert.equal((await oidc.identify(phone)).id, user.id)
+    assert.equal((await oidc.identify(tablet)).id, user.id)
+
+    // Logging out of any browser ends every session, and a later sign-in does not revive them.
+    await oidc.logout(phone)
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(tablet), SignInRequired)
+    const fresh = await signIn()
+    await assert.rejects(oidc.identify(laptop), SignInRequired)
+    await assert.rejects(oidc.identify(tablet), SignInRequired)
+    assert.equal((await oidc.identify(fresh)).id, user.id)
+
+    // Retained cookies keep their own 7-day deadline instead of inheriting a later sign-in's deadline.
+    now += 6 * 86400 * 1000
+    const later = await signIn()
+    assert.equal((await oidc.identify(fresh)).id, user.id)
+    assert.equal((await oidc.identify(later)).id, user.id)
+    now += 2 * 86400 * 1000
+    const newest = await signIn()
+    await assert.rejects(oidc.identify(fresh), SignInRequired)
+    assert.equal((await oidc.identify(later)).id, user.id)
+    assert.equal((await oidc.identify(newest)).id, user.id)
   })
 
   it("verifies RS256 and ES256 ID tokens, handles JWKS key rotation, and rejects bad claims", async (t) => {
@@ -591,6 +655,88 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         cookies: { [sessionCookie1.name]: sessionCookie1.value },
       })
       assert.equal(afterLogout.statusCode, 401)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it("keeps a signed-in browser working when the same person signs in from another browser in createServer()", async (t) => {
+    const key = makeKeyPair("RS256", "rsa-two-browsers")
+    let nextNonce = ""
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const nowSec = Math.floor(Date.now() / 1000)
+        return Response.json({
+          id_token: signJwt(key, baseClaims(nextNonce, nowSec, { groups: ["team-alpha"] })),
+          access_token: "opaque-access",
+          refresh_token: "refresh-alice",
+        })
+      }
+      if (url === `${idpIssuer}/oauth2/revoke`) return new Response(null, { status: 200 })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const server = await serverWithSso(accountsConfig)
+    try {
+      const signIn = async (existing?: { name: string; value: string }) => {
+        const start = await server.app.inject({ method: "POST", url: "/api/auth/oidc/start" })
+        assert.equal(start.statusCode, 200)
+        const authUrl = new URL(start.json().url)
+        nextNonce = authUrl.searchParams.get("nonce")!
+        const flowCookie = start.cookies.find((c) => c.name === "__Host-moyai_oidc_login")!
+        const cookies: Record<string, string> = { [flowCookie.name]: flowCookie.value }
+        if (existing) cookies[existing.name] = existing.value
+        const cb = await server.app.inject({
+          method: "GET",
+          url: `/auth/oidc/callback?code=code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`,
+          cookies,
+        })
+        assert.equal(cb.statusCode, 303)
+        assert.equal(cb.headers.location, "/")
+        return cb.cookies.find((c) => c.name === "__Host-moyai_session")!
+      }
+      const me = (cookie: { name: string; value: string }) =>
+        server.app.inject({ method: "GET", url: "/api/me", cookies: { [cookie.name]: cookie.value } })
+
+      // Sign in from a first browser.
+      const browser1 = await signIn()
+      assert.equal((await me(browser1)).statusCode, 200)
+
+      // Signing in from a second browser must not sign the first browser out.
+      const browser2 = await signIn()
+      assert.notEqual(browser1.value, browser2.value)
+      const first = await me(browser1)
+      assert.equal(first.statusCode, 200)
+      assert.equal(first.json().user.email, "alice@example.test")
+      assert.equal((await me(browser2)).statusCode, 200)
+
+      // Re-signing in on browser 1 while sending its existing session cookie keeps the new session
+      // and browser 2 signed in, drops the replaced cookie, and does not evict browser 2 after churn.
+      let currentBrowser1 = browser1
+      for (let i = 0; i < 12; i++) {
+        const previous = currentBrowser1
+        currentBrowser1 = await signIn(previous)
+        assert.equal((await me(currentBrowser1)).statusCode, 200)
+        assert.equal((await me(previous)).statusCode, 401)
+      }
+      assert.equal((await me(browser2)).statusCode, 200)
+
+      // Logging out from either browser ends both sessions.
+      const logout = await server.app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        cookies: { [browser2.name]: browser2.value },
+      })
+      assert.equal(logout.statusCode, 200)
+      assert.equal((await me(currentBrowser1)).statusCode, 401)
+      assert.equal((await me(browser2)).statusCode, 401)
+
+      // A fresh sign-in works and does not revive the logged-out sessions.
+      const browser3 = await signIn()
+      assert.equal((await me(browser3)).statusCode, 200)
+      assert.equal((await me(currentBrowser1)).statusCode, 401)
     } finally {
       await server.close()
     }
@@ -1083,7 +1229,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 describe("OIDC recovery during a running turn", () => {
   for (const mode of [
-    "silent", "expired", "pending-approval", "rejected", "opaque", "outage", "new-login",
+    "silent", "expired", "gemini-expired", "pending-approval", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
@@ -1094,6 +1240,9 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
+      const gemini = mode === "gemini-expired"
+      const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+      const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1111,11 +1260,11 @@ describe("OIDC recovery during a running turn", () => {
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
         if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
-        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        assert.equal(url, gatewayUrl + (gemini ? geminiOperation : "/v1/messages"))
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
-        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+        return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
       const server = await serverWithSso(accountsConfig)
       t.after(() => server.close())
@@ -1142,7 +1291,8 @@ describe("OIDC recovery during a running turn", () => {
       const session = await server.orchestrator.createSession({ userId: user.id })
       const run = await store.createRun({
         id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        harnessId: gemini ? "antigravity" : session.harnessId, modelId: gemini ? "gemini-4-neon" : session.modelId,
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
       const access = await gateway.runnerAccess(user.id, run.id, "trace")
@@ -1154,9 +1304,9 @@ describe("OIDC recovery during a running turn", () => {
         assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
       }
       const post = () => app.inject({
-        method: "POST", url: "/api/internal/gateway/v1/messages",
+        method: "POST", url: "/api/internal/gateway" + (gemini ? geminiOperation : "/v1/messages"),
         headers: { "x-api-key": access.gatewayApiKey },
-        payload: { model: session.modelId, stream: true, messages: [] },
+        payload: gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
       if (mode === "new-login") await signIn(cookie)
       else if (mode !== "upstream-401") now += 601_000
@@ -1169,7 +1319,7 @@ describe("OIDC recovery during a running turn", () => {
         return event
       })
       const result = post().then(response => response)
-      if (["expired", "pending-approval", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+      if (["expired", "gemini-expired", "pending-approval", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
         await Promise.race([waiting, result.then(response => assert.fail(`Expected sign-in pause, got HTTP ${response.statusCode}`))])
         assert.equal(requests, 0)
         await assert.rejects(oidc.identify(cookie), SignInRequired)
@@ -1200,7 +1350,8 @@ describe("OIDC recovery during a running turn", () => {
         return
       }
       assert.equal(response.statusCode, 200)
-      assert.match(response.body, /data: done/)
+      if (gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+      else assert.match(response.body, /data: done/)
       assert.equal(requests, 1)
       if (mode === "pending-approval") assert.equal((await store.getApproval("pending-edit"))?.status, "pending")
       if (mode !== "new-login" && mode !== "silent") {

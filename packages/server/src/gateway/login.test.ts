@@ -152,6 +152,36 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(gateway.runnerAccess(user.id, "run-b", "trace"), SignInRequired)
   })
 
+  it("keeps other browsers signed in across a new LiteLLM sign-in until logout", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    t.mock.method(globalThis, "fetch", async (destination: string) => {
+      if (destination === `${issuer}/revoke`) return new Response()
+      assert.equal(destination, `${issuer}/token`)
+      return Response.json(token)
+    })
+    const signIn = async () => {
+      const { url, flow } = await login.begin()
+      return login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    }
+
+    // A second browser signs in without ending the first browser's session.
+    const laptop = await signIn()
+    const user = await login.identify(laptop)
+    const phone = await signIn()
+    assert.equal((await login.identify(laptop)).id, user.id)
+    assert.equal((await login.identify(phone)).id, user.id)
+
+    // Logging out of any browser ends every session, and a later sign-in does not revive them.
+    await login.logout(laptop)
+    await assert.rejects(login.identify(laptop), SignInRequired)
+    await assert.rejects(login.identify(phone), SignInRequired)
+    const fresh = await signIn()
+    assert.equal((await login.identify(fresh)).id, user.id)
+    await assert.rejects(login.identify(laptop), SignInRequired)
+    await assert.rejects(login.identify(phone), SignInRequired)
+  })
+
   it("lets the first person signed in through LiteLLM claim the admin role, which follows them across teams", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
@@ -770,9 +800,40 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(refusedEdit.statusCode, 403)
     assert.equal(refusedEdit.headers["x-moyai-image-error"], "denied")
     assert.equal(calls.length, 14, "no retry after an upstream refusal")
+
+    refused = false
+    const webp = "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ0f/+ByKi/wEA"
+    const pair = { referenceBase64: [webp, png] }
+    for (const referenceBase64 of [[], [png, "invalid"], Array(17).fill(png)]) {
+      assert.equal((await relay({ referenceBase64 })).statusCode, 400)
+    }
+    assert.equal(calls.length, 14)
+    assert.equal((await relay(pair)).statusCode, 200)
+    const multiEdit = calls.at(-1)!
+    assert.equal(multiEdit.path, "/v1/images/edits")
+    assert.ok(multiEdit.body instanceof FormData)
+    assert.equal(multiEdit.body.has("image"), false)
+    const files = multiEdit.body.getAll("image[]")
+    assert.deepEqual(await Promise.all(files.map(async file => {
+      assert.ok(file instanceof File)
+      return [file.type, Buffer.from(await file.arrayBuffer()).toString("base64")]
+    })), [["image/webp", webp], ["image/png", png]])
+    listOnly = false
+    hosted = true
+    assert.equal((await relay(pair)).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/responses")
+    assert.deepEqual(calls.at(-1)?.body, {
+      model: "chat", input: [{ role: "user", content: [
+        { type: "input_text", text: "A paper boat" },
+        { type: "input_image", image_url: "data:image/webp;base64," + webp },
+        { type: "input_image", image_url: "data:image/png;base64," + png },
+      ] }], store: false, tools: [{ type: "image_generation" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    assert.equal(calls.length, 16)
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 14)
+    assert.equal(calls.length, 16)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })

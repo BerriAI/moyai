@@ -1,9 +1,8 @@
-import { randomBytes } from "node:crypto"
 import type { FileHandle } from "node:fs/promises"
 import { basename } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
@@ -92,7 +91,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture as Moyai in Slack. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
     inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
@@ -126,35 +125,12 @@ function fileMcp(
 }
 
 export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture) {
-  let current: { token: string; done: AbortController; signal: AbortSignal; server: () => McpServer } | undefined
-  app.post("/slack-files/mcp", async (request, reply) => {
-    if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
-      return reply.code(403).send()
-    }
-    const server = current.server()
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
-  })
+  const mcp = registerTurnMcp(app, "/slack-files/mcp")
   return {
     begin(slack: { url: string; token: string } | undefined, abort: AbortSignal) {
-      const address = app.server.address()
-      if (!slack || !address || typeof address === "string") return
-      const done = new AbortController()
-      const signal = AbortSignal.any([abort, done.signal])
-      const token = randomBytes(32).toString("hex")
-      const registration = { done, signal, token, server: () => fileMcp(slack.url, slack.token, workspace, signal, capture) }
-      current = registration
-      signal.addEventListener("abort", () => {
-        if (current === registration) current = undefined
-      }, { once: true })
-      return { url: `http://localhost:${address.port}/slack-files/mcp`, token }
+      if (!slack) return
+      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture))
     },
-    end() {
-      current?.done.abort()
-      current = undefined
-    },
+    end: mcp.end,
   }
 }

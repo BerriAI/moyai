@@ -7,6 +7,7 @@ import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
+import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -17,6 +18,8 @@ export interface GatewayAccount {
   teamId: string | null
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
+  /** The model this person last picked; it starts their new sessions. */
+  preferredModelId?: string
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
@@ -32,15 +35,6 @@ export interface GatewayAccount {
 /** Modes where people sign in elsewhere first, so the first person to arrive claims the admin role. */
 function claimsSetup(mode: AuthOptions["mode"]) {
   return mode === "proxy" || mode === "litellm"
-}
-
-/**
- * With single sign-on ready, visitors go straight to the identity provider. `?local` keeps the password form
- * reachable for admins, and a sign-in notice (cancelled, failed, signed out) stops a redirect loop.
- */
-function straightToSso(options: AuthOptions) {
-  const params = new URLSearchParams(location.search)
-  return options.mode === "accounts" && options.ssoSignIn && !params.has("local") && !params.has("signin")
 }
 
 const SIGNIN_MESSAGES: Record<string, string> = {
@@ -70,7 +64,7 @@ export function GatewaySignIn({ children }: {
     const response = await fetch("/api/me").catch(() => null)
     if (signedIn && response?.status === 401) {
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
-      if (straightToSso(config)) {
+      if (straightToSso(config, location.search)) {
         try {
           savePendingSessionId(location.pathname)
           return location.replace((await api.startOidcLogin()).url)
@@ -82,9 +76,9 @@ export function GatewaySignIn({ children }: {
     }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
-      const { user, directoryId, teamAlias, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
+      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
       setAccount({
-        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
+        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
         gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
         canSignOut: config.mode === "accounts" || config.mode === "litellm",
       })
@@ -108,13 +102,26 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
     if (status !== "ready") return
+    const recovery = createSessionRecovery()
     const onSessionEnded = () => {
       setAccount(undefined)
-      setStatus("login")
+      void recovery.recover({
+        options,
+        search: location.search,
+        startOidcLogin: api.startOidcLogin,
+        savePendingSessionId: () => savePendingSessionId(location.pathname),
+        replace: url => location.replace(url),
+        showLogin: () => setStatus("login"),
+      })
     }
     window.addEventListener("moyai-session-ended", onSessionEnded)
-    return () => window.removeEventListener("moyai-session-ended", onSessionEnded)
-  }, [status])
+    window.addEventListener("pageshow", recovery.reset)
+    return () => {
+      window.removeEventListener("moyai-session-ended", onSessionEnded)
+      window.removeEventListener("pageshow", recovery.reset)
+      recovery.dispose()
+    }
+  }, [status, options])
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true)
