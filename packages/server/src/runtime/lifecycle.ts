@@ -10,6 +10,7 @@ import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
   joinTextSegments,
+  redactRunnerEvent,
   RunnerStreamEventSchema,
   type Blueprint,
   type Bot,
@@ -1758,7 +1759,12 @@ export class SessionOrchestrator {
     const toolBinding = session.sandboxId && userId ? {
       sessionId, runId: run.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
     } : undefined
-    const delegationPayload = toolBinding && ((session.isBotChat && bot?.maxChildSessions && userId === session.userId) || repositories.promptPrefix)
+    const pending = await this.credentials.pendingPullRequests(run)
+    const originalRequester = toolBinding && !repositories.promptPrefix
+      ? (await this.credentials.originalRequester(sessionId))?.initiatorUserId : null
+    const canRequestHandoff = originalRequester && originalRequester !== userId
+    const delegationPayload = toolBinding && ((session.isBotChat && bot?.maxChildSessions && userId === session.userId)
+      || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", toolBinding) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
@@ -1776,7 +1782,6 @@ export class SessionOrchestrator {
     const gitRelay = this.credentials.gitRelay(session, run, repositories.repositories ?? [])
     const gitIdentity = repositories.env["MOYAI_GIT_COMMITTER"]
     const personalSecrets = userId ? await this.credentials.secrets(userId) : {}
-    const pending = await this.credentials.pendingPullRequests(run)
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...Object.values(personalSecrets))
     if (gitRelay) secrets.push(gitRelay.token)
@@ -3201,14 +3206,6 @@ function redactTokens(value: string, ...tokens: string[]): string {
   return value
 }
 
-function redactEventValue(value: unknown, secrets: string[], redactKeys: boolean): unknown {
-  if (typeof value === "string") return redactTokens(value, ...secrets)
-  if (Array.isArray(value)) return value.map(item => redactEventValue(item, secrets, redactKeys))
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
-    .map(([key, item]) => [redactKeys ? redactTokens(key, ...secrets) : key, redactEventValue(item, secrets, redactKeys)]))
-  return value
-}
-
 async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
   const decoder = new TextDecoder()
   let buffer = ""
@@ -3217,10 +3214,7 @@ async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]
     buffer = lines.pop() ?? ""
     for (const line of lines) {
       if (!line.trim()) continue
-      const { type, ...payload } = JSON.parse(line)
-      yield { ...Object.fromEntries(Object.entries(payload).map(([key, value]) => [
-        key, redactEventValue(value, secrets, key === "input"),
-      ])), type } as RunnerStreamEvent
+      yield redactRunnerEvent(JSON.parse(line) as RunnerStreamEvent, secrets)
     }
   }
 }

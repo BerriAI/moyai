@@ -572,6 +572,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   const prompts: string[] = []
   const failures = new Map<string, string>()
   const runnerStreams = new Map<string, Record<string, unknown>[]>()
+  const runnerRequests = new Map<string, RunnerTurnRequest>()
   const gateway = createHttpServer(async (req, res) => {
     try {
       const chunks: Buffer[] = []
@@ -602,6 +603,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
       if (request.method === "POST" && request.url === "/checkpoint") await onCheckpoint?.()
       if (request.method !== "POST" || request.url !== "/turns") return
       const turn = request.body as RunnerTurnRequest
+      runnerRequests.set(turn.prompt, turn)
       turn.harness.command = "fixture-gateway-direct"
       const stream = runnerStreams.get(turn.prompt)
       if (stream) return reply.type("application/x-ndjson").send(stream.map(event => JSON.stringify(event) + "\n").join(""))
@@ -665,7 +667,7 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
     return response.json().session.id as string
   }
 
-  return { server, prompts, failures, runnerStreams, workspaceFor, createSource, send, switchToCodex,
+  return { server, prompts, failures, runnerStreams, runnerRequests, workspaceFor, createSource, send, switchToCodex, waitForTurn,
     checkpointDir: join(directory, "checkpoints") }
 }
 
@@ -2118,6 +2120,24 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const call = (await server.store.listEvents(sourceId)).find(e => e.kind === "tool_call" && e.runId === run.id)
     assert.deepEqual(call?.payload.input, { "[REDACTED]": "[REDACTED]" })
     assert.deepEqual(call?.payload.details, { output: "[REDACTED]" })
+  })
+
+  it("offers PR handoff to a linked participant without a repository catalog", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the requester's account")
+    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    const prompt = "Request approval from the original requester"
+    const { run } = await server.orchestrator.startTurn({
+      sessionId, userId: owner, prompt, initiator: { userId: participant, source: "slack" },
+    })
+    await waitForTurn(sessionId, run.id, "completed")
+    const submitted = runnerRequests.get(prompt)
+    assert.ok(submitted)
+    assert.equal(submitted.initiatorUserId, participant)
+    assert.ok(submitted.delegation)
+    assert.equal(submitted.orchestration, undefined)
   })
 
   it("stores legacy progress-only completions without final segment metadata", async t => {
