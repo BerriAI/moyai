@@ -13,8 +13,10 @@ import {
   type Run,
   type Session,
   type SessionEvent,
+  type SessionGoal,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import type { Goal } from "../runtime/goals.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import type { SkillsHub } from "../gateway/skills.js"
@@ -28,6 +30,14 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
   const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
     .map(e => [e.runId, String(e.payload.text)]))
   return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
+}
+
+function goalSummary(goal: Goal | null): SessionGoal | null {
+  if (!goal || goal.state === "cancelled") return null
+  return {
+    objective: goal.objective, criteria: goal.criteria, state: goal.state, note: goal.note,
+    ticks: goal.ticks, maxTicks: goal.maxTicks, expiresAt: goal.expiresAt, updatedAt: goal.updatedAt,
+  }
 }
 
 const AUTO_TITLE_MAX_UNITS = 64
@@ -60,6 +70,18 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
 ): void {
   const eventStreams = new Set<ServerResponse>()
+
+  // Goals still in flight ride the session list and its live stream so the
+  // sidebar can show them; finished goals stay on the session page only.
+  async function attachGoals(sessions: Session[]): Promise<Session[]> {
+    const goals = await store.listGoals(["active", "paused", "blocked"])
+    if (!goals.length) return sessions
+    const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
+    return sessions.map(session => {
+      const goal = bySession.get(session.id)
+      return goal ? { ...session, goal: goalSummary(goal) } : session
+    })
+  }
   let draining = false
   app.addHook("preClose", async () => {
     draining = true
@@ -88,7 +110,7 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const sessions = await store.listSessions(user.id, { sidebar: true })
+    const sessions = await attachGoals(await store.listSessions(user.id, { sidebar: true }))
     return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
@@ -154,7 +176,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          sendSse({ sessions: next })
+          // A snapshot without goals is still worth sending.
+          sendSse({ sessions: await attachGoals(next).catch(() => next) })
         }
       } finally {
         flushing = false
@@ -244,13 +267,8 @@ export function registerSessionRoutes(
       store.sessionGoal(id),
     ])
     return {
-      session: {
-        ...session, sandboxEndpoint: null, botPersonalTools: context?.personal,
-        goal: goal && goal.state !== "cancelled" ? {
-          objective: goal.objective, criteria: goal.criteria, state: goal.state, note: goal.note,
-          ticks: goal.ticks, maxTicks: goal.maxTicks, expiresAt: goal.expiresAt, updatedAt: goal.updatedAt,
-        } : null,
-      }, events, approvals, runs,
+      session: { ...session, sandboxEndpoint: null, botPersonalTools: context?.personal, goal: goalSummary(goal) },
+      events, approvals, runs,
     }
   })
 

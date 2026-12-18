@@ -51,7 +51,7 @@ export const SessionSchema = z.object({
   isBotChat: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
-  // Computed on authenticated session detail responses. Never accepted as input.
+  // Computed on authenticated session detail and list responses. Never accepted as input.
   goal: SessionGoalSchema.nullable().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),

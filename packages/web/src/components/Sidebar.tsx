@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2,
+  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Target, Trash2,
 } from "lucide-react"
 import type { Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory } from "./SessionHistory"
+import { filterHistoryRows, goalSessions, goalStateLabel, historyRows, SessionHistory } from "./SessionHistory"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
 import "./sidebar.css"
@@ -110,6 +110,7 @@ export function Sidebar({
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
+  const goals = React.useMemo(() => goalSessions(sessions), [sessions])
 
   function open(id: string | null) {
     setSearch("")
@@ -177,6 +178,23 @@ export function Sidebar({
             if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
+      {!term && goals.length > 0 && <div className="sidebar-goals" role="group" aria-label="Active goals">
+        <h3>Goals</h3>
+        {goals.map(session => {
+          const state = session.goal.state as keyof typeof goalStateLabel
+          return <button key={session.id} className="sidebar-goal" data-state={state}
+            onClick={() => open(session.id)}
+            aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
+            title={`${session.goal.objective} · ${goalStateLabel[state]} · ${session.goal.ticks}/${session.goal.maxTicks} turns`}>
+            <Target size={13} aria-hidden />
+            <span className="sidebar-goal-objective">{session.goal.objective}</span>
+            <span className="sidebar-goal-meta">
+              <span className="sidebar-goal-dot" aria-hidden />
+              {state === "active" ? `${session.goal.ticks}/${session.goal.maxTicks}` : goalStateLabel[state]}
+            </span>
+          </button>
+        })}
+      </div>}
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}

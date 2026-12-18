@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, historyRows, SessionHistory } from "../src/components/SessionHistory"
+import { filterHistoryRows, goalSessions, historyRows, SessionHistory } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -64,4 +64,16 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
   assert.match(markup, /data-status="waiting_approval">Needs approval/)
   assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)
+})
+
+test("the goals list keeps only sessions still working toward a goal, latest progress first", () => {
+  const goal = {
+    objective: "Keep main green", criteria: ["CI green"], state: "active" as const, note: "",
+    ticks: 3, maxTicks: 200, expiresAt: "2026-12-31T00:00:00Z", updatedAt: "2026-12-17T10:00:00Z",
+  }
+  const active = { ...first, id: "active", goal }
+  const blocked = { ...first, id: "blocked", goal: { ...goal, state: "blocked" as const, updatedAt: "2026-12-17T11:00:00Z" } }
+  const done = { ...first, id: "done", goal: { ...goal, state: "done" as const } }
+  const none = { ...first, id: "none" }
+  assert.deepEqual(goalSessions([active, done, none, blocked]).map(s => s.id), ["blocked", "active"])
 })
