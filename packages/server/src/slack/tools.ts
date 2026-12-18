@@ -1,8 +1,9 @@
 import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
-import { SlackDestination as target, slackVisibleText } from "@moyai/shared"
+import { SlackDestination as target, mcpAuthTypeNeedsUserOAuth, slackVisibleText } from "@moyai/shared"
 import { z } from "zod"
+import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 import { result } from "./result.js"
@@ -11,8 +12,31 @@ import { pageInfo, replyPage, threadMessage } from "./thread.js"
 import { formatSlackReply } from "./workspace.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
+const connectorCardTtlMs = 30 * 60_000
 
-function slackServer(access: SlackToolAccess) {
+function connectorAuthBlocks(name: string, url: string) {
+  const label = name.length > 40 ? name.slice(0, 39) + "…" : name
+  return [
+    {
+      type: "section",
+      text: { type: "mrkdwn", text: `*Connect ${name}*\nAuthorize once and its tools work in this and future sessions.` },
+    },
+    {
+      type: "actions",
+      elements: [{
+        type: "button", style: "primary", url,
+        text: { type: "plain_text", text: `Connect ${label}`, emoji: true },
+        action_id: "connector-oauth-link",
+      }],
+    },
+    {
+      type: "context",
+      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Commit account." }],
+    },
+  ]
+}
+
+function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const server = new McpServer({ name: "slack", version: "1.0.0" })
   server.registerTool("list_channels", {
     description: "List Slack channels available to this request. A page can be empty with a nextCursor.",
@@ -85,14 +109,54 @@ function slackServer(access: SlackToolAccess) {
   } else {
     server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
+  if (connectors && access.fromSlack && access.origin && access.requesterIds.length === 1) {
+    server.registerTool("request_connector_auth", {
+      description: "Post a Connect button in this Slack conversation for a gateway connector (MCP server) that needs the person's own OAuth sign-in. Use when a requested connector is configured on the gateway but not yet authorized. After they authorize, the session resumes automatically with the connector's tools.",
+      inputSchema: z.object({
+        connector: z.string().trim().min(1).describe("Connector name or server ID from the gateway"),
+      }).strict(),
+    }, ({ connector }, extra) => result(async () => {
+      const { userId, teamId, installation, linkId, senderId } = access.binding
+      const prepared = await connectors.prepareCard(userId, connector)
+      if (!prepared) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
+      const { server: match, completion } = prepared
+      if (!mcpAuthTypeNeedsUserOAuth(match.authType) || !match.authStatus) {
+        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Integrations.")
+      }
+      if (match.authStatus === "connected") {
+        return { connector: match.name, status: "connected", note: "Already authorized. Its tools attach on the next turn." }
+      }
+      // The card goes to the originating conversation only; the button link
+      // completes in the clicker's own signed-in Moyai browser session.
+      const dest = await access.resolve({})
+      const text = `Connect ${match.name}: authorize once and its tools work in this and future sessions.`
+      const receipt = await access.once(extra.requestId, { channel: dest.channel, threadTs: dest.threadTs, text }, async () => {
+        const sent = await dest.bot.chat.postMessage({
+          channel: dest.channel, ...(dest.threadTs && { thread_ts: dest.threadTs }),
+          text, blocks: connectorAuthBlocks(match.name, connectors.connectUrl(match.id)),
+          unfurl_links: false, unfurl_media: false,
+        })
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel: dest.channel, ts: sent.ts }
+      })
+      if (receipt.ts) {
+        await connectors.notePending(userId, match.id, {
+          installation, channel: receipt.channel, ts: receipt.ts, threadTs: dest.threadTs,
+          sessionId: access.sessionId, originRunId: access.runId, teamId, linkId, senderId,
+          expiresAt: Date.now() + connectorCardTtlMs,
+        }, completion, match.name)
+      }
+      return { connector: match.name, status: "requested", note: "Connect button posted. The session resumes automatically once they authorize; don't poll." }
+    }))
+  }
   registerSearch(server, access)
   return server
 }
 
-export function registerSlackTools(app: FastifyInstance, tools: SlackTools) {
+export function registerSlackTools(app: FastifyInstance, tools: SlackTools, connectors?: ConnectorOAuth) {
   app.post("/api/internal/slack", async (request, reply) => {
     const access = await tools.access(request.headers.authorization).catch(() => null)
     if (!access) return reply.code(403).send()
-    return serveMcp(slackServer(access), request, reply)
+    return serveMcp(slackServer(access, connectors), request, reply)
   })
 }

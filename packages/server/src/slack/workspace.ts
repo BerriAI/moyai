@@ -648,6 +648,17 @@ export class SlackWorkspace {
     return new WebClient(token, slackClientOptions)
   }
 
+  /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
+  async updateMessage(installation: string, channel: string, ts: string, text: string) {
+    const bot = await this.botClient(installation)
+    const updated = await bot.chat.update({
+      channel, ts, text: formatSlackReply(text),
+      // chat.update keeps existing blocks unless they are replaced; always send a replacement.
+      blocks: [],
+    })
+    if (!updated.ok) throw new WorkspaceError("Slack did not confirm the message update.")
+  }
+
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
     const settings = await this.current()
     if (!settings?.botToken || settings.installation !== expectedInstallation) return null
