@@ -21,6 +21,10 @@ podLabels: {}
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
+a2a:
+  # Optional base URL advertised in agent cards. Empty uses publicUrl.
+  advertisedBaseUrl: ""
+
 image:
   repository: ghcr.io/berriai/moyai
   tag: "2.0.0"

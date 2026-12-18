@@ -2,6 +2,12 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "a2a": {
+      "type": "object",
+      "properties": {
+        "advertisedBaseUrl": { "type": "string" }
+      }
+    },
     "database": {
       "type": "object",
       "properties": {
