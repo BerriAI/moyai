@@ -3,6 +3,7 @@ import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import { botContext, wakePrefix } from "../runtime/tasks.js"
+import { forOwnerRun } from "../runtime/bot-access.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../runtime/lifecycle.js"
 import { steeringPending } from "../runtime/steering.js"
@@ -112,7 +113,7 @@ export class SlackTools {
       if (!managed || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id
         || (actor.loginRevision && managed.sender.loginRevision !== actor.loginRevision)) throw new WorkspaceAccessRevoked()
       // The app owns delivery only. Do not give the runner workspace read tools or private bot memory.
-      return { instructions: managed.bot.systemPrompt }
+      return { instructions: forOwnerRun(managed.bot).systemPrompt }
     }
     const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
     if (!grant) {

@@ -476,7 +476,8 @@ test("General settings offer only distinct visibility choices, and only to the o
   const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
   await render(false, chat("alex"))
   await act(async () => settings().click())
-  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent), ["Private", "Everyone in this workspace"])
+  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent),
+    ["Private", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await render(false, chat("sam"))
   await act(async () => settings().click())
   assert.equal(document.querySelector('[role="dialog"] select'), null)
@@ -484,7 +485,8 @@ test("General settings offer only distinct visibility choices, and only to the o
   await render(false, chat("alex"))
   await act(async () => settings().click())
   const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
-  assert.deepEqual([...select.options].map(item => item.textContent), ["Private", "My team", "Everyone in this workspace"])
+  assert.deepEqual([...select.options].map(item => item.textContent),
+    ["Private", "My team · Chat only", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await act(async () => {
     select.value = "team"
     select.dispatchEvent(new window.Event("change", { bubbles: true }))

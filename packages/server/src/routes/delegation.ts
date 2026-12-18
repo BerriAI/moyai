@@ -67,12 +67,16 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
             const result = await store.withTaskLock(bot.id, null, async tx => {
               const existing = await tx.getBot(bot.id)
               if (!existing?.enabled || existing.ownerId !== parent.userId) return null
+              if (existing.ownerSettings) return { review: true }
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
               return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
+            if ("review" in result) return { isError: true, content: [{ type: "text", text:
+              "A workspace member edited this bot. Ask the owner to review the changes in bot settings before updating instructions.",
+            }] }
             if ("conflict" in result) {
               return { isError: true, content: [{ type: "text", text:
                 "The saved instructions changed while you were chatting. Merge your update into the current instructions below and retry with them as replaces:\n\n" + result.conflict,

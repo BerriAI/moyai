@@ -1688,6 +1688,8 @@ export class PostgresStore implements Store {
           avatarIcon: b.avatarIcon,
           avatarColor: b.avatarColor,
           visibility: b.visibility ?? "private",
+          chatGuests: b.chatGuests ?? [],
+          ownerSettings: b.ownerSettings ?? null,
           mcpAccess: b.mcpAccess ?? "all",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,

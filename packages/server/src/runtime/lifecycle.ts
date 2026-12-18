@@ -58,7 +58,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { canUseBot } from "./bot-access.js"
+import { canUseBot, forOwnerRun } from "./bot-access.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -916,7 +916,8 @@ export class SessionOrchestrator {
   // A task and its parent notification are committed with the turn command.
   // No sandbox, model or Temporal RPC runs inside the admission transaction.
   async startTask(input: TaskRequest) {
-    const { bot, automation, userId } = input
+    const { automation, userId } = input
+    const bot = input.bot && forOwnerRun(input.bot)
     const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
     let teamId = account ? account.user.teamId : input.teamId ?? null
     if (!account && input.teamId === undefined && bot && automation) {

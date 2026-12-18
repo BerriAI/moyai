@@ -50,6 +50,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
+      {bot?.ownerSettings && <p className="management-muted">Saving applies these settings to your own chats, tasks, Slack replies and automations.</p>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
@@ -160,6 +161,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
     <BotAvatar bot={bot} />
     <div className="management-row-copy">
       <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+      {bot.visibility === "public" && <span className="management-muted"> · Public · Everyone can edit</span>}
       {bot.description && <p>{bot.description}</p>}
     </div>
     <div className="management-actions">

@@ -82,7 +82,9 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-export const BotVisibility = z.enum(["private", "team", "organization"])
+// Existing organization-wide shares are chat-only. Public editing is opt-in.
+export const BotVisibility = z.enum(["private", "team", "organization", "public"])
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -115,6 +117,9 @@ export const BotSchema = z.object({
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
+  // Owner-authorized runs keep the last text the owner saved when another member edits the bot.
+  ownerSettings: z.object({ name: z.string(), description: z.string(), systemPrompt: z.string() }).nullish(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -126,6 +131,10 @@ export const BotSchema = z.object({
   updatedAt: z.string(),
 })
 export type Bot = z.infer<typeof BotSchema>
+
+export function canEditBot(bot: Bot, userId: string) {
+  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+}
 
 export const AutomationRunStatusSchema = z.enum([
   "running",
