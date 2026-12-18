@@ -330,3 +330,7 @@ To start with single sign-on already connected, also set `auth.sso.issuer`, `aut
 ## GitHub organization access
 
 A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
+
+## Workload identity (OIDC)
+
+Enabled in **Settings → Cloud access** (or with `MOYAI_WORKLOAD_IDENTITY=true`), the Moyai server becomes an OIDC issuer and every active turn can mint short-lived identity tokens with the `moyai-oidc` CLI on the sandbox PATH. Admins add cloud targets — AWS IAM roles, GCP service accounts, Vault roles — in the same Settings page, and sessions are told about them automatically each turn: no static cloud credentials in sandboxes, no hand-written access prompts, and audit logs that name the session and its owner. See [Workload identity](docs/workload-identity.md).

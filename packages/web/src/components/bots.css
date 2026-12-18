@@ -69,8 +69,43 @@
 .bot-sidebar-list h3 { color: var(--ui-muted); padding: 20px 10px 6px; font-size: 13px; font-weight: 500; }
 .bot-sidebar-list h3 ~ button { font-size: 13px; min-height: 36px; }
 .bot-sidebar > .sidebar-link { color: var(--ui-muted); font-size: 13px; }
-.bot-welcome { text-align: center; margin: clamp(36px, 21vh, 240px) auto 0; max-width: 390px; overflow-wrap: anywhere; }
-.bot-welcome h2 { font-size: 22px; font-weight: 550; letter-spacing: -.02em; }
-.bot-welcome p { margin-top: 10px; color: var(--ui-muted); line-height: 1.5; }
 .bot-slack-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
-.bot-welcome h2 { text-wrap: balance; }
+
+.bot-intro { flex: 1; min-height: 0; }
+.bot-welcome {
+  display: flex; flex-direction: column; gap: 12px; max-width: 626px;
+  margin: clamp(0px, 12vh - 55px, 100px) auto 0; padding-left: 46px; overflow-wrap: anywhere;
+}
+.bot-greeting { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; position: relative; }
+.bot-greeting .bot-avatar { position: absolute; bottom: 3px; left: -46px; width: 36px; height: 36px; }
+.bot-greeting p {
+  max-width: 100%; padding: 9px 15px; border-radius: 5px 18px 18px 5px;
+  background: var(--ui-secondary); font-size: 15px; line-height: 1.5;
+}
+.bot-greeting p:first-of-type { border-top-left-radius: 18px; }
+.bot-greeting p:last-child { border-bottom-left-radius: 18px; }
+.bot-welcome > button { align-self: flex-start; color: var(--ui-muted); }
+.bot-welcome > button:hover { color: var(--ui-foreground); }
+.bot-specialties, .bot-setup { border: 1px solid var(--ui-border); border-radius: 17px; }
+.bot-specialties { padding: 6px; }
+.bot-specialties button {
+  display: flex; gap: 12px; align-items: center; width: 100%; padding: 11px 12px;
+  border-radius: 11px; text-align: left;
+}
+.bot-specialties button:hover { background: var(--ui-hover); }
+.bot-specialties button > span {
+  display: grid; place-items: center; flex: none; width: 36px; height: 36px;
+  border-radius: 10px; background: var(--ui-secondary);
+}
+.bot-specialties button > svg { margin-left: auto; color: var(--ui-muted); }
+.bot-setup { padding: 20px; }
+.bot-setup footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
+.bot-setup footer small { flex: 1 1 240px; margin-right: auto; }
+@container chat (max-width: 550px) {
+  .bot-welcome { margin-top: 0; padding-left: 0; }
+  .bot-greeting { margin-left: 38px; }
+  .bot-greeting .bot-avatar { left: -38px; width: 30px; height: 30px; }
+  .bot-specialties button { padding: 9px; gap: 9px; }
+  .bot-setup { padding: 14px; }
+  .bot-setup footer small { flex-basis: 100%; }
+}

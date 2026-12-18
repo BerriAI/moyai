@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionEvent, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -9,6 +9,9 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
+import { KanbanBoard } from "./components/KanbanBoard"
+import type { BoardScope } from "./components/kanbanState"
+import type { OrganizationAction } from "./components/SessionHistory"
 import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
@@ -49,7 +52,11 @@ function App({ account, onAccountChange }: {
   })
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
+  const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
+  const [boardScope, setBoardScope] = React.useState<BoardScope>({ kind: "view", view: "all" })
+  const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
+  const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const slackReturn = React.useMemo(() => {
     const params = new URLSearchParams(window.location.search)
@@ -66,6 +73,7 @@ function App({ account, onAccountChange }: {
     url.searchParams.delete("github_error")
     window.history.replaceState(window.history.state, "", url)
   }, [])
+  const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -146,6 +154,7 @@ function App({ account, onAccountChange }: {
   const accountId = account?.id
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
+  const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
@@ -233,7 +242,8 @@ function App({ account, onAccountChange }: {
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
-        (nextSessions) => {
+        (nextSessions, nextFolders) => {
+          setFolders(nextFolders)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(nextSessions)
           onSessionsAppliedRef.current?.()
@@ -534,21 +544,55 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  const listed = sessions.find(item => item.id === activeSession?.id)
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
     <SlackSessions.Provider value={slackSessions}><div className="app">
       <Sidebar
         account={account}
-        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        folders={folders}
+        onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
+        onTogglePinSession={async (session) => {
+          if (pinningSessionsRef.current.has(session.id)) return
+          pinningSessionsRef.current.add(session.id)
+          const pinned = !session.pinned
+          // Optimistic: the list re-sorts immediately; the refresh settles the server state.
+          setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned } : s))
+          try {
+            await api.setSessionPinned(session.id, pinned)
+            setSessionError("")
+            await refreshSessions().catch(() => {})
+          } catch (error) {
+            setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned: session.pinned } : s))
+            setSessionError(error instanceof Error ? error.message : "Could not update this session.")
+          } finally {
+            pinningSessionsRef.current.delete(session.id)
+          }
+        }}
+        boardScope={boardScope}
+        onSelectBoardScope={setBoardScope}
+        onMoveSessionToFolder={async (sessionId, folderId) => {
+          try {
+            await api.editSession(sessionId, { folderId })
+            await refreshSessions()
+          } catch (error) {
+            setSessionError(error instanceof Error ? error.message : "Could not move this task.")
+          }
+        }}
+        externalAction={boardAction}
+        onExternalActionHandled={() => setBoardAction(undefined)}
+        externalDeleting={boardDeleting}
+        onExternalDeletingHandled={() => setBoardDeleting(undefined)}
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
@@ -586,7 +630,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
-            session={activeSession}
+            session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
@@ -661,6 +705,29 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
+        {activeTab === "board" && (
+          <KanbanBoard
+            sessions={sessions}
+            folders={folders}
+            harnesses={harnesses}
+            models={models}
+            defaults={defaults}
+            modelsLoading={modelsLoading}
+            modelError={modelError}
+            signedIn={Boolean(account)}
+            scope={boardScope}
+            sidebarCollapsed={boardCollapsed}
+            onSelectScope={setBoardScope}
+            onOpenSession={(id) => {
+              setActiveTab("sessions")
+              navigateSession(id)
+              void refreshSessions().catch(() => {})
+            }}
+            onOrganized={() => refreshSessions().catch(() => {})}
+            onAction={setBoardAction}
+            onDeleteSession={setBoardDeleting}
+          />
+        )}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
@@ -698,6 +765,11 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                setActiveTab("sessions")
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({

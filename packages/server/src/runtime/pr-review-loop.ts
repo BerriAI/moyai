@@ -51,8 +51,15 @@ const actorSchema = z.object({ login: z.string().min(1) })
 const PullRequestEvent = z.object({
   action: z.string(),
   repository: repositorySchema,
-  pull_request: z.object({ number: prNumberSchema, head: z.object({ sha: z.string().min(1) }) }),
+  pull_request: z.object({
+    number: prNumberSchema,
+    head: z.object({ sha: z.string().min(1) }),
+    merged: z.boolean().optional(),
+  }),
 })
+
+const isTerminalPullRequestStatus = (status: SessionPullRequest["status"]) =>
+  status === "closed" || status === "merged"
 
 const CommentEvent = z.object({
   action: z.string(),
@@ -299,7 +306,7 @@ export class PullRequestReviewLoop {
     if (!row) return { handled: false }
     if (action === "closed") {
       await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-        status: "closed", pendingPrompt: null, pendingOperationKey: null,
+        status: pull_request.merged ? "merged" : "closed", pendingPrompt: null, pendingOperationKey: null,
       })
       return { handled: true }
     }
@@ -394,7 +401,7 @@ export class PullRequestReviewLoop {
         checkName: event === "check_run" ? check.name : undefined, head: check.head_sha, detail, deliveryId: eventId,
       })
       if (watching?.size) watched = true
-      if (!row || row.status === "closed" || check.head_sha !== row.headSha) continue
+      if (!row || isTerminalPullRequestStatus(row.status) || check.head_sha !== row.headSha) continue
       // A failing check on the head commit reopens a loop both reviewers had passed.
       const open = row.status === "clean" ? await this.store.updateSessionPullRequest(
         row.repository, row.prNumber, { status: "open" }, row) : row
@@ -508,7 +515,7 @@ export class PullRequestReviewLoop {
       this.watchers.delete(watcher)
       if (this.pendingWatcherRechecks.delete(watcher)) {
         const row = await this.store.getSessionPullRequest(repository, prNumber)
-        if (row?.pendingPrompt && row.pendingOperationKey && row.status !== "closed") {
+        if (row?.pendingPrompt && row.pendingOperationKey && !isTerminalPullRequestStatus(row.status)) {
           void this.deliverWhenIdle(repository, prNumber).catch(() => {})
         }
       }
@@ -522,7 +529,7 @@ export class PullRequestReviewLoop {
       await sleep(this.options.idlePollMs ?? IDLE_POLL_MS, undefined, { ref: false })
       try {
         const row = await this.store.getSessionPullRequest(repository, prNumber)
-        if (!row?.pendingPrompt || !row.pendingOperationKey || row.status === "closed") return
+        if (!row?.pendingPrompt || !row.pendingOperationKey || isTerminalPullRequestStatus(row.status)) return
         const session = await this.store.getSession(row.sessionId)
         if (!session) return
         if (await this.store.hasUnfinishedRun(row.sessionId)) continue
@@ -548,7 +555,7 @@ export class PullRequestReviewLoop {
         }
         // The checks take time; deliver only the exact wake read above.
         const current = await this.store.getSessionPullRequest(repository, prNumber)
-        if (!current || current.status === "closed") return
+        if (!current || isTerminalPullRequestStatus(current.status)) return
         if (current.headSha !== row.headSha || current.pendingOperationKey !== row.pendingOperationKey) continue
         await this.sessions.startTurn({
           sessionId: session.id, userId: session.userId, teamId: session.teamId,

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto"
-import { z } from "zod"
 import { WebClient } from "@slack/web-api"
 import { managerCallback, slackManagerScopes, type Session } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
@@ -170,11 +169,9 @@ export class ManagedApps {
         // Persist the app before approval and make the callback signing key available.
         await save(false)
       }
-      const result = z.object({
-        team_id: z.literal(settings.workspaceId!),
-        api_access_tokens: z.object({ bot_access_token: z.string().min(1) }),
-      }).parse(await client.apiCall("apps.managedInstall", { app_id: pending.app.appId, team_id: settings.workspaceId }))
-      const botToken = result.api_access_tokens.bot_access_token
+      const result = await client.apps.managedInstall({ app_id: pending.app.appId, team_id: settings.workspaceId })
+      const botToken = result.api_access_tokens?.bot_access_token
+      if (result.team_id !== settings.workspaceId || typeof botToken !== "string" || !botToken) throw new Error()
       const identity = await new WebClient(botToken, options).auth.test()
       if (!identity.user_id || identity.team_id !== settings.workspaceId) throw new Error()
       pending.app = { ...pending.app, botToken, botUserId: identity.user_id }
