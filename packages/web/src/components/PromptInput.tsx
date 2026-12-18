@@ -38,7 +38,7 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   range.insertNodes([...(prefix ? [$createTextNode(" ")] : []), new MentionNode(item), ...suffix])
 }
 
-function useConnectors(open: boolean) {
+function useConnectors(open: boolean, botId?: string) {
   const [servers, setServers] = React.useState<GatewayMcpServer[]>()
   const [error, setError] = React.useState(false)
   React.useEffect(() => {
@@ -47,11 +47,11 @@ function useConnectors(open: boolean) {
     const { signal } = controller
     setServers(undefined)
     setError(false)
-    void api.listGatewayMcps(signal)
+    void api.listGatewayMcps(signal, botId)
       .then(({ mcps }) => { if (!signal.aborted) setServers(mcps) })
       .catch(() => { if (!signal.aborted) setError(true) })
     return () => controller.abort()
-  }, [open])
+  }, [open, botId])
   return { servers, error }
 }
 
@@ -61,6 +61,7 @@ export interface PromptEditor {
 }
 
 interface PromptInputProps {
+  botId?: string
   ref?: React.Ref<PromptEditor>
   placement: "top" | "bottom"
   value: string
@@ -83,7 +84,7 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
@@ -103,7 +104,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useConnectors(open && !slash)
+  const connectors = useConnectors(open && !slash, botId)
   const query = match?.query.toLowerCase() ?? ""
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
     : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))

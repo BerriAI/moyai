@@ -258,7 +258,7 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={setEditor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
+      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (

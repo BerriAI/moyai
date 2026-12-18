@@ -1,10 +1,11 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
-import type { Bot, Session } from "@moyai/shared"
+import type { Bot, BotMcpAccess, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
+import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
@@ -18,6 +19,7 @@ const templates = [
 
 export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  const [mcpAccess, setMcpAccess] = React.useState<BotMcpAccess>("all")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const save = async (event: React.FormEvent) => {
@@ -26,7 +28,7 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
-      const res = bot ? await api.updateBot(bot, body) : await api.createBot(body)
+      const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess })
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
@@ -47,6 +49,7 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
+      {!bot && <BotTools compact value={mcpAccess} onChange={setMcpAccess} disabled={busy} />}
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>

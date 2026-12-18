@@ -84,6 +84,26 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 export const BotVisibility = z.enum(["private", "team", "organization"])
 
+// Manual access is a snapshot of exact gateway tool names. An empty selection
+// grants nothing. Older bots inherit the owner's connected tools.
+// Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
+export const McpServerId = z.string().min(1).max(256).regex(/^[!-~]+$/).refine(id => !id.includes(","))
+// Gateway dispatchers accept another tool name as input, so selecting one
+// would bypass an individual tool selection.
+const dispatchers = new Set(["mcp_tool_call", "call_tool"])
+export const BotMcpToolName = z.string().min(1).max(512).refine(name => name === name.trim() && !dispatchers.has(name))
+export const BotMcpAccessSchema = z.union([
+  z.literal("all"),
+  z.array(z.object({
+    serverId: McpServerId,
+    tools: z.array(BotMcpToolName).min(1).max(5000),
+  }).strict()).max(500).refine(entries => {
+    const names = entries.flatMap(entry => entry.tools)
+    return new Set(entries.map(entry => entry.serverId)).size === entries.length && new Set(names).size === names.length
+  }, "Select each MCP server and tool only once."),
+])
+export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
+
 export const BotSchema = z.object({
   id: z.string(),
   name: z.string().trim().min(1, "Enter a bot name."),
@@ -92,6 +112,7 @@ export const BotSchema = z.object({
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),

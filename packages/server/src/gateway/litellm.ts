@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
+import { AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -438,6 +440,38 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  // Ask the same MCP endpoint as the runner. The REST catalog uses native
+  // names, which can differ from the gateway's prefixed or renamed tools.
+  async listMcpTools(userId: string, serverId: string) {
+    const login = this.login
+    if (!login) throw new SignInRequired()
+    const { revision } = await login.account(userId)
+    const client = new Client({ name: "moyai-tool-picker", version: "1" })
+    const timeout = AbortSignal.timeout(15000)
+    const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {
+      requestInit: { headers: { ...this.identityHeaders(), "x-mcp-servers": serverId } },
+      fetch: (_url, init) => login.request(userId, "/mcp", {
+        ...init, signal: init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
+      }, revision),
+    })
+    try {
+      await client.connect(transport, { signal: timeout })
+      const tools = []
+      let cursor: string | undefined
+      do {
+        const page = await client.listTools({ cursor }, { signal: timeout })
+        for (const { name, description } of page.tools) {
+          if (BotMcpToolName.safeParse(name).success) tools.push({ name, description })
+        }
+        cursor = page.nextCursor
+      } while (cursor)
+      return tools
+    } finally {
+      await transport.terminateSession().catch(() => {})
+      await client.close()
+    }
   }
 
   /** Never fall back to a shared credential for a personal connector. */

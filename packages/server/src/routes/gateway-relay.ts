@@ -2,6 +2,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
+import { botMcpServers, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -228,6 +229,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             && typeof (request.body as { method?: unknown }).method === "string"
             ? (request.body as { method: string }).method
             : undefined
+        // Recheck each request so an open chat or a cached tool name cannot
+        // bypass a change to the bot's access.
+        const bot = mcp && !closing && session.botId ? await botContext(store, session) : undefined
+        if (mcp && !closing && session.botId && !bot?.personal) return refuseInactive("bot_access")
+        const selection = bot?.bot.mcpAccess
+        const manual = Array.isArray(selection) ? selection : undefined
+        const servers = manual && botMcpServers(manual, mcpMethod, request.body)
+        if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
         const relaySpan = getTracer().startSpan(
           spanName,
           {
@@ -391,7 +400,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               headers.set("content-type", "application/json")
             }
             // A connector continuation has only the newly authorized server, with the owner's grant.
-            if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
+            if (servers) headers.set("x-mcp-servers", servers)
+            else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
             const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
             response = await context.with(relayCtx, () => sendMcp(access.userId, path, {
               method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
@@ -442,6 +452,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
+          }
+          if (manual && mcpMethod === "tools/list") {
+            const message = await selectedToolList(response, manual, (request.body as { id: unknown }).id)
+            endSpan()
+            return reply.send(message)
           }
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"

@@ -5,13 +5,14 @@ import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotSchedules } from "./BotSchedules"
+import { BotTools } from "./BotTools"
 import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Slack", "Automations"] as const
+const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
@@ -146,6 +147,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
   const { search } = useLocation()
   const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack(search) ? "Slack" : "General")
   const [edit, setEdit] = React.useState(false)
+  const [toolDraft, setToolDraft] = React.useState<Bot["mcpAccess"]>()
   const [confirm, setConfirm] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -160,13 +162,21 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
   async function update(settings: Partial<Bot>) {
     if (!bot || busy) return
     setBusy(true); setError("")
-    try { saved((await api.updateBot(bot, settings)).bot); setConfirm(false) }
+    try {
+      saved((await api.updateBot(bot, settings)).bot)
+      if (settings.mcpAccess !== undefined) setToolDraft(undefined)
+      setConfirm(false)
+    }
     catch (cause) { setError(errorMessage(cause)) }
     finally { setBusy(false) }
   }
   return <>
     <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
-      onOpenChange={open => { if (!open) select(null) }} footer={<Button variant="outline" onClick={() => select(null)}>Back to bot</Button>}>
+      onOpenChange={open => { if (!open) select(null) }} footer={<>
+        <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
+        {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
+          onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
+      </>}>
       {owner && <div className="management-filters" role="group" aria-label="Bot settings">
         {settingsTabs.map(label => <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
       </div>}
@@ -193,6 +203,9 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
               {bot.enabled && <Button variant="outline" onClick={() => setConfirm(true)}>Archive bot</Button>}</div></>
             : <p className="management-muted">Only the owner can edit this bot.</p>}
           {!bot.enabled && <p className="management-muted">This bot is archived. Restore it from All Bots.</p>}
+        </div> : activeTab === "Tools" ? <div className="bot-general">
+          <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
+          {error && <ErrorNotice>{error}</ErrorNotice>}
         </div> : activeTab === "Slack" ? <BotSlack botId={bot.id} sessionId={session.id} owner={owner} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>

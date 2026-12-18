@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, sign } from "node:crypto"
+import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
@@ -1740,7 +1740,11 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const selection = access.gatewayMcpToken && connectors.size
+    const manual = Array.isArray(bot?.mcpAccess) ? bot.mcpAccess : undefined
+    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
+    const gatewayMcpScope = gatewayMcpToken && manual
+      ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
+    const selection = gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
@@ -1839,7 +1843,7 @@ export class SessionOrchestrator {
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
       gatewayScriptToken: access.gatewayScriptToken,
-      gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
+      gatewayMcpToken, gatewayMcpScope, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...githubEnv,
