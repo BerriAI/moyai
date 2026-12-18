@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { zipSync, strToU8, type Zippable } from "fflate"
-import { readSkillArchive, readSkillZip } from "./skill-archive.js"
+import { buildSkillZip, readSkillArchive, readSkillZip } from "./skill-archive.js"
 
 const manifest = "# Release notes\n\nRead references/format.txt."
 const archive = (extra: Zippable = {}) => Buffer.from(zipSync({ "SKILL.md": strToU8(manifest), ...extra }, { level: 0 }))
@@ -19,6 +19,13 @@ it("previews the root instructions and unpacks binary and executable support fil
   await readSkillArchive(bytes, async (path, data, executable) => { saved.set(path, { data, executable }) })
   assert.deepEqual(saved.get("files/example.bin"), { data: Buffer.from([0, 128, 255]), executable: false })
   assert.equal(saved.get("scripts/format")?.executable, true)
+})
+
+it("builds archives that pass its own validation", async () => {
+  const built = buildSkillZip({ "SKILL.md": manifest, "references/format.txt": "Example" })
+  const preview = await readSkillArchive(built)
+  assert.equal(preview.instructions, manifest)
+  assert.deepEqual(preview.files, ["SKILL.md", "references/format.txt"])
 })
 
 it("rejects unsafe paths, symlinks, duplicates and malformed archives", async () => {

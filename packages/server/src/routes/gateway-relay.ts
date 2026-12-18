@@ -34,6 +34,12 @@ const gatewayRelayPrefix = "/api/internal/gateway"
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
+  z.object({
+    action: z.literal("add"),
+    name: SkillName.and(z.string().max(80)),
+    description: z.string().min(1).max(1024),
+    instructions: z.string().min(1).max(1024 * 1024),
+  }),
 ])
 
 function relayPurpose(path: string) {
@@ -203,6 +209,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const input = skillRequest.parse(request.body)
           if (input.action === "search") {
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
+          }
+          if (input.action === "add") {
+            // A publish lands in the shared hub, so hold it to the same owner
+            // bar as other side effects beyond the session.
+            if (access.teamId !== session.teamId || (session.botId && !(await botContext(store, session))?.personal)) {
+              return reply.code(403).send({ error: "This run cannot publish skills." })
+            }
+            return { message: await gateway.skills.submit(access, input) }
           }
           const archive = await gateway.skills.archive(access, input.skill)
           return reply.type("application/zip").send(archive)
