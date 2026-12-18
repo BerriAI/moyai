@@ -280,10 +280,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         const armIdleTimeout = () => setTimeout(() => abort.abort(new GatewayIdleTimeout()), idleTimeoutMs)
         const idleError = () => abort.signal.reason instanceof GatewayIdleTimeout ? abort.signal.reason : undefined
+        const streamingModel = modelRelay && (gemini || (request.body as { stream?: unknown } | undefined)?.stream === true)
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {
-          if (!gemini && (request.body as { stream?: unknown } | undefined)?.stream !== true) return
+          if (!streamingModel) return
           if (!reply.raw.headersSent) {
             reply.hijack()
             reply.raw.writeHead(200, {
@@ -394,21 +395,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
-            let timer: ReturnType<typeof setTimeout> | undefined
-            const onUpstreamRequest = () => {
+            const onUpstreamRequest = streamingModel ? () => {
               abort.signal.throwIfAborted()
-              timer = armIdleTimeout()
-              return abort.signal
-            }
-            try {
-              const response = await (script
-                ? login.exchange(access.userId, path, init, revision, onUpstreamRequest)
-                : login.request(access.userId, upstream, init, revision, onUpstreamRequest))
-              abort.signal.throwIfAborted()
-              return response
-            } finally {
-              clearTimeout(timer)
-            }
+              const timer = armIdleTimeout()
+              return { signal: abort.signal, finish: () => clearTimeout(timer) }
+            } : undefined
+            return script
+              ? login.exchange(access.userId, path, init, revision, onUpstreamRequest)
+              : login.request(access.userId, upstream, init, revision, onUpstreamRequest)
           })
           let response: Response
           if (mcp) {
@@ -429,7 +423,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
-            const timer = modelRelay ? armIdleTimeout() : undefined
+            const timer = streamingModel ? armIdleTimeout() : undefined
             let rawError: string
             try {
               rawError = response.ok ? "" : await readGatewayErrorText(response.body)
@@ -479,7 +473,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           let source = Readable.fromWeb(response.body)
-          if (modelRelay) {
+          if (streamingModel) {
             const upstream = source
             const chunks = upstream.iterator()
             const read = async () => {

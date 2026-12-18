@@ -270,8 +270,10 @@ describe("gateway-relay SSE stream timing", () => {
     trace.disable()
   })
 
-  for (const mode of ["sign-in SSE", "sign-in JSON", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE"] as const) {
-    it(mode === "empty SSE" ? "completes an empty upstream SSE response" : `bounds a model request when ${mode}`, { timeout: 5000 }, async t => {
+  for (const mode of ["sign-in SSE", "sign-in JSON", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE", "slow JSON"] as const) {
+    it(mode === "empty SSE" ? "completes an empty upstream SSE response"
+      : mode === "slow JSON" ? "does not time out a slow non-streaming model response"
+      : `bounds a model request when ${mode}`, { timeout: 5000 }, async t => {
       const timeoutNames = ["MOYAI_MODEL_RENEWAL_TIMEOUT_MS", "MOYAI_GATEWAY_IDLE_TIMEOUT_MS"]
       for (const name of timeoutNames) {
         const previous = process.env[name]
@@ -298,6 +300,17 @@ describe("gateway-relay SSE stream timing", () => {
         assert.equal(url, `${issuer}/v1/messages`)
         if (authFailure) throw authError
         const signal = upstreamSignal = init?.signal
+        if (mode === "slow JSON") {
+          await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+          signal?.throwIfAborted()
+          return new Response(new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+              controller.enqueue(new TextEncoder().encode('{"result":"ready"}'))
+              controller.close()
+            },
+          }), { headers: { "content-type": "application/json" } })
+        }
         if (mode === "headers stalled") {
           return new Promise<Response>((resolve, reject) => {
             signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
@@ -341,7 +354,7 @@ describe("gateway-relay SSE stream timing", () => {
       const res = await app.inject({
         method: "POST", url: "/api/internal/gateway/v1/messages",
         headers: { authorization: `Bearer ${capability}` },
-        payload: { model: session.modelId, stream: mode !== "sign-in JSON" && mode !== "renewal outage", messages: [] },
+        payload: { model: session.modelId, stream: !["sign-in JSON", "renewal outage", "slow JSON"].includes(mode), messages: [] },
       })
       const status = mode === "sign-in JSON" ? 401 : mode === "renewal outage" ? 503
         : mode === "headers stalled" || mode === "first chunk stalled" ? 504 : 200
@@ -352,6 +365,11 @@ describe("gateway-relay SSE stream timing", () => {
       const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
       if (mode === "empty SSE") {
         assert.equal(res.body, "")
+        assert.deepEqual(span?.events, [])
+        return
+      }
+      if (mode === "slow JSON") {
+        assert.deepEqual(res.json(), { result: "ready" })
         assert.deepEqual(span?.events, [])
         return
       }

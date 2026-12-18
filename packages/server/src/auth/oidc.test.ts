@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
@@ -1469,6 +1470,7 @@ describe("OIDC recovery during a running turn", () => {
     "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
     "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
     "gateway-gemini-expired",
+    "gateway-slow-refresh", "gateway-stalled-retry",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
@@ -1482,10 +1484,19 @@ describe("OIDC recovery during a running turn", () => {
       const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
       const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const gatewayExpires = mode.startsWith("gateway-")
+      const slowRefresh = mode === "gateway-slow-refresh" || mode === "gateway-stalled-retry"
+      if (slowRefresh) {
+        const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+        process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "40"
+        t.after(() => {
+          if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+          else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+        })
+      }
       const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
       const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
       const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
-        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication
+        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication || slowRefresh
       let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1494,6 +1505,7 @@ describe("OIDC recovery during a running turn", () => {
         if (url === `${idpIssuer}/oauth2/token`) {
           if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
             refreshes++
+            if (slowRefresh) await delay(120)
             if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
             if ((mode === "gateway-outage" || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
@@ -1516,6 +1528,9 @@ describe("OIDC recovery during a running turn", () => {
           (gatewayReauthentication && signIns === 1)
         )) {
           return Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+        }
+        if (mode === "gateway-stalled-retry" && refreshes) {
+          await delay(250, undefined, { signal: init?.signal ?? undefined })
         }
         return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
@@ -1602,6 +1617,17 @@ describe("OIDC recovery during a running turn", () => {
           return
         }
         const response = await post()
+        if (slowRefresh) {
+          assert.equal(response.statusCode, mode === "gateway-stalled-retry" ? 504 : 200, response.body)
+          if (mode === "gateway-stalled-retry") {
+            assert.match(response.json().error.message, /timed out waiting for data/)
+          } else {
+            assert.match(response.body, /data: done/)
+          }
+          assert.equal(refreshes, 1)
+          assert.equal(requests, 3)
+          return
+        }
         const recovered = mode === "gateway-expired" || mode === "gateway-outage" || mode === "gateway-gemini-expired"
         assert.equal(response.statusCode, recovered ? 200 : 401)
         if (recovered && gemini) assert.ok(response.body.endsWith(sse + "\n\n"))

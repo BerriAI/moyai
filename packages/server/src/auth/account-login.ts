@@ -4,6 +4,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
 import type { AuthUser } from "./auth.js"
 import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
@@ -130,7 +131,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login.resolveRunRevision(userId, runRevision)
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
     if (this.gateway) {
       const connection = await this.gateway.current()
@@ -163,8 +164,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    return withUpstreamRequest(signal => fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }), init.signal, onUpstreamRequest)
   }
 
   async connectorRequest(userId: string, path: string, init: RequestInit) {
@@ -173,7 +173,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
