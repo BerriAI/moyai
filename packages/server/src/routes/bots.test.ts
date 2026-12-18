@@ -72,6 +72,8 @@ describe("bot customization and delegation", () => {
     const child = await add(alex)
     const nested = await add(alex, { parentSessionId: child.id, botId: samBot.id })
     const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
+    const regular = await add(alex, { botId: null, taskKey: null, parentSessionId: null })
+    const delegated = await add(alex, { parentSessionId: regular.id })
     const spoof = await add(alex, { taskKey: null })
     const foreign = await add(sam, { parentSessionId: alex.id, automationId: randomUUID() })
     const now = new Date().toISOString()
@@ -88,6 +90,7 @@ describe("bot customization and delegation", () => {
     const chatAsk = (await requestApproval(alex)).approval
     const nestedAsk = (await requestApproval(nested)).approval
     const autoAsk = (await requestApproval(automation)).approval
+    const delegatedAsk = (await requestApproval(delegated)).approval
     const expired = await requestApproval(child)
     await store.updateRun(expired.run.id, { status: "failed", finishedAt: now })
     await requestApproval(spoof)
@@ -98,20 +101,21 @@ describe("bot customization and delegation", () => {
       return response.json()
     }
     const page = await activity("?limit=1")
-    assert.equal(page.workCount, 3)
+    assert.equal(page.workCount, 4)
     assert.equal(page.work.length, 1)
     assert.deepEqual(new Set(page.pendingApprovals.map((item: { id: string }) => item.id)),
-      new Set([chatAsk.id, nestedAsk.id, autoAsk.id]))
+      new Set([chatAsk.id, nestedAsk.id, autoAsk.id, delegatedAsk.id]))
     const all = await activity()
     assert.deepEqual(Object.fromEntries(all.work.map((row: { id: string; status: string }) => [row.id, row.status])), {
       [child.id]: "failed", [nested.id]: "waiting_approval", [automation.id]: "waiting_approval",
+      [delegated.id]: "waiting_approval",
     })
     assert.deepEqual((await app.inject({ url: "/api/bots?scope=mine", headers: headers("alex") })).json().bots
       .map((bot: { id: string }) => bot.id), [alexBot.id])
     assert.ok((await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
-    for (const session of [spoof, nested, child, automation, alex, sam]) await store.deleteSession(session.id)
+    for (const session of [spoof, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
     await store.deleteBot(alexBot.id)
     await store.deleteBot(samBot.id)
   })
@@ -361,7 +365,7 @@ describe("bot customization and delegation", () => {
     const parent = await chat()
     assert.equal(parent.id, (await chat()).id)
     const delegate = (parentSessionId: string) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`,
-      payload: { prompt: "  Review PR 941  ", parentSessionId, operationKey: "review-once" } })
+      payload: { prompt: "  Review PR 941 and include the affected source locations  ", parentSessionId, operationKey: "review-once" } })
     assert.equal((await delegate("missing")).statusCode, 404)
     const [first, second] = await Promise.all([delegate(parent.id), delegate(parent.id)])
     assert.deepEqual([first.statusCode, second.statusCode].sort(), [200, 201])
@@ -370,13 +374,14 @@ describe("bot customization and delegation", () => {
     assert.equal(session.botId, bot.id)
     assert.equal(session.harnessId, "codex")
     assert.equal(session.parentSessionId, parent.id)
-    assert.equal(run.prompt, "Review PR 941")
+    assert.equal(run.prompt, "Review PR 941 and include the affected source locations")
     // The intentionally empty pool fails the child. Failures must return to chat too.
     await new Promise(resolve => setImmediate(resolve))
     const events = await store.listEvents(parent.id)
     assert.deepEqual(events.slice(0, 2).map(e => e.kind), ["task_started", "task_result"])
     assert.equal(events[1].payload.status, "failed")
     assert.equal(events[1].payload.taskId, session.id)
+    assert.equal(events[1].payload.title, "Reviewer: Review PR 941 and include the affected source…")
     const [followup] = await store.listRuns(parent.id)
     assert.match(followup.prompt, /"status":"failed"/)
     await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { enabled: false } })

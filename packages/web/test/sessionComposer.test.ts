@@ -15,7 +15,11 @@ async function sessionView(t: TestContext) {
   t.after(async () => {
     for (const close of cleanup.reverse()) await close()
   })
-  const globals = { window, document: window.document, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true }
+  const globals = { window, document: window.document, Event: window.Event, CustomEvent: window.CustomEvent,
+    HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
+    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    getComputedStyle: window.getComputedStyle.bind(window),
+    IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
     Object.defineProperty(globalThis, key, { configurable: true, value })
@@ -32,9 +36,9 @@ async function sessionView(t: TestContext) {
   const submit = t.mock.fn(async (_prompt: string) => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null, hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
+  const render = (modelsLoading: boolean, session: Session | null = null, sessions: Session[] = [], hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
     key: session?.id,
-    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses: [],
+    session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses: [],
     models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
     selectedHarness: "", selectedModel: "test-model", mentionsEnabled: false,
     onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
@@ -96,7 +100,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   await act(async () => start()!.click())
   assert.deepEqual(startBacklog.mock.calls.map(call => call.arguments[0]), [draft, draft])
   assert.equal(submit.mock.callCount(), 0)
-  await render(false, session, true)
+  await render(false, session, [], true)
   assert.equal(banner(), null)
   await render(false, { ...session, latestEventSeq: 1 })
   assert.equal(banner(), null)
@@ -111,6 +115,55 @@ function botChat() {
   })
   return { bot, chat }
 }
+
+function clickButton(container: ParentNode, text: string) {
+  const button = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.trim() === text)
+  assert.ok(button, `Expected a button labeled "${text}"`)
+  return act(async () => button.click())
+}
+
+test("refreshing loaded bot work keeps older tasks and updates their status", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  const work = Array.from({ length: 31 }, (_, index) => ({
+    id: `task-${index}`, title: index === 30 ? "Older task" : `Task ${index}`,
+    status: "running", automationId: null, updatedAt: bot.updatedAt,
+  }))
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    const query = new URL(path, "http://localhost").searchParams
+    const offset = Number(query.get("offset"))
+    const limit = Number(query.get("limit"))
+    return Response.json({ work: work.slice(offset, offset + limit), workCount: work.length, pendingApprovals: [] })
+  })
+  const { container, render } = await sessionView(t)
+  await render(false, session)
+  assert.doesNotMatch(container.textContent, /Older task/)
+  await clickButton(container, "Load more")
+  assert.match(container.textContent, /Older taskWorking/)
+  work[30].status = "completed"
+  await render(false, session, [session])
+  assert.match(container.textContent, /Older taskDone/)
+})
+
+test("the visible Weekly account brief starter fills a new bot schedule", async t => {
+  const { bot, chat } = botChat()
+  t.mock.method(globalThis, "fetch", async (path: string) => Response.json(path === "/api/bots"
+    ? { bots: [bot] } : path === "/api/automations" ? { automations: [] } : { work: [], workCount: 0, pendingApprovals: [] }))
+  const { container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  await clickButton(container, "Settings")
+  await clickButton(document.body, "Automations")
+  await clickButton(document.body, "New schedule")
+  const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
+  const starter = [...modal.querySelectorAll("button")].find(button => button.textContent === "Weekly account brief")
+  assert.ok(starter)
+  assert.equal(starter.closest("details:not([open])"), null)
+  await clickButton(modal, "Weekly account brief")
+  assert.equal(modal.querySelector("input")?.value, "Weekly account brief")
+  assert.match(modal.textContent, /Every Monday/)
+  assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
+})
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
   const { bot, chat } = botChat()

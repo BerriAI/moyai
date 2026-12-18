@@ -750,7 +750,7 @@ export function KanbanBoard({
         </div>
       </header>
 
-      {(filtersOpen || hasFilters) && (
+      {(filtersOpen || search.trim() || harnessFilter) && (
         <div className="kanban-toolbar">
           <SearchField value={search} onChange={onSearchChange} placeholder="Search tasks" />
 

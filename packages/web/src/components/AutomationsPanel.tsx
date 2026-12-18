@@ -50,7 +50,7 @@ function initialSchedule(auto?: Automation) {
 const accountBrief = { name: "Weekly account brief", frequency: "weekly" as const, prompt: "Prepare a brief for my upcoming customer conversations. Summarize recent updates, open questions, commitments, and next steps. Link to the sources and call out missing context." }
 
 export function AutomationsPanel({
-  search = "", filter = "all", onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations, scopedBot, sessions = [],
+  search: routeSearch, filter: routeFilter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations, scopedBot, sessions = [],
 }: {
   search?: string
   filter?: AutomationFilter
@@ -64,6 +64,13 @@ export function AutomationsPanel({
   scopedBot?: Bot
   sessions?: Session[]
 }) {
+  const [localSearch, setLocalSearch] = React.useState("")
+  const [localFilter, setLocalFilter] = React.useState<AutomationFilter>("all")
+  const search = routeSearch ?? localSearch
+  const filter = routeFilter ?? localFilter
+  const setSearch = onSearchChange ?? setLocalSearch
+  const setFilter = onFilterChange ?? setLocalFilter
+  const clearFilters = onClearFilters ?? (() => { setLocalSearch(""); setLocalFilter("all") })
   const [items, setItems] = React.useState<Automation[]>([])
   const [bots, setBots] = React.useState<Bot[]>([])
   const [timezone, setTimezone] = React.useState("")
@@ -220,10 +227,10 @@ export function AutomationsPanel({
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
-        <SearchField value={search} onChange={onSearchChange} placeholder="Search automations" />
+        <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
         <div className="management-filters" role="group" aria-label="Filter automations">
           {(["all", "active", "paused"] as const).map(value =>
-            <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
+            <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
               <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
             </button>)}
@@ -233,7 +240,7 @@ export function AutomationsPanel({
         : !items.length && !error ? <EmptyState icon={CalendarClock} title={scopedBot ? "No schedules yet" : "No automations yet"}
           description={scopedBot ? "Set this bot to run automatically." : "Run a task on a schedule, Slack mention, or webhook."} />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
-            <Button variant="outline" onClick={onClearFilters}>Clear filters</Button>
+            <Button variant="outline" onClick={clearFilters}>Clear filters</Button>
           </EmptyState>
         : <div>{shown.map(item => {
           const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
@@ -278,9 +285,14 @@ export function AutomationsPanel({
         </Button>
       </>}>
       <form id={formId} className="management-form" onSubmit={save}>
-        {!editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
+        {scopedBot && !editing && !name && !prompt && <div className="automation-starters">
+          <Button variant="outline" type="button" onClick={() => {
+            setName(accountBrief.name); setPrompt(accountBrief.prompt); setFrequency(accountBrief.frequency)
+          }}>{accountBrief.name}</Button>
+        </div>}
+        {!scopedBot && !editing && !name && !prompt && trigger === "schedule" && <details className="management-details">
           <summary>Use a template</summary>
-          <div className="automation-starters">{(scopedBot ? [accountBrief, ...STARTERS] : STARTERS).map(starter =>
+          <div className="automation-starters">{STARTERS.map(starter =>
             <Button variant="ghost" type="button" key={starter.name} onClick={() => {
               setName(starter.name); setPrompt(starter.prompt); setFrequency(starter.frequency)
             }}>{starter.name}</Button>)}</div>
