@@ -1,4 +1,4 @@
-export type UserRole = "admin" | "member"
+import type { UserRole } from "./roles.js"
 
 export interface MoyaiUser {
   id: string

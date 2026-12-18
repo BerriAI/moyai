@@ -3,6 +3,7 @@ import { z } from "zod"
 import { FeedbackStatusSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import type { Store } from "../db/store.js"
 import { harborBundle } from "../session-feedback.js"
 
@@ -14,7 +15,7 @@ export function registerFeedbackRoutes(app: FastifyInstance, config: AppConfig, 
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (user.role !== "admin") return reply.code(403).send({ error: "Only admins can review feedback." })
+      if (!can(user, "feedback.review")) return reply.code(403).send({ error: "Your role does not include reviewing feedback." })
     })
 
     routes.get("/api/admin/feedback", async () => ({ feedback: await store.listSessionFeedback() }))

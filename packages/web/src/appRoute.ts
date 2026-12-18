@@ -115,11 +115,11 @@ export function appRouteUrl(
   return path + (search ? "?" + search : "") + (current?.hash ?? "")
 }
 
-export function readAppRoute(location: Pick<Location, "pathname" | "search">, isAdmin: boolean) {
+export function readAppRoute(location: Pick<Location, "pathname" | "search">, canManageSlack: boolean) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
   const hasGitHubReturn = params.has("github") || params.has("github_error")
-  const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
+  const slack = canManageSlack && (params.has("slack") || params.has("slack_error"))
   const slackError = slack && !hasGitHubReturn ? params.get("slack_error") || null : null
   const consumed: ReturnParam[] = ["github", "github_error"]
   if (slack) {
