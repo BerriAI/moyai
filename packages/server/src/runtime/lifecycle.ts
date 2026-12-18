@@ -53,7 +53,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
-import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { recordScheduledWakeOutcome, SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
@@ -118,7 +118,7 @@ interface TurnActor {
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
 type RunFinalization = [
   run: Run, status: "completed" | "interrupted" | "failed", text: string,
-  options?: { preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[] },
+  options?: { preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]; signInRequired?: boolean },
 ]
 
 interface Recovery {
@@ -1866,16 +1866,18 @@ export class SessionOrchestrator {
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments,
+    preserveSessionStatus, usage, submitted, segments, signInRequired,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
+    const wakePaused = await recordScheduledWakeOutcome(store, run, failed && signInRequired === true)
+    const message = wakePaused ? `Scheduled task paused after repeated sign-in failures. Sign in again, then resume it from Automations.\n\n${text}` : text
     if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
       })
-      : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
+      : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
@@ -1957,7 +1959,7 @@ export class SessionOrchestrator {
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
-        status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
+        status: "completed" | "interrupted" | "failed", text: string, completion?: RunFinalization[3],
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
@@ -2407,8 +2409,9 @@ export class SessionOrchestrator {
           }
           if (recovery) throw new RunnerDisconnected(recovery.workerId)
         }
+        const signInRequired = !submitted && error instanceof SignInRequired
         if (await finish("failed", redactTokens(error instanceof Error ? error.message : String(error), ...secrets),
-          undefined, unrestoredBinding()) && submitted && boundSession) {
+          { signInRequired }, unrestoredBinding()) && submitted && boundSession) {
           await this.interruptRunner(boundSession, run.id)
         }
       } finally {
@@ -2834,7 +2837,7 @@ export class SessionOrchestrator {
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...continuation,
     })
-    return () => this.dispatchTaskFollowup(queued)
+    return { runId: queued.run.id, dispatch: () => this.dispatchTaskFollowup(queued) }
   }
 
   private async enqueueTaskFollowup(store: Store, parent: Session) {

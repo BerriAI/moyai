@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { resumeScheduledWake } from "./session-wakes.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true,
@@ -124,6 +125,7 @@ export class AutomationService {
         sessionTitle: titles.get(w.sessionId) ?? "Session",
         prompt: w.prompt,
         dueAt: w.dueAt,
+        ...(w.pausedForSignIn && { pausedForSignIn: w.pausedForSignIn }),
         cron: w.cron,
         timezone: w.timezone,
         watch: w.watch,
@@ -230,5 +232,13 @@ export class AutomationService {
       await tx.removeWake(target.sessionId, target.id)
     })
     return true
+  }
+
+  async resumeWake(ownerId: string, wakeId: string): Promise<string> {
+    const target = (await this.store.sessionWakes({ userId: ownerId })).find(wake => wake.id === wakeId)
+    if (!target) throw serviceError(404, "Scheduled task not found")
+    const dueAt = await resumeScheduledWake(this.store, target.sessionId, wakeId, ownerId)
+    if (!dueAt) throw serviceError(409, "Scheduled task is no longer paused.")
+    return dueAt
   }
 }

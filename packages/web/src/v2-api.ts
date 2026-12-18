@@ -323,6 +323,8 @@ export const api = {
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   cancelSessionWake: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/wakes/${id}`, { method: "DELETE" }),
+  resumeSessionWake: (id: string) =>
+    req<{ dueAt: string }>(`/api/automations/wakes/${id}/resume`, { method: "POST" }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 

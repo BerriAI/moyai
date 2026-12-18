@@ -148,6 +148,7 @@ export const LiveSessionWakeSchema = z.object({
   sessionTitle: z.string(),
   prompt: z.string(),
   dueAt: z.string().nullable(),
+  pausedForSignIn: z.boolean().optional(),
   cron: z.string().optional(),
   timezone: z.string().optional(),
   watch: z.object({

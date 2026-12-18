@@ -4,6 +4,7 @@ import type { Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { wakePrefix } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export type Watch = {
@@ -33,6 +34,9 @@ export type SessionWake = {
   timezone?: string
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
+  lastRunId?: string
+  consecutiveSignInFailures?: number
+  pausedForSignIn?: boolean
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
@@ -49,11 +53,37 @@ function nextTime(expression: string, timezone: string, now: Date) {
   throw new Error("This schedule has no future occurrences.")
 }
 
-function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
-  return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
+function summary({ id, prompt, dueAt, cron, timezone, watch, slack, pausedForSignIn }: SessionWake) {
+  return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session",
+    ...(pausedForSignIn && { pausedForSignIn }),
+  }
 }
 
-type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
+type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<{ runId: string; dispatch: () => void } | undefined>
+const signInFailureLimit = 3
+
+export async function recordScheduledWakeOutcome(store: Store, run: Run, signInRequired: boolean): Promise<boolean> {
+  if (!run.operationKey.startsWith(wakePrefix)) return false
+  const wake = (await store.sessionWakes({ sessionId: run.sessionId })).find(row => row.lastRunId === run.id)
+  if (!wake?.cron || wake.pausedForSignIn) return false
+  const consecutiveSignInFailures = signInRequired ? (wake.consecutiveSignInFailures ?? 0) + 1 : 0
+  const pausedForSignIn = consecutiveSignInFailures >= signInFailureLimit
+  await store.saveWake({ ...wake, consecutiveSignInFailures, pausedForSignIn, lastRunId: undefined,
+    dueAt: pausedForSignIn ? null : wake.dueAt,
+  })
+  return pausedForSignIn
+}
+
+export async function resumeScheduledWake(store: Store, sessionId: string, id: string, ownerId: string, now = new Date()) {
+  return store.withSession(sessionId, async (tx, session) => {
+    if (session.userId !== ownerId || session.status === "archived") return null
+    const wake = (await tx.sessionWakes({ sessionId })).find(row => row.id === id && row.userId === ownerId)
+    if (!wake?.cron || !wake.pausedForSignIn || wake.teamId !== session.teamId) return null
+    const dueAt = nextTime(wake.cron, wake.timezone!, now)
+    await tx.saveWake({ ...wake, dueAt, pausedForSignIn: false, consecutiveSignInFailures: 0 })
+    return dueAt
+  })
+}
 
 // Both ticking and webhook delivery use session locks, just like messages.
 // Timers need no live sandbox. A missed interval becomes one catch-up turn.
@@ -263,8 +293,8 @@ export class SessionWakes {
         // A temporarily unavailable Slack destination is not a delivery.
         if (!start) return
         if (!next && (!wake.watch || wake.watch.once)) await tx.removeWake(current.id, wake.id)
-        else await tx.saveWake({ ...wake, dueAt: next, pending: undefined })
-        return start
+        else await tx.saveWake({ ...wake, dueAt: next, pending: undefined, ...(wake.cron && { lastRunId: start.runId }) })
+        return start.dispatch
       })
       dispatch?.()
     } catch {

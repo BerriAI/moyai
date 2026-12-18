@@ -211,4 +211,11 @@ export function registerAutomationRoutes(
       return { ok }
     })
   })
+
+  app.post("/api/automations/wakes/:id/resume", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    return handleService(reply, async () => ({ dueAt: await service.resumeWake(user.id, id) }))
+  })
 }

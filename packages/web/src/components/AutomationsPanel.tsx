@@ -71,7 +71,7 @@ export function AutomationsPanel({
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
-  const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" | "delete" | "cancel_wake" }>()
+  const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" | "delete" | "cancel_wake" | "resume_wake" }>()
   const [confirmDelete, setConfirmDelete] = React.useState<Automation>()
 
   React.useEffect(() => {
@@ -108,8 +108,10 @@ export function AutomationsPanel({
 
   const term = search.toLowerCase().trim()
   const shown = items.filter((item) => (filter === "all" || item.enabled === (filter === "active")) && `${item.name} ${item.prompt}`.toLowerCase().includes(term))
-  const shownWakes = filter === "paused" ? [] : wakes.filter((wake) => `${wake.sessionTitle} ${wake.prompt}`.toLowerCase().includes(term))
+  const shownWakes = wakes.filter((wake) => (filter === "all" || Boolean(wake.pausedForSignIn) === (filter === "paused")) &&
+    `${wake.sessionTitle} ${wake.prompt}`.toLowerCase().includes(term))
   const activeCount = items.filter((item) => item.enabled).length
+  const pausedWakeCount = wakes.filter((wake) => wake.pausedForSignIn).length
 
   async function toggle(item: Automation) {
     setBusy({ id: item.id, action: "toggle" })
@@ -161,6 +163,18 @@ export function AutomationsPanel({
     finally { setBusy(undefined) }
   }
 
+  async function resumeWake(wake: LiveSessionWake) {
+    setBusy({ id: wake.id, action: "resume_wake" })
+    setError("")
+    setNotice("")
+    try {
+      const { dueAt } = await api.resumeSessionWake(wake.id)
+      setWakes((previous) => previous.map((value) => value.id === wake.id ? { ...value, dueAt, pausedForSignIn: false } : value))
+      setNotice("Scheduled follow-up resumed.")
+    } catch (cause) { setError(errorMessage(cause)) }
+    finally { setBusy(undefined) }
+  }
+
   const hasAny = items.length > 0 || wakes.length > 0
 
   return <div className="management-panel">
@@ -176,7 +190,7 @@ export function AutomationsPanel({
           {(["all", "active", "paused"] as const).map((value) =>
             <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
-              <span>{value === "all" ? items.length + wakes.length : value === "active" ? activeCount + wakes.length : items.length - activeCount}</span>
+              <span>{value === "all" ? items.length + wakes.length : value === "active" ? activeCount + wakes.length - pausedWakeCount : items.length - activeCount + pausedWakeCount}</span>
             </button>)}
         </div>
       </div>}
@@ -239,12 +253,16 @@ export function AutomationsPanel({
                 <div className="management-row-copy">
                   <strong className="automation-name">{wake.sessionTitle}</strong>
                   <p>{wakeTriggerLabel(wake)}</p>
+                  {wake.pausedForSignIn && <p className="automation-error-note">Paused after repeated sign-in failures. Sign in again before resuming.</p>}
                   <details>
                     <summary>Instructions</summary>
                     <p>{wake.prompt}</p>
                   </details>
                 </div>
                 <div className="management-actions">
+                  {wake.pausedForSignIn && <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void resumeWake(wake)}>
+                    {action === "resume_wake" ? <Loader2 className="spinning" /> : <Play />}Resume
+                  </Button>}
                   <Button variant="ghost" size="sm" onClick={() => onOpenSession(wake.sessionId)}>
                     <ExternalLink />Open session
                   </Button>
