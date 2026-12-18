@@ -170,6 +170,8 @@ A memory-only override keeps the default `500m` CPU request for `portable-defaul
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
+For web chat attachments, set `MOYAI_INTERNAL_URL` on static runners to the Moyai server URL reachable from the runner. Include its hostname in `MOYAI_ALLOWED_GATEWAY_HOSTS` if you use an allowlist. OpenSandbox sets the internal URL automatically.
+
 For static runner pools, set `runnerBind.existingSecret` and `runnerBind.secretKey` to
 an operator-created Secret and its Ed25519 private PEM key in the server's namespace.
 Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's
@@ -230,6 +232,8 @@ Runners upload and download workspace checkpoints with short-lived signed URLs. 
 | `s3` | Default when `MOYAI_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`MOYAI_S3_REGION`) and optional endpoint (`MOYAI_S3_ENDPOINT`). No size limit from Moyai. |
 | `postgres` | Server default without a bucket; Helm default with a database and no bucket | Moyai relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
 | `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
+
+Files attached in web chat follow the same choice. With `s3` the server streams each file into the bucket under `uploads/` and reads and deletes it there, so its credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the bucket. Otherwise the files are kept in PostgreSQL. A file is read from where it was saved, so files already in PostgreSQL stay available after you add a bucket.
 
 Helm uses `Recreate` for local storage: updates cause downtime rather than letting two pods serve different local checkpoint sets. Local checkpoints do not survive pod replacement. PostgreSQL and S3 keep `RollingUpdate`.
 

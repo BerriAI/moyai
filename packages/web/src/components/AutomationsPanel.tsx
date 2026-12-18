@@ -5,11 +5,11 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
 type Trigger = "schedule" | "slack" | "webhook"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
-type Filter = "all" | "active" | "paused"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 const STARTERS = [
   { name: "Daily project update", frequency: "weekdays" as Frequency, prompt: "Review recent work in the project. Summarize completed changes, open pull requests, blockers, and the most useful next steps. Include links to the source material." },
@@ -47,7 +47,14 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
-export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations }: {
+export function AutomationsPanel({
+  search, filter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations,
+}: {
+  search: string
+  filter: AutomationFilter
+  onSearchChange: (search: string) => void
+  onFilterChange: (filter: AutomationFilter) => void
+  onClearFilters: () => void
   onOpenSession: (id: string) => void
   initialTrigger?: "slack" | "webhook"
   onInitialTriggerConsumed?: () => void
@@ -60,8 +67,6 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
-  const [search, setSearch] = React.useState("")
-  const [filter, setFilter] = React.useState<Filter>("all")
   const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
   const [open, setOpen] = React.useState(false)
   const [editing, setEditing] = React.useState<Automation | undefined>()
@@ -152,8 +157,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
       setItems((previous) => editing ? previous.map((item) => item.id === result.automation.id ? result.automation : item) : [result.automation, ...previous])
       setOpen(false)
       setNotice(`${result.automation.name} ${editing ? "updated" : "created"}.`)
-      setSearch("")
-      setFilter("all")
+      onClearFilters()
       void load()
     } catch (cause) { setFormError(errorMessage(cause)) }
     finally { setSaving(false) }
@@ -197,10 +201,10 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
-        <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
+        <SearchField value={search} onChange={onSearchChange} placeholder="Search automations" />
         <div className="management-filters" role="group" aria-label="Filter automations">
           {(["all", "active", "paused"] as const).map(value =>
-            <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+            <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
               <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
             </button>)}
@@ -210,7 +214,7 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
           description="Run a task on a schedule, Slack mention, or webhook." />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
-            <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
+            <Button variant="outline" onClick={onClearFilters}>Clear filters</Button>
           </EmptyState>
         : <div>{shown.map(item => {
           const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
