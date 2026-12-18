@@ -1,7 +1,6 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
-import { ArrowRight, ArrowUpRight, ChevronDown, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
-import { Collapsible } from "radix-ui"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -11,10 +10,10 @@ import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
 const templates = [
-  ["Custom bot", botTemplates.custom],
-  ["Review pull requests", botTemplates.reviewer],
-  ["Fix failing checks", botTemplates.ci],
-  ["Prepare an account brief", botTemplates.account],
+  [botTemplates.custom, "Describe your bot’s job in chat."],
+  [botTemplates.reviewer, "Catch regressions in pull requests."],
+  [botTemplates.ci, "Diagnose failing tests and builds."],
+  [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
 export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
@@ -37,28 +36,16 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
       {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
     </Button></>}>
     {!draft ? <div className="bot-template-grid">
-      {templates.map(([label, template]) => <article className="bot-template" key={label} aria-label={label}>
-        <header>
-          <BotAvatar bot={template} />
-          <div>
-            <h3>{label}</h3>
-            <p>{template.description || "Describe your bot’s job in chat."}</p>
-          </div>
-        </header>
-        <Collapsible.Root>
-          <div className="bot-template-actions">
-            {template.systemPrompt && <Collapsible.Trigger className="bot-template-preview" aria-label={`Preview instructions for ${template.name}`}>
-              Preview <span>instructions</span><ChevronDown size={14} aria-hidden />
-            </Collapsible.Trigger>}
-            <Button variant="outline" onClick={() => setDraft(template)}>
-              {template.name ? "Use template" : "Start from scratch"}<ArrowRight aria-hidden />
-            </Button>
-          </div>
-          {template.systemPrompt && <Collapsible.Content className="bot-instructions-preview">
-            {template.systemPrompt}
-          </Collapsible.Content>}
-        </Collapsible.Root>
-      </article>)}
+      {templates.map(([template, summary]) => {
+        const name = template.name || "Custom bot"
+        return <article className="bot-template" key={name} aria-label={name}>
+          <h3>{name}</h3>
+          <p>{summary}</p>
+          <Button variant="outline" onClick={() => setDraft(template)}>
+            {template.name ? "Use template" : "Start from scratch"}
+          </Button>
+        </article>
+      })}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="bot-identity">
