@@ -39,7 +39,7 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
   }
 
   const linked = sync?.state === "synced"
-  return <ManagementDialog open title={linked ? "Synced with Slack" : "Sync with Slack"}
+  return <ManagementDialog open title={linked ? (sync.webMessages ? "Synced with Slack" : "Slack conversation") : "Sync with Slack"}
     onOpenChange={open => { if (!open && !busy) onClose() }}
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>{linked ? "Done" : "Cancel"}</Button>
@@ -55,19 +55,21 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
     {!sync && !error && <p role="status">Checking Slack access…</p>}
     {sync?.state === "setup" && <p>Connect your Slack workspace in Integrations to continue this session in Slack.</p>}
     {sync?.state === "link" && <p>Link one Slack profile in Integrations so Moyai can identify your replies.</p>}
-    {linked && <p role="status">Reply in Slack to continue this session with its existing context.</p>}
+    {linked && <p role="status">{sync.webMessages && "Moyai posts your new web messages in this thread. "}
+      Reply in Slack to continue this session with its existing context.</p>}
     {sync?.state === "ready" && <div className="management-form">
-      <p>Moyai will post <strong>“{sync.title}”</strong> and a session link in {sync.workspace}. The web transcript stays in Moyai.</p>
+      <p>Moyai will post <strong>“{sync.title}”</strong> and a session link in {sync.workspace}. Earlier messages stay in Moyai.</p>
       <SearchSelect label="Slack destination" value={channel} disabled={busy} onChange={setChannel}
         options={[
           { value: "dm", label: "Direct message (you)", icon: <MessageSquare size={15} /> },
           ...(sync.channels ?? []).map(({ id, name }) => ({ value: id, label: `#${name}` })),
         ]} />
       {sync.channels === null && <p className="management-muted">Couldn’t load shared channels. You can still sync to your DM.</p>}
-      {channel === "dm" ? <p className="management-muted">Reply in the DM thread to continue this session.</p>
-        : <p>Replies use the session’s context and are visible to everyone in the channel. {sync.allowOrganization
+      {channel === "dm" ? <p>Your new web messages will appear in the DM thread. Reply there to continue this session.</p>
+        : <p>Everyone in the channel can see your new web messages and replies in the Slack thread. {sync.allowOrganization
           ? "Linked teammates in this channel can direct the session using your tools."
           : "Only you can direct the session unless you grant access."}</p>}
+      <p className="management-muted">Moyai’s answers to web messages stay in the web chat.</p>
     </div>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
   </ManagementDialog>

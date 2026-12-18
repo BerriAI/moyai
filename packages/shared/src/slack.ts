@@ -132,6 +132,7 @@ export interface SlackThreadMessage {
 }
 
 export interface SlackThreadPage {
+  webMessages?: boolean
   channel: string
   threadTs?: string
   senderId: string
@@ -155,7 +156,7 @@ export const SlackSyncRequest = z.object({
 export type SlackSyncRequest = z.infer<typeof SlackSyncRequest>
 export type SlackSync =
   | { state: "setup" | "link" }
-  | { state: "synced"; url: string }
+  | { state: "synced"; url: string; webMessages: boolean }
   | {
     state: "ready"; title: string; workspace: string; revision: string; allowOrganization: boolean
     channels: Array<{ id: string; name: string }> | null

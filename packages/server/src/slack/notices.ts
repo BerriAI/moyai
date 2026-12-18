@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto"
-import { WebAPIRateLimitedError } from "@slack/web-api"
+import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
 import type { Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SecretBox, TurnNotice } from "../workspace/messages.js"
+import { SignInRequired } from "../gateway/login.js"
+import { WorkspaceError, type SecretBox, type TurnNotice } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 import { recordReplyRefusal, replyInPlace, type Destination } from "./reply.js"
+import { DeliveryError } from "./delivery.js"
+import { mirrorWebMessage, webSync } from "./sync.js"
 
 interface Watch extends Destination {
+  webMessages?: number[]
   retryAt?: number
   sent?: string[]
   lease?: { id: string; until: number }
@@ -31,6 +35,29 @@ export class SlackNotices {
 
   async watch(tx: Store, runId: string, watch: Watch) {
     await watchTurn(tx, this.box, runId, watch)
+  }
+
+  // Both initial admission and live steering commit the event and its watch
+  // together. Only the authenticated web message route supplies this hook.
+  webMessage(sessionId: string, teamId: string | null) {
+    let queued: string | undefined
+    return {
+      onQueued: async (tx: Store, runId: string, seq: number) => {
+        const sync = await webSync(tx, this.box, sessionId)
+        if (!sync || (await tx.getSession(sessionId))?.teamId !== teamId) return
+        const key = `slack:turn:${runId}:watch`
+        await tx.updateGatewayGrant(key, async raw => {
+          const watch = this.box.open<Watch>(key, raw) ?? { ...sync, cursor: seq, webMessages: [] }
+          if (!watch.webMessages || watch.installation !== sync.installation || watch.linkId !== sync.linkId) return raw
+          watch.webMessages.push(seq)
+          queued = runId
+          return this.box.seal(key, watch)
+        })
+      },
+      publish: () => {
+        if (queued) void this.notify(queued, "message").catch(() => console.warn("Slack web message delivery pending"))
+      },
+    }
   }
 
   // The live receiver and restart recovery share a claim. Never hold a database
@@ -61,6 +88,7 @@ export class SlackNotices {
     })
     const heartbeat = setInterval(() => void renew().catch(() => {}), leaseMs / 2)
     let sent = false
+    let more = false
     try {
       // A muted private notice remains eligible for recovery while still relevant.
       sent = await this.send(runId, claimed, notice, renew) !== "deferred"
@@ -72,6 +100,13 @@ export class SlackNotices {
       await this.store.updateGatewayGrant(key, async raw => {
         const current = this.box.open<Watch>(key, raw)
         if (current?.lease?.id !== id) return raw
+        if (current.webMessages && claimed.webMessages) {
+          // A steer can commit during Slack I/O. Retain its sequence for recovery.
+          const through = sent ? claimed.webMessages.at(-1) : claimed.through
+          current.webMessages = current.webMessages.filter(seq => seq > (through ?? 0))
+          if (!current.webMessages.length) return null
+          more = sent
+        }
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through
@@ -84,6 +119,7 @@ export class SlackNotices {
         return this.box.seal(key, current)
       })
     }
+    if (more) await this.notify(runId, "message")
   }
 
   private async send(runId: string, watch: Watch, notice: Exclude<TurnNotice, "timeout">, renew: () => Promise<void>) {
@@ -91,6 +127,21 @@ export class SlackNotices {
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
+    if (watch.webMessages) {
+      for (const seq of watch.webMessages) {
+        try {
+          await mirrorWebMessage(this.store, this.box, this.workspace, session, runId, seq, watch, renew)
+        } catch (error) {
+          if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError || error instanceof SignInRequired ||
+            (error instanceof WorkspaceError && error.statusCode === 403))) throw error
+          await this.store.appendEvent(session.id, runId, "status", {
+            code: "slack_sync_unavailable", message: "Couldn’t confirm delivery of your web message to Slack.",
+          })
+        }
+        watch.through = seq
+      }
+      return
+    }
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
       if (watch.nativeReply && (notice === "completed" || notice === "message")) {
@@ -140,6 +191,7 @@ export class SlackNotices {
   }
 
   private async recoverRun(run: Run, watch: Watch) {
+    if (watch.webMessages) return this.notify(run.id, "message")
     if (run.finishedAt) {
       if (run.status === "failed" || run.status === "interrupted") return this.notify(run.id, run.status)
       const events = await this.store.listEvents(run.sessionId, watch.cursor)

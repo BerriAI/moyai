@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArgu
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected, deliverOnce, digestOf } from "./delivery.js"
-import { checkSyncChannel, postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
+import { checkSyncChannel, postSessionThread, slackDestinationUrl, syncChannels, webSync, webSyncKey } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
@@ -381,6 +381,17 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
+  webMessage(sessionId: string, teamId: string | null) {
+    return this.notices.webMessage(sessionId, teamId)
+  }
+
+  private async syncsWebMessages(id: string, thread: SlackThread) {
+    const sync = await webSync(this.store, this.box, id)
+    return sync?.installation === thread.installation && sync.target.senderId === thread.senderId &&
+      sync.target.channel === thread.channel && sync.target.threadTs === thread.threadTs &&
+      sync.linkId === await this.messages.profileId(thread.installation, thread.senderId)
+  }
+
   async sessionSync(owner: Pick<AuthUser, "id" | "teamId">, id: string, input?: SlackSyncRequest): Promise<SlackSync> {
     const session = await this.store.getSession(id)
     if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
@@ -394,7 +405,10 @@ export class SlackWorkspace {
     }
     const { installation, workspaceId } = settings
     const existing = await this.threadFor(session)
-    if (existing) return { state: "synced", url: slackDestinationUrl(existing.workspaceId, existing.channel, existing.threadTs) }
+    if (existing) return {
+      state: "synced", url: slackDestinationUrl(existing.workspaceId, existing.channel, existing.threadTs),
+      webMessages: await this.syncsWebMessages(id, existing),
+    }
 
     const sender = await this.messages.linkedSender(installation, session)
     if (!sender) {
@@ -403,7 +417,7 @@ export class SlackWorkspace {
     }
     const { senderId, linkId, allowOrganization } = sender
     const title = session.title.trim() || "Moyai session"
-    const revision = digestOf([installation, id, title, senderId, linkId, allowOrganization])
+    const revision = digestOf(["sync-web-messages", installation, id, title, senderId, linkId, allowOrganization])
     const changed = () => new WorkspaceError("The session or Slack account changed. Reopen Sync with Slack.", 409)
     if (input && input.revision !== revision) throw changed()
     const bot = await this.botClient(installation)
@@ -435,9 +449,15 @@ export class SlackWorkspace {
         await validate(this.store)
       })
     if (!ts) throw new WorkspaceError("Couldn’t confirm the Slack thread.", 409)
-    await this.messages.bindConversation(installation, senderId, `${channel}:${ts}`, session, validate)
+    await this.messages.bindConversation(installation, senderId, `${channel}:${ts}`, session, async tx => {
+      await validate(tx)
+      const key = webSyncKey(id)
+      await tx.updateGatewayGrant(key, async () => this.box.seal(key, {
+        installation, linkId, target: { channel, threadTs: ts, senderId },
+      }))
+    })
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
-    return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts) }
+    return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts), webMessages: true }
   }
 
   async threadFor(session: Pick<Session, "id" | "userId" | "teamId">): Promise<SlackThread | null> {
@@ -479,7 +499,8 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, threadTs, senderId, botUserId }
+    const base = { channel, threadTs, senderId, botUserId,
+      ...(await this.syncsWebMessages(session.id, thread) && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)

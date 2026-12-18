@@ -433,16 +433,15 @@ export class WorkspaceMessages {
   /** Attach a newly posted thread without taking it away from a concurrent turn or agent switch. */
   async bindConversation(
     installation: string, senderId: string, conversationId: string, session: Session,
-    validate: (tx: Store) => Promise<void>,
+    onBind: (tx: Store) => Promise<void>,
   ) {
     const key = this.conversationKey(installation, senderId, session.userId, conversationId)
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      await validate(tx)
-      if (!raw) return this.box.seal(key, { id: session.id })
-      if (this.box.open<{ id: string }>(key, raw)?.id !== session.id) {
+      if (raw && this.box.open<{ id: string }>(key, raw)?.id !== session.id) {
         throw new WorkspaceError("This thread already belongs to another session.", 409)
       }
-      return raw
+      await onBind(tx)
+      return raw ?? this.box.seal(key, { id: session.id })
     })
   }
 

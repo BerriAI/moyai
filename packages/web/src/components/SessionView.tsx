@@ -31,6 +31,7 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
   session: Session | null
+  slackDestination?: string
   sessions: Session[]
   timeline: SessionTimeline
   approvals: Approval[]
@@ -68,6 +69,7 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
+  slackDestination,
   sessions,
   timeline,
   approvals,
@@ -224,6 +226,7 @@ export function SessionView({
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
+    {slackDestination && <p className="composer-hint">Your messages also appear in {slackDestination}.</p>}
     <form className="composer" onSubmit={submit}>
       {input}
       <div className="composer-actions">

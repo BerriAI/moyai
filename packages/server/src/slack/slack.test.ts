@@ -4,12 +4,13 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { BotSchema, RunSchema } from "@moyai/shared"
-import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRequestError, WebClient } from "@slack/web-api"
+import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient } from "@slack/web-api"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { preferredModel, rememberModel } from "../session-defaults.js"
@@ -270,7 +271,7 @@ test("sync a personal web session to a DM and resume it from that thread on anot
   assert.equal(channels, null)
   const post = (channel: string) => app.inject({ method: "POST", url, headers, payload: { channel, revision } })
   for (const id of ["U3", "D2"]) assert.equal((await post(id)).statusCode, 400)
-  const result = { state: "synced", url: "https://slack.com/archives/D1/p1700100" }
+  const result = { state: "synced", url: "https://slack.com/archives/D1/p1700100", webMessages: true }
   assert.deepEqual((await post("dm")).json(), result)
   assert.deepEqual((await post("dm")).json(), result)
   assert.deepEqual((await preview()).json(), result)
@@ -282,6 +283,7 @@ test("sync a personal web session to a DM and resume it from that thread on anot
   assert.equal(starts.length, 0)
   const thread = await replica.sessionThread(user, session.id)
   assert.equal(thread.threadTs, "1700.100")
+  assert.equal(thread.webMessages, true)
   assert.deepEqual(thread.messages, [])
   await replica.handleEvent(slackEvent("continue", "im", "U2", { ts: "1700.101", threadTs: "1700.100" }))
   assert.equal(starts[0].sessionId, session.id)
@@ -289,6 +291,60 @@ test("sync a personal web session to a DM and resume it from that thread on anot
   assert.equal(starts[0].message?.source?.threadTs, "1700.100")
   await send(slackEvent("unrelated DM"))
   assert.notEqual(starts[1].sessionId, session.id)
+  const unrelated = await workspace.sessionSync(user, starts[1].sessionId)
+  assert.ok(unrelated.state === "synced" && !unrelated.webMessages)
+})
+
+test("web admission and live corrections mirror only the new authored text to the synced DM", async t => {
+  const { workspace, makeWorkspace, store, sessions, login, signIn, send, link } = await setup()
+  const replica = makeWorkspace()
+  const app = Fastify()
+  registerSessionRoutes(app, { ...config, authMode: "dev" }, store, sessions, new LiteLLMGateway(config, login).skills,
+    async () => null, workspace)
+  t.after(async () => { await app.close(); await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const session = await sessions.createSession({ userId: user.id, teamId: user.teamId })
+  const posts: Record<string, unknown>[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    if (method === "users.conversations") return { ok: true, channels: [] }
+    assert.equal(method, "chat.postMessage")
+    posts.push(body)
+    return { ok: true, channel: "D1", ts: `1700.10${posts.length}` }
+  })
+  const preview = await workspace.sessionSync(user, session.id)
+  assert.ok(preview.state === "ready")
+  await workspace.sessionSync(user, session.id, { channel: "dm", revision: preview.revision })
+  const headers = { authorization: `Bearer ${signSessionToken({
+    ...user, name: "Member", email: "member@example.test", role: "member",
+  }, config.sessionSecret)}` }
+  const submit = (content: string, operationKey: string) => app.inject({
+    method: "POST", url: `/api/sessions/${session.id}/messages`, headers, payload: { content, operationKey },
+  })
+  const text = "Check <@U3> & <!channel> in `release.md`"
+  const first = await submit(text, "first")
+  assert.equal(first.statusCode, 202)
+  const run = first.json().run
+  assert.equal((await submit(text, "first")).json().deduplicated, true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(posts[1], {
+    channel: "D1", thread_ts: "1700.101", text: `You · Moyai web\n${text}`, mrkdwn: false,
+    parse: "none", unfurl_links: false, unfurl_media: false,
+  })
+
+  await store.updateSession(session.id, { status: "running", sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+  await store.updateRun(run.id, { status: "running", sandboxId: "sandbox", finishedAt: null })
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  assert.equal((await submit("also check staging", "steer")).json().steered, true)
+  await submit("also check staging", "steer")
+  await store.appendEvent(session.id, run.id, "assistant_message", { text: "private answer" })
+  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  await Promise.all([workspace.recover(), replica.recover()])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(posts.slice(1).map(post => post.text), [`You · Moyai web\n${text}`, "You · Moyai web\nalso check staging"])
+  const events = await store.listEvents(session.id)
+  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), ["1700.102", "1700.103"])
+  assert.equal(events.filter(e => e.kind === "user_message").length, 2)
 })
 
 test("channel sync checks both memberships, restricts session access and accepts unmentioned follow-ups", async t => {
@@ -333,6 +389,72 @@ test("channel sync checks both memberships, restricts session access and accepts
   assert.equal(starts[0].sessionId, session.id)
   assert.equal(starts[0].message?.source?.channel, "C1")
   assert.equal((await store.listSessions()).filter(s => s.status !== "archived").length, 1)
+})
+
+test("web message recovery respects the original thread, current membership and delivery receipts", async t => {
+  const { workspace, makeWorkspace, sessions, store, signIn, send, link, starts } = await setup()
+  const replica = makeWorkspace()
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const session = await sessions.createSession({ userId: user.id, teamId: user.teamId })
+  const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
+    is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
+  const posted: string[] = []
+  let member = true
+  let limited = true
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    if (method === "users.conversations") return { ok: true, channels: [room] }
+    if (method === "conversations.info") return { ok: true, channel: room }
+    if (method === "conversations.members") return { ok: true, members: member ? ["U2"] : [] }
+    assert.equal(method, "chat.postMessage")
+    assert.equal(body.channel, room.id)
+    if (!body.thread_ts) return { ok: true, channel: room.id, ts: "1700.100" }
+    assert.equal(body.thread_ts, "1700.100")
+    if (limited) {
+      limited = false
+      throw new WebAPIRateLimitedError(0)
+    }
+    posted.push(String(body.text))
+    if (String(body.text).endsWith("unknown")) throw new Error("Lost acknowledgement")
+    return { ok: true, channel: room.id, ts: `1700.10${posted.length}` }
+  })
+  const queue = async (id: string, text: string) => {
+    const runId = randomUUID()
+    const now = new Date().toISOString()
+    await store.createRun(RunSchema.parse({
+      id: runId, sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "private execution prompt",
+      modelId: session.modelId, harnessId: session.harnessId, writerEpoch: 1, startedAt: now, finishedAt: now,
+    }))
+    const event = await store.appendEvent(id, runId, "user_message", { text, userId: user.id })
+    await workspace.webMessage(id, user.teamId).onQueued(store, runId, event.seq)
+  }
+  await queue(session.id, "before sync")
+  const preview = await workspace.sessionSync(user, session.id)
+  assert.ok(preview.state === "ready")
+  await workspace.sessionSync(user, session.id, { channel: room.id, revision: preview.revision })
+  await queue(session.id, "after sync")
+  await replica.recover()
+  assert.deepEqual(posted, [])
+  await Promise.all([workspace.recover(), replica.recover()])
+  await queue(session.id, "unknown")
+  await replica.recover()
+  await workspace.recover()
+  assert.deepEqual(posted, ["Session owner · Moyai web\nafter sync", "Session owner · Moyai web\nunknown"])
+
+  await queue(session.id, "left channel")
+  member = false
+  await replica.recover()
+  member = true
+  await send(slackEvent("unrelated DM"))
+  await queue(starts.at(-1)!.sessionId, "a session originally started in Slack")
+  await queue(session.id, "thread moved")
+  const { installation } = (await workspace.current())!
+  await workspace.messages.rebindConversation(installation, "U2", user.id, "C1:1700.100", session.id, "another")
+  await replica.recover()
+  assert.equal(posted.length, 2)
+  const events = await store.listEvents(session.id)
+  assert.equal(events.filter(e => e.payload.code === "slack_sync_unavailable").length, 3)
 })
 
 test("a sync retry reuses the Slack receipt after a failed binding and rejects stale account links", async t => {
