@@ -316,6 +316,23 @@ describe("built web delivery", () => {
     }
   })
 
+  it("serves the SPA for page deep links and dotted IDs without swallowing reserved paths", async t => {
+    const { server, html } = await fixture(t)
+    for (const url of [
+      "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
+    ]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200, url)
+      assert.equal(response.body, html, url)
+    }
+    for (const url of ["/api/missing.1", "/hooks/missing.1", "/v1/missing.1", "/assets/missing.1"]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 404, url)
+      assert.notEqual(response.body, html, url)
+    }
+  })
+
   it("marks missing asset chunks no-store so CDNs never cache rollout 404s", async t => {
     const { server } = await fixture(t)
     const missing = await server.app.inject({

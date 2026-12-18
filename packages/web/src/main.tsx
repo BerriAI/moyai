@@ -8,11 +8,10 @@ import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
-import { Sidebar, type NavTab } from "./components/Sidebar"
+import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
-import type { BoardScope } from "./components/kanbanState"
+import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
-import type { SettingsSection } from "./components/Settings"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
@@ -30,7 +29,9 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { buildSessionUrl, parseSessionId, parseSlackReturn, readSlackReturn } from "./sessionRoute"
+import { appRouteUrl, defaultRoute, readAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./appRoute"
+import { EmptyState, PanelHeader } from "./components/ManagementUI"
+import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -42,44 +43,48 @@ import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, t
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
+const defaultBoardScope: BoardScope = { kind: "view", view: "all" }
+
+function replaceRouteUrl(url: string) {
+  if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
+}
 
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const [githubReturn, setGitHubReturn] = React.useState(() => {
-    const params = new URLSearchParams(window.location.search)
-    return { result: params.get("github"), error: params.get("github_error") }
-  })
+  const isAdmin = account?.role === "admin"
+  const [initialRoute] = React.useState(() => readAppRoute(location, isAdmin))
+  const [route, setRoute] = React.useState(initialRoute.route)
+  const routeRef = React.useRef(route)
+  const activeTab = route.tab
+  const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
+  const lastBoardScope = React.useRef(boardScope)
+  const lastSettingsSection = React.useRef<SettingsSection>(route.tab === "settings" ? route.section : "profile")
+  const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
+  const [githubReturn, setGitHubReturn] = React.useState(initialRoute.github)
+  const [slackError, setSlackError] = React.useState(initialRoute.slackError)
+  const clearSlackError = React.useCallback(() => {
+    const current = routeRef.current
+    if (current.tab === "settings" && current.section === "slack") {
+      replaceRouteUrl(appRouteUrl(current, location, ["slack_error"]))
+    }
+    setSlackError(null)
+  }, [])
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
-  const [boardScope, setBoardScope] = React.useState<BoardScope>({ kind: "view", view: "all" })
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const slackReturn = React.useMemo(() => {
-    const params = new URLSearchParams(window.location.search)
-    return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
-  }, [account])
-  const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
-    githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
-  const [settingsSection, setSettingsSection] = React.useState<SettingsSection>(() =>
-    githubReturn.result || githubReturn.error ? "github" : slackReturn ? "slack" : "profile")
-  React.useEffect(() => {
-    const url = new URL(window.location.href)
-    if (!url.searchParams.has("github") && !url.searchParams.has("github_error")) return
-    url.searchParams.delete("github")
-    url.searchParams.delete("github_error")
-    window.history.replaceState(window.history.state, "", url)
-  }, [])
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
+  const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
     id: string | null
     pendingSkill?: SkillRef
-  }>(() => ({ id: parseSessionId(window.location.pathname) }))
+  }>(() => ({ id: route.tab === "sessions" ? route.sessionId : null }))
   const activeSessionIdRef = React.useRef(activeSessionId)
   const creationGeneration = React.useRef(0)
   const setChat = React.useCallback((chat: { id: string | null; pendingSkill?: SkillRef }) => {
@@ -89,26 +94,44 @@ function App({ account, onAccountChange }: {
   }, [])
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
+  const applyRoute = React.useCallback((next: AppRoute, pendingSkill?: SkillRef) => {
+    if (next.tab === "sessions") {
+      setChat({ id: next.sessionId, pendingSkill })
+    } else if (routeRef.current.tab === "sessions") {
+      creationGeneration.current++
+      setChat({ id: activeSessionIdRef.current })
+    }
+    if (next.tab === "board") lastBoardScope.current = next.scope
+    if (next.tab === "settings") lastSettingsSection.current = next.section
+    if (next.tab === "skills" && !next.skillName) lastSkillQuery.current = next.q
+    routeRef.current = next
+    setRoute(next)
+    setMobileOpen(false)
+  }, [setChat])
+  const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef }) => {
+    const url = appRouteUrl(next)
+    if (url !== appRouteUrl(routeRef.current)) {
+      if (options?.replace) replaceRouteUrl(url)
+      else history.pushState(null, "", url)
+    }
+    applyRoute(next, options?.pendingSkill)
+  }, [applyRoute])
   const navigateSession = React.useCallback((
     id: string | null,
     options?: { replace?: boolean; pendingSkill?: SkillRef },
   ) => {
-    setChat(options?.pendingSkill ? { id, pendingSkill: options.pendingSkill } : { id })
-    const nextUrl = buildSessionUrl(window.location.href, id)
-    if (!nextUrl) return
-    if (options?.replace) {
-      window.history.replaceState(window.history.state, "", nextUrl)
-    } else {
-      window.history.pushState(window.history.state, "", nextUrl)
+    if (options?.replace && routeRef.current.tab !== "sessions") {
+      setChat({ id })
+      return
     }
-  }, [setChat])
+    navigate({ tab: "sessions", sessionId: id }, options)
+  }, [navigate, setChat])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
     const targetId = selected ? (selected.botId && !selected.botPersonalTools ? null : selected.id) : (sessionLoadError ? null : activeSessionId)
     navigateSession(targetId, { pendingSkill: skill })
-    setActiveTab("sessions")
   }
   React.useEffect(() => {
     if (pendingSkill && activeSession?.id === activeSessionId && activeSession.botId && !activeSession.botPersonalTools) {
@@ -207,35 +230,49 @@ function App({ account, onAccountChange }: {
     return detail
   }, [])
 
-  React.useEffect(() => {
-    if (!activeSessionIdRef.current) return
-    const canonical = buildSessionUrl(window.location.href, activeSessionIdRef.current)
-    if (canonical) window.history.replaceState(window.history.state, "", canonical)
-  }, [])
+  React.useLayoutEffect(() => {
+    replaceRouteUrl(appRouteUrl(routeRef.current, location, initialRoute.consumed))
+  }, [initialRoute])
+
+  React.useLayoutEffect(() => {
+    const current = routeRef.current
+    const resolved = resolveBoardRoute(current, foldersLoaded ? folders : undefined)
+    if (resolved !== current) navigate(resolved, { replace: true })
+  }, [folders, foldersLoaded, navigate, route])
 
   React.useEffect(() => {
     const onPopState = () => {
-      setChat({ id: parseSessionId(window.location.pathname) })
-      setActiveTab("sessions")
-      setMobileOpen(false)
+      const { route: restored, consumed, github, slackError } = readAppRoute(location, isAdmin)
+      if (github.result !== null || github.error !== null) setGitHubReturn(github)
+      setSlackError(slackError)
+      replaceRouteUrl(appRouteUrl(restored, location, consumed))
+      applyRoute(restored)
     }
     window.addEventListener("popstate", onPopState)
     return () => window.removeEventListener("popstate", onPopState)
-  }, [setChat])
+  }, [applyRoute, isAdmin])
 
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
-    setActiveTab(tab)
+    if (routeRef.current.tab === tab) return
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", agent: null })
+    else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
+    else navigate(defaultRoute(tab))
   }
 
   const selectSession = (id: string | null) => {
     navigateSession(id)
-    setMobileOpen(false)
   }
 
   function openSettings(section: SettingsSection) {
-    setSettingsSection(section)
-    selectTab("settings")
+    navigate({ tab: "settings", section })
+  }
+  const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
+    if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
+  }, [navigate])
+  function selectBoardScope(scope: BoardScope) {
+    const current = routeRef.current
+    if (current.tab === "board") navigate({ ...current, scope })
   }
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
@@ -251,6 +288,7 @@ function App({ account, onAccountChange }: {
         accept,
         (nextSessions, nextFolders) => {
           setFolders(nextFolders)
+          setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(nextSessions)
           onSessionsAppliedRef.current?.()
@@ -588,7 +626,7 @@ function App({ account, onAccountChange }: {
           }
         }}
         boardScope={boardScope}
-        onSelectBoardScope={setBoardScope}
+        onSelectBoardScope={selectBoardScope}
         onMoveSessionToFolder={async (sessionId, folderId) => {
           try {
             await api.editSession(sessionId, { folderId })
@@ -615,7 +653,7 @@ function App({ account, onAccountChange }: {
       <main className="main" inert={mobileOpen}>
         <div className="mobile-menu">
           <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
-          <MoyaiBrand onClick={() => { selectTab("sessions"); selectSession(null) }} />
+          <MoyaiBrand onClick={() => selectSession(null)} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
@@ -656,7 +694,7 @@ function App({ account, onAccountChange }: {
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
-            onViewBots={() => setActiveTab("bots")}
+            onViewBots={() => selectTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
@@ -713,7 +751,7 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
-        {activeTab === "board" && (
+        {route.tab === "board" && (
           <KanbanBoard
             sessions={sessions}
             folders={folders}
@@ -725,56 +763,91 @@ function App({ account, onAccountChange }: {
             signedIn={Boolean(account)}
             scope={boardScope}
             sidebarCollapsed={boardCollapsed}
-            onSelectScope={setBoardScope}
+            onSelectScope={selectBoardScope}
+            search={route.q}
+            harnessFilter={route.agent}
+            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
+            onHarnessFilterChange={agent => navigate({ ...route, agent })}
+            onClearFilters={() => navigate({ ...route, q: "", agent: null }, { replace: !route.agent })}
             onOpenSession={(id) => {
-              setActiveTab("sessions")
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
             onOrganized={() => refreshSessions().catch(() => {})}
+            onFolderCreated={folder => {
+              setFolders(current => current.some(item => item.id === folder.id) ? current : [...current, folder])
+              void refreshSessions().catch(() => {})
+            }}
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
-        {activeTab === "bots" && (
+        {route.tab === "skills" && account?.skillsEnabled && (
+          <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
+            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+            onPreviewChange={skillName => navigate({ tab: "skills", skillName, q: skillName ? "" : lastSkillQuery.current })} />
+        )}
+        {route.tab === "skills" && !account?.skillsEnabled && (
+          <div className="management-panel skills-panel"><div className="panel-content">
+            <PanelHeader title="Skills" />
+            <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
+          </div></div>
+        )}
+        {route.tab === "bots" && (
           <BotsPanel
             accountId={accountId}
+            search={route.q}
+            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
-              setActiveTab("sessions")
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
           />
         )}
-        {activeTab === "automations" && (
+        {route.tab === "automations" && (
           <AutomationsPanel
+            search={route.q}
+            filter={route.filter}
+            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
+            onFilterChange={filter => navigate({ ...route, filter })}
+            onClearFilters={() => {
+              const current = routeRef.current
+              if (current.tab === "automations") {
+                navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
+              }
+            }}
             initialTrigger={automationTrigger}
             onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
-            onNavigateIntegrations={() => setActiveTab("integrations")}
+            onNavigateIntegrations={() => selectTab("integrations")}
             onOpenSession={(id) => {
-              setActiveTab("sessions")
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
           />
         )}
-        {activeTab === "integrations" && (
+        {route.tab === "integrations" && (
           <IntegrationsPanel
+            query={route.q}
+            category={route.category}
+            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+            onCategoryChange={(category, options) => navigate(
+              { ...route, category, q: options?.clearQuery ? "" : route.q },
+              { replace: category === route.category },
+            )}
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
+            onCreateAutomation={(provider) => { setAutomationTrigger(provider); selectTab("automations") }}
           />
         )}
-        {activeTab === "settings" && account && (
+        {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
-            <Settings account={account} onAccountChange={onAccountChange} section={settingsSection} onSelectSection={setSettingsSection}
+            <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
+              onReplaceSection={replaceSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {
-                setActiveTab("sessions")
                 navigateSession(id)
                 void refreshSessions().catch(() => {})
               }}
@@ -787,6 +860,7 @@ function App({ account, onAccountChange }: {
                 })
               }}
               githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+              slackError={slackError} onSlackReturnHandled={clearSlackError}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
         )}

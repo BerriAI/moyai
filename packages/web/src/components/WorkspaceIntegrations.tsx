@@ -6,7 +6,11 @@ import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 import { SlackAccess } from "./SlackAccount"
 
-export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolChoice?: boolean }) {
+export default function WorkspaceIntegrations({ allowToolChoice, returnError, onReturnHandled }: {
+  allowToolChoice?: boolean
+  returnError: string | null
+  onReturnHandled: () => void
+}) {
   const [status, setStatus] = React.useState<SlackStatus>()
   const [error, setError] = React.useState("")
   const [dialog, setDialog] = React.useState<"connect" | "disconnect" | null>(null)
@@ -21,17 +25,13 @@ export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolCh
     finally { setLoading(false) }
   }
   React.useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    const oauthError = params.get("slack_error")
-    if (oauthError) setError(oauthError)
-    if (oauthError || params.has("slack")) {
-      params.delete("slack")
-      params.delete("slack_error")
-      const next = params.toString()
-      window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`)
-    }
-    void refresh(Boolean(oauthError))
+    void refresh()
   }, [])
+  React.useEffect(() => {
+    if (!returnError) return
+    setError(returnError)
+    onReturnHandled()
+  }, [returnError, onReturnHandled])
 
   async function installToSlack() {
     setInstalling(true)
