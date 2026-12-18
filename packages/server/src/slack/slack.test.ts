@@ -285,7 +285,12 @@ async function webChat(t: import("node:test").TestContext) {
     return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
   })
   const { installation } = (await workspace.current())!
-  return { ...ctx, installation, replica, session, preview, sync, submit, posts, controls }
+  async function queue(text: string, id = session.id) {
+    const { run } = await ctx.turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })
+    const event = await store.appendEvent(id, run.id, "user_message", { text, userId: user.id })
+    await (await workspace.webMessage(id, user.teamId))?.onQueued(store, run.id, event.seq)
+  }
+  return { ...ctx, installation, replica, session, preview, sync, submit, posts, controls, queue }
 }
 
 for (const channel of ["dm", "C1"]) {
@@ -359,12 +364,7 @@ test("web admission and live corrections mirror only the new authored text to th
 })
 
 test("web delivery recovers transient failures, respects membership and never repeats an uncertain post", async t => {
-  const { workspace, replica, store, turns, session, send, starts, installation, preview, sync, posts, controls } = await webChat(t)
-  async function queue(text: string, id = session.id) {
-    const { run } = await turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })
-    const event = await store.appendEvent(id, run.id, "user_message", { text, userId: user.id })
-    await (await workspace.webMessage(id, user.teamId))?.onQueued(store, run.id, event.seq)
-  }
+  const { workspace, replica, store, session, send, starts, installation, preview, sync, posts, controls, queue } = await webChat(t)
   await queue("before sync")
   await sync("C1", (await preview()).revision)
   await queue("after sync")
@@ -412,6 +412,36 @@ test("reopening after a failed bind or changed profile restores sharing only in 
   assert.equal((await sync(renew.resume, renew.revision)).json().webMessages, true)
   await send(slackEvent("unlink"))
   assert.equal((await sync("C1", renew.revision)).statusCode, 409)
+  assert.equal(posts.length, 1)
+})
+
+test("a paused Slack thread keeps web messages in Moyai, tells the owner and shares again after a mention", async t => {
+  const { workspace, store, session, send, installation, preview, sync, posts, queue } = await webChat(t)
+  await sync("C1", (await preview()).revision)
+  const reply = (ts: string, text: string, type?: string) => slackEvent(text, "channel", "U2", { ts, threadTs: "1700.101", type })
+  await send(reply("1700.102", "continue", "message"))
+  await send(reply("1700.103", "sleep"))
+  assert.equal(await workspace.steering.asleep(installation, "C1", "1700.101"), true)
+  await queue("while paused")
+  await workspace.recover()
+  assert.equal(posts.length, 1)
+  const paused = (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
+  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused"])
+  assert.match(String(paused[0].payload.message), /paused/)
+  await send(reply("1700.104", "wake up"))
+  await queue("after the mention")
+  await workspace.recover()
+  assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter the mention"])
+})
+
+test("an account with a second linked Slack profile can renew sharing in the thread its first profile synced", async t => {
+  const { workspace, send, link, installation, sync, preview, posts } = await webChat(t)
+  await sync("C1", (await preview()).revision)
+  await workspace.messages.setPreferences(installation, user, { allowChannelTools: true })
+  await link((await send(slackEvent("link", "im", "U3")))!.split("`")[1], false)
+  const renew = await preview()
+  assert.equal(renew.resume, "C1")
+  assert.equal((await sync(renew.resume, renew.revision)).json().webMessages, true)
   assert.equal(posts.length, 1)
 })
 

@@ -967,16 +967,18 @@ export class PostgresStore implements Store {
     this.listenerReconnectTimer.unref()
   }
 
+  // A transaction already holds a connection. Waiting for a second one can exhaust the pool.
   async getGatewayGrant(userId: string): Promise<string | null> {
-    const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
+    const result = await this.db.execute<{ encrypted: string }>(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
     return result.rows[0]?.encrypted ?? null
   }
 
   async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
     const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
     const pattern = `${escape(prefix)}%${escape(suffix)}`
-    const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
-    return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
+    const result = await this.db.execute<{ user_id: string; encrypted: string }>(
+      sql`SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE ${pattern}`)
+    return result.rows.map(row => ({ key: row.user_id, encrypted: row.encrypted }))
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {

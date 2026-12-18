@@ -452,7 +452,7 @@ export class SlackWorkspace {
         throw new WorkspaceError("Couldn’t verify access to the original Slack channel. Try again.", 409)
       }
       if ((await this.current())?.installation !== installation ||
-        (await this.messages.linkedSender(installation, session))?.linkId !== linkId) throw changed()
+        (await this.messages.linkedSender(installation, session, existing?.senderId))?.linkId !== linkId) throw changed()
       return { state: "ready", workspace: settings.workspace ?? workspaceId, title, revision, allowOrganization, channels, resume }
     }
 

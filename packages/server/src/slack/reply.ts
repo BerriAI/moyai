@@ -16,6 +16,7 @@ export type ReplyRefusal =
   | "conversation_unlinked"
   | "channel_access"
   | "sender_unlinked"
+  | "thread_paused"
 
 export interface Destination {
   managedBotId?: string
@@ -47,7 +48,8 @@ export async function recordReplyRefusal(
       return false
     }
     await tx.appendEvent(session.id, runId, "status", {
-      message: watch.webMessages ? "Your web message could not be shared with this Slack thread."
+      message: reason === "thread_paused" ? "Replies are paused in this Slack thread, so your web message was not shared. Mention the bot there to resume."
+        : watch.webMessages ? "Your web message could not be shared with this Slack thread."
         : "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
       code: "reply_refused",
       reason,
@@ -202,6 +204,11 @@ export async function replyInPlace(
         if (refused) throw new WorkspaceError("Slack delivery refused.", 403)
         await renew()
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
+        // A muted answer stays in the session. The owner must learn that their own message was not shared.
+        if (asleep && watch.webMessages) {
+          refused = "thread_paused"
+          throw new WorkspaceError("Slack delivery refused.", 403)
+        }
       })
       if (sent.ts && target.threadTs) {
         await store.withSession(session.id, async tx => {
