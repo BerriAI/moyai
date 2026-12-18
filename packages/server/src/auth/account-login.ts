@@ -133,8 +133,9 @@ export class AccountLogin implements DelegatedGatewayLogin {
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     const password = await this.passwordAccount(userId, revision)
-    if (this.gateway) {
-      const connection = await this.gateway.current()
+    const gateway = this.gateway
+    if (gateway) {
+      const connection = await gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
       if (isDirectProvider(connection.url)) {
         const headers = new Headers(init.headers)
@@ -142,14 +143,17 @@ export class AccountLogin implements DelegatedGatewayLogin {
         if (headers.get("user-agent") === "Moyai") headers.delete("user-agent")
         init = { ...init, headers }
       }
+      const request = () => withUpstreamRequest(
+        signal => gateway.request(connection, path, { ...init, signal }), init.signal, onUpstreamRequest,
+      )
       if (connection.method === "service-account") {
         if (!password) {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.gateway.request(connection, path, init, onUpstreamRequest)
+        return request()
       }
-      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init, onUpstreamRequest)
+      if (password && connection.original && connection.token) return request()
       if (password) {
         throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
