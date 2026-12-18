@@ -176,7 +176,7 @@ for (const rejectCatalog of [false, true]) {
       runnerEnv = env
       return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
     })
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test" })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test", initiator: { source: "web", userId } })
     const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
     await allocationStarted.promise
     const overlapped = await Promise.race([catalogStarted.promise.then(() => true), delay(100, false)])
@@ -192,7 +192,9 @@ for (const rejectCatalog of [false, true]) {
     assert.equal(submit.mock.callCount(), rejectCatalog ? 0 : 1)
     if (rejectCatalog) assert.match(completed?.error ?? "", /GitHub could not be reached/)
     else {
-      assert.ok(runnerEnv?.GH_TOKEN === newToken && runnerEnv.GITHUB_TOKEN === newToken, "runner received stale credentials")
+      assert.ok(runnerEnv)
+      assert.equal(runnerEnv.GH_TOKEN, undefined)
+      assert.equal(runnerEnv.GITHUB_TOKEN, undefined)
       assert.deepEqual(JSON.parse(runnerEnv.MOYAI_GIT_COMMITTER!),
         { name: "test-account", email: "42+test-account@users.noreply.github.com" })
     }
@@ -264,8 +266,9 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     return new Response([...compaction, { type: "complete", text: "Warm turn worked" }]
       .map(event => JSON.stringify(event) + "\n").join(""))
   })
-  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const principal = { source: "web" as const, userId: session.userId }
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test", initiator: principal })
   const executing = execute(run.id)
   await allocating
   const overlapped = await Promise.race([githubStarted.then(() => true), delay(100, false, { ref: false })])
@@ -290,7 +293,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
     assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
   }
-  const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up" })
+  const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up", initiator: principal })
   warmFollowUp = followUp.id
   await execute(followUp.id)
   assert.equal((await store.getRun(followUp.id))?.status, "completed")
@@ -301,7 +304,7 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     ["tool_result", "compact", undefined, false],
   ])
   warmFollowUp = undefined
-  const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume" })
+  const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume", initiator: principal })
   await store.markSubmitted(reattach.id, "test-scope", false)
   reattachRun = reattach.id
   await execute(reattach.id)
@@ -682,7 +685,8 @@ it(failure === "fresh-prompt-disconnect"
     }
     return Response.json({})
   })
-  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test",
+    initiator: { source: "web", userId: session.userId } })
   const cancelled = new AbortController()
   const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" } as const
   const executing = sessions.recoverTurn(command, cancelled.signal)

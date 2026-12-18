@@ -113,13 +113,23 @@ function integerField(value: unknown, key: string) {
   if (typeof candidate === "number" && Number.isSafeInteger(candidate)) return candidate
 }
 
+const FAILURE_SIGNAL_WINDOW = 4096
+
 export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
   private streamedDelta = false
+  private tail?: string
+
+  constructor(retainTail = false) {
+    if (retainTail) this.tail = ""
+  }
+
+  get failureTail() { return this.tail }
 
   append(data: string) {
+    if (this.tail !== undefined) this.tail = (this.tail + data.slice(-FAILURE_SIGNAL_WINDOW)).slice(-FAILURE_SIGNAL_WINDOW)
     if (this.truncated || !data) return
     const limit = TOOL_ACTIVITY_LIMITS.output
     this.buffer ??= Buffer.alloc(limit)
@@ -144,6 +154,7 @@ export class ToolActivityOutput {
     if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
+      if (this.tail !== undefined) this.tail = ""
     }
     this.append(data)
   }
@@ -247,6 +258,46 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   }
   const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
+}
+
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}, permissionDenial?: string) {
+  if (permissionDenial) return "permission denied"
+  const raw = update.rawOutput
+  const error = field(raw, "error")
+  const signals = [
+    typeof raw === "string" ? raw : undefined,
+    typeof error === "string" ? error : textField(error, "message"),
+    textField(raw, "message"),
+    textField(raw, "stderr"),
+  ]
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type === "content" && block.content?.type === "text") signals.push(textField(block.content, "text"))
+  }
+  const rawContent = field(raw, "content")
+  if (Array.isArray(rawContent)) {
+    for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      if (field(block, "type") === "text") signals.push(textField(block, "text"))
+    }
+  }
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
+  for (const signal of signals) {
+    const text = signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+    if (!text) continue
+    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
+    if (httpStatus) return `HTTP ${httpStatus}`
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return "permission denied"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "request timed out"
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return "request cancelled"
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return "invalid arguments"
+    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return "not found"
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return "rate or quota limit exceeded"
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "network error"
+  }
+  return "tool call failed"
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -443,6 +494,7 @@ export function gatewayMcpServers(
 // Only the runner can supply these endpoints, after parsing the wire request.
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
+  onApprovalExpiry?: (approvalId: string, acknowledge?: () => void) => void
   steering?: TurnSteering
   inputImages?: InputImage[]
   computer?: LocalServer
@@ -1396,8 +1448,9 @@ export class AcpBridge {
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
+        const isHermes = req.harness.command === "hermes"
         const useGatewayRelay = isAntigravity || Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || (prewarmEligible && this.prepared.has(req.harness.id))))
+          (moyaiGateway && (!turnScoped || isHermes))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -1455,9 +1508,11 @@ export class AcpBridge {
           prewarmRejection = reason
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
+        let retryWithoutPrewarm = false
         for (let attempt = 0; ; attempt++) {
           const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
-            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible, relayBase, leaseGit)
+            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
+            relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           if (relaySecret) addSecret?.(relaySecret)
@@ -1519,6 +1574,7 @@ export class AcpBridge {
           }
           const activeApprovalSpans = new Map<string, Span>()
           const pending = new Set<string>()
+          const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }
           let thoughtEmitted = ""
           let thoughtTimer: NodeJS.Timeout | undefined
@@ -1614,6 +1670,19 @@ export class AcpBridge {
               if (update.sessionUpdate === "tool_call") flushThought()
               const callId = update.toolCallId
               if (typeof callId !== "string" || !callId || callId.length > 256) return
+              if (update.sessionUpdate === "tool_call_update" && update.status === "failed") {
+                const approval = hermesApprovals.get(callId)
+                if (approval && this.resolveApproval(approval.id, false)) {
+                  const approvalId = approval.id
+                  approval.expired = true
+                  const span = activeApprovalSpans.get(approvalId)
+                  activeApprovalSpans.delete(approvalId)
+                  span?.setStatus({ code: SpanStatusCode.ERROR, message: "ACP permission request expired" })
+                  span?.end()
+                  req.onApprovalExpiry?.(approvalId, approval.release)
+                  emit({ type: "approval_expired", approvalId })
+                }
+              }
               const computerName = computerToolName(
                 typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "",
                 { rawInput: update.rawInput },
@@ -1632,7 +1701,7 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const stderrBuffer = computerName ? undefined : new ToolActivityOutput()
+                const stderrBuffer = computerName ? undefined : new ToolActivityOutput(true)
                 const inlineOutput = computerName ? undefined : new ToolActivityOutput()
                 const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, stderrBuffer, inlineOutput)
                 const name = computerName ?? activityText(
@@ -1703,18 +1772,24 @@ export class AcpBridge {
                 return
               }
               const isError = update.status === "failed"
+              const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
+                ? claudePermissionDenial(update) : undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
                   tool.progressTimer = undefined
                 }
                 activeTools.delete(callId)
-                tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
+                if (isError) {
+                  const reason = toolCallFailureReason(update, tool, denial)
+                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                  tool.span.recordException({ message: reason })
+                } else {
+                  tool.span.setStatus({ code: SpanStatusCode.OK })
+                }
                 tool.span.end()
               }
-              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
-                ? claudePermissionDenial(update) : undefined
-              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              const details = denial && !tool?.details?.output ? { ...tool?.details, output: denial } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
@@ -1726,6 +1801,11 @@ export class AcpBridge {
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
               pending.add(approvalId)
+              const callId = params.toolCall.toolCallId
+              // Hermes can resume on its own timeout before its ACP failure notification arrives.
+              const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),
+                expired: false } : undefined
+              if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
               const approvalSpan = getRunnerTracer().startSpan(
                 "moyai.runner.approval",
@@ -1754,6 +1834,10 @@ export class AcpBridge {
                   ? { outcome: "selected", optionId: once.optionId }
                   : { outcome: "cancelled" } }
               } finally {
+                if (tracked) {
+                  if (hermesApprovals.get(callId) === tracked) hermesApprovals.delete(callId)
+                  if (!tracked.expired) tracked.release?.()
+                }
                 pending.delete(approvalId)
                 if (pending.size === 0) resetPromptTimeout()
               }
@@ -1875,13 +1959,24 @@ export class AcpBridge {
                 let attachedMcp = Boolean(entry.earlyAttach)
                 if (!attachedMcp && preparedClaudeNeedsMcp && entry.relay && init?._meta?.moyaiPreparedMcp === true) {
                   const names = mcpServers.map(server => server.name).sort()
-                  const result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
-                    () => agent.request<{ attached: boolean; servers?: string[] }>("_moyai/attach_prepared_mcp", {
-                      sessionId: preparedSession.sessionId, mcpServers,
-                    }).catch((error: unknown) => {
-                      if ((error as { code?: number } | null)?.code === -32601) return { attached: false } as const
-                      throw error
-                    }))
+                  let result: { attached: boolean; servers?: string[] }
+                  try {
+                    result = await withRunnerSpan("moyai.runner.acp.attach_prepared_mcp", {},
+                      () => agent.request<typeof result>("_moyai/attach_prepared_mcp", {
+                        sessionId: preparedSession.sessionId, mcpServers,
+                      }).catch((error: unknown) => {
+                        if ((error as { code?: number } | null)?.code === -32601) return { attached: false }
+                        throw new Error("Prepared MCP attachment failed")
+                      }))
+                  } catch (error) {
+                    signal.throwIfAborted()
+                    if (this.closed) throw error
+                    const message = "Could not attach MCP servers to the prepared session. Starting a fresh session; some tools may be unavailable."
+                    console.warn(`[moyai-runner] ${message} run=${req.runId}`)
+                    emit({ type: "status", message })
+                    retryWithoutPrewarm = true
+                    return false
+                  }
                   if (result?.attached !== false) {
                     if (result?.attached !== true || !Array.isArray(result.servers) ||
                       !isDeepStrictEqual([...result.servers].sort(), names)) {
@@ -2003,7 +2098,8 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http ? backgroundWaitInstructions(req.harness.command) : null,
+                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
+                      ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,

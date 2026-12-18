@@ -381,7 +381,8 @@ async function queuedTurnFixture(t: TestContext) {
   )
   const session = await sessions.createSession({ userId: "owner", harnessId: "codex" })
   sessionId = session.id
-  const params = { sessionId, userId: session.userId, teamId: null, interactive: true }
+  const params = { sessionId, userId: session.userId, teamId: null, interactive: true,
+    initiator: { source: "web" as const, userId: session.userId } }
   const { run: activeRun } = await sessions.startTurn({ ...params, prompt: "active" })
   await store.updateRun(activeRun.id, { status: "running", sandboxId: "sandbox" })
   await store.updateSession(session.id, {

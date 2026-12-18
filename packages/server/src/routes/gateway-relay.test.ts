@@ -220,6 +220,59 @@ describe("gateway-relay SSE stream timing", () => {
     trace.disable()
   })
 
+  it("relays model requests while a tool approval is pending but refuses a finished run", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let modelRequests = 0
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      assert.equal(url, `${issuer}/v1/chat/completions`)
+      modelRequests++
+      return Response.json({ choices: [] })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "approval-sandbox" })
+    const run = await store.createRun({
+      id: "approval-run", sessionId: session.id, operationKey: "approval-op", status: "running", prompt: "edit",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "approval-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "approval-traceparent")
+    await store.createApproval({
+      id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
+      input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
+    const relay = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/chat/completions",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
+    })
+    const live = await relay()
+    assert.equal(live.statusCode, 200, live.body)
+    assert.equal(modelRequests, 1)
+
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+    exporter.reset()
+    const warn = t.mock.method(console, "warn", () => {})
+    const denied = await relay()
+    assert.equal(denied.statusCode, 403)
+    assert.equal(modelRequests, 1)
+    const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/gateway/v1/chat/completions")
+    assert.equal(span?.attributes["moyai.gateway.rejection_reason"], "run_not_active")
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+      `[moyai-gateway] inactive run refused run=${run.id} path=/v1/chat/completions reason=run_not_active`,
+    ]])
+  })
+
   it("records sse.first_bytes, sse.first_event (message_start), sse.first_thinking, and sse.first_text_delta from fragmented Anthropic SSE and passes bytes unchanged", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())

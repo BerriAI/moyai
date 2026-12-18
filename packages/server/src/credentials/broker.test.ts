@@ -19,7 +19,7 @@ test("a Git write accepts only one update to the granted ref and commit", () => 
   assert.equal(allowedGitPush(Buffer.from(packet(update) + packet(update) + "0000PACK"), grant), false)
 })
 
-async function fixture(github?: Pick<GitHubAccess, "gitWriteAccess">) {
+async function fixture(github?: Partial<Pick<GitHubAccess, "gitReadAccess" | "gitWriteAccess">>) {
   const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
   const store = new MemoryStore()
   const broker = new CredentialBroker(config, store, (github ?? {}) as GitHubAccess, {} as never)
@@ -40,6 +40,27 @@ async function fixture(github?: Pick<GitHubAccess, "gitWriteAccess">) {
   const finish = (id: string) => store.updateRun(id, { status: "completed", finishedAt: new Date().toISOString() })
   return { broker, store, session, turn, finish }
 }
+
+test("the Git upload-pack relay only reaches GitHub for repositories in its run grant", async t => {
+  const { broker, session, turn } = await fixture({
+    async gitReadAccess(principal, repository) {
+      assert.deepEqual([principal, repository], ["bob", "org/repo"])
+      return randomBytes(32).toString("base64url")
+    },
+  })
+  const run = await turn("bob-read", "bob")
+  const { token } = broker.gitRelay(session, run, ["org/repo"])!
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL) => {
+    assert.equal(url.href, "https://github.com/org/repo.git/info/refs?service=git-upload-pack")
+    return new Response("refs")
+  })
+  for (const repository of ["org/other", "org/repo\n", "org/..", "org/re.po..", "org/repo?x", "org/repo/path"]) {
+    assert.equal(await broker.gitRead(token, repository, "info/refs", {}), undefined)
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal((await broker.gitRead(token, "org/repo", "info/refs", {}))?.ok, true)
+  assert.equal(fetch.mock.callCount(), 1)
+})
 
 test("the Git receive-pack relay uses the principal token server-side and consumes the write once", async t => {
   const upstreamToken = randomBytes(32).toString("base64url")

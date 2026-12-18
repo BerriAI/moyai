@@ -1285,7 +1285,8 @@ describe("organization GitHub App access", () => {
     const firstWorker = worker()
     const { id } = await firstWorker.createSession({ userId: "user-test" })
     sessionId = id
-    const { run } = await firstWorker.startTurn({ sessionId, userId: "user-test", prompt: "Work here" })
+    const { run } = await firstWorker.startTurn({ sessionId, userId: "user-test", prompt: "Work here",
+      initiator: { source: "web", userId: "user-test" } })
     const command = { id: run.id, kind: "turn", sessionId, runId: run.id } as const
     const controller = new AbortController()
     const crashed = new Error("Worker lost before runner admission")
@@ -1367,6 +1368,7 @@ describe("organization GitHub App access", () => {
       assert.match(request.workspaceInstructions ?? "", /smallest reproduction that proves it before heavy environment setup/)
       assert.match(request.workspaceInstructions ?? "", /Do not repeat a timed-out install unless the approach changes/)
       assert.match(request.workspaceInstructions ?? "", /Answer like a teammate/)
+      assert.match(request.workspaceInstructions ?? "", /Before your first tool call on a turn, write one short sentence/)
       assert.match(request.workspaceInstructions ?? "", /Put detailed verification in the PR description or attached artifacts/)
       assert.match(request.workspaceInstructions ?? "", /attach visual proof/)
       assert.match(request.prompt, /Review checkout behavior$/)
@@ -1377,6 +1379,97 @@ describe("organization GitHub App access", () => {
     assert.ok(persisted.includes("[REDACTED]"))
     assert.ok(!persisted.includes("Answer like a teammate"))
     assert.equal((await store.listRuns(session.id))[0]?.prompt, "Review checkout behavior")
+  })
+
+  it("reuses repository pages via ETag 304 Not Modified and evicts cached pages on 401", async () => {
+    let pageCalls = 0
+    let failWith401 = false
+    const seenIfNoneMatch: Array<string | null> = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      if (url.endsWith("/orgs/Example/installation")) return json(installation)
+      if (url.endsWith(`/app/installations/${installation.id}/access_tokens`)) {
+        return json({ token: `tok-${pageCalls}`, expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      if (url.includes("/installation/repositories?")) {
+        const page = Number(new URL(url).searchParams.get("page"))
+        if (page === 1) {
+          pageCalls++
+          seenIfNoneMatch.push(headers.get("if-none-match"))
+          if (failWith401) return new Response(null, { status: 401 })
+          if (headers.get("if-none-match") === '"etag-p1"') return new Response(null, { status: 304 })
+          return new Response(JSON.stringify({
+            repositories: [{ id: 1, name: "repo-1", full_name: "Example/repo-1", description: null, default_branch: "main", private: true, archived: false, owner: { login: "Example" } }],
+          }), { status: 200, headers: { "content-type": "application/json", etag: '"etag-p1"' } })
+        }
+        return json({ repositories: [] })
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now)
+
+    const first = await github.workspaceContext()
+    assert.equal(JSON.parse(first.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.equal(seenIfNoneMatch[0], null)
+
+    const second = await github.workspaceContext()
+    assert.equal(JSON.parse(second.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.equal(seenIfNoneMatch[1], '"etag-p1"', "second turn must send If-None-Match from the first turn's ETag")
+
+    failWith401 = true
+    await assert.rejects(() => github.workspaceContext(), /401/)
+    failWith401 = false
+    const third = await github.workspaceContext()
+    assert.equal(JSON.parse(third.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.equal(seenIfNoneMatch[3], null, "401 eviction must drop cached ETag pages along with the token")
+  })
+
+  it("overlaps installation check with speculative repository page fetches on warm managed-app turns", async () => {
+    const store = new MemoryStore()
+    const keys = generateKeyPairSync("rsa", { modulusLength: 2048 })
+    const pem = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+    const managedConfig = { ...config, githubAppId: undefined, githubAppPrivateKey: undefined, githubOrganization: undefined }
+    const admin = { id: "admin-1", email: "admin@example.com", name: "Admin", role: "admin" as const, teamId: null }
+    let holdCheck = false
+    let releaseCheck!: () => void
+    let checkGate = new Promise<void>(resolve => { releaseCheck = resolve })
+    let repoStartedWhileCheckBlocked = false
+    const github = new GitHubAccess(managedConfig, async input => {
+      const url = String(input)
+      if (url.endsWith("/app")) return json({ id: 999, slug: "moyai-test", client_id: "Iv1.test" })
+      if (url.endsWith("/applications/Iv1.test/token")) return new Response(null, { status: 404 })
+      if (url.includes("/app/installations?")) return json([{ ...installation, app_id: 999 }])
+      if (url.endsWith(`/app/installations/${installation.id}`)) {
+        if (holdCheck) await checkGate
+        return json({ ...installation, app_id: 999 })
+      }
+      if (url.endsWith(`/app/installations/${installation.id}/access_tokens`)) {
+        return json({ token: "managed-tok-1", expires_at: new Date(now + 3_600_000).toISOString() })
+      }
+      if (url.endsWith("/users/moyai-test%5Bbot%5D")) return json({ id: 424242, login: "moyai-test[bot]", type: "Bot" })
+      if (url.includes("/installation/repositories?")) {
+        if (holdCheck) repoStartedWhileCheckBlocked = true
+        const page = Number(new URL(url).searchParams.get("page"))
+        return json({
+          repositories: page === 1
+            ? [{ id: 1, name: "repo-1", full_name: "Example/repo-1", description: null, default_branch: "main", private: true, archived: false, owner: { login: "Example" } }]
+            : [],
+        })
+      }
+      throw new Error(`Unexpected GitHub path ${url}`)
+    }, () => now, store)
+    await github.configureApp(admin, { clientId: "Iv1.test", clientSecret: randomBytes(16).toString("base64url"), privateKey: pem })
+    await github.workspaceContext()
+
+    holdCheck = true
+    checkGate = new Promise<void>(resolve => { releaseCheck = resolve })
+    const warm = github.workspaceContext()
+    for (let i = 0; i < 20 && !repoStartedWhileCheckBlocked; i++) await new Promise(r => setImmediate(r))
+    assert.equal(repoStartedWhileCheckBlocked, true, "warm turn must start repository page fetch concurrently with installation_check")
+    releaseCheck()
+    const result = await warm
+    assert.equal(JSON.parse(result.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
   })
 
   it("tells authorized turns how to refresh a pull request after its scope changes", async () => {

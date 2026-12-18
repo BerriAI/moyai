@@ -14,6 +14,7 @@ export class TurnStream {
   private bytes = 0
   private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
   private readonly observers = new Set<{ stream: ServerResponse; keepalive: NodeJS.Timeout }>()
+  private readonly approvalExpiries = new Map<string, (() => void) | undefined>()
   private finished = false
   private completedLine?: string
   private nativeSessionLine?: string
@@ -36,6 +37,18 @@ export class TurnStream {
   nativeSessionId(): string | undefined {
     if (!this.nativeSessionLine) return
     return (JSON.parse(this.nativeSessionLine) as { nativeSessionId: string }).nativeSessionId
+  }
+
+  trackApprovalExpiry(approvalId: string, acknowledge?: () => void): void {
+    this.approvalExpiries.set(approvalId, acknowledge)
+  }
+
+  acknowledgeApprovalExpiry(approvalId: string): boolean {
+    if (!this.approvalExpiries.has(approvalId)) return false
+    const acknowledge = this.approvalExpiries.get(approvalId)
+    this.approvalExpiries.set(approvalId, undefined)
+    acknowledge?.()
+    return true
   }
 
   attach(response: ServerResponse, after: number) {

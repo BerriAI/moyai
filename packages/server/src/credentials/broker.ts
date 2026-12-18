@@ -11,6 +11,12 @@ import { assertWorkspaceEncryptionSecret, SecretBox } from "../workspace/message
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
 
+function parseRepository(repository: string) {
+  const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(repository)
+  if (!match || match[0] !== repository || match[2] === "." || match[2]!.includes("..")) return
+  return { owner: match[1]!, name: match[2]!, key: repository.toLowerCase() }
+}
+
 export type CredentialGrant = {
   runId: string
   sessionId: string
@@ -59,11 +65,13 @@ export class CredentialBroker {
     return this.github.openSessionPullRequest(run.initiatorUserId, input, () => push(), assertActive)
   }
 
-  gitRelay(session: Session, run: Run) {
+  gitRelay(session: Session, run: Run, repositories: string[]) {
     if (!run.initiatorUserId || !session.sandboxId) return
-    const grant: CredentialGrant = {
+    const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
+    if (!allowed.length) return
+    const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId: run.initiatorUserId, sandboxId: session.sandboxId,
-      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
     }
     return {
       baseUrl: new URL("/api/internal/git/", this.config.internalUrl || this.config.publicUrl).toString(),
@@ -72,12 +80,14 @@ export class CredentialBroker {
   }
 
   async gitRead(token: string, repository: string, service: "info/refs" | "git-upload-pack", init: RequestInit) {
-    const grant = this.gitBox.open<CredentialGrant>("git-read", token)
-    if (!grant?.userId || !await activeCredentialGrant(this.store, grant)) return
+    const parsed = parseRepository(repository)
+    const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("git-read", token)
+    if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key) || !await activeCredentialGrant(this.store, grant)) return
     if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
     const credential = await this.github.gitReadAccess(grant.userId, repository)
     if (!await activeCredentialGrant(this.store, grant)) return
-    const url = new URL(`https://github.com/${repository}.git/${service}`)
+    const url = new URL("https://github.com")
+    url.pathname = `/${parsed.owner}/${parsed.name}.git/${service === "info/refs" ? "info/refs" : "git-upload-pack"}`
     if (service === "info/refs") url.searchParams.set("service", "git-upload-pack")
     const headers = new Headers(init.headers)
     headers.set("authorization", `Basic ${Buffer.from(`x-access-token:${credential}`).toString("base64")}`)
@@ -86,20 +96,23 @@ export class CredentialBroker {
 
   gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run) {
     if (run && !run.initiatorUserId) throw new Error("A Git write requires a human principal.")
+    const parsed = parseRepository(input.repository)
+    if (!parsed) throw new Error("Invalid GitHub repository.")
     const grant: GitPushGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
       repository: input.repository, branch: input.branch, commit: input.commit, nonce: randomUUID(),
     }
     return {
-      url: new URL(`/api/internal/git/${input.repository}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      url: new URL(`/api/internal/git/${parsed.owner}/${parsed.name}.git`, this.config.internalUrl || this.config.publicUrl).href,
       capability: this.gitBox.seal("git-write", grant),
     }
   }
 
   async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
+    const parsed = parseRepository(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
-    if (!grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
+    if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -120,7 +133,8 @@ export class CredentialBroker {
       })
       if (!admitted) return
     }
-    const url = new URL(`https://github.com/${repository}.git/${body ? "git-receive-pack" : "info/refs"}`)
+    const url = new URL("https://github.com")
+    url.pathname = `/${parsed.owner}/${parsed.name}.git/${body ? "git-receive-pack" : "info/refs"}`
     const headers = new Headers({ authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` })
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
