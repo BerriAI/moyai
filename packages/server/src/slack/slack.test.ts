@@ -952,7 +952,7 @@ test("signed HTTP Events API verifies signatures, answers url_verification, and 
   }
 })
 
-test("an unlinked Slack mention offers a private, signed link that only one confirmation can redeem", async t => {
+test("a private profile link is redeemed once and replaces the clicked prompt without a DM", async t => {
   const devConfig = { ...config, authMode: "dev" as const }
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(
@@ -968,6 +968,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: "answer" })
     return { run, deduplicated: false }
   }
+  const responses: { url: string; text: string; replace: boolean }[] = []
   const workspace = new SlackWorkspace(
     store, devConfig, {
       createSession: sessions.createSession.bind(sessions), startTurn, watchEvents: sessions.watchEvents.bind(sessions),
@@ -978,7 +979,8 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "oauth-bot-token" }),
     undefined, undefined, undefined, undefined,
-    async () => active,
+    async () => active, undefined,
+    async (url, text, replace = false) => { responses.push({ url, text, replace }) },
   )
   let active = true
   let revision = "password:0:team-default"
@@ -995,10 +997,9 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
       },
     },
   })
-  let dmFails = false
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body?: Record<string, unknown>) => {
     if (method === "users.info") return usersInfoHandler(body)
-    if (dmFails && body?.channel === "U2") throw new Error("messages_tab_disabled")
+    if (method === "chat.postMessage" && body?.channel === "U2") throw new Error("messages_tab_disabled")
     return { ok: true }
   })
   const dms = () => calls.mock.calls.map(call => call.arguments)
@@ -1032,15 +1033,32 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const text = String(body?.text)
     assert.match(text, /I’ll pick up your latest request/)
     assert.match(text, /^<[^|<>]+\|Link your Slack profile to Moyai>\./)
-    const url = new URL(text.match(/^<([^|]+)\|/)![1])
+    const [section, actions] = body?.blocks as [
+      { text: { text: string } },
+      { block_id: string; elements: { url: string; action_id: string }[] },
+    ]
+    assert.match(section.text.text, /I’ll pick up your latest request/)
+    assert.doesNotMatch(section.text.text, /https?:/)
+    const button = actions.elements[0]
+    const url = new URL(button.url)
+    assert.equal(url.href, text.match(/^<([^|]+)\|/)![1])
     assert.equal(url.origin, devConfig.publicUrl)
     assert.equal(url.search, "")
-    return new URLSearchParams(url.hash.slice(1)).get("slack_profile_link")!
+    const responseUrl = `https://hooks.slack.com/actions/T1/${threadTs}/prompt`
+    return {
+      token: new URLSearchParams(url.hash.slice(1)).get("slack_profile_link")!,
+      responseUrl,
+      press: () => postInteraction(app, {
+        type: "block_actions", team: { id: "T1" }, user: { id: sender }, response_url: responseUrl,
+        actions: [{ type: "button", block_id: actions.block_id, action_id: button.action_id }],
+      }),
+    }
   }
   try {
     await workspace.saveApp(null, appCreds)
     await installOAuth(workspace)
-    const token = await offer("U2", "1700.100")
+    const { token, press, responseUrl } = await offer("U2", "1700.100")
+    assert.equal((await press()).statusCode, 200)
     const invalidLink = { error: "This Slack link is invalid or expired. Mention Moyai again for a new one." }
     assert.equal(calls.mock.calls.filter(call => call.arguments[0] === "chat.postEphemeral").length, 1)
     assert.equal((await post(unauthenticated, preview, token)).statusCode, 401)
@@ -1073,6 +1091,7 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const usersInfoCountBeforeRedeem = calls.mock.calls.filter(call => call.arguments[0] === "users.info").length
     assert.equal(starts.length, 0)
     assert.deepEqual(dms(), [])
+    assert.deepEqual(responses, [])
     const redemption = await Promise.all([post(app, redeem, token), post(app, redeem, token)])
     assert.deepEqual(redemption.map(result => result.statusCode).sort(), [200, 400])
     assert.deepEqual(redemption.find(result => result.statusCode === 200)?.json(), { ok: true, resuming: true })
@@ -1081,9 +1100,9 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     assert.equal(used.statusCode, 400)
     assert.deepEqual(used.json(), invalidLink)
     await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual(dms(), [{
-      channel: "U2", text: "✅ You’re successfully connected to Moyai.", unfurl_links: false, unfurl_media: false,
-    }])
+    const rewritten = { url: responseUrl, text: "✅ You’ve successfully signed in to Moyai. Picking up your message now.", replace: true }
+    assert.deepEqual(responses, [rewritten])
+    assert.deepEqual(dms(), [])
     assert.equal(warned.mock.callCount(), 0)
     assert.equal(starts.length, 1)
     assert.equal(starts[0].userId, "user-dev")
@@ -1098,12 +1117,13 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     revision = "password:1:team-default"
     const replacement = await offer("U2", "1700.400", "1700.400")
     assert.equal(starts.length, 1)
-    dmFails = true
-    assert.equal((await post(app, redeem, replacement)).statusCode, 200)
+    // The browser can finish before the button's interaction reaches the server.
+    assert.equal((await post(app, redeem, replacement.token)).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
-    dmFails = false
-    assert.equal(dms().length, 2)
-    assert.deepEqual(warned.mock.calls.map(call => call.arguments), [["Slack link confirmation failed"]])
+    assert.deepEqual(responses, [rewritten])
+    assert.deepEqual(dms(), [])
+    await replacement.press()
+    assert.deepEqual(responses, [rewritten, { ...rewritten, url: replacement.responseUrl }])
     assert.equal(starts.length, 2)
     assert.equal(starts[1].loginRevision, revision)
     assert.match(starts[1].prompt, /first prompt/)
@@ -1123,13 +1143,17 @@ test("an unlinked Slack mention offers a private, signed link that only one conf
     const wrong = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
       payload: { code: `U2.${"0".repeat(32)}`, allowTools: false } })
     assert.equal(wrong.statusCode, 400)
-    assert.equal(dms().length, 2)
+    assert.deepEqual(dms(), [])
     const relink = await app.inject({ method: "POST", url: "/api/integrations/slack/link",
       payload: { code: code.split("`")[1], allowTools: false } })
     assert.deepEqual(relink.json(), { ok: true, allowOrganization: false })
-    assert.equal(dms().length, 3)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(dms(), [{
+      channel: "U2", text: "✅ You’re successfully connected to Moyai.", unfurl_links: false, unfurl_media: false,
+    }])
+    assert.deepEqual(warned.mock.calls.map(call => call.arguments), [["Slack link confirmation failed"]])
 
-    const next = await offer("U3")
+    const { token: next } = await offer("U3")
     await offer("U4", "1700.200", "1700.200")
     const now = Date.now()
     const clock = t.mock.method(Date, "now", () => now + 300_001)
@@ -1189,7 +1213,8 @@ async function pendingLink(t: import("node:test").TestContext, deliver?: () => P
 }
 
 test("a resumed named mention uses the original bot and thread", async t => {
-  const { store, receiver, starts, confirm } = await pendingLink(t)
+  const { store, receiver, workspace, starts, confirm } = await pendingLink(t)
+  const announce = t.mock.method(workspace, "announceLink", () => {})
   const settings = (await receiver.current())!
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
@@ -1206,6 +1231,7 @@ test("a resumed named mention uses the original bot and thread", async t => {
   }, settings, bot.id)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(await confirm(), true)
+  assert.deepEqual(announce.mock.calls.map(call => call.arguments), [[settings.installation, "U2"]])
   assert.equal(starts.length, 1)
   assert.equal(starts[0].message?.source.threadTs, "1700.101")
   assert.equal(starts[0].message?.source.botUserId, "U42")
