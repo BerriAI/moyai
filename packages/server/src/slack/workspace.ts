@@ -411,10 +411,11 @@ export class SlackWorkspace {
     }
   }
 
-  // Undefined when this session never synced. False when it synced another thread or its Slack profile changed.
+  // Undefined when this session never synced or sits in a bare DM, which has no thread to share in.
+  // False when it synced another thread or its Slack profile changed.
   async syncsWebMessages(id: string, thread: SlackThread) {
     const sync = await webSync(this.store, this.box, id)
-    if (!sync) return
+    if (!sync || !thread.threadTs) return
     return sync.installation === thread.installation && sync.target.senderId === thread.senderId &&
       sync.target.channel === thread.channel && sync.target.threadTs === thread.threadTs &&
       sync.linkId === await this.messages.profileId(thread.installation, thread.senderId)

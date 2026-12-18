@@ -426,7 +426,9 @@ test("a retry after a failed bind reuses its Slack post, and renewal after a cha
 })
 
 test("a session syncs again after a lost Slack acknowledgement, a moved thread, another linked profile or a return to the first", async t => {
-  const { workspace, sessions, turns, send, link, installation, session, sync, preview, posts, controls } = await webChat(t)
+  const { workspace, sessions, turns, starts, send, link, installation, session, sync, preview, posts, controls } = await webChat(t)
+  await send(slackEvent("started in a DM"))
+  const direct = starts.at(-1)!.sessionId
   controls.lost = true
   assert.equal((await sync("dm", (await preview()).revision)).statusCode, 409)
   controls.lost = false
@@ -447,13 +449,18 @@ test("a session syncs again after a lost Slack acknowledgement, a moved thread, 
   const relinked = await preview()
   assert.equal(relinked.resume, undefined)
   assert.equal((await sync("dm", relinked.revision, "op-relinked")).json().url, "https://slack.com/archives/D9/p1700104")
+  const fresh = await workspace.sessionSync(user, direct)
+  assert.ok(fresh.state === "ready")
+  await workspace.sessionSync(user, direct, { channel: "dm", revision: fresh.revision, operationKey: "op-direct" })
 
   await send(slackEvent("unlink", "im", "U9"))
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   const returned = await preview()
   assert.equal(returned.resume, "C1")
   assert.equal((await sync("C1", returned.revision, "op-returned")).json().url, "https://slack.com/archives/C1/p1700103")
-  assert.equal(posts.length, 4)
+  // The session started in a bare DM has no thread to resume in.
+  assert.equal((await workspace.sessionSync(user, direct)).state, "synced")
+  assert.equal(posts.length, 5)
 })
 
 test("two dialogs syncing one session at once bind a single Slack thread", { timeout: 5000 }, async t => {
@@ -478,9 +485,11 @@ test("a paused Slack thread keeps web messages in Moyai, tells the owner and sha
   await send(reply("1700.102", "continue", "message"))
   await send(reply("1700.103", "sleep"))
   assert.equal(await workspace.steering.asleep(installation, "C1", "1700.101"), true)
+  const notices = async () => (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
   const run = await queue("while paused")
   await queue("still paused", session.id, run)
   await workspace.recover()
+  assert.equal((await notices()).length, 2)
   // A long message is sent in parts. A thread resumed after the first part gets none of them.
   let checks = 0
   const resumed = t.mock.method(workspace.steering, "asleep", async () => !checks++)
@@ -495,7 +504,7 @@ test("a paused Slack thread keeps web messages in Moyai, tells the owner and sha
   await queue("after the mention")
   await workspace.recover()
   assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter the mention"])
-  const paused = (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
+  const paused = await notices()
   assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused", "thread_paused"])
   assert.match(String(paused[0].payload.message), /paused/)
 })
