@@ -33,6 +33,7 @@ async function sessionView(t: TestContext) {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
+<<<<<<< HEAD
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(
     React.createElement(MemoryRouter, null, React.createElement(SessionView, {
       session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
@@ -45,6 +46,30 @@ async function sessionView(t: TestContext) {
       onDecideApproval: async () => {},
     })),
   ))
+||||||| parent of a5ef007b (feat(bots): unify bot discovery, work, and settings)
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
+    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
+    models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
+    selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
+    onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
+    onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+    hasRuns, onStartBacklog: startBacklog,
+    onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
+    onDecideApproval: async () => {},
+  })))
+=======
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
+    key: session?.id,
+    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
+    models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
+    selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
+    onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
+    onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+    hasRuns, onStartBacklog: startBacklog,
+    onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
+    onDecideApproval: async () => {},
+  })))
+
   const form = () => container.querySelector("form.composer")!
   return { window, container, form, render, submit, startBacklog }
 }
@@ -240,19 +265,21 @@ function botChat() {
   return { bot, chat }
 }
 
-test("a failed bot lookup offers a retry that restores setup without losing the draft", async t => {
+test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
   const { bot, chat } = botChat()
   let attempts = 0
   t.mock.method(globalThis, "fetch", async (path: string) => {
-    if (path !== "/api/bots") return Response.json({ available: false })
+    if (path !== "/api/bots") return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
     if (++attempts === 1) throw new Error("Connection interrupted")
     return Response.json({ bots: [bot] })
   })
   const { window, container, form, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
-  const retry = container.querySelector<HTMLButtonElement>('.bot-welcome [role="alert"] button')
+  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Work"))!
+  assert.equal(work.getAttribute("aria-expanded"), "false")
+  await act(async () => work.click())
+  const retry = container.querySelector<HTMLButtonElement>('.bot-work-panel [role="alert"] button')
   assert.equal(retry?.textContent, "Retry")
-  assert.equal(container.querySelector(".bot-specialties"), null)
   const input = form().querySelector("textarea")!
   await act(() => {
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Keep my draft")
@@ -260,12 +287,12 @@ test("a failed bot lookup offers a retry that restores setup without losing the 
   })
   await act(async () => retry!.click())
   assert.equal(attempts, 2)
-  assert.equal(container.querySelector('.bot-welcome [role="alert"]'), null)
-  assert.match(container.textContent, /What should I specialize in/)
+  assert.equal(container.querySelector('.bot-work-panel [role="alert"]'), null)
+  assert.match(container.textContent, /New task/)
   assert.equal(form().querySelector("textarea")!.value, "Keep my draft")
 })
 
-test("only the owner can turn a welcome choice into instructions, without submitting a chat message", async t => {
+test("bot chat identifies the owner without exposing an account ID or offering a second setup wizard", async t => {
   const { bot, chat } = botChat()
   const patches: Partial<typeof bot>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
@@ -275,24 +302,16 @@ test("only the owner can turn a welcome choice into instructions, without submit
       patches.push(patch)
       return Response.json({ bot: { ...bot, ...patch } })
     }
-    return Response.json({ available: false })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
   })
-  const { window, container, render, submit } = await sessionView(t)
+  const { container, render, submit } = await sessionView(t)
   await render(false, chat("sam"))
-  assert.match(container.textContent, /Hi, I’m Scout/)
-  assert.equal(container.querySelector(".bot-welcome button"), null)
+  assert.match(container.textContent, /Owner: Another Moyai member/)
+  assert.doesNotMatch(container.textContent, /alex/)
   await render(false, chat("alex"))
-  const review = [...container.querySelectorAll(".bot-welcome button")].find(b => b.textContent.includes("Review pull requests"))
-  await act(async () => (review as HTMLButtonElement).click())
-  const scope = container.querySelector<HTMLInputElement>(".bot-setup input")!
-  await act(() => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(scope, "Payments")
-    scope.dispatchEvent(new window.Event("input", { bubbles: true }))
-  })
+  assert.match(container.textContent, /Owner: You/)
+  assert.match(container.textContent, /What should this bot take care of/)
+  assert.doesNotMatch(container.textContent, /Run in background|What should I specialize in/)
   assert.equal(patches.length, 0)
-  await act(async () => container.querySelector<HTMLButtonElement>(".bot-setup button[type=submit]")!.click())
-  assert.equal(patches.length, 1)
-  assert.match(patches[0].systemPrompt!, /Review changes.*Payments/s)
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(container.textContent, /Which pull request should I review first/)
 })
