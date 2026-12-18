@@ -4,7 +4,7 @@ import Fastify from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { createServer as createHttpServer } from "node:http"
+import { createServer as createHttpServer, type ServerResponse } from "node:http"
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -313,6 +313,23 @@ describe("built web delivery", () => {
       assert.equal(response.statusCode, 404)
       assert.equal(response.headers["content-encoding"], undefined)
       assert.equal(response.headers["cache-control"], "no-store")
+    }
+  })
+
+  it("serves the SPA for page deep links and dotted IDs without swallowing reserved paths", async t => {
+    const { server, html } = await fixture(t)
+    for (const url of [
+      "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
+    ]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200, url)
+      assert.equal(response.body, html, url)
+    }
+    for (const url of ["/api/missing.1", "/hooks/missing.1", "/v1/missing.1", "/assets/missing.1"]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 404, url)
+      assert.notEqual(response.body, html, url)
     }
   })
 
@@ -3333,6 +3350,83 @@ describe("stale approval expiry", () => {
     })
     assert.equal(decide.statusCode, 409, `expected 409 but got ${decide.statusCode}: ${decide.body}`)
     assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
+  })
+
+  for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"
+    ? "expires a Hermes approval during the live turn and restores its running status"
+    : `expires a Hermes approval despite a saved decision and ${race === "late 404" ? "late" : "early"} runner 404`, async t => {
+    const approvalId = "ap-expired-hermes"
+    let startStream!: (res: ServerResponse) => void
+    const turnStream = new Promise<ServerResponse>(resolve => { startStream = resolve })
+    let startDecision!: (res: ServerResponse) => void
+    const runnerDecision = new Promise<ServerResponse>(resolve => { startDecision = resolve })
+    let acknowledge!: (statuses: [string | undefined, string | undefined]) => void
+    const acknowledged = new Promise<[string | undefined, string | undefined]>(resolve => { acknowledge = resolve })
+    const runner = createHttpServer((req, res) => {
+      req.resume()
+      if (req.url === `/approvals/${approvalId}/decide`) {
+        startDecision(res)
+        return
+      }
+      if (req.url?.endsWith(`/approvals/${approvalId}/acknowledge-expiry`)) {
+        void Promise.all([server.store.getRun(runId), server.store.getApproval(approvalId)]).then(([run, approval]) => {
+          acknowledge([run?.status, approval?.status])
+          res.writeHead(204).end()
+        })
+        return
+      }
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "Approve edit: notes.txt", summary: "edit", input: {} }) + "\n")
+      startStream(res)
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const endpoint = `http://127.0.0.1:${address.port}`
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "hermes" })
+    await server.store.updateSession(session.id, { sandboxId: "sb-expired-hermes", sandboxEndpoint: endpoint })
+    const submitted = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content: "Write notes" },
+    })
+    assert.equal(submitted.statusCode, 202, submitted.body)
+    const { id: runId } = submitted.json().run
+    const stream = await turnStream
+    let decisionResponse: ServerResponse | undefined
+    try {
+      for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+      assert.equal((await server.store.getRun(runId))?.status, "waiting_approval")
+      const rejected = race !== "no decision"
+        ? assert.rejects(server.orchestrator.decideApproval(approvalId, true, "user-dev"), /404/)
+        : undefined
+      if (rejected) {
+        decisionResponse = await runnerDecision
+        assert.equal((await server.store.getApproval(approvalId))?.status, "approved")
+      }
+      if (race === "early 404") {
+        decisionResponse?.writeHead(404).end()
+        await rejected
+        assert.equal((await server.store.getApproval(approvalId))?.status, "expired")
+      }
+      stream.write(JSON.stringify({ type: "approval_expired", approvalId }) + "\n")
+      for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "expired"; i++) await delay(10)
+      assert.equal((await server.store.getApproval(approvalId))?.status, "expired")
+      assert.deepEqual(await Promise.race([acknowledged, delay(1000, "not acknowledged")]), ["running", "expired"])
+      if (race === "late 404") decisionResponse?.writeHead(404).end()
+      await rejected
+      assert.equal((await server.store.getApproval(approvalId))?.status, "expired")
+      const run = await server.store.getRun(runId)
+      assert.equal(run?.status, "running")
+      assert.equal(run?.finishedAt, null)
+      assert.equal((await server.store.getSession(session.id))?.status, "running")
+    } finally {
+      if (decisionResponse && !decisionResponse.writableEnded) decisionResponse.writeHead(404).end()
+      stream.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+    }
   })
 
   it("finishRun expires pending approvals on the completed run", async t => {

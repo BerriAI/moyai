@@ -1,21 +1,22 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
-import { BotSchema, SessionSchema, type Session } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
+import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
-  JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
 async function sessionView(t: TestContext) {
-  const { window } = new JSDOM('<div id="root"></div>')
+  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
     for (const close of cleanup.reverse()) await close()
   })
-  const globals = { window, document: window.document, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true }
+  const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
     Object.defineProperty(globalThis, key, { configurable: true, value })
@@ -29,20 +30,82 @@ async function sessionView(t: TestContext) {
   const container = document.querySelector("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(() => root.unmount()))
-  const submit = t.mock.fn(async (_prompt: string) => {})
+  const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
+  const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null) => act(() => root.render(React.createElement(SessionView, {
-    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses: [],
-    models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
-    selectedHarness: "", selectedModel: "test-model", mentionsEnabled: false,
-    onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
-    onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
-    onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
-    onDecideApproval: async () => {},
-  })))
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(
+    React.createElement(MemoryRouter, null, React.createElement(SessionView, {
+      session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
+      models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
+      selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
+      onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
+      onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+      hasRuns, onStartBacklog: startBacklog,
+      onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
+      onDecideApproval: async () => {},
+    })),
+  ))
   const form = () => container.querySelector("form.composer")!
-  return { window, container, form, render, submit }
+  return { window, container, form, render, submit, startBacklog }
 }
+
+test("files stay local until Send and a retry uploads only the failed file", async t => {
+  const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, form, render, submit } = await sessionView(t)
+  const requests: XMLHttpRequest[] = []
+  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { requests.push(this) })
+  const finish = (index: number, name?: string) => act(async () => {
+    const request = requests[index]
+    Object.defineProperties(request, {
+      status: { value: name ? 201 : 500 },
+      response: { value: name ? { id: name, name, size: 1 } : { error: "Upload failed" } },
+    })
+    request.dispatchEvent(new window.Event("loadend"))
+  })
+  await render(false)
+  const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
+  const send = form().querySelector<HTMLButtonElement>('button[type="submit"]')!
+  const files = ["a.txt", "b.txt"].map(name => new window.File(["a"], name))
+  Object.defineProperty(picker, "files", { value: files })
+  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  assert.equal(form().querySelectorAll(".draft-file").length, 2)
+  assert.equal(requests.length, 0)
+  const input = form().querySelector("textarea")!
+  const type = (text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await type("!help")
+  await act(async () => send.click())
+  assert.equal(requests.length, 0)
+  assert.equal(submit.mock.callCount(), 0)
+  assert.equal(form().querySelectorAll(".draft-file").length, 2)
+  assert.equal(input.value, "!help")
+  await type("")
+  await act(async () => send.click())
+  assert.equal(requests.length, 2)
+  assert.equal(send.disabled, true)
+  await finish(1, "b.txt")
+  assert.equal(submit.mock.callCount(), 0)
+  await finish(0)
+  assert.equal(submit.mock.callCount(), 0)
+  assert.equal(send.disabled, false)
+  await act(async () => send.click())
+  assert.equal(requests.length, 3)
+  await finish(2, "a.txt")
+  assert.equal(submit.mock.callCount(), 1)
+  const [text, , batch] = submit.mock.calls[0].arguments
+  assert.equal(text, ATTACHMENT_PROMPT)
+  assert.deepEqual(batch?.uploadIds, ["a.txt", "b.txt"])
+  assert.equal(form().querySelectorAll(".draft-file").length, 0)
+  // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
+  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  await act(async () => send.click())
+  await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
+  await finish(4, "b.txt")
+  assert.equal(submit.mock.callCount(), 1)
+  assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
+})
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
@@ -64,6 +127,107 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "Keep this draft")
   assert.equal(input.value, "")
+})
+
+test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, form, container, submit, render: show } = await sessionView(t)
+  const render = (current: Session, harnesses: HarnessEntry[] = []) => show(false, current, harnesses, false)
+  const session = (over: Partial<Session>): Session => ({
+    id: "s1", title: "Helper", userId: "u1", teamId: null, folderId: null, parentSessionId: null,
+    linkedFromSessionId: null, botId: null, harnessId: "claude", blueprintId: "b1", modelId: "test-model",
+    runtimeProfile: "portable", status: "idle", nativeSessionId: null, sandboxId: null, sandboxEndpoint: null,
+    writerEpoch: 0, latestCheckpointKey: null, latestEventSeq: 0,
+    lastActiveAt: "2026-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    ...over,
+  })
+  const claude: HarnessEntry = {
+    id: "claude", slug: "claude", name: "Claude Code", version: "1", adapterType: "acp",
+    command: "claude", args: [], nativeStatePaths: [], certified: true, description: "",
+    capabilities: {
+      acpVersion: "1", supportsLoadSession: true, supportsResume: true, supportsInterrupt: true,
+      supportsPermissions: true, supportsStreaming: true, supportsComputerUse: false,
+    },
+  }
+  const sendPrompt = async (text: string) => {
+    const input = form().querySelector("textarea")!
+    await act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  }
+  const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
+
+  // A bot chat always runs the bot's configured agent and model.
+  await render(session({ isBotChat: true, botId: "bot1" }))
+  await sendPrompt("!model test-model")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /bot chat/)
+  await sendPrompt("!help")
+  assert.equal(submit.mock.callCount(), 1)
+
+  // While a turn runs, agent switches are refused like the disabled dropdown;
+  // model changes, the bare info form, and the current agent (no switch — it
+  // only sets the model, like !model) stay available.
+  submit.mock.resetCalls()
+  await render(session({ status: "running" }), [claude])
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /running task/)
+  await sendPrompt("!agent")
+  await sendPrompt("!model test-model")
+  await sendPrompt("!agent Claude Code test-model")
+  await sendPrompt("/help")
+  await sendPrompt("ordinary follow-up")
+  assert.equal(submit.mock.callCount(), 4)
+
+  // Idle non-bot sessions take both commands.
+  submit.mock.resetCalls()
+  await render(session({}))
+  await sendPrompt("!agent Custom ACP Harness")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /agent list is unavailable/)
+  await render(session({}), [claude])
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 1)
+  assert.equal(submit.mock.calls[0].arguments[0], "!agent codex")
+})
+
+test("opening an unstarted backlog task shows its full draft and starts it only on request", async t => {
+  const now = "2026-12-17T10:00:00Z"
+  const draft = { content: "Review @docs and list gaps.\nSummarize the findings.", mentions: [
+    { kind: "connector" as const, name: "docs", start: 7 },
+  ] }
+  const session = SessionSchema.parse({
+    id: "backlog-session", userId: "alex", title: "Review the docs", harnessId: "claude-code",
+    modelId: "test-model", blueprintId: "portable-default", createdAt: now, updatedAt: now, lastActiveAt: now,
+    boardStage: "backlog", backlogDraft: draft,
+  })
+  const { container, render, startBacklog, submit } = await sessionView(t)
+  const banner = () => container.querySelector('section[aria-label="Backlog draft"]')
+  const start = () => banner()?.querySelector<HTMLButtonElement>("button")
+  await render(false, { ...session, backlogDraft: null })
+  assert.equal(banner(), null)
+  await render(false, session)
+  assert.equal(banner()?.querySelector("p")?.textContent, draft.content)
+  assert.equal(start()?.textContent, "Start task")
+  assert.equal(startBacklog.mock.callCount(), 0)
+
+  startBacklog.mock.mockImplementationOnce(async () => { throw new Error("Could not start task") })
+  await act(async () => start()!.click())
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, "Could not start task")
+  assert.equal(banner()?.querySelector("p")?.textContent, draft.content)
+  await act(async () => start()!.click())
+  assert.deepEqual(startBacklog.mock.calls.map(call => call.arguments[0]), [draft, draft])
+  assert.equal(submit.mock.callCount(), 0)
+  await render(false, session, [], undefined, true)
+  assert.equal(banner(), null)
+  await render(false, { ...session, latestEventSeq: 1 })
+  assert.equal(banner(), null)
 })
 
 function botChat() {

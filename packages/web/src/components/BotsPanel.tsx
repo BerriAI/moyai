@@ -1,4 +1,6 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
+import type { MessageFiles } from "../v2-api"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
 import type { Bot, Mention, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -62,9 +64,9 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
 // A lost response can be retried from either composer without starting a second task.
 export function useDelegateTask() {
   const pending = React.useRef<{ prompt: string; key: string } | null>(null)
-  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[]) => {
+  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) => {
     if (pending.current?.prompt !== prompt) pending.current = { prompt, key: crypto.randomUUID() }
-    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions)
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions, uploads)
     pending.current = null
     return task.session
   }
@@ -118,10 +120,14 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening }
 }
 
-export function BotsPanel({ accountId, onOpenSession }: { accountId: string | undefined; onOpenSession: (id: string) => void }) {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: {
+  accountId: string | undefined
+  search: string
+  onSearchChange: (search: string) => void
+  onOpenSession: (id: string) => void
+}) {
   const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [search, setSearch] = React.useState("")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [editing, setEditing] = React.useState<Bot | "new" | null>(null)
@@ -154,7 +160,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
       : bots.length === 0 ? <EmptyState icon={BotIcon} title="No bots yet" description="Choose a name and an icon to start chatting." />
       : <>
         <div className="management-toolbar">
-          <SearchField value={search} onChange={setSearch} placeholder="Search bots" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
           <span className="management-count">{filtered.length} {filtered.length === 1 ? "bot" : "bots"}</span>
         </div>
         <div>{filtered.map(bot => <article key={bot.id} className="management-row bot-row">
@@ -280,24 +286,30 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
 }
 
 export function BotSlack({ botId, sessionId }: { botId: string; sessionId: string }) {
+  const routerLocation = useLocation()
+  const routerNavigate = useNavigate()
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(window.location.search).get("bot_slack_error") || "")
+  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
   React.useEffect(() => {
     let active = true
-    const url = new URL(window.location.href)
-    if (url.searchParams.has("bot_slack_error")) {
-      url.searchParams.delete("bot_slack_error")
-      window.history.replaceState(window.history.state, "", url)
+    const params = new URLSearchParams(routerLocation.search)
+    if (params.has("bot_slack_error")) {
+      params.delete("bot_slack_error")
+      const next = params.toString()
+      routerNavigate(
+        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
+        { replace: true },
+      )
     }
     void api.botSlack(botId).then(result => { if (active) setStatus(result) })
       .catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
-  }, [botId])
+  }, [botId, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
   async function add() {
     setBusy(true)
     try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Moyai first.")
+      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
       const result = await api.addBotToSlack(botId, sessionId)
       if ("url" in result) window.location.assign(result.url)
       else setStatus({ ...status, name: result.name })

@@ -1,6 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
+import { SpanStatusCode } from "@opentelemetry/api"
+import { errors } from "playwright-core"
 import { z } from "zod"
+import { getRunnerTracer } from "../telemetry.js"
 import type { Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
@@ -14,21 +17,23 @@ const browserInput = z.object({
   tab: z.number().int().positive().optional(),
 })
 
+class BrowserActionError extends Error {}
+
 async function browser(display: Display, input: z.infer<typeof browserInput>) {
   let page = await display.page()
   const ctx = page.context()
   const { action, url, ref, value } = input
   if (action === "switch_tab") {
     const target = input.tab && ctx.pages()[input.tab - 1]
-    if (!target) throw new Error("Inspect the open tabs first.")
+    if (!target) throw new BrowserActionError("Inspect the open tabs first.")
     page = target
     await page.bringToFront()
   } else if (action === "navigate" || action === "new_tab") {
     const target = new URL(url ?? "about:blank")
     if (target.href !== "about:blank" && !["https:", "http:"].includes(target.protocol)) {
-      throw new Error("Use a web address.")
+      throw new BrowserActionError("Use a web address.")
     }
-    if (target.username || target.password) throw new Error("Ask the user to sign in.")
+    if (target.username || target.password) throw new BrowserActionError("Ask the user to sign in.")
     if (action === "new_tab") page = await ctx.newPage()
     await page.bringToFront()
     await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 15000 })
@@ -43,11 +48,11 @@ async function browser(display: Display, input: z.infer<typeof browserInput>) {
   } else if (action === "press") {
     await page.keyboard.press(value ?? "Enter")
   } else if (action !== "snapshot") {
-    if (!ref) throw new Error("Use a ref from the current browser snapshot.")
+    if (!ref) throw new BrowserActionError("Use a ref from the current browser snapshot.")
     const element = page.getByRef(ref)
     if (action === "click") await element.click()
     if (action === "fill") {
-      if ((await element.getAttribute("type"))?.toLowerCase() === "password") throw new Error("Request a private sign-in.")
+      if ((await element.getAttribute("type"))?.toLowerCase() === "password") throw new BrowserActionError("Request a private sign-in.")
       await element.fill(value ?? "")
     }
     if (action === "select") await element.selectOption({ label: value ?? "" })
@@ -55,12 +60,44 @@ async function browser(display: Display, input: z.infer<typeof browserInput>) {
   for (const frame of page.frames()) {
     if (await frame.locator('input[type="password" i]').evaluateAll(fields =>
       fields.some(field => !!(field as { value?: string }).value))) {
-      throw new Error("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
+      throw new BrowserActionError("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
     }
   }
   const tabs = await Promise.all(ctx.pages().map(async (p, i) =>
     `${i + 1}${page === p ? "*" : ""} ${await p.title()}`))
   return text(`Tabs: ${tabs.join(" | ")}\n${await page.ariaSnapshot({ mode: "ai" })}`)
+}
+
+function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean) {
+  // Playwright messages and stacks can include browser inputs and process logs.
+  if (error instanceof BrowserActionError) return error.message
+  if (signal.aborted && error === signal.reason) return "Browser call cancelled."
+  if (error instanceof errors.TimeoutError) return "Browser operation timed out."
+  if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") return "Invalid browser URL."
+  if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return "Desktop control unavailable."
+  return started ? "Browser operation failed." : "Could not prepare the desktop."
+}
+
+async function callBrowser(computer: Computer, signal: AbortSignal, input: z.infer<typeof browserInput>) {
+  const span = getRunnerTracer().startSpan("moyai.runner.computer.browser", {
+    attributes: { "moyai.tool.name": "browser", "moyai.tool.action": input.action },
+  })
+  let started = false
+  try {
+    const result = await computer.agent(input.action === "snapshot", signal, display => {
+      started = true
+      return browser(display, input)
+    })
+    span.setStatus({ code: SpanStatusCode.OK })
+    return result
+  } catch (error) {
+    const reason = browserFailureReason(error, signal, started)
+    span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+    span.recordException({ message: reason })
+    throw error
+  } finally {
+    span.end()
+  }
 }
 
 const desktopInput = z.object({
@@ -95,7 +132,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   server.registerTool("browser", {
     description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user.",
     inputSchema: browserInput.shape,
-  }, input => computer.agent(input.action === "snapshot", signal, display => browser(display, input)))
+  }, input => callBrowser(computer, signal, input))
 
   server.registerTool("desktop", {
     description: "Operate a native Linux app using Open Computer Use on the shared desktop. Open the editor or list apps, then get_app_state and use the app name for actions.",

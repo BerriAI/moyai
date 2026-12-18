@@ -4,9 +4,9 @@ import { CalendarClock, Check, Clock3, ExternalLink, Loader2, MessageSquare, Pau
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
-type Filter = "all" | "active" | "paused"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 function timeLabel(hour: string, minute: string) {
@@ -43,7 +43,14 @@ function wakeTriggerLabel(wake: LiveSessionWake): string {
   return wake.dueAt ? `Scheduled for ${dateLabel(wake.dueAt)}` : "Scheduled follow-up"
 }
 
-export function AutomationsPanel({ onOpenSession, onStartChat }: {
+export function AutomationsPanel({
+  search, filter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, onStartChat,
+}: {
+  search: string
+  filter: AutomationFilter
+  onSearchChange: (search: string) => void
+  onFilterChange: (filter: AutomationFilter) => void
+  onClearFilters: () => void
   onOpenSession: (id: string) => void
   onStartChat?: () => void
 }) {
@@ -55,8 +62,6 @@ export function AutomationsPanel({ onOpenSession, onStartChat }: {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
-  const [search, setSearch] = React.useState("")
-  const [filter, setFilter] = React.useState<Filter>("all")
   const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" | "delete" | "cancel_wake" }>()
   const [confirmDelete, setConfirmDelete] = React.useState<Automation>()
 
@@ -157,10 +162,10 @@ export function AutomationsPanel({ onOpenSession, onStartChat }: {
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {hasAny && <div className="management-toolbar">
-        <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
+        <SearchField value={search} onChange={onSearchChange} placeholder="Search automations" />
         <div className="management-filters" role="group" aria-label="Filter automations">
           {(["all", "active", "paused"] as const).map((value) =>
-            <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+            <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
               <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
             </button>)}
@@ -172,7 +177,7 @@ export function AutomationsPanel({ onOpenSession, onStartChat }: {
           {onStartChat && <Button onClick={onStartChat}><MessageSquare />Start a chat</Button>}
         </EmptyState>
         : !shown.length && !shownWakes.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
-          <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
+          <Button variant="outline" onClick={onClearFilters}>Clear filters</Button>
         </EmptyState>
         : <>
           {shown.length > 0 && <div>{shown.map((item) => {

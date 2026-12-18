@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
+import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
 import { managerCallback } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
@@ -54,55 +55,93 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     hooks.post(interactive, { bodyLimit: 1_048_576 }, receive)
 
     async function receive(request: FastifyRequest<{ Params: { id?: string } }>, reply: FastifyReply) {
-      if (!slack) return reply.code(401).send({ error: "Slack integration is not configured." })
-      const { id } = request.params
-      if (id !== undefined && !/^bot-[a-f0-9-]+$/.test(id)) return reply.code(401).send()
-      const verify = slackSignatureVerifier(request, rawBodies.get(request))
-      const settings = verify ? await slack.current() : null
-      const secret = id
-        ? settings && (await slack.managed.get(settings.installation, id))?.signingSecret
-        : settings?.signingSecret ?? config.slackApp?.signingSecret
-      if (!secret || !verify?.(secret)) return reply.code(401).send({ error: "Invalid Slack signature." })
-      const body = request.body
-      if (!isRecord(body)) return { ok: true }
-      // Acknowledge only after the inbox or action write succeeds, so Slack can retry.
-      if (request.routeOptions.url === interactive) {
-        if (typeof body.payload !== "string") return { ok: true }
-        let payload: unknown
-        try {
-          payload = JSON.parse(body.payload)
-        } catch {
+      const isInteraction = request.routeOptions.url === interactive
+      const telemetry: SlackEventTelemetry = {}
+      const retry = request.headers["x-slack-retry-num"]
+      if (typeof retry === "string" && /^\d{1,3}$/.test(retry)) telemetry.retryNum = Number(retry)
+      try {
+        if (!slack) {
+          if (!isInteraction) slackDecision(telemetry, "rejected", "not_configured")
+          return reply.code(401).send({ error: "Slack integration is not configured." })
+        }
+        const { id } = request.params
+        if (id !== undefined && !/^bot-[a-f0-9-]+$/.test(id)) {
+          slackDecision(telemetry, "rejected", "not_configured")
+          return reply.code(401).send()
+        }
+        const verify = slackSignatureVerifier(request, rawBodies.get(request))
+        const settings = verify ? await slack.current() : null
+        const secret = id
+          ? settings && (await slack.managed.get(settings.installation, id))?.signingSecret
+          : settings?.signingSecret ?? config.slackApp?.signingSecret
+        if (!secret || !verify?.(secret)) {
+          if (!isInteraction) slackDecision(telemetry, "rejected", "invalid_signature")
+          return reply.code(401).send({ error: "Invalid Slack signature." })
+        }
+        const body = request.body
+        // Acknowledge only after the inbox or action write succeeds, so Slack can retry.
+        if (isInteraction) {
+          if (!isRecord(body) || typeof body.payload !== "string") return { ok: true }
+          let payload: unknown
+          try {
+            payload = JSON.parse(body.payload)
+          } catch {
+            return { ok: true }
+          }
+          if (isRecord(payload) && payload.type === "block_suggestion") {
+            if (!settings?.botToken) return { options: [] }
+            // Slack needs suggestions inline within three seconds. A slow catalog
+            // can finish warming for the next keystroke after this response.
+            let timer: NodeJS.Timeout | undefined
+            try {
+              return await Promise.race([
+                slack.suggestOptions(payload, settings),
+                new Promise(resolve => { timer = setTimeout(() => resolve({ options: [] }), 2500) }),
+              ])
+            } catch {
+              return { options: [] }
+            } finally {
+              clearTimeout(timer)
+            }
+          }
+          if (!settings?.botToken) return { ok: true }
+          try {
+            await slack.acceptInteraction(payload, settings)
+          } catch {
+            return reply.code(503).send({ error: "Could not accept Slack interaction." })
+          }
           return { ok: true }
         }
-        if (isRecord(payload) && payload.type === "block_suggestion") {
-          if (!settings?.botToken) return { options: [] }
-          // Slack needs suggestions inline within three seconds. A slow catalog
-          // can finish warming for the next keystroke after this response.
-          let timer: NodeJS.Timeout | undefined
-          try {
-            return await Promise.race([
-              slack.suggestOptions(payload, settings),
-              new Promise(resolve => { timer = setTimeout(() => resolve({ options: [] }), 2500) }),
-            ])
-          } catch {
-            return { options: [] }
-          } finally {
-            clearTimeout(timer)
-          }
+        telemetry.installation = settings?.installation
+        if (!isRecord(body)) {
+          slackDecision(telemetry, "filtered", "invalid_event")
+          return { ok: true }
         }
-        if (!settings?.botToken) return { ok: true }
-        try {
-          await slack.acceptInteraction(payload, settings)
-        } catch {
-          return reply.code(503).send({ error: "Could not accept Slack interaction." })
+        const event = isRecord(body.event) ? body.event : {}
+        if (typeof body.team_id === "string") telemetry.teamId = body.team_id
+        if (typeof body.event_id === "string") telemetry.eventId = body.event_id
+        if (typeof event.type === "string") telemetry.eventType = event.type
+        else if (typeof body.type === "string") telemetry.eventType = body.type
+        if (typeof event.subtype === "string") telemetry.subtype = event.subtype
+        if (typeof event.channel === "string") telemetry.channel = event.channel
+        if (typeof event.ts === "string") telemetry.ts = event.ts
+        if (body.type === "url_verification" && typeof body.challenge === "string") {
+          slackDecision({ ...telemetry, eventType: "url_verification" }, "filtered", "url_verification")
+          return { challenge: body.challenge }
         }
-      } else if (body.type === "url_verification" && typeof body.challenge === "string") {
-        return { challenge: body.challenge }
-      } else if (settings?.botToken && body.type === "event_callback") {
-        if (!id) await slack.observeEvent(body, settings)
-        await slack.handleEvent(body, settings, id)
+        if (!settings?.botToken) {
+          slackDecision(telemetry, "filtered", "not_configured")
+        } else if (body.type !== "event_callback") {
+          slackDecision(telemetry, "filtered", "unsupported_event_type")
+        } else {
+          if (!id) await slack.observeEvent(body, settings, telemetry)
+          await slack.handleEvent(body, settings, id, telemetry)
+        }
+        return { ok: true }
+      } catch (error) {
+        if (!isInteraction) slackDecision(telemetry, "failed", "webhook_error", { error })
+        throw error
       }
-      return { ok: true }
     }
   })
 
@@ -246,12 +285,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return { ok: true, allowOrganization }
     })
     routes.post("/api/integrations/slack/sign-in", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
-      const settings = await slack.current()
       const parsed = signInLink.safeParse(request.body)
-      if (!settings?.botToken || !parsed.success) throw invalidProfileLink()
-      const sender = await slack.messages.confirmSignIn(settings.installation, parsed.data.token, getRequestUser(request, config)!)
-      if (sender) slack.announceLink(settings.installation, sender, "sign-in")
-      return { ok: true }
+      if (!parsed.success) throw invalidProfileLink()
+      const { resuming } = await slack.confirmSignIn(parsed.data.token, getRequestUser(request, config)!)
+      return { ok: true, resuming }
     })
     routes.post("/api/integrations/slack/profile-link/preview", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
       return slack.confirmProfileLink(readProfileLink(request.body).token)
