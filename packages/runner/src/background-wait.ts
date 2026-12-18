@@ -3,9 +3,9 @@ import { once } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { openAttachment } from "./attachments.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 
 const WAIT_RESUME_INSTRUCTIONS =
   'If the tool returns outcome "pending", neither the exit status nor the pattern was observed. ' +
