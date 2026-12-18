@@ -9,6 +9,7 @@ import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./Manag
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
+const workPageSize = 30
 const settingsTabs = ["General", "Slack", "Automations"] as const
 function returningFromSlack() {
   const query = new URLSearchParams(window.location.search)
@@ -24,15 +25,18 @@ export function useBotChatView(botId: string | undefined, revision: string) {
   const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack() ? "settings" : null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
+  const workPages = React.useRef(1)
   const select = (next: BotView | null) => { interacted.current = true; setView(next) }
-  const refresh = React.useCallback(async (offset = 0) => {
+  const refresh = React.useCallback(async (loadMore = false) => {
     if (!botId) return
+    if (loadMore) workPages.current++
     const id = ++request.current
-    setLoadingMore(offset > 0)
+    if (loadMore) setLoadingMore(true)
     try {
-      const data = await api.botActivity(botId, offset)
+      const [data, ...pages] = await Promise.all(Array.from({ length: workPages.current }, (_, page) =>
+        api.botActivity(botId, page * workPageSize, workPageSize)))
       if (request.current !== id) return
-      setActivity(old => offset && old ? { ...data, work: [...new Map([...old.work, ...data.work].map(row => [row.id, row])).values()] } : data)
+      setActivity({ ...data, work: [...new Map([data, ...pages].flatMap(page => page.work).map(row => [row.id, row])).values()] })
       if (data.workCount && !interacted.current) {
         interacted.current = true
         setView(current => current ?? "work")
@@ -106,7 +110,7 @@ export function BotChatSurface({ model, session, sessions, onOpenSession, onRevi
           <Button variant="outline" size="sm" onClick={() => onOpenSession(item.id)}>Open</Button>
         </li>)}</ul> : <EmptyState icon={ClipboardList} title={activity.workCount ? "No work matches this filter" : "No work yet"}
           description={activity.workCount ? "Try another filter or load more work." : "Message the bot or start a task."} />}
-        {activity.work.length < activity.workCount && <Button variant="outline" disabled={model.loadingMore} onClick={() => void refresh(activity.work.length)}>Load more</Button>}
+        {activity.work.length < activity.workCount && <Button variant="outline" disabled={model.loadingMore} onClick={() => void refresh(true)}>Load more</Button>}
       </>)}
     {task && bot && <BotTaskDialog bot={bot} sessionId={session.id} onClose={() => setTask(false)} onStarted={() => { void refresh() }} />}
   </aside>
