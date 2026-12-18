@@ -263,6 +263,24 @@ describe("automation management", () => {
     } finally { await context.close() }
   })
 
+  it("records unavailable webhook bots without keeping an earlier session or success", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({
+      triggerType: "webhook", webhookProvider: "webhook", cronExpression: null,
+      botId: "missing", lastRunStatus: "succeeded", lastRunSessionId: "previous", lastRunAt: timestamp,
+    })
+    await context.store.upsertAutomation(auto)
+    assert.equal(await context.scheduler.trigger(auto, "{}", undefined, false, true), null)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "failed")
+    assert.equal(saved?.lastRunSessionId, null)
+    assert.notEqual(saved?.lastRunAt, timestamp)
+    assert.match(saved?.lastRunError ?? "", /bot is unavailable/)
+    await assert.rejects(context.scheduler.trigger(auto), /bot is unavailable/)
+    assert.equal(context.calls.length, 0)
+  })
+
   it("records auth_required, skipped_concurrency, and failed run outcomes without swallowing failures", async () => {
     const store = new MemoryStore()
     let mode: "auth" | "skip" | "fail" = "auth"

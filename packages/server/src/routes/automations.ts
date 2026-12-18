@@ -65,8 +65,15 @@ export class AutomationScheduler {
   async trigger(auto: Automation, extraContext?: string, operationKey?: string, scheduled = false, background = scheduled): Promise<string | null> {
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     if (auto.botId && !bot?.enabled) {
+      const message = "The selected bot is unavailable. Edit this automation to choose another bot."
+      await this.store.recordAutomationOutcome(auto.id, {
+        lastRunAt: new Date().toISOString(),
+        lastRunSessionId: null,
+        lastRunStatus: "failed",
+        lastRunError: message,
+      })
       if (background) return null
-      throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
+      throw new Error(message)
     }
     try {
       return await withSpan(
