@@ -105,18 +105,19 @@ async function fixture(
     await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
   }
   await link()
-  async function join(runId: string) {
+  async function join(runId: string, teamId = "team") {
     controls.teammate = true
     await dm("link", "U3")
-    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: "teammate", teamId: "team" }, false)
+    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: "teammate", teamId }, false)
     await workspace.messages.setPreferences(installation, { id: actor.userId, teamId: actor.teamId }, { allowOrganization: true })
     const teammate = await workspace.messages.profile(installation, "U3")
     const route = await workspace.steering.route({
       installation, channel: "C1", threadTs: "1700.123", ts: "1700.124", userId: "U3",
       isChannelReply: true, isMention: false, direct: false, message: { id: "C1:1700.124", text: "continue", metadata: {} },
     }, "T1", teammate!)
-    assert.ok(route && typeof route !== "string" && route.beforeSubmit)
+    assert.ok(route && typeof route !== "string" && route.beforeSubmit && route.source)
     await route.beforeSubmit(runId)
+    return route.source
   }
   const files = {
     uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4,
@@ -210,7 +211,8 @@ async function fixture(
       assert.equal(response.statusCode, 200)
     } else {
       const session = await sessions.createSession({ ...actor, title: "Slack · imitation" })
-      await sessions.startTurn({ ...actor, sessionId: session.id, interactive, operationKey: "C1:1700.123", prompt: "web" })
+      await sessions.startTurn({ ...actor, sessionId: session.id, interactive, operationKey: "C1:1700.123", prompt: "web",
+        initiator: interactive ? { source: "web", userId: actor.userId } : undefined })
     }
     for (let i = 0; i < 100 && !turns.length; i++) await delay(2)
     assert.equal(turns.length, 1)
@@ -1621,7 +1623,7 @@ test("a Slack correction with tool admission enabled still steers its workspace 
   const { sessionId, runId } = await start()
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
   const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
-  const admission = { ...actor, sessionId, interactive: true }
+  const admission = { ...actor, sessionId, interactive: true, initiatorUserId: actor.userId }
   const text = "Use the original branch."
 
   assert.equal(await sessions.steerTurn({
@@ -1644,7 +1646,7 @@ for (const outcome of ["injected", "uncertain", "pending"] as const) {
     })
     const text = "Use <#C5> instead."
     assert.equal(await sessions.steerTurn({
-      ...actor, sessionId, operationKey: "redirect", prompt: text, message: { source, text },
+      ...actor, sessionId, initiatorUserId: actor.userId, operationKey: "redirect", prompt: text, message: { source, text },
     }), outcome)
     assert.deepEqual(during, [true, true])
     assert.equal(sends.length, 0)
@@ -1903,6 +1905,24 @@ test("an additional requester in a sealed turn must also belong to the channel",
   const result = await rpc(1, "search_messages", { channel: "C5", query: "evidence" }, authorization)
   assert.ok(result.statusCode === 403 || result.json().result.isError)
   assert.deepEqual(controls.reads, [])
+  await complete()
+})
+
+test("scopes a teammate's Slack grant to their linked account even when the session has another team", async t => {
+  const { start, complete, store, tools, workspace, join } = await fixture(t)
+  const { sessionId, runId } = await start()
+  const route = await join(runId, "teammate-team")
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(runId))!
+  const source = { ...(await store.turnStart(sessionId, runId))!.source as Record<string, string>, ...route,
+    senderId: "U3", ts: "1700.124" }
+  const profile = workspace.messages.profile.bind(workspace.messages)
+  t.mock.method(workspace.messages, "profile", async (installation: string, senderId: string) => {
+    const linked = await profile(installation, senderId)
+    return senderId === "U3" && linked ? { ...linked, allowChannelTools: true } : linked
+  })
+  assert.ok(await tools.forTurn(session, { ...run, initiatorUserId: "teammate" }, { ...actor, interactive: false }, source))
+  await assert.rejects(tools.forTurn(session, run, { ...actor, interactive: false }, source))
   await complete()
 })
 

@@ -147,7 +147,8 @@ describe("session lookup MCP", () => {
     const reference = await orchestrator.createSession({ userId: "alex", title: "Checkpoint design notes" })
     const session = await orchestrator.createSession({ userId: "alex", title: "Current work" })
     await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-    const { run } = await orchestrator.startTurn({ interactive: true, userId: "alex", sessionId: session.id, prompt: "Find my checkpoint session" })
+    const { run } = await orchestrator.startTurn({ interactive: true, userId: "alex", sessionId: session.id, prompt: "Find my checkpoint session",
+      initiator: { source: "web", userId: "alex" } })
     for (let attempt = 0; attempt < 200 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 5))
     }

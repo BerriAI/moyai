@@ -129,8 +129,13 @@ export async function prepareWorkspace(
       const script = join(scratch, "prepare.sh")
       await writeFile(script, commands.join("\n") + "\n", { mode: agentFileMode })
       const env = preparationEnvironment(turn.env)
-      outcome = await withRedactedSecrets(proxyCredentials(env), () => withGitHubCredentialFile(turn.env, file =>
-        runScript(script, directory, withGitHubCredentials(env, turn.env, file), signal, timeoutMs)))
+      const relay = turn.env.MOYAI_GIT_READ_RELAY
+      delete env.MOYAI_GIT_READ_RELAY
+      const secrets = proxyCredentials(env)
+      if (relay) secrets.push(JSON.parse(relay).token)
+      outcome = await withRedactedSecrets(secrets, () => withGitHubCredentialFile(turn.env, file =>
+        runScript(script, directory, withGitHubCredentials(env, turn.env, file), signal, timeoutMs),
+      relay ? directory : undefined))
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }

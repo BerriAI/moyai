@@ -204,7 +204,8 @@ describe("bot customization and delegation", () => {
       const session = await orchestrator.createSession(options)
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
-      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review",
+        initiator: { source: "web", userId: session.userId } })
       await new Promise(resolve => setImmediate(resolve))
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
@@ -217,7 +218,7 @@ describe("bot customization and delegation", () => {
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
-  it("exposes PR publishing but not delegation to a task-result follow-up", async t => {
+  it("withholds both PR publishing and delegation from a task-result follow-up", async t => {
     const { app, store, orchestrator, close } = await fixture()
     t.after(close)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
@@ -244,10 +245,9 @@ describe("bot customization and delegation", () => {
     for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 2))
     }
-    assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
-    assert.equal(listed?.statusCode, 200)
-    assert.match(listed.body, /"name":"open_pull_request"/)
-    assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
+    assert.equal(payloadSent?.initiatorUserId, null)
+    assert.equal(payloadSent.delegation, undefined)
+    assert.equal(listed, undefined)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

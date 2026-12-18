@@ -119,6 +119,7 @@ describe("control plane orchestration MCP", () => {
     const idle = parseJson((await call("run-parent", undefined, "get_session", { sessionId: childId })).result)
     assert.equal(idle.acp, null)
     await activeRun(store, childId, "run-child-acp")
+    await store.appendEvent(childId, "run-child-acp", "user_message", { text: "Run the check" })
     const details = parseJson((await call("run-parent", undefined, "get_session", { sessionId: childId })).result)
     assert.equal(details.acp.url, "http://10.0.0.42:8788/acp")
     assert.equal(details.acp.eventsUrl, "http://10.0.0.42:8788/acp/events")
@@ -129,14 +130,15 @@ describe("control plane orchestration MCP", () => {
     await store.appendEvent(childId, null, "user_message", { text: "Do task A" })
     await store.appendEvent(childId, null, "assistant_message", { text: "Finished task A" })
     const transcript = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
-    assert.equal(transcript.messages.length, 2)
-    assert.equal(transcript.messages[1].text, "Finished task A")
+    assert.equal(transcript.messages.length, 3)
+    assert.equal(transcript.messages[2].text, "Finished task A")
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
     assert.equal(selfMsg.result?.isError, true)
 
     // delete_session removes idle child
+    await store.updateSession(childId, { sandboxId: null, sandboxEndpoint: null })
     const deleted = parseJson((await call("run-parent", undefined, "delete_session", { sessionId: childId })).result)
     assert.equal(deleted.deleted, true)
     assert.equal(await store.getSession(childId), null)
@@ -187,7 +189,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(escapedRead.result?.isError, true)
   })
 
-  it("delivers orchestration MCP + peer ACP token to child turns and allows mid-turn steering of children", async (t) => {
+  it("withholds personal capabilities and rejects steering for an agent-started child", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []
     let releaseChildTurn: (() => void) | undefined
@@ -247,19 +249,18 @@ describe("control plane orchestration MCP", () => {
     }
     assert.equal(turns.length, 1)
 
-    // Verify full parity: child turn receives orchestration MCP, sessionLookup MCP, and acpPeerToken
     const childTurn = turns[0]!
-    assert.ok(childTurn.orchestration?.url.includes("/api/internal/orchestration/"))
-    assert.ok(childTurn.sessionLookup?.url.includes("/api/internal/session-lookup/"))
-    assert.ok(childTurn.acpPeerToken && childTurn.acpPeerToken.length > 0)
+    assert.equal(childTurn.initiatorUserId, null)
+    assert.equal(childTurn.orchestration, undefined)
+    assert.equal(childTurn.sessionLookup, undefined)
+    assert.equal(childTurn.acpPeerToken, undefined)
 
-    // Parent steers the running child mid-turn!
-    const steerResult = parseJson((await call("run-parent", undefined, "send_message", {
+    const steerResult = (await call("run-parent", undefined, "send_message", {
       sessionId: childId,
       prompt: "Actually prioritize edge cases first",
-    })).result)
-    assert.equal(steerResult.delivery, "steered")
-    assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
+    })).result
+    assert.equal(steerResult?.isError, true)
+    assert.deepEqual(steeredTexts, [])
 
     releaseChildTurn?.()
   })
@@ -373,7 +374,7 @@ describe("control plane orchestration MCP", () => {
 
 describe("bot child sessions", () => {
   for (const mode of ["immediate", "prepared", "delegated", "specialist"] as const) {
-    it(`keeps instructions, private tools, steering and parent wake-up for ${mode} work`, async t => {
+    it(`keeps bot instructions and parent wake-up without personal child credentials for ${mode} work`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
       t.after(close)
       const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
@@ -408,7 +409,8 @@ describe("bot child sessions", () => {
         }
         assert.fail("Expected bot turn did not arrive")
       }
-      const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true, prompt: "Check schema" })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true, prompt: "Check schema",
+        initiator: { source: "web", userId } })
       await wait(() => pending.has(run.id))
       const call = toolCaller(app, config)
       const invoke = (name: string, args: Record<string, unknown>) => call(run.id, undefined, name, args)
@@ -449,22 +451,27 @@ describe("bot child sessions", () => {
         assert.equal(retry.delivery, "started")
         assert.equal(retry.run.id, turns[1].runId)
       }
-      assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, true])
+      assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, false])
       assert.ok(turns[0].prompt.includes(bot.systemPrompt))
       assert.ok(turns[1].prompt.includes(target.systemPrompt))
-      for (const turn of turns) {
-        assert.ok(turn.hindsight && turn.computerKey && turn.sessionLookup && turn.orchestration && turn.steeringKey)
-      }
+      assert.ok(turns[0].hindsight && turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
+      const childTurn = turns[1]
+      assert.equal(childTurn.initiatorUserId, null)
+      assert.equal(childTurn.hindsight, undefined)
+      assert.equal(childTurn.computerKey, undefined)
+      assert.equal(childTurn.sessionLookup, undefined)
+      assert.equal(childTurn.orchestration, undefined)
+      assert.equal(childTurn.steeringKey, undefined)
       assert.equal((await invoke("delegate_to_bot", { botId: target.id, prompt: "Over limit" })).result?.isError, true)
       const steer = await invoke("send_message", { sessionId, prompt: "Check rollback" })
-      assert.equal(parseJson(steer.result).delivery, "steered")
+      assert.equal(steer.result?.isError, true)
       pending.get(run.id)!()
       await wait(async () => !!(await store.getRun(run.id))?.finishedAt)
       pending.get(turns[1].runId)!()
       await wait(() => turns.length === 3)
       assert.equal(turns[2].sessionId, parent.id)
       assert.ok(turns[2].prompt.includes("Migration checked."))
-      assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, true, false])
+      assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, false, false])
       assert.equal(turns[2].sessionLookup, undefined)
       assert.equal(turns[2].computerKey, undefined)
       assert.equal(turns[2].steeringKey, undefined)
@@ -546,19 +553,12 @@ describe("session scheduling tools", () => {
       if (kind === "bot") assert.ok(turns[0].prompt.includes("Look for regressions."))
       assert.equal(turns[0].sessionLookup, undefined)
       assert.equal(turns[0].computerKey, undefined)
+      assert.equal(turns[0].initiatorUserId, null)
+      assert.equal(turns[0].orchestration, undefined)
       const wakeRun = turns[0].runId
-      assert.equal((await call(wakeRun, undefined, "get_session", { sessionId: other.id })).result?.isError, true)
-      const child = parseJson((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).result)
-      await waitFor(2)
-      assert.equal(turns[1].sessionId, child.session.id)
-      assert.equal(parseJson((await call(wakeRun, undefined, "get_session", { sessionId: child.session.id })).result).acp, null)
-      await call(turns[1].runId, undefined, "create_session", { prompt: "Inspect tests" })
-      await waitFor(3)
-      for (const turn of turns.slice(1)) {
-        assert.equal(turn.sessionLookup, undefined)
-        assert.equal(turn.computerKey, undefined)
-        assert.equal(turn.steeringKey, undefined)
-      }
+      assert.equal((await call(wakeRun, undefined, "get_session", { sessionId: other.id })).statusCode, 403)
+      assert.equal((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).statusCode, 403)
+      assert.equal(turns.length, 1)
       release()
       for (let i = 0; i < 200 && (await store.listSessions()).some(s => s.status === "running"); i++) {
         await new Promise(resolve => setTimeout(resolve, 5))

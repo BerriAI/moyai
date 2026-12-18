@@ -32,6 +32,7 @@ interface Grant {
   writerEpoch: number
   sandboxId: string
   binding: SlackBinding
+  sessionTeamId?: string | null
   origin?: Target
   fromSlack: boolean
   nativeReply?: boolean
@@ -87,16 +88,21 @@ export class SlackTools {
     if (participant && (!origin || participant.ownerId !== origin.senderId || !origin.threadTs
       || participant.threadTs !== origin.threadTs || origin.channel.startsWith("D")
       || !await this.workspace.steering.authorized(installation, workspaceId, session, participant))) return
-    const profile = participant ? await this.workspace.messages.linkedSender(installation,
-      { userId: run.initiatorUserId, teamId: session.teamId }, participant.senderId) : owner
+    const linkedParticipant = participant && await this.workspace.messages.profile(installation, participant.senderId)
+    if (participant && (!linkedParticipant || linkedParticipant.account.userId !== run.initiatorUserId)) return
+    const profile = linkedParticipant ? {
+      senderId: linkedParticipant.senderId, linkId: linkedParticipant.linkId, loginRevision: linkedParticipant.account.revision,
+      allowChannelTools: linkedParticipant.allowChannelTools,
+    } : owner
     if (!profile || (actor.loginRevision && profile.loginRevision !== actor.loginRevision)
       || (!participant && run.initiatorUserId !== session.userId)) return
     if (participant && !profile.allowChannelTools) return
     if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
-    const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId, teamId: session.teamId }
+    const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
+      teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
       expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
-      binding, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      binding, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
       fromSlack: sender.success, participant, nativeReply: workspaceReply(source)?.streamMessages,
     }
@@ -172,7 +178,8 @@ export class SlackToolAccess {
       this.workspace.current(),
     ])
     const session = live?.session
-    if (!session || !await personalChat(this.store, session) || session.teamId !== teamId
+    if (!session || !await personalChat(this.store, session)
+      || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, { userId, teamId }, senderId)

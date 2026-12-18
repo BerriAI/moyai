@@ -1679,6 +1679,7 @@ export class SessionOrchestrator {
       })
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
+    await repositories.revalidate?.()
     const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({

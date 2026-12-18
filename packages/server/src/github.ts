@@ -129,6 +129,7 @@ export interface RepositoryWorkspaceContext {
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
+  revalidate?: () => Promise<void>
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
@@ -704,6 +705,18 @@ export class GitHubAccess {
     const coAuthor = app && identity?.name.toLowerCase() === `${app.slug}[bot]`.toLowerCase()
       ? identity
       : app && token && identity ? await this.botGitIdentity(app, token) : undefined
+    const revalidate = async () => {
+      const linkedTokenChanged = await access.validateLocal?.()
+      if (this.now() - authorizationStartedAt < runnerGitHubAuthorizationMaxAgeMs &&
+        !linkedTokenChanged && !needsTokenRefresh(access.linkedExpires, this.now())) return access
+      const current = await this.repositoryAccess(userId, true, false)
+      if (current.authorization !== access.authorization ||
+        repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
+        needsTokenRefresh(current.linkedExpires, this.now()) || await current.validateLocal?.()) {
+        throw this.changedRunnerAuthorization()
+      }
+      return current
+    }
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
@@ -728,19 +741,9 @@ export class GitHubAccess {
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
+        revalidate: async () => { await revalidate() },
         credentialsForRunner: async () => {
-          const linkedTokenChanged = await access.validateLocal?.()
-          let current = access
-          if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
-            linkedTokenChanged || needsTokenRefresh(access.linkedExpires, this.now())) {
-            current = await this.repositoryAccess(userId, true, false)
-            if (current.authorization !== access.authorization ||
-              repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
-              needsTokenRefresh(current.linkedExpires, this.now())) {
-              throw this.changedRunnerAuthorization()
-            }
-            if (await current.validateLocal?.()) throw this.changedRunnerAuthorization()
-          }
+          const current = await revalidate()
           const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
@@ -788,7 +791,7 @@ export class GitHubAccess {
     if (!parsed?.success || parsed.data.suspended_at || String(parsed.data.app_id) !== app.id ||
         installationAuthorization(parsed.data) !== scope.authorization) return null
     const credential = await this.mintInstallationToken(app, scope.installationId, {
-      repository_ids: [scope.repositoryId], permissions: scope.permissions,
+      repository_ids: [scope.repositoryId], permissions: { contents: "read" },
     })
     const checked = await this.repositoriesForToken(credential.token, "/installation/repositories", parsed.data.account.login)
     if (checked.length !== 1 || checked[0]?.fullName.toLowerCase() !== repository || Number(checked[0].id) !== scope.repositoryId) return null

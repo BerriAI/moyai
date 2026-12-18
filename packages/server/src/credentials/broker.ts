@@ -5,7 +5,7 @@ import { usesDirectory } from "../auth/auth.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import type { GitHubAccess } from "../github.js"
+import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { assertWorkspaceEncryptionSecret, SecretBox } from "../workspace/messages.js"
 
@@ -49,7 +49,7 @@ export class CredentialBroker {
     return this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, revision, skills)
   }
 
-  async githubContext(run: Run) {
+  async githubContext(run: Run): Promise<RepositoryWorkspaceContext> {
     if (run.initiatorUserId) return this.github.workspaceContext(run.initiatorUserId)
     return { promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {} }
   }
