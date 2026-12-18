@@ -73,7 +73,6 @@ function App({ account, onAccountChange }: {
   }
   if (route.tab === "settings") lastSettingsSection.current = route.section
   if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
-  const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
@@ -909,9 +908,7 @@ function App({ account, onAccountChange }: {
                 navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
               }
             }}
-            initialTrigger={automationTrigger}
-            onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
-            onNavigateIntegrations={() => selectTab("integrations")}
+            onStartChat={() => navigateSession(null)}
             onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
@@ -930,7 +927,6 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            onCreateAutomation={(provider) => { setAutomationTrigger(provider); selectTab("automations") }}
           />
         )}
         {route.tab === "settings" && account && (

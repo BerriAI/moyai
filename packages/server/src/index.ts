@@ -45,6 +45,8 @@ import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
+import { AutomationService } from "./runtime/automation-service.js"
+import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -269,10 +271,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator, automationService)
   registerSessionLookup(app, config, store)
-  registerAutomationRoutes(app, config, store, scheduler)
+  registerAutomationRoutes(app, config, store, scheduler, automationService)
+  registerPlatformToolCatalogRoutes(app, config)
   registerA2ARoutes(app, config, store, orchestrator)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
   registerSlackRoutes(app, config, slack)
