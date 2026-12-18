@@ -2405,6 +2405,62 @@ test("legacy managed manifest migration preserves Slack settings and only reinst
   assert.deepEqual(calls, ["apps.manifest.export", "apps.manifest.update", "apps.managedInstall", "apps.managedInstall", "auth.test"])
 })
 
+test("opening Slack settings and reauthorizing share one in-flight managed migration", async t => {
+  const { store, workspace, sessions, controls } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth && auth.cookie)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  const { installation } = (await workspace.current())!
+  const key = `slack:managed:${installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    appId: "A42", signingSecret: "example-bot-signing", name: bot.name, botToken: "example-managed",
+    botUserId: "U42", manifestUrl: `https://moyai.example/hooks/slack/events?bot=${bot.id}`, reinstall: true,
+  }))
+  let enter!: () => void
+  const entering = new Promise<void>(resolve => { enter = resolve })
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  t.after(() => release())
+  let installs = 0
+  controls.beforeInstall = async () => {
+    installs++
+    enter()
+    await released
+  }
+  const status = await workspace.managed.status(owner, bot.id)
+  await entering
+  const replica = new SlackWorkspace(store, config, sessions)
+  t.after(() => replica.close())
+  const start = workspace.managed.start(owner, bot.id, chat.id)
+  const nonce = new URL(auth.url).searchParams.get("state")!
+  const callback = workspace.managed.complete(owner, "example-local", nonce, auth.cookie)
+  const remoteCallback = replica.managed.complete(owner, "example-remote", nonce, auth.cookie)
+  const results = Promise.all([start, callback, remoteCallback])
+  const settled = Promise.race([start, callback, remoteCallback]).then(() => true, () => true)
+  void results.catch(() => {})
+  try {
+    assert.equal(status.migrating, true)
+    assert.equal((await workspace.managed.status(owner, bot.id)).migrating, true)
+    assert.equal((await replica.managed.status(owner, bot.id, true)).migrating, true)
+    assert.equal(await Promise.race([settled, delay(0, false)]), false)
+  } finally {
+    release()
+  }
+  const installed = { name: bot.name, appId: "A42" }
+  assert.deepEqual(await results, [installed, { sessionId: chat.id, ...installed }, { sessionId: chat.id, ...installed }])
+  const finished = await workspace.managed.status(owner, bot.id, true)
+  assert.equal(finished.migrating, false)
+  assert.equal(finished.reauthorize, false)
+  assert.equal(installs, 1)
+})
+
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {
   const { app, store, workspace, sessions, turns, complete, controls, notices, sends } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }

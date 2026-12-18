@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { WebAPIPlatformError, WebClient } from "@slack/web-api"
 import { managerCallback, slackCustomizeScope, slackEventsPath, slackManagedBotEvents, slackManagedBotScopes,
   slackManagedEventsUrl, slackManagerScopes, slackManifestReadScope, type Bot, type Session } from "@moyai/shared"
@@ -25,11 +26,14 @@ interface ManagedApp {
 }
 
 type Installation = { claim: string; expires: number; app: ManagedApp | null }
+type InstallResult = { name: string; appId: string } | { url: string }
 
 const options = { timeout: 10_000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }
 const purpose = "slack:manager-oauth"
 
 export class ManagedApps {
+  private migrations = new Map<string, Promise<InstallResult>>()
+
   constructor(
     private store: Store, private box: SecretBox, private workspace: SlackWorkspace, private publicUrl: string,
     private sessionSecret: string,
@@ -40,9 +44,13 @@ export class ManagedApps {
   }
 
   async get(installation: string, botId: string) {
-    const key = this.key(installation, botId)
-    const state = this.box.open<ManagedApp | Installation>(key, await this.store.getGatewayGrant(key))
+    const state = await this.read(installation, botId)
     return state && "claim" in state ? state.app : state
+  }
+
+  private async read(installation: string, botId: string) {
+    const key = this.key(installation, botId)
+    return this.box.open<ManagedApp | Installation>(key, await this.store.getGatewayGrant(key))
   }
 
   authorship(installation: string, bot?: Bot | null): SlackAuthorship | undefined {
@@ -89,25 +97,30 @@ export class ManagedApps {
     return { bot, sender, client: new WebClient(app.botToken, options), installation }
   }
 
-  async status(user: Owner, botId: string) {
+  async status(user: Owner, botId: string, checkOnly = false) {
     const bot = await this.store.getBot(botId)
     if (!bot?.enabled || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
-    const app = settings && await this.get(settings.installation, botId)
+    const state = settings && await this.read(settings.installation, botId)
+    const claim = state && "claim" in state ? state : null
+    const app = state && "claim" in state ? state.app : state
     const managerKey = settings && `slack:manager:${settings.installation}:${user.id}`
     const available = !!(settings?.workspaceId && settings.botToken && this.publicUrl.startsWith("https://"))
-    if (available && settings && managerKey && app && this.needsMigration(app, botId)) {
+    const key = settings && this.key(settings.installation, botId)
+    const reauthorize = !!(app && this.needsMigration(app, botId))
+    const claimed = !!(reauthorize && claim && claim.expires > Date.now())
+    if (!checkOnly && !claimed && available && settings && key && managerKey && reauthorize && !this.migrations.has(key)) {
       const manager = this.box.open<Manager>(managerKey, await this.store.getGatewayGrant(managerKey))
       const sender = manager?.manifestRead && await this.workspace.messages.linkedSender(settings.installation, {
         userId: user.id, teamId: user.teamId,
       })
       if (sender && manager?.linkId === sender.linkId) {
-        void this.install({ settings, bot, managerKey }, manager.token).catch(() => {})
+        void this.migrate({ settings, bot, managerKey }, manager.token).catch(() => {})
       }
     }
     return { available,
       owner: bot.ownerId === user.id, name: app?.botToken ? app.name : null, appId: app?.botToken ? app.appId : null,
-      reauthorize: !!(app && this.needsMigration(app, botId)) }
+      reauthorize, migrating: claimed || !!(key && this.migrations.has(key)) }
   }
 
   private needsMigration(app: ManagedApp, botId: string) {
@@ -134,11 +147,16 @@ export class ManagedApps {
   > {
     const ctx = await this.context(user, botId, sessionId)
     const { settings, sender, managerKey } = ctx
+    const key = this.key(settings.installation, botId)
     const installed = await this.get(settings.installation, botId)
     if (installed?.botToken && !this.needsMigration(installed, botId)) return { name: installed.name, appId: installed.appId }
     const manager = this.box.open<Manager>(managerKey, await this.store.getGatewayGrant(managerKey))
+    const migrating = this.migrations.get(key)
+    if (migrating) return migrating
     if (manager?.linkId === sender.linkId && (!installed || !this.needsMigration(installed, botId) || manager.manifestRead)) {
-      return this.install(ctx, manager.token, true)
+      return installed && this.needsMigration(installed, botId)
+        ? this.migrate(ctx, manager.token)
+        : this.install(ctx, manager.token)
     }
     const state: State = {
       nonce: randomUUID(), expires: Date.now() + 600_000, botId, sessionId, userId: user.id,
@@ -176,31 +194,52 @@ export class ManagedApps {
     await this.store.updateGatewayGrant(managerKey, async () => this.box.seal(managerKey, {
       token, linkId: sender.linkId, manifestRead: auth.authed_user?.scope?.split(",").includes(slackManifestReadScope) === true,
     }))
-    const result = await this.install(ctx, token, true)
+    const installed = await this.get(settings.installation, state.botId)
+    const result = await (installed && this.needsMigration(installed, state.botId)
+      ? this.migrate(ctx, token)
+      : this.install(ctx, token))
     return { sessionId: state.sessionId, ...result }
+  }
+
+  private migrate(ctx: Pick<Awaited<ReturnType<ManagedApps["context"]>>, "settings" | "bot" | "managerKey">, token: string) {
+    const key = this.key(ctx.settings.installation, ctx.bot.id)
+    const running = this.migrations.get(key)
+    if (running) return running
+    const migration = this.install(ctx, token, true).finally(() => this.migrations.delete(key))
+    this.migrations.set(key, migration)
+    return migration
   }
 
   private async install(
     { settings, bot, managerKey }: Pick<Awaited<ReturnType<ManagedApps["context"]>>, "settings" | "bot" | "managerKey">,
-    token: string, linkOnApproval = false,
-  ): Promise<{ name: string; appId: string } | { url: string }> {
+    token: string, waitForMigration = false,
+  ): Promise<InstallResult> {
     const key = this.key(settings.installation, bot.id)
     const client = new WebClient(token, options)
     // Reserve across replicas, but never hold a database transaction during Slack calls.
     const pending: Installation = { claim: randomUUID(), expires: 0, app: null }
     let migrate = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const current = this.box.open<ManagedApp | Installation>(key, raw)
-      if (raw && !current) throw new WorkspaceError("Couldn’t read this bot’s Slack setup.")
-      if (current && "claim" in current && current.expires > Date.now()) {
-        throw new WorkspaceError("This bot is already being added to Slack. Try again shortly.", 409)
-      }
-      pending.app = current && "claim" in current ? current.app : current
-      migrate = !!(pending.app && this.needsMigration(pending.app, bot.id))
-      if (pending.app?.botToken && !migrate) return raw
-      pending.expires = Date.now() + 6 * options.timeout
-      return this.box.seal(key, pending)
-    })
+    const waitUntil = Date.now() + 5_000
+    while (true) {
+      let contended = false
+      await this.store.updateGatewayGrant(key, async raw => {
+        const current = this.box.open<ManagedApp | Installation>(key, raw)
+        if (raw && !current) throw new WorkspaceError("Couldn’t read this bot’s Slack setup.")
+        if (current && "claim" in current && current.expires > Date.now()) {
+          if (!waitForMigration) throw new WorkspaceError("This bot is already being added to Slack. Try again shortly.", 409)
+          contended = true
+          return raw
+        }
+        pending.app = current && "claim" in current ? current.app : current
+        migrate = !!(pending.app && this.needsMigration(pending.app, bot.id))
+        if (pending.app?.botToken && !migrate) return raw
+        pending.expires = Date.now() + 6 * options.timeout
+        return this.box.seal(key, pending)
+      })
+      if (!contended) break
+      if (Date.now() >= waitUntil) throw new WorkspaceError("This bot’s Slack update is still running. Try again shortly.", 409)
+      await delay(250)
+    }
     if (pending.app?.botToken && !migrate) return { name: pending.app.name, appId: pending.app.appId }
     const save = (done: boolean) => this.store.updateGatewayGrant(key, async raw => {
       if (this.box.open<Installation>(key, raw)?.claim !== pending.claim) {
@@ -264,7 +303,7 @@ export class ManagedApps {
       const reason = (error as { data?: { error?: string } })?.data?.error
       if (migrate) console.warn("Managed Slack app migration incomplete", { botId: bot.id })
       if (reason?.startsWith("app_approval_request_")) {
-        if (migrate && linkOnApproval && error instanceof WebAPIPlatformError && "oauth_authorize_url" in error.data) {
+        if (migrate && error instanceof WebAPIPlatformError && "oauth_authorize_url" in error.data) {
           const candidate = error.data.oauth_authorize_url
           if (typeof candidate === "string") {
             const url = URL.parse(candidate)

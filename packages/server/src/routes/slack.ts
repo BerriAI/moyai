@@ -186,9 +186,9 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return slack.sessionSync(getRequestUser(request, config)!, request.params.id, parsed.data)
     })
     const managerCookie = "moyai_bot_slack_state"
-    routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
+    routes.get<{ Params: { id: string }; Querystring: { checkOnly?: string } }>("/api/bots/:id/slack", async request => {
       const user = getRequestUser(request, config)!
-      if (slack) return slack.managed.status(user, request.params.id)
+      if (slack) return slack.managed.status(user, request.params.id, request.query.checkOnly === "true")
       if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
       return { available: false }
     })
