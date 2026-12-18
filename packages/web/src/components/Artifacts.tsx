@@ -118,6 +118,22 @@ function Sharing({ page, close, saved }: { page: Page; close: () => void; saved:
 // The sandbox isolates scripts from Moyai and blocks top navigation and forms.
 // The policy restricts resource loads. Markdown never renders raw HTML.
 const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">`
+// Fragment links in srcdoc otherwise resolve against the embedding app URL.
+const sectionLinks = `<script>
+document.addEventListener("click", event => {
+  const href = event.target.closest?.("a")?.getAttribute("href")
+  if (href == null || event.defaultPrevented) return
+  event.preventDefault()
+  if (!href.startsWith("#")) return
+  if (href === "#") return window.scrollTo(0, 0)
+  try {
+    const target = decodeURIComponent(href.slice(1))
+    const section = document.getElementById(target) || document.getElementsByName(target)[0]
+    section?.scrollIntoView()
+  } catch {}
+})
+</script>`
+
 export function ArtifactViewer({ id, close, items, select }: {
   id: string; close: () => void; items?: string[]; select?: (id: string) => void
 }) {
@@ -163,7 +179,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
-      ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + page.source.content} />
+      ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + sectionLinks + page.source.content} />
       : <article onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
