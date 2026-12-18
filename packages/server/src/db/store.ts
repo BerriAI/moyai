@@ -968,8 +968,7 @@ export class PostgresStore implements Store {
   }
 
   async getGatewayGrant(userId: string): Promise<string | null> {
-    // Admission already holds a connection and must see grants in its transaction.
-    const result = await this.db.execute<{ encrypted: string }>(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
+    const result = await this.pool.query("SELECT encrypted FROM gateway_grants WHERE user_id = $1", [userId])
     return result.rows[0]?.encrypted ?? null
   }
 

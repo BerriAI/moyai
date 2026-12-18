@@ -306,7 +306,7 @@ export function Sidebar({
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"
-      ? <SlackSyncDialog sessionId={activeAction.session.id} onClose={clearAction}
+      ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={() => { clearAction(); onSelectTab("integrations") }} />
       : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}

@@ -1,9 +1,11 @@
-import type { Run, Session, SessionEvent } from "@moyai/shared"
+import { canSyncToSlack, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
-import { DeliveryError, deliverOnce } from "./delivery.js"
+import { definitelyRejected, DeliveryError, deliverOnce } from "./delivery.js"
+import { SignInRequired } from "../gateway/login.js"
+import { checkSyncChannel } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 
@@ -23,6 +25,8 @@ export interface Destination {
   cursor: number
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
+  /** Only event sequences committed by the authenticated composer may be shared. */
+  webMessages?: number[]
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
@@ -43,7 +47,8 @@ export async function recordReplyRefusal(
       return false
     }
     await tx.appendEvent(session.id, runId, "status", {
-      message: "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
+      message: watch.webMessages ? "Your web message could not be shared with this Slack thread."
+        : "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
       code: "reply_refused",
       reason,
     })
@@ -59,11 +64,11 @@ export async function recordReplyRefusal(
 // Returns the refusal reason, or undefined when posting is allowed.
 async function postRefusal(
   store: Store, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
-  source: Record<string, string>,
+  source?: Record<string, string>,
 ): Promise<ReplyRefusal | undefined> {
   const { target, installation, linkId } = watch
   if (watch.managedBotId) {
-    if (watch.managedBotId !== session.botId || source.threadTs !== target.threadTs) return "thread_changed"
+    if (!source || watch.managedBotId !== session.botId || source.threadTs !== target.threadTs) return "thread_changed"
     const current = await store.getSession(session.id)
     if (!current || current.status === "archived" || current.botId !== session.botId) return "session_changed"
     const grant = await workspace.managed.authorize(current, source)
@@ -74,7 +79,12 @@ async function postRefusal(
   const thread = await workspace.threadFor(session)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
     thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
-  if (source.delivery !== "dm") {
+  if (watch.webMessages) {
+    if (!thread.threadTs) return "thread_changed"
+    if (!thread.channel.startsWith("D")) {
+      await checkSyncChannel(await workspace.botClient(installation), thread.workspaceId, thread.senderId, thread.channel)
+    }
+  } else if (source && source.delivery !== "dm") {
     const bot = await workspace.botClient(installation)
     try {
       await checkMembership(bot, thread.channel, target.senderId)
@@ -96,6 +106,7 @@ async function postRefusal(
   }
   const latest = await store.getSession(session.id)
   if (!latest || latest.status === "archived" || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
+  if (watch.webMessages && (!canSyncToSlack(latest) || (await workspace.current())?.installation !== installation)) return "session_changed"
   const current = await workspace.messages.linkedSender(installation, latest, target.senderId)
   const conversation = target.threadTs ? `${target.channel}:${target.threadTs}` : target.channel
   if (current?.linkId === linkId && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
@@ -127,6 +138,22 @@ export async function replyInPlace(
   renew: () => Promise<void>,
 ) {
   const { target, installation, linkId } = watch
+  if (watch.webMessages) {
+    const author = target.channel.startsWith("D") ? "You" : "Session owner"
+    for (const seq of watch.webMessages) {
+      const [event] = await store.listEvents(session.id, seq - 1, 1, seq)
+      if (event?.kind !== "user_message" || event.runId !== run.id || event.payload.userId !== session.userId ||
+        event.payload.source || event.payload.automatic || event.payload.background || typeof event.payload.text !== "string") continue
+      // Leave space for attribution under Slack's 4,000 character recommendation.
+      const parts = event.payload.text.match(/[\s\S]{1,3900}/gu) ?? []
+      for (const [index, part] of parts.entries()) {
+        if (!await send(seq, index, `${author} · Moyai web\n${part}`)) break
+      }
+      watch.through = seq
+    }
+    return
+  }
+
   const start = await store.turnStart(session.id, run.id)
   const source = start?.source as Record<string, string> | undefined
   if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
@@ -148,17 +175,22 @@ export async function replyInPlace(
     if (!message.final && replies.get(message.seq) !== "answered" && message !== opening) continue
     const { seq, index, text } = message
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
+    if (!await send(seq, index ?? 0, text, source)) return
+    if (index === undefined) {
+      // A direction can precede the delivery cursor when the opening was
+      // already streaming. Preserve it until a later message answers it.
+      watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
+      watch.through = seq
+    } else watch.legacyOffset = index + 1
+  }
+
+  async function send(seq: number, index: number, text: string, source?: Record<string, string>) {
+    let refused: ReplyRefusal | undefined
     try {
-      const refused = await postRefusal(store, workspace, session, run, watch, source)
-      if (refused) {
-        await recordReplyRefusal(store, session, run.id, watch, refused)
-        return
-      }
       // Fetch credentials before claiming a delivery. A failed refresh
       // cannot have sent anything, so the next worker can safely retry.
-      const post = await workspace.prepareReply(installation, session.id, watch.managedBotId)
-      await renew()
-      const key = `slack:turn:${run.id}:native:${seq}:${index ?? 0}`
+      const post = await workspace.prepareReply(watch, session.id)
+      const key = `slack:turn:${run.id}:${watch.webMessages ? "web" : "native"}:${seq}:${index}`
       let asleep = false
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
         // Consume muted output so recovery cannot replay it after a later mention.
@@ -166,29 +198,37 @@ export async function replyInPlace(
         const ts = await post(target, text)
         return { channel: target.channel, ts: ts || undefined }
       }, async () => {
+        refused = await postRefusal(store, workspace, session, run, watch, source)
+        if (refused) throw new WorkspaceError("Slack delivery refused.", 403)
+        await renew()
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
       if (sent.ts && target.threadTs) {
-        await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+        await store.withSession(session.id, async tx => {
+          if (await tx.recordWebhookDelivery(key, "slack")) {
+            await tx.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+          }
+        })
       }
     } catch (error) {
+      if (watch.webMessages && (error instanceof DeliveryError || error instanceof SignInRequired ||
+        (error instanceof WebAPIPlatformError && definitelyRejected(error)))) {
+        await store.appendEvent(session.id, run.id, "status", {
+          code: "slack_sync_unavailable", message: "Couldn’t confirm delivery of your web message to Slack.",
+        })
+        return false
+      }
       if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
         watch.issue = "missing_scope"
       } else if (error instanceof WorkspaceError && error.statusCode === 403) {
-        // checkMembership could not place the requester in the channel.
-        await recordReplyRefusal(store, session, run.id, watch, "channel_access")
-        return
+        await recordReplyRefusal(store, session, run.id, watch, refused ?? "channel_access")
+        return false
       } else if (error instanceof DeliveryError) {
         watch.issue = "unavailable"
       } else {
         throw error
       }
     }
-    if (index === undefined) {
-      // A direction can precede the delivery cursor when the opening was
-      // already streaming. Preserve it until a later message answers it.
-      watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
-      watch.through = seq
-    } else watch.legacyOffset = index + 1
+    return true
   }
 }

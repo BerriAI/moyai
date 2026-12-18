@@ -2,9 +2,10 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected, deliverOnce, digestOf } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf, type Delivery } from "./delivery.js"
 import { checkSyncChannel, postSessionThread, slackDestinationUrl, syncChannels, webSync, webSyncKey } from "./sync.js"
 import { ManagedApps } from "./managed.js"
+import type { Destination } from "./reply.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
@@ -382,8 +383,22 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
-  webMessage(sessionId: string, teamId: string | null) {
-    return this.notices.webMessage(sessionId, teamId)
+  // Snapshot consent before admission. Queue the exact authored event in its
+  // transaction, then wake the normal Slack worker after commit.
+  async webMessage(sessionId: string, teamId: string | null) {
+    const sync = await webSync(this.store, this.box, sessionId)
+    if (!sync) return
+    let queued: string | undefined
+    return {
+      onQueued: async (tx: Store, runId: string, seq: number) => {
+        if ((await tx.getSession(sessionId))?.teamId !== teamId) return
+        await this.notices.watch(tx, runId, { ...sync, cursor: seq, webMessages: [seq] })
+        queued = runId
+      },
+      publish: () => {
+        if (queued) void this.notices.notify(queued, "message").catch(() => console.warn("Slack delivery pending"))
+      },
+    }
   }
 
   private async syncsWebMessages(id: string, thread: SlackThread) {
@@ -406,12 +421,17 @@ export class SlackWorkspace {
     }
     const { installation, workspaceId } = settings
     const existing = await this.threadFor(session)
-    if (existing) return {
-      state: "synced", url: slackDestinationUrl(existing.workspaceId, existing.channel, existing.threadTs),
-      webMessages: await this.syncsWebMessages(id, existing),
+    if (existing && existing.installation !== installation) throw new WorkspaceError("Slack workspace changed. Try again.", 409)
+    const key = `slack:sync:${installation}:${id}`
+    const root = this.box.open<Delivery>(key, await this.store.getGatewayGrant(key))?.receipt
+    if (existing) {
+      const webMessages = await this.syncsWebMessages(id, existing)
+      if (webMessages || !root || root.channel !== existing.channel || root.ts !== existing.threadTs) {
+        return { state: "synced", url: slackDestinationUrl(workspaceId, existing.channel, existing.threadTs), webMessages }
+      }
     }
 
-    const sender = await this.messages.linkedSender(installation, session)
+    const sender = await this.messages.linkedSender(installation, session, existing?.senderId)
     if (!sender) {
       if (input) throw new WorkspaceError("Link one Slack profile to this account first.", 409)
       return { state: "link" }
@@ -422,13 +442,21 @@ export class SlackWorkspace {
     const changed = () => new WorkspaceError("The session or Slack account changed. Reopen Sync with Slack.", 409)
     if (input && input.revision !== revision) throw changed()
     const bot = await this.botClient(installation)
+    // A receipt survives both a failed bind and a profile policy change. Reuse
+    // that exact thread only after the user confirms sharing again.
+    const resume = root?.channel.startsWith("D") ? "dm" : root?.channel
+    if (input && resume && input.channel !== resume) throw changed()
     if (!input) {
       const channels = await syncChannels(bot, workspaceId, senderId).catch(() => null)
+      if (resume && resume !== "dm" && !channels?.some(room => room.id === resume)) {
+        throw new WorkspaceError("Couldn’t verify access to the original Slack channel. Try again.", 409)
+      }
       if ((await this.current())?.installation !== installation ||
         (await this.messages.linkedSender(installation, session))?.linkId !== linkId) throw changed()
-      return { state: "ready", workspace: settings.workspace ?? workspaceId, title, revision, allowOrganization, channels }
+      return { state: "ready", workspace: settings.workspace ?? workspaceId, title, revision, allowOrganization, channels, resume }
     }
 
+    await checkSyncChannel(bot, workspaceId, senderId, input.channel)
     const profile = await this.messages.profile(installation, senderId)
     if (!profile || profile.linkId !== linkId || profile.allowOrganization !== allowOrganization) throw changed()
     const validate = async (tx: Store) => {
@@ -442,21 +470,18 @@ export class SlackWorkspace {
         || current.title !== session.title) throw changed()
     }
     // A retry after posting but before binding must reuse the exact same Slack root.
-    const key = `slack:sync:${installation}:${id}`
     const { channel, ts } = await deliverOnce(this.store, this.box, key, { channel: input.channel, senderId },
       () => postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id)),
-      async () => {
-        await checkSyncChannel(bot, workspaceId, senderId, input.channel)
-        await validate(this.store)
-      })
+      () => validate(this.store))
     if (!ts) throw new WorkspaceError("Couldn’t confirm the Slack thread.", 409)
-    await this.messages.bindConversation(installation, senderId, `${channel}:${ts}`, session, async tx => {
+    const bound = await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id, async tx => {
       await validate(tx)
-      const key = webSyncKey(id)
-      await tx.updateGatewayGrant(key, async () => this.box.seal(key, {
+      const consent = webSyncKey(id)
+      await tx.updateGatewayGrant(consent, async () => this.box.seal(consent, {
         installation, linkId, target: { channel, threadTs: ts, senderId },
       }))
     })
+    if (!bound) throw new WorkspaceError("This thread already belongs to another session.", 409)
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts), webMessages: true }
   }
@@ -879,7 +904,18 @@ export class SlackWorkspace {
     return token
   }
 
-  async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
+  async prepareReply({ installation, managedBotId, webMessages }: Destination, sessionId: string) {
+    if (webMessages) {
+      const bot = await this.botClient(installation)
+      return async ({ channel, threadTs }: SlackTarget, text: string) => {
+        // Keep user input literal, including pasted Slack mentions and broadcasts.
+        const sent = await bot.chat.postMessage({
+          channel, thread_ts: threadTs, text, mrkdwn: false, parse: "none", unfurl_links: false, unfurl_media: false,
+        })
+        if (!sent.ts || sent.channel !== channel) throw new Error("Missing Slack message receipt")
+        return sent.ts
+      }
+    }
     const token = await this.replyToken(installation, managedBotId)
     return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
   }

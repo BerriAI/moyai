@@ -159,7 +159,7 @@ export type SlackSync =
   | { state: "synced"; url: string; webMessages: boolean }
   | {
     state: "ready"; title: string; workspace: string; revision: string; allowOrganization: boolean
-    channels: Array<{ id: string; name: string }> | null
+    channels: Array<{ id: string; name: string }> | null; resume?: string
   }
 
 export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | "clientSecretSet" | "signingSecretSet" | "deploymentCredentials">) {

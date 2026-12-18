@@ -430,28 +430,9 @@ export class WorkspaceMessages {
     return result
   }
 
-  private conversationKey(installation: string, senderId: string, userId: string, conversationId: string) {
-    return `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
-  }
-
-  /** Attach a newly posted thread without taking it away from a concurrent turn or agent switch. */
-  async bindConversation(
-    installation: string, senderId: string, conversationId: string, session: Session,
-    onBind: (tx: Store) => Promise<void>,
-  ) {
-    const key = this.conversationKey(installation, senderId, session.userId, conversationId)
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (raw && this.box.open<{ id: string }>(key, raw)?.id !== session.id) {
-        throw new WorkspaceError("This thread already belongs to another session.", 409)
-      }
-      await onBind(tx)
-      return raw ?? this.box.seal(key, { id: session.id })
-    })
-  }
-
   /** The session this sender's conversation binding points at, if it is still theirs. */
   async conversationSession(installation: string, senderId: string, userId: string, conversationId: string) {
-    const key = this.conversationKey(installation, senderId, userId, conversationId)
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
     const binding = this.box.open<{ id: string }>(key, await this.store.getGatewayGrant(key))
     const session = binding && await this.store.getSession(binding.id)
     if (!session || session.userId !== userId) return
@@ -459,19 +440,19 @@ export class WorkspaceMessages {
   }
 
   /**
-   * Repoints a conversation at a linked session after an agent switch. The
-   * compare-and-swap under the grant lock keeps a concurrent rebind or a
-   * replayed command from moving the thread twice.
+   * Bind a new conversation or move one after an agent switch. A null
+   * predecessor can only create or renew a binding to the same session.
    */
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
-    fromSessionId: string, toSessionId: string,
+    fromSessionId: string | null, toSessionId: string, onBind?: (tx: Store) => Promise<void>,
   ) {
-    const key = this.conversationKey(installation, senderId, userId, conversationId)
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
     let rebound = false
-    await this.store.updateGatewayGrant(key, async raw => {
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
-      if (binding?.id !== fromSessionId) return raw
+      if (raw ? binding?.id !== (fromSessionId ?? toSessionId) : fromSessionId !== null) return raw
+      await onBind?.(tx)
       rebound = true
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
@@ -483,7 +464,7 @@ export class WorkspaceMessages {
     session: { id: string; userId: string; teamId: string | null },
   ) {
     const sender = `${this.channel.id}:sender:${installation}:${senderId}`
-    const binding = this.conversationKey(installation, senderId, session.userId, conversationId)
+    const binding = `${this.channel.id}:conversation:${installation}:${senderId}:${session.userId}:${conversationId}`
     const [link, raw] = await Promise.all([this.store.getGatewayGrant(sender), this.store.getGatewayGrant(binding)])
     const account = this.box.open<SenderLink>(sender, link)?.account
     if (account?.userId !== session.userId || account.teamId !== session.teamId || (this.login && !account.revision)) return false
@@ -844,7 +825,7 @@ export class WorkspaceMessages {
       const canDeliver = () => this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
       const linkUnchanged = async () => await this.profileId(installation, owner.senderId) === owner.linkId
       const linkChanged = () => context.onDecision?.("link_changed", "ignored")
-      const conversationKey = this.conversationKey(installation, owner.senderId, userId, context.conversation.id)
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
         this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       let binding = await readBinding()

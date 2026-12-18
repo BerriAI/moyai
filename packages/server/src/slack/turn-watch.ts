@@ -6,7 +6,14 @@ import type { Destination } from "./reply.js"
 
 export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch: Destination) {
   const key = `slack:turn:${runId}:watch`
-  await tx.updateGatewayGrant(key, async () => box.seal(key, watch))
+  await tx.updateGatewayGrant(key, async raw => {
+    // A live correction can arrive while another replica holds the delivery lease.
+    if (!raw || !watch.webMessages) return box.seal(key, watch)
+    const active = box.open<Destination>(key, raw)
+    if (!active?.webMessages || active.installation !== watch.installation || active.linkId !== watch.linkId) return raw
+    active.webMessages.push(...watch.webMessages)
+    return box.seal(key, active)
+  })
 }
 
 // An automatic continuation has no incoming event. Reuse only the originating

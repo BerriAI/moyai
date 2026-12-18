@@ -386,7 +386,7 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const sync = slack?.webMessage(id, user.teamId)
+    const sync = await slack?.webMessage(id, user.teamId)
     const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId, onQueued: sync?.onQueued,
