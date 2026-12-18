@@ -4,7 +4,7 @@ import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, 
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
+import { BotAvatar, BotAvatarPicker, downloadBotAvatar } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
@@ -287,12 +287,14 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
   </>
 }
 
-export function BotSlack({ botId, sessionId, owner }: { botId: string; sessionId: string; owner: boolean }) {
+export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: string; owner: boolean }) {
+  const botId = bot.id
   const routerLocation = useLocation()
   const routerNavigate = useNavigate()
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
+  const [avatarError, setAvatarError] = React.useState(false)
   const [retry, setRetry] = React.useState(0)
   React.useEffect(() => {
     let active = true
@@ -329,7 +331,7 @@ export function BotSlack({ botId, sessionId, owner }: { botId: string; sessionId
         if (popup) popup.opener = null
         else window.location.assign(result.url)
       }
-      else setStatus({ ...status, name: result.name })
+      else setStatus({ ...status, ...result })
     } catch (e) { setError(errorMessage(e)) }
     finally { setBusy(false) }
   }
@@ -337,7 +339,18 @@ export function BotSlack({ botId, sessionId, owner }: { botId: string; sessionId
     {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); setRetry(value => value + 1) }}>Try again</Button></ErrorNotice>}
     {!status && !error ? <p className="management-muted" role="status">Checking Slack connection…</p>
       : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
-        <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p></>
+        <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
+        {owner && status.appId && <div data-bot-color={bot.avatarColor}>
+          <p>Slack requires you to upload the app icon. Download this bot’s avatar and upload it under Display Information in <a
+            href={`https://api.slack.com/apps/${encodeURIComponent(status.appId)}/general`}
+            target="_blank" rel="noreferrer">Slack app settings</a>.</p>
+          <Button variant="outline" onClick={event => {
+            setAvatarError(false)
+            const tint = getComputedStyle(event.currentTarget).getPropertyValue("--tint").trim()
+            void downloadBotAvatar(bot, tint).catch(() => setAvatarError(true))
+          }}>Download avatar</Button>
+          {avatarError && <ErrorNotice>Couldn’t download this bot’s avatar. Try again.</ErrorNotice>}
+        </div>}</>
         : <><strong>Not connected</strong>
           {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
             : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy} onClick={() => void add()}>

@@ -50,12 +50,13 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       done(null, Object.fromEntries(new URLSearchParams(body.toString())))
     })
     const interactive = "/hooks/slack/interactive"
-    hooks.post("/hooks/slack/events", { bodyLimit: 131_072 }, receive)
+    const events = "/hooks/slack/events"
+    hooks.post(events, { bodyLimit: 131_072 }, receive)
     hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
     // Actions echo the entire picker, including all dropdown options.
     hooks.post(interactive, { bodyLimit: 1_048_576 }, receive)
 
-    async function receive(request: FastifyRequest<{ Params: { id?: string } }>, reply: FastifyReply) {
+    async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
       const telemetry: SlackEventTelemetry = {}
       const retry = request.headers["x-slack-retry-num"]
@@ -65,8 +66,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
           if (!isInteraction) slackDecision(telemetry, "rejected", "not_configured")
           return reply.code(401).send({ error: "Slack integration is not configured." })
         }
-        const { id } = request.params
-        if (id !== undefined && !/^bot-[a-f0-9-]+$/.test(id)) {
+        const id = request.routeOptions.url === events ? request.query.bot : request.params.id
+        if (id !== undefined && (typeof id !== "string" || !/^bot-[a-f0-9-]+$/.test(id))) {
           slackDecision(telemetry, "rejected", "not_configured")
           return reply.code(401).send()
         }

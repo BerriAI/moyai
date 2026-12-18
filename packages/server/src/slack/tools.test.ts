@@ -2340,25 +2340,40 @@ test("managed bot installation and signed mentions keep public threads separate 
   await assert.rejects(workspace.managed.complete(owner, "example", state, auth.cookie), /admin approval/)
   assert.match(String(competing), /already being added/)
   controls.managedApproval = false
-  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
-  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.equal((await workspace.managed.status(owner, bot.id)).appId, "A42")
   assert.equal(controls.manifests.length, 1)
   const manifest = controls.manifests[0] as {
-    settings: { event_subscriptions: { bot_events: string[] } }
+    settings: { event_subscriptions: { bot_events: string[]; request_url: string } }
     oauth_config: { scopes: { bot: string[] } }
   }
   assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read"])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention"])
-  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
-    const payload = JSON.stringify({
-      type: "event_callback", api_app_id: appId, team_id: "T1",
-      event: { type, channel_type: "channel", user: "U2", channel: "C1", ts, thread_ts: "1700.123", text },
-    })
+  const events = new URL(manifest.settings.event_subscriptions.request_url)
+  assert.equal(events.pathname, "/hooks/slack/events")
+  assert.equal(events.searchParams.get("bot"), bot.id)
+  const webhook = events.pathname + events.search
+  const legacyWebhook = "/hooks/slack/bots/" + bot.id
+  const inject = (url: string, body: object, key: string) => {
+    const payload = JSON.stringify(body)
     const timestamp = String(Math.floor(Date.now() / 1000))
     const sig = createHmac("sha256", key).update(`v0:${timestamp}:${payload}`).digest("hex")
-    const res = await app.inject({ method: "POST", url: "/hooks/slack/bots/" + bot.id, payload, headers: {
+    return app.inject({ method: "POST", url, payload, headers: {
       "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + sig,
     } })
+  }
+  const challenge = { type: "url_verification", challenge: "example-challenge" }
+  assert.deepEqual((await inject(webhook, challenge, "example-bot-signing")).json(), { challenge: challenge.challenge })
+  assert.equal((await inject(webhook, challenge, appCredentials.signingSecret)).statusCode, 401)
+  assert.equal((await inject(webhook + "&bot=" + bot.id, challenge, "example-bot-signing")).statusCode, 401)
+  assert.equal((await inject("/hooks/slack/events?bot=", challenge, appCredentials.signingSecret)).statusCode, 401)
+  assert.equal((await inject(legacyWebhook, challenge, "example-bot-signing")).statusCode, 200)
+  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
+    const res = await inject(webhook, {
+      type: "event_callback", api_app_id: appId, team_id: "T1",
+      event: { type, channel_type: "channel", user: "U2", channel: "C1", ts, thread_ts: "1700.123", text },
+    }, key)
     return res.statusCode
   }
   assert.equal(await send("app_mention", appCredentials.signingSecret), 401)

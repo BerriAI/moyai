@@ -65,7 +65,7 @@ export class ManagedApps {
     const settings = await this.workspace.current()
     const app = settings && await this.get(settings.installation, botId)
     return { available: !!(settings?.workspaceId && settings.botToken && this.publicUrl.startsWith("https://")),
-      owner: bot.ownerId === user.id, name: app?.botToken ? app.name : null }
+      owner: bot.ownerId === user.id, name: app?.botToken ? app.name : null, appId: app?.botToken ? app.appId : null }
   }
 
   private async context(user: Owner, botId: string, sessionId: string) {
@@ -83,11 +83,11 @@ export class ManagedApps {
     return { bot, settings, sender, managerKey }
   }
 
-  async start(user: Owner, botId: string, sessionId: string): Promise<{ name: string } | { url: string; cookie: string }> {
+  async start(user: Owner, botId: string, sessionId: string): Promise<{ name: string; appId: string } | { url: string; cookie: string }> {
     const ctx = await this.context(user, botId, sessionId)
     const { settings, sender, managerKey } = ctx
     const installed = await this.get(settings.installation, botId)
-    if (installed?.botToken) return { name: installed.name }
+    if (installed?.botToken) return { name: installed.name, appId: installed.appId }
     const manager = this.box.open<Manager>(managerKey, await this.store.getGatewayGrant(managerKey))
     if (manager?.linkId === sender.linkId) {
       return this.install(ctx, manager.token)
@@ -146,7 +146,7 @@ export class ManagedApps {
       pending.expires = Date.now() + 6 * options.timeout
       return this.box.seal(key, pending)
     })
-    if (pending.app?.botToken) return { name: pending.app.name }
+    if (pending.app?.botToken) return { name: pending.app.name, appId: pending.app.appId }
     const save = (done: boolean) => this.store.updateGatewayGrant(key, async raw => {
       if (this.box.open<Installation>(key, raw)?.claim !== pending.claim) {
         throw new WorkspaceError("Slack setup changed. Try again.")
@@ -162,7 +162,7 @@ export class ManagedApps {
           features: { bot_user: { display_name: name, always_online: false } },
           oauth_config: { scopes: { bot: ["app_mentions:read", "chat:write", "channels:read", "groups:read"] } },
           settings: { event_subscriptions: {
-            request_url: this.publicUrl + "/hooks/slack/bots/" + encodeURIComponent(bot.id), bot_events: ["app_mention"],
+            request_url: this.publicUrl + "/hooks/slack/events?bot=" + encodeURIComponent(bot.id), bot_events: ["app_mention"],
           } },
         } })
         if (!created.app_id || !created.credentials?.signing_secret) throw new Error()
@@ -177,7 +177,7 @@ export class ManagedApps {
       if (!identity.user_id || identity.team_id !== settings.workspaceId) throw new Error()
       pending.app = { ...pending.app, botToken, botUserId: identity.user_id }
       await save(true)
-      return { name: pending.app.name }
+      return { name: pending.app.name, appId: pending.app.appId }
     } catch (error) {
       // Keep any created app for retries, even if the first database write failed.
       await save(true).catch(() => {})
