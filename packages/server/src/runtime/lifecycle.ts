@@ -3055,6 +3055,7 @@ export class SessionOrchestrator {
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
       message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      ...(current.harnessId !== harness.id && { botChatPreviousHarness: current.harnessId }),
     })
     if (changingRuntime && source.sandboxId) {
       const patch = patchFor(await authorize(this.store, source))
@@ -3087,7 +3088,7 @@ export class SessionOrchestrator {
   }
 
   /**
-   * Until the first successful turn of a session forked via switchHarness, writes the prior session's
+   * Until the first successful turn after switching harnesses, writes the prior
    * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
    * prior harness's native state directory already restored from the checkpoint)
    * and wraps the prompt so the new harness reads that context before answering.
@@ -3097,14 +3098,12 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    if (!session.linkedFromSessionId) {
-      return { prompt: run.prompt, workspaceFiles: {} }
-    }
-    if (await this.store.hasCompletedRun(session.id)) {
-      return { prompt: run.prompt, workspaceFiles: {} }
-    }
-
-    const source = await this.store.getSession(session.linkedFromSessionId)
+    const previousBotHarness = session.isBotChat
+      ? await this.store.pendingBotChatHandoff(session.id, before)
+      : undefined
+    const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
+      : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)
+        ? await this.store.getSession(session.linkedFromSessionId) : undefined
     if (!source) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
@@ -3112,7 +3111,9 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const { events, truncated } = await this.store.recentTranscript(session.id, before, handoffKinds, contextCharLimit, "handoff")
+    const { events, truncated } = await this.store.recentTranscript(
+      session.id, before, handoffKinds, contextCharLimit, previousBotHarness ? "in-place-handoff" : "handoff",
+    )
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,

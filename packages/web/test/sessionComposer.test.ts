@@ -235,7 +235,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await render(session({ isBotChat: true, botId: "bot1" }), [claude])
   assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
   assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
-  assert.equal(container.querySelector(".composer-selects button[aria-label^='Profile,']"), null)
+  assert.equal(container.querySelector(".composer-selects button[aria-label='Profile']"), null)
   await sendPrompt("!model test-model")
   assert.equal(submit.mock.callCount(), 1)
   await sendPrompt("!agent codex")
@@ -245,7 +245,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
 
   const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
   const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
-  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label^='Profile,']")!
+  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label='Profile']")!
   await show(true, null, [claude], false, [], choices)
   assert.equal(picker().disabled, true)
   await show(false, null, [claude], false, [], { ...choices, models: [] })
@@ -253,6 +253,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
     await show(false, current, [claude], false, [], choices)
     assert.equal(picker().disabled, false)
+    assert.equal(picker().title, "Profile")
     await act(() => picker().click())
     await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
     assert.match(notice(), /model is unavailable/)

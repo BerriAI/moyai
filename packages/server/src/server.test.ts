@@ -1869,6 +1869,30 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
+  it("hands off bot chat tool and task outcomes after an in-place harness switch", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+        const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+        const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+        const run = await send(session.id, "Start the conversation")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        await server.store.appendEvent(session.id, run.id, "tool_call", { callId: "read", name: "Read" })
+        await server.store.appendEvent(session.id, run.id, "tool_result", { callId: "read", isError: true })
+        await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+        const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
+        assert.equal(switched.statusCode, 200, switched.body)
+        await send(session.id, "Continue from the switch")
+        const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
+        assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+        await send(session.id, "Continue on the same harness")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+      })
+    }
+  })
+
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
