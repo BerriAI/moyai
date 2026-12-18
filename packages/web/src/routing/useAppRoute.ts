@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
-import { parseRoute, routePath, type AppRoute, type NavTab, type SettingsSection } from "./route"
+import { appRouteUrl, readAppRoute, type AppRoute } from "../appRoute"
 
 export interface NavigateOptions {
   replace?: boolean
@@ -8,70 +8,72 @@ export interface NavigateOptions {
 
 export interface AppNavigation {
   route: AppRoute
-  /** Active session on the sessions tab, or the last viewed session kept mounted behind another tab. */
-  activeSessionId: string | null
   pathname: string
   search: string
   hash: string
-  navigateTo: (route: AppRoute, options?: NavigateOptions) => void
-  openSession: (sessionId: string | null, options?: NavigateOptions) => void
-  selectTab: (tab: NavTab, options?: NavigateOptions) => void
-  openSettings: (section?: SettingsSection, options?: NavigateOptions) => void
+  githubReturn: { result: string | null; error: string | null }
+  setGitHubReturn: React.Dispatch<React.SetStateAction<{ result: string | null; error: string | null }>>
+  slackError: string | null
+  clearSlackError: () => void
+  navigate: (next: AppRoute, options?: NavigateOptions) => void
 }
 
-export function useAppRoute(): AppNavigation {
-  const location = useLocation()
-  const navigate = useNavigate()
-  const route = React.useMemo(() => parseRoute(location.pathname), [location.pathname])
-
-  const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
-    () => (route.tab === "sessions" ? route.sessionId : null),
+export function useAppRoute(isAdmin: boolean): AppNavigation {
+  const routerLocation = useLocation()
+  const routerNavigate = useNavigate()
+  const parsed = React.useMemo(
+    () => readAppRoute(routerLocation, isAdmin),
+    [isAdmin, routerLocation],
   )
-  if (route.tab === "sessions" && retainedSessionId !== route.sessionId) {
-    setRetainedSessionId(route.sessionId)
-  }
-  const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
+  const routeRef = React.useRef(parsed.route)
+  routeRef.current = parsed.route
+  const locationRef = React.useRef(routerLocation)
+  locationRef.current = routerLocation
+
+  const [githubReturn, setGitHubReturn] = React.useState(parsed.github)
+  const [slackError, setSlackError] = React.useState(parsed.slackError)
 
   React.useEffect(() => {
-    const canonical = routePath(route)
-    if (location.pathname !== canonical) {
-      navigate({ pathname: canonical, search: location.search, hash: location.hash }, { replace: true })
+    if (parsed.github.result !== null || parsed.github.error !== null) {
+      setGitHubReturn(parsed.github)
     }
-  }, [location.pathname, location.search, location.hash, route, navigate])
-
-  const navigateTo = React.useCallback((target: AppRoute, options?: NavigateOptions) => {
-    const targetPath = routePath(target)
-    if (location.pathname === targetPath && !options?.replace) return
-    navigate(targetPath, { replace: options?.replace })
-  }, [location.pathname, navigate])
-
-  const openSession = React.useCallback((sessionId: string | null, options?: NavigateOptions) => {
-    navigateTo({ tab: "sessions", sessionId }, options)
-  }, [navigateTo])
-
-  const selectTab = React.useCallback((tab: NavTab, options?: NavigateOptions) => {
-    if (tab === "sessions") {
-      navigateTo({ tab: "sessions", sessionId: activeSessionId }, options)
-    } else if (tab === "settings") {
-      navigateTo({ tab: "settings", section: "profile" }, options)
-    } else {
-      navigateTo({ tab }, options)
+    if (parsed.slackError !== null) {
+      setSlackError(parsed.slackError)
     }
-  }, [activeSessionId, navigateTo])
+    const canonical = appRouteUrl(parsed.route, routerLocation, parsed.consumed)
+    const current = routerLocation.pathname + routerLocation.search + routerLocation.hash
+    if (canonical !== current) {
+      routerNavigate(canonical, { replace: true })
+    }
+  }, [parsed, routerLocation, routerNavigate])
 
-  const openSettings = React.useCallback((section: SettingsSection = "profile", options?: NavigateOptions) => {
-    navigateTo({ tab: "settings", section }, options)
-  }, [navigateTo])
+  const clearSlackError = React.useCallback(() => {
+    const current = routeRef.current
+    if (current.tab === "settings" && current.section === "slack") {
+      const next = appRouteUrl(current, locationRef.current, ["slack_error"])
+      const cur = locationRef.current.pathname + locationRef.current.search + locationRef.current.hash
+      if (next !== cur) routerNavigate(next, { replace: true })
+    }
+    setSlackError(null)
+  }, [routerNavigate])
+
+  const navigate = React.useCallback((next: AppRoute, options?: NavigateOptions) => {
+    const url = appRouteUrl(next)
+    const cur = locationRef.current.pathname + locationRef.current.search + locationRef.current.hash
+    if (url !== cur) {
+      routerNavigate(url, { replace: options?.replace })
+    }
+  }, [routerNavigate])
 
   return {
-    route,
-    activeSessionId,
-    pathname: location.pathname,
-    search: location.search,
-    hash: location.hash,
-    navigateTo,
-    openSession,
-    selectTab,
-    openSettings,
+    route: parsed.route,
+    pathname: routerLocation.pathname,
+    search: routerLocation.search,
+    hash: routerLocation.hash,
+    githubReturn,
+    setGitHubReturn,
+    slackError,
+    clearSlackError,
+    navigate,
   }
 }

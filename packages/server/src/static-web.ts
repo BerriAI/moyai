@@ -15,6 +15,7 @@ const contentTypes = new Map([
 ])
 const sidecar = /\.(?:br|gz)$/
 const serverPath = /^(?:api|hooks|v1)(?:\/|$)/
+const spaDetailPath = /^\/(?:sessions|skills)\/[^/]+\/?$/
 const fingerprintedAsset = /^assets\/[^/]+-[\w-]{8}\.(?:js|css)$/
 
 function selectEncoding(header: string | undefined, available: typeof encodings[number][]) {
@@ -49,8 +50,10 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string) {
     },
   }, (req, reply) => {
     const path = req.params["*"]
-    if (serverPath.test(path) || sidecar.test(path)) return reply.callNotFound()
-    const file = files.has(path) ? path : path === "" || (!path.startsWith("assets/")
+    const existingFile = files.has(path)
+    const spaDetail = spaDetailPath.test(req.url.split("?", 1)[0])
+    if (serverPath.test(path) || (sidecar.test(path) && (existingFile || !spaDetail))) return reply.callNotFound()
+    const file = existingFile ? path : spaDetail || path === "" || (!path.startsWith("assets/")
       && path !== "assets" && !posix.extname(path)) ? "index.html" : null
     if (!file || !files.has(file)) return reply.callNotFound()
 

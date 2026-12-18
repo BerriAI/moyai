@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
-import { consumePendingRoute, savePendingRoute } from "../routing"
+import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
@@ -19,6 +19,8 @@ export interface GatewayAccount {
   teamId: string | null
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
+  /** The model this person last picked; it starts their new sessions. */
+  preferredModelId?: string
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
@@ -39,16 +41,22 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
+  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
+
+function saveCurrentRoute() {
+  savePendingRoute(location.pathname + location.search + location.hash)
+}
 
 export function GatewaySignIn({ children }: {
   children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
 }) {
   const routerLocation = useLocation()
-  const navigate = useNavigate()
+  const routerNavigate = useNavigate()
+  const locationRef = React.useRef(routerLocation)
+  locationRef.current = routerLocation
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
@@ -65,10 +73,10 @@ export function GatewaySignIn({ children }: {
     const response = await fetch("/api/me").catch(() => null)
     if (signedIn && response?.status === 401) {
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
-      if (straightToSso(config, window.location.search)) {
+      if (straightToSso(config, location.search)) {
         try {
-          savePendingRoute(window.location.pathname)
-          return window.location.replace((await api.startOidcLogin()).url)
+          saveCurrentRoute()
+          return location.replace((await api.startOidcLogin()).url)
         } catch (err) {
           setError(errorMessage(err))
         }
@@ -77,9 +85,9 @@ export function GatewaySignIn({ children }: {
     }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
-      const { user, directoryId, teamAlias, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
+      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
       setAccount({
-        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
+        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
         gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
         canSignOut: config.mode === "accounts" || config.mode === "litellm",
       })
@@ -88,12 +96,10 @@ export function GatewaySignIn({ children }: {
       setStatus("setup")
       return
     }
-    const pendingRoute = consumePendingRoute(window.location.pathname)
-    if (pendingRoute) {
-      navigate(pendingRoute, { replace: true })
-    }
+    const pendingRoute = consumePendingRoute(locationRef.current.pathname)
+    if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
     setStatus("ready")
-  }, [navigate])
+  }, [routerNavigate])
 
   React.useEffect(() => {
     void load().catch(() => setStatus("error"))
@@ -109,7 +115,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
-        savePendingSessionId: () => savePendingRoute(window.location.pathname),
+        savePendingRoute: saveCurrentRoute,
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
       })
@@ -128,7 +134,14 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       await action()
-      navigate(window.location.pathname, { replace: true })
+      const params = new URLSearchParams(locationRef.current.search)
+      params.delete("local")
+      params.delete("signin")
+      const search = params.toString()
+      routerNavigate(
+        { pathname: locationRef.current.pathname, search: search ? `?${search}` : "", hash: locationRef.current.hash },
+        { replace: true },
+      )
       await load()
     } catch (err) {
       setError(errorMessage(err))
@@ -142,8 +155,8 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
-      const isRetry = new URLSearchParams(window.location.search).has("signin")
-      if (!isRetry || window.location.pathname !== "/") savePendingRoute(window.location.pathname)
+      const isRetry = new URLSearchParams(location.search).has("signin")
+      if (!isRetry || location.pathname !== "/") saveCurrentRoute()
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
@@ -162,7 +175,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
-      <h1>Set up Moyai</h1>
+      <h1>Set up Commit</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>

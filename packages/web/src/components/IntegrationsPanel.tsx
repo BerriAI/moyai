@@ -3,6 +3,7 @@ import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webho
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
+import type { IntegrationCategory } from "../appRoute"
 import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
@@ -28,6 +29,10 @@ function endpointHost(value?: string): string {
 }
 
 interface IntegrationsPanelProps {
+  query: string
+  category: IntegrationCategory
+  onQueryChange: (query: string) => void
+  onCategoryChange: (category: IntegrationCategory, options?: { clearQuery: boolean }) => void
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
@@ -35,18 +40,17 @@ interface IntegrationsPanelProps {
 }
 
 export function IntegrationsPanel({
-  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
+  const [connectUrl, setConnectUrl] = React.useState<string>()
   const [automations, setAutomations] = React.useState<Automation[]>([])
   const [triggerStatus, setTriggerStatus] = React.useState<TriggerStatus | null>(null)
   const [toolsLoading, setToolsLoading] = React.useState(true)
   const [triggersLoading, setTriggersLoading] = React.useState(true)
   const [toolsError, setToolsError] = React.useState("")
   const [triggersError, setTriggersError] = React.useState("")
-  const [query, setQuery] = React.useState("")
-  const [category, setCategory] = React.useState<"connectors" | "triggers">("connectors")
   const [selectedServer, setSelectedServer] = React.useState<GatewayMcpServer | null>(null)
   const [selectedTrigger, setSelectedTrigger] = React.useState<IntegrationProvider | null>(null)
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
@@ -62,6 +66,7 @@ export function IntegrationsPanel({
       if (request !== toolsRequest.current) return
       setMcps(gateway.mcps)
       setDashboardUrl(gateway.dashboardUrl)
+      setConnectUrl(gateway.connectUrl)
     } catch (error) {
       if (request === toolsRequest.current) setToolsError(errorMessage(error))
     } finally {
@@ -122,24 +127,27 @@ export function IntegrationsPanel({
         <SlackAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
       </div>
       <div className="management-filters" role="group" aria-label="Integration type">
-        <button aria-pressed={connectors} onClick={() => setCategory("connectors")}>Connectors</button>
-        <button aria-pressed={!connectors} onClick={() => setCategory("triggers")}>Automation triggers</button>
+        <button aria-pressed={connectors} onClick={() => onCategoryChange("connectors")}>Connectors</button>
+        <button aria-pressed={!connectors} onClick={() => onCategoryChange("triggers")}>Automation triggers</button>
       </div>
       {problem && <ErrorNotice>{problem}<Button variant="ghost" onClick={() => void refresh()}>Retry</Button></ErrorNotice>}
       {connectors ? <>
         <div className="management-toolbar">
-          <SearchField value={query} onChange={setQuery} placeholder="Search connectors" />
+          <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
           <span className="management-muted">Type @ in chat</span>
         </div>
-        <section aria-label="Connectors">
-          {visibleServers.map(server => <button type="button" key={server.id} className="management-row integration-link"
-            onClick={() => setSelectedServer(server)}>
-            <ConnectorIcon name={server.name} />
-            <span className="management-row-copy"><strong>{server.name}</strong>
+        <section aria-label="Connectors" className="integration-grid">
+          {visibleServers.map(server => <div key={server.id} className="integration-card">
+            <button type="button" className="integration-card-main" onClick={() => setSelectedServer(server)}>
+              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} />
+              <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
-            </span>
-            <ChevronRight size={16} />
-          </button>)}
+            </button>
+            {server.userConnection && (connectUrl
+              ? <a className="integration-connect" data-state={server.userConnection} href={connectUrl} target="_blank" rel="noreferrer">
+                {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
+              : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
+          </div>)}
           {!visibleServers.length && !problem && <p className="management-muted" role="status">
             {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
           </p>}
@@ -161,7 +169,7 @@ export function IntegrationsPanel({
       <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add connector"
         description="Register an MCP server in LiteLLM and give your account or team access."
         footer={<>
-          <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); setCategory("connectors"); setQuery("") }}>
+          <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); onCategoryChange("connectors", { clearQuery: true }) }}>
             <RefreshCw />Refresh
           </Button>
           <Button asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
@@ -173,9 +181,18 @@ export function IntegrationsPanel({
 
       <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedServer(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
-        footer={<Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
-          {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}>
+        footer={<>
+          <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+            {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
+          {selectedServer?.userConnection && connectUrl && <Button asChild>
+            <a href={connectUrl} target="_blank" rel="noreferrer">
+              {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
+        </>}>
         {selectedServer && <div className="integration-details">
+          {selectedServer.userConnection === "needed" && <ErrorNotice>
+            Your gateway account isn't connected to this server, so its tools are left out of sessions.
+            {connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
+          </ErrorNotice>}
           <dl>
             <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
@@ -209,7 +226,7 @@ export function IntegrationsPanel({
             <summary>Deployment setup</summary>
             <p>Allow the public HTTPS hook through your access proxy. Set
               {selectedTrigger === "slack" ? <> <code>SLACK_SIGNING_SECRET</code> to your Slack signing secret</>
-                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Moyai.</p>
+                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Commit.</p>
             <p><code>MOYAI_PUBLIC_URL</code> sets the request address.</p>
             {selectedTrigger === "slack" && <a className="integration-doc-link" href={SLACK_SIGNATURE_DOCS} target="_blank" rel="noreferrer">
               Verify requests <ExternalLink size={13} /></a>}

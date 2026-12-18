@@ -10,19 +10,21 @@ import "./skills.css"
 interface SkillsProps {
   onUse: (skill: SkillRef) => void
   hubUrl?: string
+  query: string
+  skillName: string | null
+  onQueryChange: (query: string) => void
+  onPreviewChange: (skillName: string | null) => void
 }
 
-export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
-  const [query, setQuery] = React.useState("")
+export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, onPreviewChange }: SkillsProps) {
   const [adding, setAdding] = React.useState(false)
-  const [preview, setPreview] = React.useState<Skill>()
-  const { page, refresh } = useSkillCatalog(query)
+  const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
 
-  return <div key={preview?.name} className="management-panel skills-panel">
+  return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
-      {preview ? <SkillPreview skill={preview} onBack={() => setPreview(undefined)} onUse={attach} /> : <>
+      {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} /> : <>
         <PanelHeader title="Skills">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
@@ -40,14 +42,14 @@ export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
           </Button>}
         </section>}
         <div className="management-toolbar">
-          <SearchField placeholder="Search skills" value={query} onChange={setQuery} />
+          <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
           <span className="management-muted">Type / in chat</span>
         </div>
         <div className="skill-library">
           {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
             <BookOpen size={19} aria-hidden />
             <div className="management-row-copy">
-              <button type="button" disabled={!skill.portable} onClick={() => setPreview(skill)}>
+              <button type="button" disabled={!skill.portable} onClick={() => onPreviewChange(skill.name)}>
                 {skill.name}
                 {skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
               </button>
@@ -66,7 +68,7 @@ export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
   </div>
 }
 
-function SkillPreview({ skill, onBack, onUse }: { skill: Skill; onBack: () => void; onUse: (skill: Skill) => void }) {
+function SkillPreview({ name, onBack, onUse }: { name: string; onBack: () => void; onUse: (skill: Skill) => void }) {
   const [detail, setDetail] = React.useState<SkillDetail>()
   const [error, setError] = React.useState("")
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -75,20 +77,20 @@ function SkillPreview({ skill, onBack, onUse }: { skill: Skill; onBack: () => vo
     const controller = new AbortController()
     const { signal } = controller
     setError("")
-    void api.skill(skill.name, signal)
+    void api.skill(name, signal)
       .then(result => { if (!signal.aborted) setDetail(result) })
       .catch(err => { if (!signal.aborted) setError(errorMessage(err)) })
     return () => controller.abort()
-  }, [skill.name, retry])
+  }, [name, retry])
 
   return <>
     <Button className="skill-back" variant="ghost" onClick={onBack}><ArrowLeft /> All skills</Button>
-    <PanelHeader title={skill.name} description={(detail?.skill ?? skill).description}>
+    <PanelHeader title={name} description={detail?.skill.description}>
       <Button disabled={!detail} onClick={() => detail && onUse(detail.skill)}>Use in chat</Button>
     </PanelHeader>
     {detail ? <div className="skill-preview">
       <div className="skill-files">
-        {skill.version && <span>v{skill.version.replace(/^v/, "")}</span>}
+        {detail.skill.version && <span>v{detail.skill.version.replace(/^v/, "")}</span>}
         {detail.files.map(file => <span key={file}><File size={13} />{file}</span>)}
       </div>
       <pre tabIndex={0} aria-label="SKILL.md">{detail.instructions}</pre>
