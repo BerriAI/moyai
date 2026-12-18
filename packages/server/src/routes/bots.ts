@@ -80,9 +80,10 @@ export function registerBotRoutes(
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
     bot.ownerId === userId ? bot : { ...bot, systemPrompt: "" }
-  const canShareWithTeam = async (user: AuthUser) =>
-    config.authMode !== "proxy" && (!user.teamId ||
-      (await store.listUsers()).some(account => !account.disabled && account.teamId !== user.teamId))
+  const canShareWithTeam = async (user: AuthUser, directory: Store = store) =>
+    config.authMode !== "proxy" && !!user.teamId &&
+      (await directory.listUsers()).some(account =>
+        account.id !== user.id && !account.disabled && account.teamId !== user.teamId)
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -152,6 +153,9 @@ export function registerBotRoutes(
       const { expectedUpdatedAt, ...patch } = BotUpdateSchema.parse(request.body ?? {})
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
         throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
+      }
+      if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
+        throw taskError(400, "My team is not an available visibility option.")
       }
       const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
       return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
