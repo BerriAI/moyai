@@ -13,7 +13,7 @@ export interface AuthUser {
   teamId: string | null
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
-  /** Whether the identity provider vouches for `email`, from the ID token's `email_verified` claim. */
+  /** Whether the identity provider vouches for `email`: the ID token's `email_verified` claim is not `false`. */
   emailVerified?: boolean
 }
 
@@ -106,6 +106,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    // The workload identity token endpoint authenticates its own sealed per-turn capability.
+    if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
     if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return
@@ -145,6 +147,8 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
   return {
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
+    // The authenticated access proxy asserts the email itself.
+    emailVerified: true,
     name: email.split("@")[0],
     role: "member",
     teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",

@@ -1,14 +1,17 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
+import type { KnownBlock } from "@slack/web-api"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { signInNotice } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
+  & Partial<Pick<GatewayLogin, "grantStatus" | "accountForSubject">>
 import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
@@ -19,6 +22,8 @@ export class WorkspaceError extends Error {
 export class WorkspaceAccessRevoked extends Error {
   constructor() { super("Workspace access is no longer available.") }
 }
+
+export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
@@ -103,7 +108,7 @@ export interface SenderProfile {
 /** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
 export interface WorkspaceReply {
   text: string
-  blocks?: unknown[]
+  blocks?: KnownBlock[]
 }
 
 export interface ConversationRoute {
@@ -155,7 +160,8 @@ export interface WorkspaceContext {
   admitted?(): Promise<void>
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
-  offerProfileLink?(): Promise<void>
+  offerProfileLink?(): Promise<"linked" | void>
+  profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
   notifyTurn?(runId: string, notice: TurnNotice | "started"): Promise<void>
@@ -170,6 +176,12 @@ interface LinkedAccount {
   /** The person's directory key, checked before each turn so disabled or removed people lose Slack access. Older links fall back to `userId`, which the directory also matches by recorded sign-in IDs. */
   directoryId?: string
 }
+export interface ProfileLink {
+  nonce: string
+  expiresAt: number
+  latest?: { ts: string; messageId?: string }
+}
+
 interface SenderLink {
   linkId?: string
   code?: string
@@ -180,7 +192,7 @@ interface SenderLink {
   /** Unset counts as allowed: organization steering is on unless the owner turns it off. */
   allowOrganization?: boolean
   policyId?: string
-  profileLink?: { nonce: string; expiresAt: number }
+  profileLink?: ProfileLink
 }
 
 // Carry over the steering choice only for the same Slack sender and Moyai
@@ -213,6 +225,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
+    private readonly listModels?: (userId: string, revision?: string) => Promise<readonly { id: string }[]>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -242,7 +255,7 @@ export class WorkspaceMessages {
         allowChannelTools: Boolean(this.login && allowChannelTools), allowOrganization,
       })
     })
-    return { allowOrganization: allowOrganization !== false }
+    return { allowOrganization: allowOrganization !== false, sender }
   }
 
   private sender(key: string, raw: string | null) {
@@ -288,6 +301,55 @@ export class WorkspaceMessages {
       senderId, linkId: link.linkId, account: { ...account, revision }, allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
       allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
     }
+  }
+
+  /**
+   * Re-points a link at the same person's newest sign-in when the linked
+   * account can no longer work, e.g. a sign-in under a different team created a
+   * new team-scoped account and left the linked one parked. Only the subject
+   * recorded at link time can heal; a working link is never moved.
+   */
+  private async healSenderLink(installation: string, senderId: string, link: SenderLink): Promise<SenderProfile | undefined> {
+    const account = link.account
+    if (!account || !link.linkId || !this.login?.accountForSubject) return
+    const subject = account.directoryId
+    if (!subject || subject === account.userId) return
+    const healed = await this.login.accountForSubject(subject)
+    if (!healed || healed.user.id === account.userId || healed.user.subject !== subject) return
+    if (this.isActive && !(await this.isActive(subject))) return
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const next: LinkedAccount = {
+      userId: healed.user.id, teamId: healed.user.teamId,
+      revision: healed.senderRevision ?? healed.revision, directoryId: subject,
+    }
+    let updated = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const current = this.sender(key, raw)
+      if (!current || current.linkId !== link.linkId || current.account?.userId !== account.userId) return raw
+      updated = true
+      return this.box.seal(key, { ...current, account: next })
+    })
+    if (!updated) return
+    return {
+      senderId, linkId: link.linkId, account: { ...next, revision: healed.revision },
+      allowTools: !!link.allowTools, allowChannelTools: !!link.allowChannelTools,
+      allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
+    }
+  }
+
+  /** The sign-in prompt, with why the linked account stopped working when that is known. */
+  private async signInNotice(installation: string, senderId: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
+    const status = account && this.login?.grantStatus
+      ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
+    const linkId = await this.boundLinkId(installation, senderId)
+    // The token identifies the prompt, never the person signing in. Only the
+    // original sender's active account can acknowledge it after the browser returns.
+    const token = linkId && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce: randomUUID(), expiresAt: Date.now() + 5 * 60_000,
+    })
+    return signInNotice(this.channel.name, this.publicUrl, status, token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`)
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -415,25 +477,71 @@ export class WorkspaceMessages {
     return !this.login || !account.revision || this.login.hasActiveGrant(account.userId, account.revision, scope)
   }
 
-  async hasProfileBinding(installation: string, senderId: string) {
+  private async boundLinkId(installation: string, senderId: string) {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
-    const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
-    return Boolean(account && (!this.login || account.revision) && await this.accountActive(account, "binding"))
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    const account = link?.account
+    if (account && (!this.login || account.revision) && await this.accountActive(account, "binding")) return link.linkId
   }
 
-  async issueProfileLink(installation: string, sender: string, expiresAt: number) {
+  async hasProfileBinding(installation: string, senderId: string) {
+    return Boolean(await this.boundLinkId(installation, senderId))
+  }
+
+  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">) {
+    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
+      `${this.channel.id}:sign-in:${installation}`, token,
+    )
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    const owner = { userId: user.id, teamId: user.teamId }
+    let sender = await this.linkedSender(installation, owner, pending.senderId)
+    if (!sender) {
+      // The same person may have signed back in under another team. Move the
+      // stopped link to that sign-in, as their next mention would. A working link never moves.
+      const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
+      const link = this.sender(key, await this.store.getGatewayGrant(key))
+      if (link && !await this.activeProfile(pending.senderId, link)
+        && await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)) {
+        sender = await this.linkedSender(installation, owner, pending.senderId)
+      }
+    }
+    if (!sender || sender.linkId !== pending.linkId) {
+      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+    }
+    // The delivery record is first-wins on every replica, so one prompt sends one DM.
+    const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
+    return first ? sender.senderId : undefined
+  }
+
+  async issueProfileLink(
+    installation: string, sender: string, expiresAt: number,
+    offer?: {
+      ts: string
+      messageId?: string
+      onLinked(): void
+      reserve(tx: Store, link: ProfileLink): Promise<boolean>
+    },
+  ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
     const key = `${this.channel.id}:sender:${installation}:${sender}`
-    let pending: NonNullable<SenderLink["profileLink"]> | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
+    let pending: Pick<ProfileLink, "nonce" | "expiresAt"> | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
-      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) return raw
-      if (current?.profileLink && current.profileLink.expiresAt > Date.now()) {
-        pending = current.profileLink
+      if (current?.account && (!this.login || current.account.revision) && await this.accountActive(current.account, "binding")) {
+        offer?.onLinked()
         return raw
       }
-      pending = { nonce: randomBytes(24).toString("base64url"), expiresAt }
-      return this.box.seal(key, { ...current, profileLink: pending })
+      const link = current?.profileLink && current.profileLink.expiresAt > Date.now()
+        ? current.profileLink : { nonce: randomBytes(24).toString("base64url"), expiresAt }
+      // Commands also advance the timestamp so a slower, older task can't replace them.
+      if (offer) {
+        if (link.latest && Number(link.latest.ts) >= Number(offer.ts)) return raw
+        if (!await offer.reserve(tx, link)) return raw
+      }
+      pending = { nonce: link.nonce, expiresAt: link.expiresAt }
+      if (!offer && link === current?.profileLink) return raw
+      const latest = offer && { ts: offer.ts, messageId: offer.messageId }
+      return this.box.seal(key, { ...current, profileLink: { ...pending, latest } })
     })
     return pending
   }
@@ -442,6 +550,7 @@ export class WorkspaceMessages {
     installation: string, sender: string, nonce: string,
     user?: Pick<AuthUser, "id" | "teamId">,
     allowTools = false,
+    resume?: (tx: Store, messageId: string, linkId: string) => Promise<(() => void) | undefined>,
   ) {
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const check = (raw: string | null) => {
@@ -450,21 +559,27 @@ export class WorkspaceMessages {
       if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
         throw invalidProfileLink()
       }
-      return previous
+      return { previous, messageId: pending.latest?.messageId }
     }
     if (!user) {
       check(await this.store.getGatewayGrant(key))
       return
     }
     const account = await this.resolveAccount(user)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const previous = check(raw)
+    const linkId = randomUUID()
+    let dispatch: (() => void) | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const { previous, messageId } = check(raw)
+      if (messageId) dispatch = await resume?.(tx, messageId, linkId)
       const enabled = Boolean(this.login && allowTools)
       return this.box.seal(key, {
-        account, linkId: randomUUID(), allowTools: enabled, allowChannelTools: enabled,
+        account, linkId, allowTools: enabled, allowChannelTools: enabled,
         allowOrganization: steeringPreference(previous, account),
       })
     })
+    // The link and the recoverable ticket must be visible before dispatch reads either.
+    dispatch?.()
+    return Boolean(dispatch)
   }
 
   private seenKey(installation: string) {
@@ -608,7 +723,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const signIn = `Your ${this.channel.name} profile is still linked. Sign in to Moyai at ${this.publicUrl} with the same account, then try again.`
+    const signIn = () => this.signInNotice(installation, sender.id)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
@@ -633,6 +748,7 @@ export class WorkspaceMessages {
       waiter = randomUUID()
       await this.updateFollowUp(queueKey, waiter, { timestamp: message.metadata.ts })
     }
+    let ownerId = sender.id
     try {
       if (context.followUpOnly) {
         const timestamp = message.metadata.ts
@@ -657,19 +773,27 @@ export class WorkspaceMessages {
           await this.updateThreadStarts(threadStartKey, starting, "renew").catch(() => {})
         }, threadStartLeaseMs / 3).unref()
       }
-      // A replaced link must never inherit queued input.
       const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
-      const author = await this.activeProfile(sender.id, link)
+      if (!context.profileLinkRefresh && context.linkId !== undefined && context.linkId !== (link?.linkId ?? null)) return
+      let author = await this.activeProfile(sender.id, link)
+      if (!author && link?.account && link.linkId) {
+        author = await this.healSenderLink(installation, sender.id, link).catch(() => undefined)
+      }
       if (!author) {
+        if (context.profileLinkRefresh === "resumed") return
         if (context.followUpOnly || !await dedupe()) return
-        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn
-        if (context.offerProfileLink && await context.offerProfileLink().then(() => true, () => false)) return
-        return instruction
+        if (link?.account && await this.hasProfileBinding(installation, sender.id)) return signIn()
+        if (!context.offerProfileLink) return instruction
+        const offer = await context.offerProfileLink().catch(() => "failed" as const)
+        if (offer === "failed") return instruction
+        if (offer !== "linked") return
+        author = await this.profile(installation, sender.id)
+        if (!author) return signIn()
       }
       const route = context.route ? await context.route(author) : { owner: author }
       if (!route || typeof route === "string") return route
       const { owner } = route
+      ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
       const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
       const readBinding = async () =>
@@ -707,11 +831,18 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        // The model this person last picked on the web or in Slack, while their gateway still offers it.
+        const person = owner.account.directoryId ?? userId
+        const picked = await preferredModel(this.store, person)
+        const offered = picked && await this.listModels?.(userId, revision).catch(() => [])
+        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings && (signal.aborted || !await this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
           || await this.profileId(installation, owner.senderId) !== owner.linkId
           || await context.isCurrentInstallation?.() === false)) return
         if (typeof selection === "string") return selection
+        // Opening with only a model named is the person's own pick; saved first so a retry completes both.
+        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
           ...defaults,
@@ -794,7 +925,7 @@ export class WorkspaceMessages {
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
-              message: authored,
+              message: authored, userAuthored: !!authored,
               prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
               interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
             }
@@ -833,10 +964,12 @@ export class WorkspaceMessages {
       const notice = await this.watchRun(context, session.id, run.id, session.latestEventSeq)
       if (notice && !signal.aborted) await context.notifyTurn?.(run.id, notice).catch(() => {})
     } catch (error) {
-      if (error instanceof WatchError) return
+      if (error instanceof WatchError || error instanceof WorkspaceAccessRevoked) return
       if (error instanceof SignInRequired) {
-        if (context.followUpOnly) return
-        return await this.hasProfileBinding(installation, sender.id) ? signIn : instruction
+        if (context.followUpOnly || context.profileLinkRefresh === "resumed") return
+        // A different person's expired sign-in must never hand the requester a sign-in link.
+        if (ownerId !== sender.id && await this.profile(installation, sender.id).catch(error => !(error instanceof SignInRequired))) return ownerSignIn
+        return await this.hasProfileBinding(installation, sender.id) ? signIn() : instruction
       }
       if (error instanceof SessionBusy) return error.message
       // An inbox owns this event until admission succeeds. Let it retry

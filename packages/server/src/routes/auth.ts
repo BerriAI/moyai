@@ -4,10 +4,11 @@ import type { AuthOptions } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
-import { AccountError, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
+import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { ModelPreferenceInput, preferredModel, rememberModel } from "../session-defaults.js"
 import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
@@ -23,7 +24,7 @@ export interface AuthRouteOptions {
   sso?: SsoConfiguration
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
-  store?: Pick<Store, "getSetting">
+  store?: Store
 }
 
 export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
@@ -45,17 +46,32 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const account = await accounts?.me(user)
     const gateway = await gatewaySettings?.current()
+    // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
+    const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
       user,
+      directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      signIn: account?.signIn ?? null,
+      preferredModelId: store && await preferredModel(store, directoryId(user)),
+      signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
       skillsEnabled: gatewaySettings
-        ? Boolean(gateway && (account?.signIn === "sso" || supportsPasswordSkills(gateway)))
+        ? Boolean(gateway && (signIn === "sso" || supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
+  })
+
+  if (store) app.put("/api/me/model-preference", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    // Another tab may have signed this browser in as someone else since the page loaded.
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
+    await rememberModel(store, owner, modelId)
+    return { ok: true }
   })
 
   app.post("/api/auth/login", async (request, reply) => {
@@ -128,9 +144,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, ssoOptions)
       const { code, state, error } = request.query as Record<string, unknown>
       if (error) return reply.redirect("/?signin=cancelled", 303)
+      const previousSession = request.cookies[login.sessionCookie]
       let session: string
       try {
-        session = await login.finish(request.cookies[cookie], state, code)
+        session = await login.finish(request.cookies[cookie], state, code, previousSession)
       } catch {
         return reply.redirect("/?signin=failed", 303)
       }
@@ -140,7 +157,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         await login.revokeGrant(session)
         return reply.redirect(error instanceof AccountError && error.statusCode === 403 ? "/?signin=disabled" : "/?signin=failed", 303)
       }
-      await login.logout(request.cookies[login.sessionCookie])
+      await login.logout(previousSession, session)
       if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: ssoOptions.secure })
       reply.setCookie(login.sessionCookie, session, { ...ssoOptions, maxAge: SESSION_SECONDS })
       return reply.redirect("/", 303)

@@ -6,7 +6,9 @@ export const sessionsTable = pgTable("sessions", {
   title: text("title").notNull(),
   userId: text("user_id").notNull(),
   teamId: text("team_id"),
+  titleEdited: boolean("title_edited").notNull().default(false),
   folderId: text("folder_id"),
+  pinned: boolean("pinned").notNull().default(false),
   parentSessionId: text("parent_session_id"),
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
@@ -176,6 +178,7 @@ export const usersTable = pgTable("users", {
   grantIds: text("grant_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
+  emailVerified: boolean("email_verified"),
 })
 
 export const appSettingsTable = pgTable("app_settings", {
@@ -270,10 +273,19 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS session_folders (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (user_id, name)
+)`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
@@ -470,6 +482,7 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_sign_in_at TIMESTAMPTZ
 )`,
+`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN`,
 `CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,

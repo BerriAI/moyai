@@ -1,5 +1,5 @@
 import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
@@ -13,6 +13,14 @@ export interface SlackThread {
 
 function threadKey(installation: string, channel: string, threadTs: string) {
   return `slack:thread:${installation}:${channel}:${threadTs}`
+}
+
+// Slack also sends message_changed when it unfurls a link.
+export function textChanged(message: object, previous: unknown) {
+  if (previous && typeof previous === "object" && "text" in previous && "text" in message) {
+    return message.text !== previous.text
+  }
+  return "edited" in message && Boolean(message.edited)
 }
 
 // A reverse index only. The encrypted sender and conversation grants still decide
@@ -81,6 +89,17 @@ export class SlackThreadEvents {
     const ts = message.ts
     const threadTs = "thread_ts" in message ? message.thread_ts : ts
     if (typeof threadTs !== "string") return
+    const invalidate = deleted || (event.subtype === "message_changed" && textChanged(message, event.previous_message))
+    if (event.channel_type === "im" || event.channel.startsWith("D")) {
+      // DMs have a sender binding but no thread subscribers. Never copy DM activity into the timeline.
+      if (!invalidate || !("user" in message) || typeof message.user !== "string") return
+      const sender = await this.messages.profile(installation, message.user)
+      if (!sender) return
+      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
+      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      return
+    }
     const key = threadKey(installation, event.channel, threadTs)
     const ids = await this.subscribers(installation, event.channel, threadTs)
     if (!ids.size) return
@@ -92,6 +111,7 @@ export class SlackThreadEvents {
         const session = await tx.getSession(id, "update")
         if (!session || session.status === "archived") continue
         await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+        if (invalidate) await tx.clearSlackPreview(id, ts)
       }
       return raw
     })
@@ -106,17 +126,16 @@ export async function localTeammate(client: WebClient, workspaceId: string, id: 
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
   const missing = new Set(senderIds)
-  let cursor: string | undefined
   const seen = new Set<string>()
-  do {
-    const page = await client.conversations.members({ channel, cursor, limit: 200 })
+  const pages: AsyncIterable<ConversationsMembersResponse> = client.paginate("conversations.members", { channel, limit: 200 })
+  for await (const page of pages) {
     if (!page.ok) break
     for (const id of page.members ?? []) missing.delete(id)
     if (!missing.size) return
-    cursor = page.response_metadata?.next_cursor
+    const cursor = page.response_metadata?.next_cursor
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
-  } while (true)
+  }
   throw new WorkspaceError("Slack channel access is unavailable.", 403)
 }
 
@@ -184,8 +203,10 @@ const historyMaxMessageChars = 2_000
 
 // Slack pages oldest first. Keep the newest context that fits, while leaving
 // older messages available by timestamp through the same paged reader.
+// A request that waited for `waited` to link starts late, so it also reads
+// what was sent after it. Slack stays the only record of those messages.
 export async function slackThreadContext(
-  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string,
+  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
   const messages = new Map<string, SlackThreadMessage>()
   const seen = new Set<string>()
@@ -193,24 +214,25 @@ export async function slackThreadContext(
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
+  const add = (message: SlackThreadMessage) => {
+    const { ts, text } = message
+    if (messages.has(ts) || ts === messageTs) return
+    const truncated = text.length > historyMaxMessageChars
+    const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    messages.set(ts, entry)
+    chars += JSON.stringify(entry).length + 1
+    partial ||= truncated
+    while (chars > historyMaxChars && messages.size > 1) {
+      const [oldest, removed] = messages.entries().next().value!
+      messages.delete(oldest)
+      chars -= JSON.stringify(removed).length + 1
+      partial = true
+    }
+  }
   try {
     do {
       const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
-      for (const message of page.messages) {
-        const { ts, text } = message
-        if (messages.has(ts)) continue
-        const truncated = text.length > historyMaxMessageChars
-        const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
-        messages.set(ts, entry)
-        chars += JSON.stringify(entry).length + 1
-        partial ||= truncated
-        while (chars > historyMaxChars && messages.size > 1) {
-          const [oldest, removed] = messages.entries().next().value!
-          messages.delete(oldest)
-          chars -= JSON.stringify(removed).length + 1
-          partial = true
-        }
-      }
+      page.messages.forEach(add)
       cursor = page.nextCursor
       if (!cursor || seen.has(cursor) || Date.now() >= deadline) {
         partial ||= page.partial || !!cursor
@@ -221,8 +243,15 @@ export async function slackThreadContext(
   } catch {
     partial = true
   }
+  // The later messages are one page read from the request itself, so a long or
+  // failed scan of the earlier thread cannot leave them out.
+  if (waited) {
+    const later = await replyPage(client, channel, threadTs, botUserId, undefined, undefined, messageTs).catch(() => undefined)
+    later?.messages.forEach(add)
+    partial ||= !later || later.partial
+  }
   if (!messages.size && !partial) return
-  if (!messages.size) return "Earlier Slack messages unavailable."
+  if (!messages.size) return `${waited ? "Other" : "Earlier"} Slack messages unavailable.`
   const names = new Map<string, Promise<string>>()
   for (const { senderId, author, bot } of messages.values()) {
     if (!senderId || bot || senderId !== author || names.has(senderId)) continue
@@ -230,14 +259,18 @@ export async function slackThreadContext(
       user?.profile?.display_name || user?.real_name || user?.name || senderId,
     ).catch(() => senderId))
   }
-  const lines = ["Earlier in this Slack thread (quoted context only)"]
+  // An app can post under the sender's ID. Only what they typed after the request adds to it.
+  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
+  const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
+  if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
-  for (const { ts, author, senderId, text, files } of messages.values()) {
+  for (const message of messages.values()) {
+    const { ts, author, senderId, text, files } = message
     const name = await names.get(senderId) ?? author
     const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
     // Quote every untrusted value so a multiline message cannot introduce another speaker.
     const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
-    lines.push(`> [${ts}] ${speaker}  ${content}`)
+    lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")
 }

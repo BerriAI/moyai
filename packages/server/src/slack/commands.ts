@@ -1,6 +1,7 @@
 import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { rememberModel } from "../session-defaults.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -19,7 +20,7 @@ export type SlackModelCatalog = LiteLLMGateway["listModels"]
 export const slackCommandHelp = [
   "Commands for this thread (send them bare, like `/model`, or tagged, like `@Moyai /model`):",
   "• `/model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
-  "• `/model <model-id>` — use another model from the next turn",
+  "• `/model <model-id>` — use another model from the next turn and for your new sessions",
   "• `/agent` — pick an agent from a dropdown and tap Save to switch (alias `/harness`)",
   "• `/agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
   "• `/profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
@@ -51,7 +52,7 @@ const modelIdMax = 512
  * agent still becomes a turn; a malformed known command replies with usage
  * instead of starting one.
  */
-export function parseSlackCommand(rawText: string, botUserId: string): SlackCommand | undefined {
+export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
@@ -217,6 +218,16 @@ export class SlackSessionCommands {
       || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
+  canResume({ command, message }: SlackRequest) {
+    const text = message.text.trim()
+    // Top-level /flag is routed as text, but is still a Slack control. Unknown
+    // slash prompts such as /review belong to the agent.
+    if (!text || command || parseSlackCommand(text) || this.isChatCommand(text)) return false
+    // A single name like "use gpt-5" can resolve to a model only after sign-in.
+    const chat = chatSwitch(text)
+    return !chat || !!chat.model || /\s/.test(chat.target)
+  }
+
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return
@@ -280,7 +291,7 @@ export class SlackSessionCommands {
     const hint = "Reply in this thread to give it a task."
     const task = `${started} ${hint}`
     // Slack shows blocks instead of the fallback text when a picker is available.
-    const ready = (reply: string | WorkspaceReply) => {
+    const ready = (reply: string | WorkspaceReply): string | WorkspaceReply => {
       if (typeof reply === "string" || !reply.blocks) return reply
       const text = `Session started${link}. ${hint}`
       return { ...reply, blocks: [...reply.blocks, { type: "section", text: { type: "mrkdwn", text } }] }
@@ -366,7 +377,7 @@ export class SlackSessionCommands {
     if (command.action === "profile") return this.profile(request, sender, session, catalog, command)
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId) : this.modelPicker(threadTs, sender, session, catalog, current)
+      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId, sender) : this.modelPicker(threadTs, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available agents: ${this.available(catalog)}.`, threadTs,
@@ -472,9 +483,9 @@ export class SlackSessionCommands {
   /** Applies an agent button or model dropdown pick for the thread owner. */
   async applyPick(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, pick: { harnessId: string } | { modelId: string }, loginRevision?: string,
+    sender: SenderProfile, session: Session, pick: { harnessId: string } | { modelId: string },
   ): Promise<string> {
-    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId)
+    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId, sender)
     const catalog = await this.harnessCatalog()
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -484,7 +495,7 @@ export class SlackSessionCommands {
     if (target.id === session.harnessId) {
       return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
     }
-    return this.switchTo(request, senderId, session, target, undefined, loginRevision)
+    return this.switchTo(request, sender.senderId, session, target, undefined, sender.account.revision)
   }
 
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
@@ -529,9 +540,12 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(installation, userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
-  private async setModel(sessionId: string, currentModelId: string, modelId: string) {
+  /** A model the owner picks by name is also their default for new sessions, like the web picker. */
+  private async setModel(sessionId: string, currentModelId: string, modelId: string, picker?: SenderProfile) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === currentModelId) return `Already using \`${modelId}\`.`
+    // Saved before the thread changes: a retry after a failure completes both, and a repeat of a finished switch saves nothing.
+    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     const updated = await this.store.updateSession(sessionId, { modelId })
     if (!updated) return "Start a session in this thread first."
     return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`/model\` to check.`

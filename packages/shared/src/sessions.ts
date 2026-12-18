@@ -27,12 +27,16 @@ export type RunStatus = z.infer<typeof RunStatusSchema>
 export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied", "expired"])
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
 
+export type SessionFolder = { id: string; name: string }
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
+  titleEdited: z.boolean().optional(),
   userId: z.string(),
   teamId: z.string().nullable().default(null),
   folderId: z.string().nullable().default(null),
+  pinned: z.boolean().optional(),
   parentSessionId: z.string().nullable().default(null),
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
@@ -55,6 +59,8 @@ export const SessionSchema = z.object({
   // published before this was recorded, or one inherited from another harness.
   checkpointNativeSessionId: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
+  // Included only in the owner's session list, including live snapshots.
+  lastUserMessage: z.object({ at: z.string(), text: z.string() }).optional(),
   lastActiveAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),

@@ -10,6 +10,7 @@ export interface TaskRequest {
   bot?: Bot
   automation?: Automation
   prompt: string
+  userAuthored?: boolean
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">

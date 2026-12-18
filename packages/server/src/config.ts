@@ -141,6 +141,7 @@ const ConfigSchema = z.object({
   sandboxImage: z.string().optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
+  releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
@@ -178,6 +179,14 @@ const ConfigSchema = z.object({
     signingSecret: z.string().min(1),
   }).optional(),
   webhookSecret: z.string().min(1).optional(),
+  // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aSecret: z.string().min(1).optional(),
+  a2aAdvertisedBaseUrl: z.string().refine(value => {
+    if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return false
+    const url = new URL(value)
+    return !url.username && !url.password && !url.href.includes("?") && !url.href.includes("#")
+  }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
+    .optional(),
 
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
@@ -202,6 +211,9 @@ const ConfigSchema = z.object({
     teamClaim: z.string().optional(),
     audience: z.string().optional(),
   }).optional(),
+
+  // Workload identity: per-session OIDC tokens for cloud federation (AWS STS, GCP WIF, Vault).
+  workloadIdentity: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -290,6 +302,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
+    releaseTaskSandboxesAfterTurn: env.MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN,
     sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
@@ -317,6 +330,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
       : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aSecret: env.MOYAI_A2A_SECRET || undefined,
+    a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
@@ -327,6 +342,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
+    workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,
