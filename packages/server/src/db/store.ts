@@ -14,6 +14,7 @@ import type {
   Bot,
   Connection,
   FeedbackStatus,
+  LocalHandoff,
   UserRole,
   Run,
   Session,
@@ -210,6 +211,9 @@ export interface Store {
   // Keep image bytes out of event replay, model history and session listings.
   saveImage(sessionId: string, name: string, bytes: Buffer): Promise<void>
   getImage(sessionId: string, name: string): Promise<Buffer | undefined>
+  saveLocalHandoff(sessionId: string, handoff: LocalHandoff, bytes: Buffer): Promise<LocalHandoff>
+  listLocalHandoffs(sessionId: string): Promise<LocalHandoff[]>
+  getLocalHandoff(sessionId: string, runId: string): Promise<Buffer | undefined>
 
   // Serialize admission across replicas until the session, first turn and command commit.
   withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T>
@@ -224,6 +228,7 @@ export interface Store {
   getRun(id: string): Promise<Run | null>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
+  getRunAuthor(sessionId: string, runId: string): Promise<unknown>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   latestRunStatuses(sessionIds: string[]): Promise<Map<string, Run["status"]>>
@@ -1254,6 +1259,30 @@ export class PostgresStore implements Store {
     return result.rows[0]?.bytes
   }
 
+  async saveLocalHandoff(sessionId: string, { runId, repository, branch, base, commit }: LocalHandoff, bytes: Buffer) {
+    await this.db.execute(sql`
+      INSERT INTO session_local_handoffs (session_id, run_id, repository, branch, base_commit, head_commit, bytes)
+      VALUES (${sessionId}, ${runId}, ${repository}, ${branch}, ${base}, ${commit}, ${bytes})
+      ON CONFLICT (session_id, run_id) DO NOTHING`)
+    const result = await this.db.execute<LocalHandoff>(sql`
+      SELECT run_id AS "runId", repository, branch, base_commit AS base, head_commit AS commit
+      FROM session_local_handoffs WHERE session_id = ${sessionId} AND run_id = ${runId}`)
+    return result.rows[0]!
+  }
+
+  async listLocalHandoffs(sessionId: string) {
+    const result = await this.db.execute<LocalHandoff>(sql`
+      SELECT run_id AS "runId", repository, branch, base_commit AS base, head_commit AS commit
+      FROM session_local_handoffs WHERE session_id = ${sessionId} ORDER BY run_id`)
+    return result.rows
+  }
+
+  async getLocalHandoff(sessionId: string, runId: string) {
+    const result = await this.db.execute<{ bytes: Buffer }>(sql`
+      SELECT bytes FROM session_local_handoffs WHERE session_id = ${sessionId} AND run_id = ${runId}`)
+    return result.rows[0]?.bytes
+  }
+
   async incrementWriterEpoch(id: string): Promise<number> {
     const [row] = await this.db
       .update(sessionsTable)
@@ -1300,6 +1329,15 @@ export class PostgresStore implements Store {
       .where(and(eq(runsTable.sessionId, sessionId), isNull(runsTable.finishedAt)))
       .orderBy(asc(sessionEventsTable.seq)).limit(1)
     if (row) return { run: mapRun(row.run), source: row.source }
+  }
+
+  async getRunAuthor(sessionId: string, runId: string) {
+    const [row] = await this.db.select({ userId: sql<unknown>`${sessionEventsTable.payload}->>'userId'` })
+      .from(sessionEventsTable)
+      .where(and(eq(sessionEventsTable.sessionId, sessionId), eq(sessionEventsTable.runId, runId),
+        eq(sessionEventsTable.kind, "user_message")))
+      .orderBy(asc(sessionEventsTable.seq)).limit(1)
+    return row?.userId
   }
 
   async nextQueuedTurn(sessionId: string): Promise<string | undefined> {
@@ -2224,6 +2262,7 @@ export class MemoryStore implements Store {
   private sidebarMessages = new Map<string, SidebarMessage>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
+  private localHandoffs = new Map<string, Map<string, { handoff: LocalHandoff; bytes: Buffer }>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
   private automations = new Map<string, Automation>()
@@ -2361,6 +2400,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
+    this.localHandoffs.delete(id)
     this.attachments.delete(id, !existing?.latestEventSeq)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
@@ -2374,6 +2414,25 @@ export class MemoryStore implements Store {
   }
   async getImage(sessionId: string, name: string) {
     return this.images.get(sessionId)?.get(name)
+  }
+
+  async saveLocalHandoff(sessionId: string, handoff: LocalHandoff, bytes: Buffer) {
+    if (!this.sessions.has(sessionId)) throw new Error("Session not found")
+    const exports = this.localHandoffs.get(sessionId) ?? new Map()
+    const existing = exports.get(handoff.runId)
+    if (existing) return existing.handoff
+    exports.set(handoff.runId, { handoff, bytes })
+    this.localHandoffs.set(sessionId, exports)
+    return handoff
+  }
+
+  async listLocalHandoffs(sessionId: string) {
+    return [...(this.localHandoffs.get(sessionId)?.values() ?? [])].map(({ handoff }) => handoff)
+      .sort((a, b) => a.runId.localeCompare(b.runId))
+  }
+
+  async getLocalHandoff(sessionId: string, runId: string) {
+    return this.localHandoffs.get(sessionId)?.get(runId)?.bytes
   }
   async incrementWriterEpoch(id: string): Promise<number> {
     const existing = this.sessions.get(id)
@@ -2403,6 +2462,9 @@ export class MemoryStore implements Store {
       const run = this.runs.get(event.runId)
       if (run && !run.finishedAt) return { run: { ...run }, source: event.payload.source }
     }
+  }
+  async getRunAuthor(sessionId: string, runId: string) {
+    return this.events.get(sessionId)?.find(event => event.runId === runId && event.kind === "user_message")?.payload.userId
   }
   async listRuns(sessionId: string, { unfinishedOnly = false, authored = false } = {}): Promise<Run[]> {
     const runs = [...this.runs.values()]

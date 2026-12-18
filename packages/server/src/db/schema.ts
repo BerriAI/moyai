@@ -363,6 +363,16 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
 )`,
+`CREATE TABLE IF NOT EXISTS session_local_handoffs (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  bytes BYTEA NOT NULL,
+  PRIMARY KEY (session_id, run_id)
+)`,
 `CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,

@@ -833,6 +833,8 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /bring any remote commits into your local branch without force-pushing/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
+    assert.match(promptPrefix, /local-only code changes, do not push or open a PR\..*export_local_handoff.*exact base commit and full HEAD SHA/)
+    assert.match(promptPrefix, /If the export fails or is empty, say that no patch was delivered/)
     assert.match(promptPrefix, /Do not use gh pr create.*credential helpers/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
