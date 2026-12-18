@@ -9,7 +9,7 @@ import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
-type Gateway = Endpoint & { codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
+type Gateway = Endpoint & { codexCatalog?: boolean; geminiModel?: string; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
 type Route = {
   initialize?: string
   initialized?: string
@@ -200,9 +200,11 @@ export class AcpRelaySession {
       return
     }
     const method = request.method ?? ""
-    const model = path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
+    const geminiModel = method === "POST" && /^gateway\/v1beta\/models\/[\w.-]+:streamGenerateContent$/.test(path)
+      ? turn.gateway?.geminiModel : undefined
+    const model = geminiModel ? "gemini/streamGenerateContent" : path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
     const name = path.startsWith("mcp/") ? path.slice("mcp/".length) : ""
-    const endpoint = model && modelPaths.get(model) === method ? turn.gateway : name ? turn.mcp.get(name) : undefined
+    const endpoint = geminiModel || (model && modelPaths.get(model) === method) ? turn.gateway : name ? turn.mcp.get(name) : undefined
     if (!endpoint || (name && !["GET", "POST", "DELETE"].includes(method))) {
       reply.writeHead(404).end()
       return
@@ -257,17 +259,22 @@ export class AcpRelaySession {
       }
     }
     const metadata = model ? turn.gateway?.modelMetadata : undefined
-    if (metadata?.policy && method === "POST" && model !== "messages/count_tokens") {
+    if (geminiModel || (metadata?.policy && method === "POST" && model !== "messages/count_tokens")) {
       data = await requestBody(request)
       try {
         const body = JSON.parse(data) as Record<string, unknown> | null
-        if (body?.model === metadata.selected) data = JSON.stringify(applyModelPolicy(model, body, metadata.policy))
+        if (body && typeof body === "object" && !Array.isArray(body) && (geminiModel || body.model === metadata?.selected)) {
+          data = JSON.stringify(applyModelPolicy(model, body, metadata?.policy))
+        }
       } catch {
         // Let the gateway handle an invalid request as it does without metadata.
       }
     }
     signal.throwIfAborted()
-    const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
+    const upstream = geminiModel
+      ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
+      : model ? endpoint.url + "/" + model : endpoint.url
+    const response = await fetch(upstream, {
       method, headers, signal, redirect: "error",
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),

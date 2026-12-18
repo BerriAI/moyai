@@ -36,6 +36,7 @@ export const SessionSchema = z.object({
   userId: z.string(),
   teamId: z.string().nullable().default(null),
   folderId: z.string().nullable().default(null),
+  pinned: z.boolean().optional(),
   parentSessionId: z.string().nullable().default(null),
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),

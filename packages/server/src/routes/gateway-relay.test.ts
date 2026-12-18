@@ -158,6 +158,51 @@ it("streams artifact uploads through the loopback and direct gateways without fo
   })))
 })
 
+it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const body = { contents: [{ role: "user", parts: [{ text: "ping" }] }] }
+  const sse = "data: {\"candidates\":[]}\n\n"
+  const calls: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    calls.push(url)
+    assert.deepEqual(JSON.parse(String(init?.body)), body)
+    assert.equal(new Headers(init?.headers).has("x-goog-api-key"), false)
+    return new Response(sse, { headers: { "content-type": "text/event-stream" } })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id })
+  const run = await store.createRun({
+    id: "gemini-run", sessionId: session.id, operationKey: "gemini-op", status: "running", prompt: "stream",
+    harnessId: "antigravity", modelId: "gemini-4-neon", sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "gemini-traceparent")
+  const path = "/api/internal/gateway/v1beta/models/other-model:"
+  const inject = (operation: string, grant?: string) => app.inject({
+    method: "POST", url: path + operation, payload: { ...body, model: "overridden", api_base: "https://other.example.test" },
+    headers: grant ? { authorization: `Bearer ${grant}`, "x-goog-api-key": "untrusted" } : {},
+  })
+  const response = await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.body, sse)
+  assert.match(String(response.headers["content-type"]), /text\/event-stream/)
+  assert.equal((await inject("streamGenerateContent?alt=sse")).statusCode, 401)
+  assert.equal((await inject("delete", access.gatewayApiKey)).statusCode, 404)
+  await store.updateRun(run.id, { harnessId: "claude-code" })
+  assert.equal((await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)).statusCode, 403)
+  await store.updateRun(run.id, { status: "completed" })
+  assert.equal((await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)).statusCode, 403)
+  assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
+})
+
 describe("gateway-relay SSE stream timing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider
