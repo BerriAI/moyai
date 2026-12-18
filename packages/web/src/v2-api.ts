@@ -119,8 +119,8 @@ function slackChanged<T>(result: T) {
   return result
 }
 
-export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>) {
-  return api.sendMessage(sessionId, draft.content, undefined, draft.mentions, `board-start-${sessionId}`)
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
+  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, `board-start-${sessionId}`)
 }
 
 export const api = {

@@ -719,7 +719,8 @@ function App({ account, onAccountChange }: {
             onSubmitPrompt={handleSubmitPrompt}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
-              if (activeSessionId) await submitSessionMessage(activeSessionId, () => startBacklogTask(activeSessionId, draft))
+              if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
+                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel))
             }}
             onInterrupt={async () => {
               const sessionId = activeSessionId
