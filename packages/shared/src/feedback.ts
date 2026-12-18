@@ -6,7 +6,7 @@ import type { Mention } from "./skills.js"
 export const FeedbackStatusSchema = z.enum(["new", "triaged", "exported", "resolved"])
 export type FeedbackStatus = z.infer<typeof FeedbackStatusSchema>
 
-export const FeedbackSurfaceSchema = z.enum(["web", "slack"])
+export const FeedbackSurfaceSchema = z.enum(["web", "slack", "teams"])
 export type FeedbackSurface = z.infer<typeof FeedbackSurfaceSchema>
 
 export const FEEDBACK_EXPECTATIONS_MAX = 4000

@@ -21,15 +21,15 @@ export async function captureSessionFeedback(
   store: Pick<Store, "listEvents" | "recordSessionFeedback">,
   session: Session,
   input: { expectations: string; reporter: string; surface: FeedbackSurface },
-  slackDeliveryKey?: string,
+  deliveryKey?: string,
 ): Promise<SessionFeedback> {
   const snapshotSeq = session.latestEventSeq
   const events = await store.listEvents(session.id, 0, undefined, snapshotSeq)
   const createdAt = new Date().toISOString()
   const trajectory = renderAtifTrajectory(session, events, { ...input, reportedAt: createdAt })
   return store.recordSessionFeedback({
-    // A retried Slack delivery must keep the original snapshot, even if its acknowledgement failed.
-    id: slackDeliveryKey ? `fb-${createHash("sha256").update(slackDeliveryKey).digest("hex")}` : `fb-${randomUUID()}`,
+    // A retried delivery must keep the original snapshot, even if its acknowledgement failed.
+    id: deliveryKey ? `fb-${createHash("sha256").update(deliveryKey).digest("hex")}` : `fb-${randomUUID()}`,
     sessionId: session.id,
     sessionTitle: session.title,
     reporter: input.reporter,

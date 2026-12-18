@@ -43,6 +43,8 @@ import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { registerTeamsRoutes } from "./routes/teams.js"
+import { TeamsWorkspace } from "./teams/workspace.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
@@ -94,10 +96,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
   let gatewayLogin: AccountLogin | undefined
-  let slackLogin: AccountLogin | undefined
+  let workspaceLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
     const login = new GatewayLogin(config, store)
-    sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
+    sessionLogin = gatewayLogin = workspaceLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
     })
   } else if (sso) {
@@ -105,7 +107,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const login = new AccountLogin(config, store, {
       startPath: "/api/auth/oidc/start", callbackPath: "/auth/oidc/callback", current: () => settings.login(),
     }, gatewaySettings)
-    sessionLogin = slackLogin = login
+    sessionLogin = workspaceLogin = login
     gatewayLogin = login
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
@@ -130,17 +132,26 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
+  let teams: TeamsWorkspace | undefined
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
-    async (...args) => tools?.forTurn(...args),
+    async (...args) => {
+      const source = args[3]
+      if (teams && source && typeof source === "object" && "kind" in source && source.kind === "teams") {
+        return teams.forTurn(...args)
+      }
+      return tools?.forTurn(...args)
+    },
     workloadIdentity,
   )
+  const active = accounts && ((id: string) => accounts.isActive(id))
+  const models = (userId: string, revision?: string) => gateway.listModels(userId, revision, "sender")
+  if (config.databaseUrl) teams = new TeamsWorkspace(store, config, orchestrator, workspaceLogin?.senderLogin, active, models)
   const slack = config.databaseUrl
     ? new SlackWorkspace(
-      store, config, orchestrator, slackLogin?.senderLogin,
+      store, config, orchestrator, workspaceLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
-      accounts && (id => accounts.isActive(id)),
-      (userId, revision) => gateway.listModels(userId, revision, "sender"),
+      active, models,
     )
     : undefined
   if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
@@ -256,14 +267,18 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAutomationRoutes(app, config, store, scheduler)
   registerA2ARoutes(app, config, store, orchestrator)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
+  registerTeamsRoutes(app, config, teams)
   registerSlackRoutes(app, config, slack)
   if (slack) {
     if (tools) {
       registerSlackTools(app, tools)
       registerSlackFiles(app, tools)
     }
-    app.addHook("onReady", async () => slack.start())
-    app.addHook("onClose", async () => slack.close())
+  }
+  for (const workspace of [slack, teams]) {
+    if (!workspace) continue
+    app.addHook("onReady", async () => workspace.start())
+    app.addHook("onClose", async () => workspace.close())
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)

@@ -1,15 +1,7 @@
 import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock } from "@slack/web-api"
-import type { Store } from "../db/store.js"
-import type { SecretBox, WorkspaceReply } from "../workspace/messages.js"
+import type { WorkspaceReply } from "../workspace/messages.js"
+import { profileNamePattern, type SessionProfile } from "../workspace/profiles.js"
 
-/** A saved harness × model pair the owner can re-apply in one command or tap. */
-export interface SessionProfile {
-  harnessId: string
-  modelId: string
-}
-
-export const profileLimit = 10
-export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
@@ -20,55 +12,6 @@ const slackTs = /^\d+\.\d+$/
 const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
-
-function profilesKey(installation: string, userId: string) {
-  return `slack:profiles:${installation}:${userId}`
-}
-
-// Profiles belong to the linked Moyai account, not the Slack sender, so they
-// follow the owner across threads and survive a Slack profile relink.
-export class SlackProfiles {
-  constructor(private readonly store: Store, private readonly box: SecretBox) {}
-
-  async all(installation: string, userId: string): Promise<Record<string, SessionProfile>> {
-    const key = profilesKey(installation, userId)
-    return this.box.open<Record<string, SessionProfile>>(key, await this.store.getGatewayGrant(key)) ?? {}
-  }
-
-  async get(installation: string, userId: string, name: string): Promise<SessionProfile | undefined> {
-    const profiles = await this.all(installation, userId)
-    return Object.hasOwn(profiles, name) ? profiles[name] : undefined
-  }
-
-  /** Returns a refusal message when the profile cannot be saved. */
-  async save(installation: string, userId: string, name: string, profile: SessionProfile): Promise<string | undefined> {
-    const key = profilesKey(installation, userId)
-    let refusal: string | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
-      const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
-      if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
-        refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
-        return raw
-      }
-      profiles[name] = profile
-      return this.box.seal(key, profiles)
-    })
-    return refusal
-  }
-
-  async remove(installation: string, userId: string, name: string): Promise<boolean> {
-    const key = profilesKey(installation, userId)
-    let removed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const profiles = this.box.open<Record<string, SessionProfile>>(key, raw)
-      if (!profiles || !Object.hasOwn(profiles, name)) return raw
-      delete profiles[name]
-      removed = true
-      return Object.keys(profiles).length ? this.box.seal(key, profiles) : null
-    })
-    return removed
-  }
-}
 
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
   return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +

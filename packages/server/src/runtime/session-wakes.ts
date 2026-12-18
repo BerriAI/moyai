@@ -24,7 +24,7 @@ export type SessionWake = {
   userId: string
   teamId: string | null
   originRunId: string
-  slack: false | { linkId: string; senderId: string }
+  slack: false | { provider?: "slack" | "teams"; linkId: string; senderId: string }
   prompt: string
   dueAt: string | null
   cron?: string
@@ -49,7 +49,7 @@ function nextTime(expression: string, timezone: string, now: Date) {
 }
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
-  return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
+  return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? slack.provider ?? "slack" : "session" }
 }
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
@@ -97,19 +97,19 @@ export class SessionWakes {
         !["running", "waiting_approval"].includes(live.status)) throw new Error("This turn has ended.")
       const turn = await tx.turnStart(current.id, run.id)
       const source = turn?.source as Record<string, string> | undefined
-      if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
+      if (source && ((source.kind !== "slack" && source.kind !== "teams") || source.ownerId || !source.linkId || !source.senderId)) {
         throw new Error("Only the originating account can manage scheduled tasks.")
       }
       const rows = await tx.sessionWakes({ sessionId: current.id })
       // An owner in the web chat can also stop their Slack timers. Neither
       // a Slack turn nor an unattended turn may reach across destinations.
       const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
-      const slack = source ? { linkId: source.linkId, senderId: source.senderId } : false
+      const slack: SessionWake["slack"] = source ? { provider: source.kind as "slack" | "teams", linkId: source.linkId, senderId: source.senderId } : false
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
         if (ownerChat) return true
         if (!slack || !w.slack) return !slack && !w.slack
-        return w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
+        return (w.slack.provider ?? "slack") === slack.provider && w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
       })
       return fn(tx, visible, slack)
     })

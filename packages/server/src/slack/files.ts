@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
 import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
+import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "../workspace/delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 

@@ -16,8 +16,9 @@ import { preferredModel, rememberModel } from "../session-defaults.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
-import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { deliverSlackReply, formatSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { commandHelp, type ModelCatalog, type CommandSessions } from "../workspace/commands.js"
+import { deliverSlackReply, formatSlackReply, SlackWorkspace, type SlackOAuthToken } from "./workspace.js"
+import type { ReplyTarget } from "../workspace/delivery-reply.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -82,7 +83,7 @@ async function setup(
   beforeStartTurn?: (prompt: string) => Promise<void>,
   setStatus = async (_token: string, _channel: string, _threadTs: string, _status: string) => {},
   workspaceConfig = config,
-  listModels?: SlackModelCatalog,
+  listModels?: ModelCatalog,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -92,7 +93,7 @@ async function setup(
   const starts: Parameters<SessionOrchestrator["startTurn"]>[0][] = []
   const runsByOp = new Map<string, ReturnType<typeof RunSchema.parse>>()
   const now = new Date().toISOString()
-  const turns: SlackWorkspaceSessions = {
+  const turns: CommandSessions = {
     createSession: sessions.createSession.bind(sessions),
     watchEvents: sessions.watchEvents.bind(sessions),
     async startTurn(params) {
@@ -138,7 +139,7 @@ async function setup(
       expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
     })
   })
-  const delivered: Array<{ botToken: string; target: SlackTarget; text: string; blocks?: unknown[] }> = []
+  const delivered: Array<{ botToken: string; target: ReplyTarget; text: string; blocks?: unknown[] }> = []
   const responses: Array<{ url: string; text: string }> = []
   const makeWorkspace = () => new SlackWorkspace(
     store,
@@ -180,7 +181,7 @@ async function setup(
 
 test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
-  const target: SlackTarget = {
+  const target: ReplyTarget = {
     channel: "C1", threadTs: "1700.100", senderId: "U2",
   }
   await deliverSlackReply("bot-oauth-token", target, [
@@ -2786,7 +2787,7 @@ test("a late mention retains recent context across long history without exposing
 
 test("an interruption privately notifies the requester without mirroring assistant messages", async t => {
   const { send, signIn, link, workspace, starts, store, turns, login } = await setup()
-  const notices: SlackTarget[] = []
+  const notices: ReplyTarget[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
     async () => { assert.fail("Unexpected public delivery") },
     async (_token, target, text) => { assert.match(text, /interrupted/); notices.push(target) }, async () => {})
@@ -2802,7 +2803,7 @@ test("an interruption privately notifies the requester without mirroring assista
 
 test("a turn without a reply tool sends one private notice and keeps its final text in Moyai", async t => {
   const { send, signIn, link, workspace, store, turns, login } = await setup()
-  const notices: SlackTarget[] = []
+  const notices: ReplyTarget[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
     async () => { assert.fail("Unexpected public delivery") },
     async (_token, target, text) => {
@@ -2821,7 +2822,7 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog) {
+async function sharedThread(t: import("node:test").TestContext, listModels?: ModelCatalog) {
   const ctx = await setup(undefined, undefined, undefined, config, listModels)
   const { store, workspace, signIn, login, send } = ctx
   t.after(() => workspace.close())
@@ -2882,7 +2883,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   await store.updateGatewayGrant(teammate.id, async () => login.seal(`grant:${teammate.id}`, {
     user: teammate, revision: "replacement", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
   }))
-  const notices: Array<{ target: SlackTarget; text: string }> = []
+  const notices: Array<{ target: ReplyTarget; text: string }> = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
     async (_, target) => assert.equal(target.channel, "U3", "Unexpected public delivery"),
     async (_, target, text) => { notices.push({ target, text }) }, async () => {})
@@ -3052,10 +3053,10 @@ test("help stays available when a teammate cannot check the owner's account", as
     if (args[1] === "U2") throw new Error("renewal unavailable")
     return profile(...args)
   })
-  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), slackCommandHelp)
+  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), commandHelp)
   assert.equal(lookup.mock.callCount(), 0)
   await send(reply("1700.102", "sleep", "U2"))
-  assert.equal(await send(reply("1700.103", "/help", "U3")), slackCommandHelp)
+  assert.equal(await send(reply("1700.103", "/help", "U3")), commandHelp)
   await send(reply("1700.104", "still quiet", "U2", "message"))
   assert.equal(starts.length, 1)
 })
@@ -3183,7 +3184,7 @@ test("only authorized mentions change sleep state and older deliveries cannot ov
   assert.match((await send(reply("1700.106", "continue")))!, /can’t steer/)
   await send(reply("1700.107", "still quiet", "U2", "message"))
   assert.equal(starts.length, 3)
-  assert.equal(await send(reply("1700.108", "/help", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.108", "/help", "U2")), commandHelp)
   await send(reply("1700.109", "back again", "U2", "message"))
   assert.equal(starts.length, 4)
 })
@@ -3254,8 +3255,8 @@ test("a linked teammate steers a shared thread by default until the owner opts o
 test("session commands show and change the model for the thread owner only", async t => {
   const { starts, send, reply, store } = await sharedThread(t)
   const sessionId = starts[0].sessionId
-  assert.equal(await send(reply("1700.101", "/help", "U2")), slackCommandHelp)
-  assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
+  assert.equal(await send(reply("1700.101", "/help", "U2")), commandHelp)
+  assert.equal(await send(reply("1700.102", "/help")), commandHelp)
   assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
   assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
@@ -3267,7 +3268,7 @@ test("session commands show and change the model for the thread owner only", asy
   await send(reply("1700.1061", "/model test/model-y", "U2")).catch(() => undefined)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
-  assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.107", "/model one two", "U2")), commandHelp)
   assert.equal(starts.length, 1)
   // A slash prompt for the coding agent still becomes a turn.
   await send(reply("1700.108", "/compact now", "U2"))

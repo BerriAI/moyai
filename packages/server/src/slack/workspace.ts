@@ -2,15 +2,17 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected } from "./delivery.js"
+import { definitelyRejected } from "../workspace/delivery.js"
 import { ManagedApps } from "./managed.js"
-import { SlackNotices } from "./notices.js"
-import { SlackInbox, type Admission, type SlackRequest } from "./inbox.js"
+import type { ReplyTarget } from "../workspace/delivery-reply.js"
+import { WorkspaceNotices } from "../workspace/notices.js"
+import { WorkspaceInbox, type Admission, type WorkspaceRequest } from "../workspace/inbox.js"
 import { SlackInteractions } from "./interactions.js"
-import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
-import { SlackSteering } from "./steering.js"
-import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
+import { parseSlackCommand, SessionCommands, type ModelCatalog, type CommandSessions } from "../workspace/commands.js"
+import { SessionProfiles } from "../workspace/profiles.js"
+import { parseSlackClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
+import { WorkspaceSteering } from "../workspace/steering.js"
+import { checkMembership, slackMembers, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -178,12 +180,6 @@ async function testSlackToken(botToken: string): Promise<SlackBotIdentity> {
   }
 }
 
-export interface SlackTarget {
-  channel: string
-  threadTs?: string
-  senderId: string
-}
-
 export function formatSlackReply(text: string, link?: string) {
   let formatted = text
   try {
@@ -197,7 +193,7 @@ export function formatSlackReply(text: string, link?: string) {
 }
 
 export async function deliverSlackReply(
-  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[],
+  botToken: string, target: ReplyTarget, text: string, link?: string, blocks?: KnownBlock[],
 ): Promise<string | void> {
   const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
     channel: target.channel,
@@ -209,7 +205,7 @@ export async function deliverSlackReply(
   return sent.ts
 }
 
-async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[]) {
+async function deliverEphemeralReply(botToken: string, target: ReplyTarget, text: string, link?: string, blocks?: KnownBlock[]) {
   await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
     channel: target.channel,
     user: target.senderId,
@@ -304,15 +300,15 @@ export class SlackWorkspace {
   readonly managed: ManagedApps
   readonly messages: WorkspaceMessages
   private readonly threads: SlackThreadEvents
-  private readonly notices: SlackNotices
-  private readonly inbox: SlackInbox
+  private readonly notices: WorkspaceNotices
+  private readonly inbox: WorkspaceInbox
   private readonly interactions: SlackInteractions
-  readonly steering: SlackSteering
+  readonly steering: WorkspaceSteering
   readonly eventsUrl: string
   readonly interactiveUrl: string
   readonly redirectUrl: string
-  private readonly commands: SlackSessionCommands
-  private readonly profiles: SlackProfiles
+  private readonly commands: SessionCommands
+  private readonly profiles: SessionProfiles
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
@@ -324,7 +320,7 @@ export class SlackWorkspace {
   constructor(
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
-    sessions: SlackWorkspaceSessions,
+    sessions: CommandSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
     private readonly exchangeCode = oauthAccess,
@@ -333,7 +329,7 @@ export class SlackWorkspace {
     private readonly deliverEphemeral = deliverEphemeralReply,
     private readonly setStatus = setSlackThreadStatus,
     isActive?: (directoryId: string) => Promise<boolean>,
-    listModels?: SlackModelCatalog,
+    listModels?: ModelCatalog,
     private readonly respondInteraction = respondToInteraction,
   ) {
     this.sessionSecret = config.sessionSecret
@@ -346,15 +342,15 @@ export class SlackWorkspace {
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
-    this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
-    this.profiles = new SlackProfiles(store, this.box)
-    const commands = new SlackSessionCommands(
+    this.notices = new WorkspaceNotices(store, this.box, this, this.notifyRequester.bind(this))
+    this.profiles = new SessionProfiles(store, this.box, "slack")
+    const commands = new SessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
       listModels, this.profiles)
     this.commands = commands
-    this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
-      installation => this.botClient(installation), commands)
-    this.inbox = new SlackInbox(store, this.box, this.abort.signal, async (request, admission) => {
+    this.steering = new WorkspaceSteering(store, this.box, this.messages, this.threads,
+      async (installation, ...args) => slackMembers(await this.botClient(installation), ...args), commands)
+    this.inbox = new WorkspaceInbox(store, this.box, this.abort.signal, async (request, admission) => {
       const settings = await this.current()
       if (settings?.botToken && settings.installation === request.installation) {
         await this.dispatch(request, settings, admission)
@@ -711,7 +707,7 @@ export class SlackWorkspace {
     return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
   }
 
-  private async offerProfileLink(workspaceId: string, request: SlackRequest, admission?: Admission, managedToken?: string) {
+  private async offerProfileLink(workspaceId: string, request: WorkspaceRequest, admission?: Admission, managedToken?: string) {
     const { installation, channel, userId, threadTs, ts, message } = request
     const botToken = managedToken ?? await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
@@ -792,10 +788,10 @@ export class SlackWorkspace {
 
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
+    return (target: ReplyTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
   }
 
-  private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
+  private async notifyRequester(installation: string, target: ReplyTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
@@ -918,7 +914,7 @@ export class SlackWorkspace {
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : isMention && rawText.trim() ? greeting : "")
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
-    const request: SlackRequest = {
+    const request: WorkspaceRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply,
       // Top-level feedback has no session to flag. Keep routing it to the sender's agent.
       command: command?.action === "feedback" && threadTs === ts ? undefined : command,
@@ -951,11 +947,11 @@ export class SlackWorkspace {
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
-  private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
+  private async dispatch(request: WorkspaceRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const profileLinkRefresh = admission?.resumed ? "resumed"
       : admission?.linkId === null && isMention && !direct && this.commands.canResume(request) ? "unlinked" : undefined
-    const target: SlackTarget = { channel, threadTs, senderId: userId }
+    const target: ReplyTarget = { channel, threadTs, senderId: userId }
     const onQueued: WorkspaceContext["onQueued"] = async (tx, runId, cursor, ownerId, linkId) => {
       if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
       await this.notices.watch(tx, runId, {

@@ -13,7 +13,7 @@ import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
-import { SlackAccess } from "./SlackAccount"
+import { WorkspaceAccess } from "./WorkspaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
@@ -54,6 +54,7 @@ interface SessionViewProps {
   mentionsEnabled: boolean
   allowToolChoice?: boolean
   onOpenSlackSettings?: () => void
+  onOpenTeamsSettings?: () => void
   onSkillInserted: () => void
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
@@ -87,7 +88,7 @@ export function SessionView({
   onSelectSession,
   onViewBots,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings,
+  mentionsEnabled, allowToolChoice, onOpenSlackSettings, onOpenTeamsSettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -268,7 +269,8 @@ export function SessionView({
         <div>
           <div className="session-access">
             <GitHubSessionAccess onManage={onManageRepositories} />
-            <SlackAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+            <WorkspaceAccess compact allowToolChoice={allowToolChoice} onSetup={onOpenSlackSettings} />
+            <WorkspaceAccess provider="teams" compact allowToolChoice={allowToolChoice} onSetup={onOpenTeamsSettings} />
           </div>
           <HomeBots onViewAll={onViewBots} onOpenSession={onSelectSession} />
         </div>

@@ -6,7 +6,7 @@ import { api, type TriggerStatus } from "../v2-api"
 import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
-import { SlackAccess } from "./SlackAccount"
+import { WorkspaceAccess } from "./WorkspaceAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
@@ -31,11 +31,12 @@ interface IntegrationsPanelProps {
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
+  onOpenTeamsSettings?: () => void
   onCreateAutomation: (provider: IntegrationProvider) => void
 }
 
 export function IntegrationsPanel({
-  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings, onOpenTeamsSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -119,7 +120,8 @@ export function IntegrationsPanel({
           <Github size={21} /><span className="management-row-copy"><strong>GitHub</strong><small>Manage repository access in Settings</small></span>
           <ChevronRight size={16} />
         </button>
-        <SlackAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
+        <WorkspaceAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
+        <WorkspaceAccess provider="teams" allowToolChoice={gatewaySignIn} onSetup={onOpenTeamsSettings} />
       </div>
       <div className="management-filters" role="group" aria-label="Integration type">
         <button aria-pressed={connectors} onClick={() => setCategory("connectors")}>Connectors</button>

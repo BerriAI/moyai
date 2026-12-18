@@ -25,8 +25,8 @@ export class WorkspaceAccessRevoked extends Error {
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 
-export function invalidProfileLink() {
-  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+export function invalidProfileLink(name = "Slack") {
+  return new WorkspaceError(`This ${name} link is invalid or expired. Mention Moyai again for a new one.`)
 }
 
 class WatchError extends Error {}
@@ -219,7 +219,7 @@ export class WorkspaceMessages {
   private readonly defaultModel: string
 
   constructor(
-    private readonly channel: { id: string; name: string },
+    readonly channel: { id: "slack" | "teams"; name: string },
     private readonly store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
     private readonly sessions: WorkspaceSessions,
@@ -240,7 +240,7 @@ export class WorkspaceMessages {
     allowTools: boolean, allowChannelTools = false,
   ) {
     assertWorkspaceEncryptionSecret(this.sessionSecret)
-    const [sender] = code.split(".")
+    const sender = code.slice(0, code.lastIndexOf("."))
     const key = `${this.channel.id}:sender:${installation}:${sender}`
     const account = await this.resolveAccount(user)
     let allowOrganization: boolean | undefined
@@ -381,11 +381,11 @@ export class WorkspaceMessages {
   async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,
     changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) {
     const profile = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId })
-    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError("Link your Slack profile first.", 409)
+    if (!profile || (!this.login && changes.allowChannelTools)) throw new WorkspaceError(`Link your ${this.channel.name} profile first.`, 409)
     const key = `${this.channel.id}:sender:${installation}:${profile.senderId}`
     await this.store.updateGatewayGrant(key, async raw => {
       const link = this.sender(key, raw)
-      if (link?.linkId !== profile.linkId) throw new WorkspaceError("Your Slack profile changed. Refresh and try again.", 409)
+      if (link?.linkId !== profile.linkId) throw new WorkspaceError(`Your ${this.channel.name} profile changed. Refresh and try again.`, 409)
       if (changes.allowChannelTools !== undefined && changes.allowChannelTools !== !!link.allowChannelTools) {
         link.linkId = randomUUID()
         link.allowChannelTools = changes.allowChannelTools
@@ -492,7 +492,7 @@ export class WorkspaceMessages {
     const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
-    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink(this.channel.name)
     const owner = { userId: user.id, teamId: user.teamId }
     let sender = await this.linkedSender(installation, owner, pending.senderId)
     if (!sender) {
@@ -557,7 +557,7 @@ export class WorkspaceMessages {
       const previous = this.box.open<SenderLink>(key, raw)
       const pending = previous?.profileLink
       if (!previous || !pending || pending.nonce !== nonce || pending.expiresAt <= Date.now()) {
-        throw invalidProfileLink()
+        throw invalidProfileLink(this.channel.name)
       }
       return { previous, messageId: pending.latest?.messageId }
     }

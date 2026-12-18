@@ -1,4 +1,4 @@
-import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { deliverOnce, digestOf, type Receipt } from "../workspace/delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"

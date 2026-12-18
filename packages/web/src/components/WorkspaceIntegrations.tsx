@@ -4,7 +4,7 @@ import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredenti
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
-import { SlackAccess } from "./SlackAccount"
+import { WorkspaceAccess } from "./WorkspaceAccount"
 
 export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolChoice?: boolean }) {
   const [status, setStatus] = React.useState<SlackStatus>()
@@ -71,7 +71,7 @@ export default function WorkspaceIntegrations({ allowToolChoice }: { allowToolCh
         }}>{installing ? "Redirecting…" : status.state === "pending" ? "Authorize in Slack" : "Connect Slack"}</Button>}
       </div>
     </div>}
-    {status?.state === "running" && <SlackAccess key={status.revision} allowToolChoice={allowToolChoice} />}
+    {status?.state === "running" && <WorkspaceAccess key={status.revision} allowToolChoice={allowToolChoice} />}
     {status && dialog && <SlackDialog status={status} disconnect={dialog === "disconnect"} onClose={() => setDialog(null)}
       onSaved={next => { setStatus(next); setError(""); setDialog(null) }}
       onInstall={installToSlack} installing={installing} />}

@@ -6,7 +6,7 @@ import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
-import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
+import { WorkspaceProfileLink, WorkspaceSignIn } from "./components/WorkspaceProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar, type NavTab } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
@@ -237,6 +237,7 @@ function App({ account, onAccountChange }: {
     setSettingsSection(section)
     selectTab("settings")
   }
+  const openTeamsSettings = account?.role === "admin" ? () => openSettings("microsoft-teams") : undefined
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
@@ -660,6 +661,7 @@ function App({ account, onAccountChange }: {
             onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
+            onOpenTeamsSettings={openTeamsSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
@@ -762,6 +764,7 @@ function App({ account, onAccountChange }: {
         {activeTab === "integrations" && (
           <IntegrationsPanel
             onOpenSlackSettings={openSlackSettings}
+            onOpenTeamsSettings={openTeamsSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
             onCreateAutomation={(provider) => { setAutomationTrigger(provider); setActiveTab("automations") }}
@@ -799,8 +802,8 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   const [slack, setSlack] = React.useState(initialSlack)
   return <GatewaySignIn>{(account, update) => {
     if (!slack) return <App account={account} onAccountChange={update} />
-    const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
-    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+    const props = { ...slack, account: account?.email || account?.name, onDone: () => setSlack(null) }
+    return slack.signIn ? <WorkspaceSignIn {...props} /> : <WorkspaceProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>
 }
 
