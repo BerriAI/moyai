@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { mcpAuthTypeNeedsUserOAuth, type GatewayMcpServer } from "@moyai/shared"
+import { isMcpHeaderId, mcpAuthTypeNeedsUserOAuth, type GatewayMcpServer } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway, McpAuthStatus } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -91,7 +91,7 @@ export class ConnectorOAuth {
       ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
-    if (server.id.trim() !== server.id || server.id.includes(",") || /[^ -~]/.test(server.id)) {
+    if (!isMcpHeaderId(server.id)) {
       throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))

@@ -5,6 +5,7 @@ import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
+import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
@@ -16,14 +17,16 @@ const templates = [
   [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
-export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
+export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
+  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
+}) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
   const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
   const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
-    void api.listSandboxes().then(({ sandboxes: list }) => setSandboxes(list)).catch(() => {})
+    void api.listSandboxes().then(res => { if (Array.isArray(res?.sandboxes)) setSandboxes(res.sandboxes) }).catch(() => {})
   }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -31,7 +34,7 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, blueprintId }
-      const res = bot ? await api.updateBot(bot, body) : await api.createBot(body)
+      const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
@@ -57,6 +60,8 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
+      {toolsEnabled && <BotTools compact value={draft.mcpAccess ?? "all"} disabled={busy}
+        onChange={mcpAccess => setDraft({ ...draft, mcpAccess })} />}
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
@@ -129,8 +134,9 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled }: {
   accountId: string | undefined
+  toolsEnabled?: boolean
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -203,7 +209,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: 
           </EmptyState>}</section>
         {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
       </>}
-    {creating && <BotEditor open onClose={() => setCreating(false)}
+    {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
         setArchived(false); onSearchChange("")
@@ -250,8 +256,9 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse }: {
+export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse, toolsEnabled }: {
   collapse?: React.ReactNode
+  toolsEnabled?: boolean
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -288,7 +295,7 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
       </>}
     </div>
     <button className="sidebar-link" onClick={onManage}>All Bots</button>
-    {creating && <BotEditor open onClose={() => setCreating(false)} onSaved={saved => {
+    {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)} onSaved={saved => {
       setBots(old => [saved, ...old])
       window.dispatchEvent(new Event("moyai:bots-updated"))
       void chat.open(saved)
