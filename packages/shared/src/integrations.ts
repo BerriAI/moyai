@@ -82,6 +82,7 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+export const BotVisibility = z.enum(["private", "team", "organization"])
 
 export const BotSchema = z.object({
   id: z.string(),
@@ -90,6 +91,7 @@ export const BotSchema = z.object({
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
+  visibility: BotVisibility.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),

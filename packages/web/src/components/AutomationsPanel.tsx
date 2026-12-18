@@ -117,7 +117,7 @@ export function AutomationsPanel({
   }, [scopedBot?.id])
   React.useEffect(() => { void load() }, [load])
   React.useEffect(() => {
-    if (!scopedBot) void api.listBots().then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default agent."))
+    if (!scopedBot) void api.listBots("mine").then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default agent."))
   }, [scopedBot?.id])
   React.useEffect(() => { if (formError) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formError])
 

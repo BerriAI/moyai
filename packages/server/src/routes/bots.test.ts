@@ -9,6 +9,7 @@ import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { AutomationScheduler } from "./automations.js"
+import { signSessionToken } from "../auth/auth.js"
 
 function fixture() {
   return createServer({
@@ -18,6 +19,66 @@ function fixture() {
 }
 
 describe("bot customization and delegation", () => {
+  it("defaults to private and only shares discovery and chat within the selected audience", async t => {
+    const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+    const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const accounts = [
+      { id: "owner", teamId: "alpha", role: "member" },
+      { id: "teammate", teamId: "alpha", role: "member" },
+      { id: "other", teamId: "beta", role: "admin" },
+      { id: "unteamed", teamId: null, role: "member" },
+    ] as const
+    const now = new Date().toISOString()
+    const users = accounts.map(account => ({ ...account, email: `${account.id}@example.test`, name: account.id }))
+    async function addUser(user: typeof users[number]) {
+      await store.createUser({ ...user, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    }
+    const [owner, teammate, other, unteamed] = users
+    await addUser(owner)
+    await addUser(teammate)
+    const call = (user: typeof owner, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) =>
+      app.inject({ method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload })
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
+    await addUser(other)
+    await addUser(unteamed)
+    const created = await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Owner instructions" })
+    assert.equal(created.statusCode, 201)
+    const { bot } = created.json()
+    assert.equal(bot.visibility, "private")
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
+    assert.deepEqual((await call(teammate, "GET", "/api/bots")).json().bots, [])
+    const botPath = `/api/bots/${bot.id}`
+    for (const suffix of ["", "/activity", "/slack"]) {
+      assert.equal((await call(teammate, "GET", botPath + suffix)).statusCode, 404)
+    }
+    assert.equal((await call(teammate, "POST", botPath + "/chat")).statusCode, 404)
+    const ownerChat = (await call(owner, "POST", botPath + "/chat")).json().session
+    assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 200)
+    assert.equal((await call(teammate, "GET", "/api/bots")).json().bots[0].id, bot.id)
+    assert.equal((await call(teammate, "GET", botPath)).json().bot.systemPrompt, "")
+    for (const user of [other, unteamed]) {
+      assert.deepEqual((await call(user, "GET", "/api/bots")).json().bots, [])
+      assert.equal((await call(user, "POST", botPath + "/chat")).statusCode, 404)
+    }
+    assert.equal((await call(owner, "PATCH", botPath, { visibility: "organization" })).statusCode, 200)
+    for (const user of [teammate, other, unteamed]) {
+      const opened = await call(user, "POST", botPath + "/chat")
+      assert.equal(opened.statusCode, 200, opened.body)
+      assert.notEqual(opened.json().session.id, ownerChat.id)
+      assert.equal((await call(user, "GET", `/api/sessions/${ownerChat.id}`)).statusCode, 404)
+      assert.equal((await call(user, "GET", botPath + "/activity")).json().workCount, 0)
+      assert.equal((await call(user, "PATCH", botPath, { enabled: false })).statusCode, 404)
+      assert.equal((await call(user, "DELETE", botPath)).statusCode, 404)
+      assert.equal((await call(user, "POST", botPath + "/delegate", { prompt: "Check work" })).statusCode, 404)
+      assert.equal((await call(user, "POST", "/api/sessions", { botId: bot.id })).statusCode, 404)
+      assert.equal((await call(user, "POST", "/api/automations", { name: "Daily", prompt: "Brief", botId: bot.id, cronExpression: "0 9 * * *" })).statusCode, 404)
+    }
+    assert.equal((await call(owner, "PATCH", botPath, { visibility: "private" })).statusCode, 200)
+    const formerChat = (await store.listSessions(teammate.id))[0]
+    assert.equal((await call(teammate, "POST", `/api/sessions/${formerChat.id}/messages`, { content: "Review this" })).statusCode, 404)
+  })
+
   it("posts scheduled automation results to the same chat the owner opens", async t => {
     const { app, store, close, orchestrator } = await fixture()
     t.after(close)
@@ -97,6 +158,7 @@ describe("bot customization and delegation", () => {
     })).json().bot
     const [alexBot, samBot] = await Promise.all([create("alex"), create("sam")])
     const path = `/api/bots/${alexBot.id}`
+    assert.equal((await app.inject({ method: "PATCH", url: path, headers: headers("alex"), payload: { visibility: "organization" } })).statusCode, 200)
     const open = async (name: string): Promise<Session> => (await app.inject({
       method: "POST", url: path + "/chat", headers: headers(name),
     })).json().session
@@ -150,7 +212,7 @@ describe("bot customization and delegation", () => {
     })
     assert.deepEqual((await app.inject({ url: "/api/bots?scope=mine", headers: headers("alex") })).json().bots
       .map((bot: { id: string }) => bot.id), [alexBot.id])
-    assert.ok((await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
+    assert.ok(!(await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
     for (const session of [spoof, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
@@ -185,7 +247,7 @@ describe("bot customization and delegation", () => {
     await store.deleteAutomation(result.json().automation.id)
     assert.equal((await remove()).statusCode, 200)
     assert.equal((await remove()).statusCode, 404)
-    assert.equal((await app.inject({ method: "POST", url: "/api/automations", payload })).statusCode, 400)
+    assert.equal((await app.inject({ method: "POST", url: "/api/automations", payload })).statusCode, 404)
   })
 
   it("defaults new bots to the Moyai rock and accepts legacy icons", async t => {
@@ -283,6 +345,7 @@ describe("bot customization and delegation", () => {
     const headers = (name: string) => ({ "x-moyai-auth-secret": secret, "x-moyai-user-email": `${name}@example.org` })
     const created = await app.inject({ method: "POST", url: "/api/bots", headers: headers("alex"), payload: { name: "Reviewer" } })
     const path = `/api/bots/${created.json().bot.id}`
+    assert.equal((await app.inject({ method: "PATCH", url: path, headers: headers("alex"), payload: { visibility: "organization" } })).statusCode, 200)
     const open = async (name: string) => (await app.inject({ method: "POST", url: `${path}/chat`, headers: headers(name) })).json().session
     const [alex, sam] = await Promise.all([open("alex"), open("sam")])
     assert.equal((await app.inject({ method: "DELETE", url: path, headers: headers("sam") })).statusCode, 404)
@@ -317,7 +380,8 @@ describe("bot customization and delegation", () => {
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
     const bot = created.json().bot
-    await store.upsertBot({ ...bot, id: "reviewer" })
+    await store.upsertBot({ ...bot, ownerId: "alex" })
+    await store.upsertBot({ ...bot, id: "reviewer", ownerId: "alex", visibility: "organization" })
     const turns: RunnerTurnRequest[] = []
     let listedDelegation = false
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {

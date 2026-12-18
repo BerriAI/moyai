@@ -84,7 +84,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           }
         })
       }
-      if (bot?.enabled && bot.maxChildSessions) {
+      if (bot?.enabled && bot.ownerId === parent.userId && bot.maxChildSessions) {
         server.registerTool("delegate_task", {
           description: "Delegate independent work or verification that advances the current task. Give self-contained instructions within the task's scope. The result will appear here and trigger a follow-up turn.",
           inputSchema: { prompt: z.string().trim().min(1).max(32000) },

@@ -16,6 +16,8 @@
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--tint) 58%, transparent);
 }
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-catalog-section + .bot-catalog-section { margin-top: 24px; }
+.bot-catalog-section h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
 .bot-template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
 .bot-template { display: grid; align-content: start; justify-items: start; gap: 8px; padding: 16px; border: 1px solid var(--ui-border); border-radius: 12px; }
 .bot-template h3, .bot-template p { margin: 0; }
