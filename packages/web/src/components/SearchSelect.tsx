@@ -16,7 +16,7 @@ function choiceLabel(choice: Choice<string>) {
 }
 
 function ChoiceBadge({ label, icon }: NonNullable<Choice<string>["badge"]>) {
-  return <span className="select-badge">{icon}{label}</span>
+  return <span className="select-badge">{icon}<span>{label}</span></span>
 }
 
 interface SearchSelectProps<T extends string> {
