@@ -220,7 +220,7 @@ export class SlackSteering {
       if (command?.action === "help") return slackCommandHelp
       if (command) {
         return opensSession(command)
-          ? "Start a session in this thread first, or mention me with the command (like `@Moyai /model`) to start one."
+          ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
           : "Start a session in this thread first."
       }
       return

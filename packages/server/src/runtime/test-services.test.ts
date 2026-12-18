@@ -39,7 +39,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
   async function addBot(id: string, ownerId = "owner") {
     const now = new Date().toISOString()
-    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: now, updatedAt: now }))
+    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId, visibility: "organization", createdAt: now, updatedAt: now }))
   }
   // A bot turn follows the server-resolved bot path: the session is a persisted
   // bot chat and the orchestrator loads the enabled bot from the store itself.

@@ -36,11 +36,10 @@ interface IntegrationsPanelProps {
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
-  onCreateAutomation: (provider: IntegrationProvider) => void
 }
 
 export function IntegrationsPanel({
-  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -51,7 +50,11 @@ export function IntegrationsPanel({
   const [triggersLoading, setTriggersLoading] = React.useState(true)
   const [toolsError, setToolsError] = React.useState("")
   const [triggersError, setTriggersError] = React.useState("")
-  const [selectedServer, setSelectedServer] = React.useState<GatewayMcpServer | null>(null)
+  const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const selectedServer = mcps.find(server => server.id === selectedId)
+  const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
+    ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`
+    : connectUrl
   const [selectedTrigger, setSelectedTrigger] = React.useState<IntegrationProvider | null>(null)
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
   const toolsRequest = React.useRef(0)
@@ -97,6 +100,12 @@ export function IntegrationsPanel({
     return () => { toolsRequest.current++; triggersRequest.current++ }
   }, [refreshTools, refreshTriggers])
 
+  React.useEffect(() => {
+    const onFocus = () => { if (mcps.some(server => server.userConnection === "needed")) void refreshTools() }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [mcps, refreshTools])
+
   const search = query.trim().toLowerCase()
   const visibleServers = mcps.filter(server => [server.name, server.description, server.transport, endpointHost(server.url)]
     .some(value => value?.toLowerCase().includes(search)))
@@ -138,13 +147,13 @@ export function IntegrationsPanel({
         </div>
         <section aria-label="Connectors" className="integration-grid">
           {visibleServers.map(server => <div key={server.id} className="integration-card">
-            <button type="button" className="integration-card-main" onClick={() => setSelectedServer(server)}>
+            <button type="button" className="integration-card-main" onClick={() => setSelectedId(server.id)}>
               <ConnectorIcon name={server.name} logoUrl={server.logoUrl} />
               <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </button>
-            {server.userConnection && (connectUrl
-              ? <a className="integration-connect" data-state={server.userConnection} href={connectUrl} target="_blank" rel="noreferrer">
+            {server.userConnection && (connectionLink(server)
+              ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
                 {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
           </div>)}
@@ -179,19 +188,21 @@ export function IntegrationsPanel({
         <p className="management-muted">Return here and refresh after connecting.</p>
       </ManagementDialog>
 
-      <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedServer(null) }}
+      <ManagementDialog open={Boolean(selectedServer)} onOpenChange={open => { if (!open) setSelectedId(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
         footer={<>
           <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>
-          {selectedServer?.userConnection && connectUrl && <Button asChild>
-            <a href={connectUrl} target="_blank" rel="noreferrer">
+          {selectedServer?.userConnection && connectionLink(selectedServer) && <Button asChild>
+            <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
               {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
           {selectedServer.userConnection === "needed" && <ErrorNotice>
             Your gateway account isn't connected to this server, so its tools are left out of sessions.
-            {connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
+            {selectedServer.authStatus === "expired" ? " Your sign-in expired. Connect again to continue."
+              : selectedServer.authStatus ? " Choose Connect account to sign in."
+              : connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
           </ErrorNotice>}
           <dl>
             <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
@@ -203,8 +214,7 @@ export function IntegrationsPanel({
       </ManagementDialog>
 
       <ManagementDialog open={Boolean(trigger)} onOpenChange={open => { if (!open) setSelectedTrigger(null) }}
-        title={trigger?.name ?? "Automation trigger"}
-        footer={<Button onClick={() => { if (selectedTrigger) onCreateAutomation(selectedTrigger) }}><Plus />New automation</Button>}>
+        title={trigger?.name ?? "Automation trigger"}>
         {trigger && <div className="integration-details">
           {triggersLoading ? <p role="status">Checking verification…</p> : !selectedStatus ?
             <ErrorNotice>Verification unavailable.<Button variant="ghost" onClick={() => void refreshTriggers()}>Retry</Button></ErrorNotice> : <>
@@ -219,14 +229,14 @@ export function IntegrationsPanel({
             <p>Each channel mention runs all active Slack automations. DMs and replies use the workspace bot.</p>
             <a className="integration-doc-link" href={SLACK_DOCS} target="_blank" rel="noreferrer">Slack Events API <ExternalLink size={13} /></a>
           </> : <>
-            <p>POST JSON to run all active webhook automations. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
+            <p>New webhook automations created in chat receive a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token returned at creation time. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
             {endpoint && <CopyValue label="Example request" value={webhookExample} multiline />}
           </>}
           <details className="management-details">
             <summary>Deployment setup</summary>
             <p>Allow the public HTTPS hook through your access proxy. Set
               {selectedTrigger === "slack" ? <> <code>SLACK_SIGNING_SECRET</code> to your Slack signing secret</>
-                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Moyai.</p>
+                : <> <code>MOYAI_WEBHOOK_SECRET</code> to a random secret shared with your sender</>}, then restart Commit.</p>
             <p><code>MOYAI_PUBLIC_URL</code> sets the request address.</p>
             {selectedTrigger === "slack" && <a className="integration-doc-link" href={SLACK_SIGNATURE_DOCS} target="_blank" rel="noreferrer">
               Verify requests <ExternalLink size={13} /></a>}

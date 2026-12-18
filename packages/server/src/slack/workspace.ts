@@ -1,14 +1,15 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { slackBotScopes, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
+import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
@@ -220,15 +221,25 @@ async function deliverEphemeralReply(botToken: string, target: SlackTarget, text
   })
 }
 
-// Confirmation for a button tap. The response URL was vetted by
-// parseProfileClick and posting to it needs no bot credentials.
-async function respondToInteraction(responseUrl: string, text: string) {
-  await fetch(responseUrl, {
+const signedIn = (resuming: boolean) => `✅ You’ve successfully signed in to Moyai. ${resuming
+  ? "Picking up your message now." : "Please resend your message where you first sent it."}`
+
+// Confirmation for a button tap, or the rewrite of the message that held the button.
+// Only the path of the vetted response URL is used, so the request reaches nothing
+// but Slack. Posting to it needs no bot credentials.
+export async function respondToInteraction(responseUrl: string, text: string, replaceOriginal = false) {
+  const path = new URL(responseUrl).pathname.split("/").filter(Boolean).map(encodeURIComponent).join("/")
+  const formatted = formatSlackReply(text)
+  const response = await fetch(`https://hooks.slack.com/${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ response_type: "ephemeral", replace_original: false, text: formatSlackReply(text) }),
+    body: JSON.stringify(replaceOriginal
+      // The blocks are replaced as well, so the button leaves with the prompt.
+      ? { replace_original: true, text: formatted, blocks: [{ type: "section", text: { type: "mrkdwn", text: formatted } }] }
+      : { response_type: "ephemeral", replace_original: false, text: formatted }),
     signal: AbortSignal.timeout(10_000),
   })
+  if (!response.ok) throw new Error(`Slack interaction response failed (${response.status})`)
 }
 
 function stripBotMention(text: string, botUserId: string): string {
@@ -381,6 +392,69 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
+  // The thread this session was synced to from the web, while Slack is still connected and the session still holds it.
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const key = webSyncKey(session.id)
+    const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
+    if (!sync || sync.installation !== (await this.current())?.installation) return
+    const { channel, threadTs, senderId } = sync.target
+    if (await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
+  }
+
+  // A web-synced session shares the composer's new messages. Queue the exact
+  // event with its admission, then wake the Slack worker once that commits.
+  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const sync = await this.webSync(session)
+    return sync && {
+      onQueued: (tx: Store, runId: string, seq: number) =>
+        this.notices.watch(tx, runId, { ...sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
+      publish: (runId: string) => void this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending")),
+    }
+  }
+
+  // Without input, report what the dialog should show. With a destination, post the session's thread and bind it.
+  async sessionSync(owner: Pick<AuthUser, "id" | "teamId">, id: string, input?: SlackSyncRequest): Promise<SlackSync> {
+    const session = await this.store.getSession(id)
+    if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
+      throw new WorkspaceError("Session not found.", 404)
+    }
+    if (!canSyncToSlack(session)) throw new WorkspaceError("Only personal chat sessions can sync to Slack.", 409)
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) {
+      if (input) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+      return { state: "setup" }
+    }
+    const { installation, workspaceId } = settings
+    const existing = await this.threadFor(session)
+    if (existing) return { state: "synced", url: slackDestinationUrl(workspaceId, existing.channel, existing.threadTs) }
+    const sender = await this.messages.linkedSender(installation, session)
+    if (!sender) {
+      if (input) throw new WorkspaceError("Link one Slack profile to this account first.", 409)
+      return { state: "link" }
+    }
+    const { senderId, linkId, allowOrganization } = sender
+    const title = session.title.trim() || "Moyai session"
+    const bot = await this.botClient(installation)
+    if (!input) {
+      const channels = await syncChannels(bot, workspaceId, senderId).catch(() => null)
+      return { state: "ready", workspace: settings.workspace ?? workspaceId, title, allowOrganization, channels }
+    }
+    if (input.channel !== "dm" && !await canSyncTo(bot, workspaceId, senderId, input.channel)) {
+      throw new WorkspaceError("Choose a channel you and Moyai both belong to.", 403)
+    }
+    const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id))
+    // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
+    if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
+    // False when another tab or an agent switch gave this session a thread first.
+    // The bind also records that this session shares its new web messages there.
+    const web: WebSync = { installation, linkId, target: { channel, threadTs: ts, senderId } }
+    if (!await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id,
+      tx => tx.updateGatewayGrant(webSyncKey(id), async () => this.box.seal(webSyncKey(id), web)))) {
+      throw new WorkspaceError("This session already has a Slack thread. Reopen Sync with Slack.", 409)
+    }
+    return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts) }
+  }
+
   async threadFor(session: Pick<Session, "id" | "userId" | "teamId">): Promise<SlackThread | null> {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return null
@@ -425,7 +499,7 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, senderId, botUserId }
+    const base = { channel, senderId, botUserId, ...(await this.webSync(session) && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
@@ -638,6 +712,17 @@ export class SlackWorkspace {
     return new WebClient(token, slackClientOptions)
   }
 
+  /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
+  async updateMessage(installation: string, channel: string, ts: string, text: string) {
+    const bot = await this.botClient(installation)
+    const updated = await bot.chat.update({
+      channel, ts, text: formatSlackReply(text),
+      // chat.update keeps existing blocks unless they are replaced; always send a replacement.
+      blocks: [],
+    })
+    if (!updated.ok) throw new WorkspaceError("Slack did not confirm the message update.")
+  }
+
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
     const settings = await this.current()
     if (!settings?.botToken || settings.installation !== expectedInstallation) return null
@@ -775,13 +860,27 @@ export class SlackWorkspace {
   }
 
   // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
-  announceLink(installation: string, slackUserId: string, reason: "link" | "sign-in" = "link") {
-    const text = reason === "sign-in"
-      ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
-      : "✅ You’re successfully connected to Moyai."
+  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.") {
     void this.activeBotToken(installation)
       .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
       .catch(() => console.warn("Slack link confirmation failed"))
+  }
+
+  /**
+   * Starts the message held under the sign-in prompt and rewrites that prompt in
+   * place. Slack allows the rewrite only after a press on the prompt's button, so
+   * without one the sender gets a DM.
+   */
+  async confirmSignIn(token: string, user: Pick<AuthUser, "id" | "teamId">) {
+    const settings = await this.current()
+    if (!settings?.botToken) throw invalidProfileLink()
+    const { installation } = settings
+    const { senderId, first, resuming, responseUrl } = await this.messages.confirmSignIn(installation, token, user,
+      (tx, messageId, nonce, linkId, afterCommit) => this.inbox.resume(tx, installation, messageId, nonce, linkId, afterCommit))
+    const text = signedIn(resuming)
+    if (responseUrl) void this.respondInteraction(responseUrl, text, true).catch(() => this.announceLink(installation, senderId, text))
+    else if (first) this.announceLink(installation, senderId, text)
+    return { resuming }
   }
 
   sessionLink(sessionId: string) {
@@ -844,6 +943,15 @@ export class SlackWorkspace {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return
     if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
+    const pressed = parseSlackSignInClick(payload)
+    if (pressed) {
+      if (pressed.teamId !== settings.workspaceId) return
+      const resumed = await this.messages.signInPressed(settings.installation, pressed.userId, pressed.nonce, pressed.responseUrl)
+      // A press that arrives after the browser confirmed is answered at once.
+      if (resumed !== undefined) void this.respondInteraction(pressed.responseUrl, signedIn(resumed), true)
+        .catch(() => console.warn("Slack sign-in confirmation failed"))
+      return
+    }
     const click = parseSlackClick(payload)
     if (!click || click.teamId !== settings.workspaceId) return
     return this.interactions.receive(settings.installation, click)
@@ -883,7 +991,7 @@ export class SlackWorkspace {
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(settings.installation, sender.account.userId, click.name)
-      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`/profile\` for a fresh list.`)
+      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }
     if (click.kind === "agent") {
@@ -1018,6 +1126,15 @@ export class SlackWorkspace {
         slackDecision(event, "handled", "link_offer_fallback", { error })
         throw error
       })
+    const reserveSignIn = admission && this.commands.canResume(request)
+      ? async (nonce: string, expiresAt: number) => {
+        const afterCommit: (() => void)[] = []
+        const held = await admission.reserve(this.store, { nonce, expiresAt }, true, afterCommit)
+        for (const callback of afterCommit) callback()
+        if (held) slackDecision(event, "stored", "waiting_for_link")
+        return held
+      }
+      : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     const isCurrentInstallation = async () => {
       const current = await this.current()
@@ -1049,7 +1166,7 @@ export class SlackWorkspace {
         source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
         sender: { id: userId }, message, conversation: { id: `${id}/${channel}/${threadTs}` },
-        route: async owner => ({ owner, openingSettings: async () => ({
+        route: async owner => owner.account.userId !== bot.ownerId ? undefined : ({ owner, openingSettings: async () => ({
           botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
         }) }),
         onQueued,
@@ -1058,6 +1175,7 @@ export class SlackWorkspace {
         },
         isCurrentInstallation,
         offerProfileLink: () => offerProfileLink(workspaceId, token),
+        reserveSignIn,
       }, false)
       await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text))
       return
@@ -1115,6 +1233,7 @@ export class SlackWorkspace {
         }
         : undefined,
       offerProfileLink: isMention && !direct ? () => offerProfileLink(settings.workspaceId!) : undefined,
+      reserveSignIn,
     }
     try {
       await complete(await this.messages.handle(settings.installation, context, direct), reply)

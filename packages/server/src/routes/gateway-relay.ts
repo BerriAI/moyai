@@ -20,6 +20,7 @@ import { observeAnthropicSse } from "./sse-timing.js"
 import { activeCredentialGrant } from "../credentials/broker.js"
 
 interface RunAccess extends LoginRef {
+  connectorId?: string
   service?: boolean
   runRevision?: string
   teamId?: string | null
@@ -403,7 +404,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               abort.signal.throwIfAborted()
               headers.set("content-type", "application/json")
             }
-            response = await context.with(relayCtx, () => login.request(access.userId, path, {
+            // A connector continuation has only the newly authorized server, with the owner's grant.
+            if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
+            const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
+            response = await context.with(relayCtx, () => sendMcp(access.userId, path, {
               method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
               // Give MCP DELETE a bounded chance to finish even after disconnect.
               signal: closing ? AbortSignal.timeout(4000) : abort.signal,

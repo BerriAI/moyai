@@ -3,6 +3,7 @@ import type {
   Automation,
   Blueprint,
   Bot,
+  BotActivity,
   Connection,
   ComputerAction,
   ComputerState,
@@ -12,6 +13,8 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  LiveSessionWake,
+  ManualBoardStage,
   Run,
   Session,
   SessionFolder,
@@ -26,6 +29,8 @@ import type {
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
+  SlackSync,
+  SlackSyncRequest,
   SlackThreadPage,
   SlackStatus,
   AuthOptions,
@@ -121,6 +126,10 @@ function slackChanged<T>(result: T) {
   return result
 }
 
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
+  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`)
+}
+
 export const api = {
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
   changeSecret: (name: string, value: string | null) =>
@@ -196,7 +205,9 @@ export const api = {
     id ? `/api/session-folders/${encodeURIComponent(id)}` : "/api/session-folders",
     { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null }) =>
+  setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
+    `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
@@ -240,6 +251,7 @@ export const api = {
     blueprintId?: string
     modelId?: string
     folderId?: string | null
+    boardStage?: "backlog"
     operationKey?: string
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -247,10 +259,10 @@ export const api = {
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey: `op-${crypto.randomUUID()}`, ...uploads }),
+      body: JSON.stringify({ content, modelId, mentions, operationKey, ...uploads }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
@@ -290,7 +302,9 @@ export const api = {
   botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
   addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
-  listBots: () => req<{ bots: Bot[] }>("/api/bots"),
+  listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  botActivity: (id: string, offset: number, limit: number) =>
+    req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
   updateBot: (bot: Bot, body: Partial<Bot>) =>
@@ -305,11 +319,20 @@ export const api = {
       body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
     }),
 
-  listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),
-  createAutomation: (body: Partial<Automation> & { name: string; prompt: string }) =>
+  listAutomations: () => req<{
+    automations: Automation[]
+    schedulerTimezone?: string
+    nextRuns?: Record<string, string | null>
+    sessionWakes?: LiveSessionWake[]
+  }>("/api/automations"),
+  createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteAutomation: (id: string) =>
+    req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
+  cancelSessionWake: (id: string) =>
+    req<{ ok: boolean }>(`/api/automations/wakes/${id}`, { method: "DELETE" }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
@@ -327,6 +350,10 @@ export const api = {
   setSlackPreferences: (changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
     req("/api/integrations/slack/preferences", { method: "PATCH", body: JSON.stringify(changes) }),
   slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
+  slackSync: (id: string) => req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`),
+  syncToSlack: (id: string, body: SlackSyncRequest) =>
+    req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`,
+      { method: "POST", body: JSON.stringify(body) }).then(slackChanged),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -338,7 +365,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
   confirmSlackSignIn: (token: string) =>
-    req<{ ok: true }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
+    req<{ ok: true; resuming?: boolean }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
   previewSlackProfileLink: (token: string) =>
     req<SlackProfileLinkPreview>("/api/integrations/slack/profile-link/preview", { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackProfileLink: (token: string, allowTools: boolean) =>

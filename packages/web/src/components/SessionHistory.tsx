@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
-import type { Session, SessionFolder } from "@moyai/shared"
+import { canSyncToSlack, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -37,6 +37,16 @@ export type OrganizationAction =
   | { kind: "New folder" }
   | { kind: "Rename folder" | "Delete folder"; folder: SessionFolder }
   | { kind: "Rename session" | "Move to folder"; session: Session }
+  | { kind: "Sync with Slack"; session: Session }
+
+export function SlackSyncAction({ session, isSlack, onAction }: {
+  session: Session; isSlack: boolean; onAction(action: OrganizationAction): void
+}) {
+  if (!canSyncToSlack(session)) return null
+  return <DropdownMenu.Item onSelect={() => onAction({ kind: "Sync with Slack", session })}>
+    <Slack size={15} />{isSlack ? "View Slack conversation" : "Sync with Slack"}
+  </DropdownMenu.Item>
+}
 
 type Actions = {
   selected: string | null
@@ -68,7 +78,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
       <span className="session-byline">
-        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Moyai"}
+        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Commit"}
         {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
         {quiet ? <span className="sr-only">{status}</span> :
           <span className="session-state" data-status={session.status}>{status}</span>}
@@ -85,6 +95,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
     <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
+      <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
     </ActionsMenu>
   </div>

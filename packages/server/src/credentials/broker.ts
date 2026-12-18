@@ -51,8 +51,8 @@ export class CredentialBroker {
     this.gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
   }
 
-  gatewayAccess(run: Run, traceparent: string, tools: boolean, revision?: string, skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5]) {
-    return this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, revision, skills)
+  gatewayAccess(run: Run, traceparent: string, tools: boolean, revision?: string, skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5], connectorId?: string) {
+    return this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, revision, skills, connectorId)
   }
 
   async githubContext(run: Run): Promise<RepositoryWorkspaceContext> {

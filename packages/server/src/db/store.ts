@@ -21,6 +21,7 @@ import type {
   SessionEventKind,
   SessionFeedback,
   SessionFeedbackSummary,
+  SessionPullRequestSummary,
 } from "@moyai/shared"
 import {
   approvalsTable,
@@ -164,6 +165,16 @@ function canChangeApproval(
   return run.status === "waiting_approval" || (expected.status !== "pending" && run.status === "running")
 }
 
+type AutomationOutcome = {
+  attempt?: number
+  expectedSessionId?: string
+  lastRunAt?: string
+  lastRunSessionId?: string | null
+  lastRunStatus: Automation["lastRunStatus"]
+  lastRunError?: string | null
+  lastStartError?: string | null
+}
+
 export interface Store {
   readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
@@ -183,6 +194,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listFolders(userId: string): Promise<SessionFolder[]>
+  setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
@@ -204,6 +216,8 @@ export interface Store {
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
   noteAutomationRun(id: string): Promise<void>
+  nextAutomationAttempt(): Promise<number>
+  recordAutomationOutcome(id: string, outcome: AutomationOutcome): Promise<void>
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
@@ -212,6 +226,7 @@ export interface Store {
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
   countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
+  latestRunStatuses(sessionIds: string[]): Promise<Map<string, Run["status"]>>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Omit<Run, "initiatorUserId" | "initiatorSource">>): Promise<Run | null>
 
@@ -243,6 +258,7 @@ export interface Store {
   createApproval(approval: Approval): Promise<Approval>
   getApproval(id: string): Promise<Approval | null>
   listApprovals(sessionId?: string): Promise<Approval[]>
+  listPendingApprovals(sessionIds: string[]): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
 
@@ -424,6 +440,32 @@ export class PostgresStore implements Store {
 
   async noteAutomationRun(id: string) {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
+  }
+
+  async nextAutomationAttempt() {
+    const result = await this.db.execute(sql`SELECT nextval('automation_attempt_seq') AS attempt`)
+    return Number(result.rows[0].attempt)
+  }
+
+  async recordAutomationOutcome(id: string, outcome: AutomationOutcome) {
+    const patch: Partial<typeof automationsTable.$inferInsert> = {
+      lastRunStatus: outcome.lastRunStatus,
+      lastRunError: outcome.lastRunError ?? null,
+    }
+    if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
+    if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
+    // A completion belongs to its session. A new attempt supersedes only
+    // older attempts, even when workers finish in the opposite order.
+    if (!outcome.expectedSessionId) {
+      patch.lastAttempt = outcome.attempt ?? await this.nextAutomationAttempt()
+      patch.lastStartError = outcome.lastStartError ?? null
+    }
+    await this.db.update(automationsTable).set(patch).where(and(
+      eq(automationsTable.id, id),
+      outcome.expectedSessionId
+        ? eq(automationsTable.lastRunSessionId, outcome.expectedSessionId)
+        : sql`last_attempt < ${patch.lastAttempt}`,
+    ))
   }
 
   async enqueue(
@@ -998,6 +1040,7 @@ export class PostgresStore implements Store {
 
   async sessionWakes(query: WakeQuery) {
     const where = "sessionId" in query ? sql`session_id = ${query.sessionId}`
+      : "userId" in query ? sql`payload->>'userId' = ${query.userId}`
       : "pullRequest" in query ? sql`pull_request = ${query.pullRequest}`
       : "ciRepository" in query ? sql`split_part(pull_request, '#', 1) = ${query.ciRepository} AND payload->'watch'->>'event' = 'ci_completed'`
       : sql`due_at <= ${query.due}`
@@ -1056,14 +1099,30 @@ export class PostgresStore implements Store {
   }
 
   async listFolders(userId: string) {
-    return (await this.db.execute<SessionFolder>(sql`SELECT id, name FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault"
+      FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+  }
+
+  async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
+    return this.db.transaction(async tx => {
+      const { rows } = await tx.execute<{ id: string; is_default: boolean }>(sql`SELECT id, is_default
+        FROM session_folders WHERE user_id = ${userId} ORDER BY id FOR UPDATE`)
+      const targetId = folderId ?? scopedId
+      const target = rows.find(row => row.id === targetId)
+      if (targetId && !target) return false
+      if (folderId === null && scopedId && !target?.is_default) return true
+      await tx.execute(sql`UPDATE session_folders SET is_default = COALESCE(id = ${folderId}, FALSE)
+        WHERE user_id = ${userId}`)
+      await this.notifyUserSessions(tx, userId)
+      return true
+    })
   }
 
   async saveFolder(userId: string, name: string, id?: string) {
     try {
       const { rows } = await this.db.execute<SessionFolder>(id
-        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name`
-        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name`)
+        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name, is_default AS "isDefault"`
+        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name, is_default AS "isDefault"`)
       if (rows.length) await this.notifyUserSessions(this.db, userId)
       return rows[0] ?? null
     } catch (error) {
@@ -1100,8 +1159,14 @@ export class PostgresStore implements Store {
         lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
       }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
         .orderBy(desc(sessionsTable.updatedAt))
+      const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
+        SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
+        FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+        ORDER BY updated_at DESC, repository, pr_number`)
+      const bySession = groupPullRequestSummaries(pullRequests.rows)
       return rows.map(({ lastUserMessage, ...row }) => ({
         ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+        pullRequests: bySession.get(row.id) ?? [],
       }))
     }
     const rows = userId
@@ -1267,6 +1332,15 @@ export class PostgresStore implements Store {
       .where(inArray(runsTable.sessionId, sessionIds))
       .groupBy(runsTable.sessionId)
     return Object.fromEntries(rows.map(row => [row.sessionId, Number(row.count)]))
+  }
+
+  async latestRunStatuses(sessionIds: string[]) {
+    if (!sessionIds.length) return new Map<string, Run["status"]>()
+    const rows = await this.db.selectDistinctOn([runsTable.sessionId], {
+      sessionId: runsTable.sessionId, status: runsTable.status,
+    }).from(runsTable).where(sql`${runsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])`)
+      .orderBy(runsTable.sessionId, desc(runsTable.startedAt), desc(runsTable.id))
+    return new Map(rows.map(row => [row.sessionId, row.status as Run["status"]]))
   }
 
   async hasCompletedRun(sessionId: string) {
@@ -1532,6 +1606,18 @@ export class PostgresStore implements Store {
     })
   }
 
+  async listPendingApprovals(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    const rows = await this.db.select({ approval: approvalsTable }).from(approvalsTable)
+      .innerJoin(runsTable, eq(runsTable.id, approvalsTable.runId))
+      .where(and(
+        sql`${approvalsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])`,
+        eq(approvalsTable.status, "pending"),
+        isNull(runsTable.finishedAt),
+      )).orderBy(desc(approvalsTable.createdAt), desc(approvalsTable.id))
+    return rows.map(row => mapApproval(row.approval))
+  }
+
   async expirePendingApprovals(runId: string): Promise<void> {
     await this.db.update(approvalsTable)
       .set({ status: "expired" })
@@ -1603,6 +1689,7 @@ export class PostgresStore implements Store {
           description: b.description,
           avatarIcon: b.avatarIcon,
           avatarColor: b.avatarColor,
+          visibility: b.visibility ?? "private",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
           modelId: b.modelId,
@@ -1639,7 +1726,7 @@ export class PostgresStore implements Store {
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
-      const { id, ownerId, createdAt, lastRunAt, ...settings } = a
+      const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
@@ -1648,7 +1735,15 @@ export class PostgresStore implements Store {
           sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
         )).returning()
         : await tx.insert(automationsTable).values({
-          ...values, id, ownerId, createdAt: new Date(createdAt), lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+          ...values,
+          id,
+          ownerId,
+          createdAt: new Date(createdAt),
+          lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
+          lastRunSessionId: lastRunSessionId ?? null,
+          lastRunStatus: lastRunStatus ?? null,
+          lastRunError: lastRunError ?? null,
+          lastStartError: lastStartError ?? null,
         }).onConflictDoUpdate({ target: automationsTable.id, set: values }).returning()
       if (!saved) return null
       await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
@@ -1786,6 +1881,8 @@ export class PostgresStore implements Store {
         },
       })
       .returning()
+    const session = await this.getSession(row.sessionId)
+    if (session) await this.notifyUserSessions(this.db, session.userId)
     return mapSessionPullRequest(row)
   }
 
@@ -1802,6 +1899,10 @@ export class PostgresStore implements Store {
         expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
         expected && eq(sessionPullRequestsTable.status, expected.status)))
       .returning()
+    if (row && patch.status !== undefined) {
+      const session = await this.getSession(row.sessionId)
+      if (session) await this.notifyUserSessions(this.db, session.userId)
+    }
     return row ? mapSessionPullRequest(row) : null
   }
 
@@ -2000,7 +2101,19 @@ export class MemoryStore implements Store {
 
   async listFolders(userId: string) {
     return [...this.folders.values()].filter(folder => folder.userId === userId)
-      .map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name))
+      .map(({ id, name, isDefault }) => ({ id, name, isDefault: Boolean(isDefault) })).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
+    const targetId = folderId ?? scopedId
+    const target = targetId ? this.folders.get(targetId) : undefined
+    if (targetId && target?.userId !== userId) return false
+    if (folderId === null && scopedId && !target?.isDefault) return true
+    for (const folder of this.folders.values()) {
+      if (folder.userId === userId) folder.isDefault = folder.id === folderId
+    }
+    this.notifyUserSessions(userId)
+    return true
   }
 
   async saveFolder(userId: string, name: string, id?: string) {
@@ -2008,7 +2121,7 @@ export class MemoryStore implements Store {
     for (const folder of this.folders.values()) {
       if (folder.userId === userId && folder.name === name && folder.id !== id) return null
     }
-    const folder = { id: id ?? randomUUID(), name }
+    const folder = { id: id ?? randomUUID(), name, isDefault: Boolean(id && this.folders.get(id)?.isDefault) }
     this.folders.set(folder.id, { ...folder, userId })
     this.notifyUserSessions(userId)
     return folder
@@ -2085,6 +2198,27 @@ export class MemoryStore implements Store {
     if (auto) auto.lastRunAt = new Date().toISOString()
   }
 
+  private attempt = 0
+  private lastAttempts = new Map<string, number>()
+
+  async nextAutomationAttempt() { return ++this.attempt }
+
+  async recordAutomationOutcome(id: string, outcome: AutomationOutcome) {
+    const auto = this.automations.get(id)
+    if (!auto) return
+    if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
+    if (!outcome.expectedSessionId) {
+      const attempt = outcome.attempt ?? ++this.attempt
+      if (attempt <= (this.lastAttempts.get(id) ?? 0)) return
+      this.lastAttempts.set(id, attempt)
+      auto.lastStartError = outcome.lastStartError ?? null
+    }
+    if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
+    if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
+    auto.lastRunStatus = outcome.lastRunStatus
+    auto.lastRunError = outcome.lastRunError ?? null
+  }
+
   private sessions = new Map<string, Session>()
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
@@ -2143,6 +2277,7 @@ export class MemoryStore implements Store {
 
   async sessionWakes(query: WakeQuery) {
     return [...this.wakes.values()].filter(w => "sessionId" in query ? w.sessionId === query.sessionId
+      : "userId" in query ? w.userId === query.userId
       : "ciRepository" in query ? w.watch?.event === "ci_completed" && w.watch.repository === query.ciRepository
       : "pullRequest" in query ? w.watch && `${w.watch.repository}#${w.watch.prNumber}` === query.pullRequest
       : w.dueAt && w.dueAt <= query.due).map(w => structuredClone(w))
@@ -2178,9 +2313,14 @@ export class MemoryStore implements Store {
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     if (!userId || !options?.sidebar) return sessions
+    const bySession = groupPullRequestSummaries(await this.listSessionPullRequests(sessions.map(session => session.id)))
     return sessions.map(session => {
       const message = this.sidebarMessages.get(session.id)
-      return message ? { ...session, lastUserMessage: { at: message.at, text: message.text } } : session
+      return {
+        ...session,
+        ...(message && { lastUserMessage: { at: message.at, text: message.text } }),
+        pullRequests: bySession.get(session.id) ?? [],
+      }
     })
   }
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
@@ -2282,6 +2422,18 @@ export class MemoryStore implements Store {
       if (wanted.has(run.sessionId)) counts[run.sessionId] = (counts[run.sessionId] ?? 0) + 1
     }
     return counts
+  }
+  async latestRunStatuses(sessionIds: string[]) {
+    const wanted = new Set(sessionIds)
+    const latest = new Map<string, Run>()
+    for (const run of this.runs.values()) {
+      if (!wanted.has(run.sessionId)) continue
+      const previous = latest.get(run.sessionId)
+      if (!previous || run.startedAt > previous.startedAt || (run.startedAt === previous.startedAt && run.id > previous.id)) {
+        latest.set(run.sessionId, run)
+      }
+    }
+    return new Map([...latest].map(([id, run]) => [id, run.status]))
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -2479,6 +2631,13 @@ export class MemoryStore implements Store {
         return a
       })
   }
+  async listPendingApprovals(sessionIds: string[]) {
+    const wanted = new Set(sessionIds)
+    return [...this.approvals.values()].filter(approval => {
+      const run = this.runs.get(approval.runId)
+      return wanted.has(approval.sessionId) && approval.status === "pending" && run?.finishedAt === null
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+  }
   private feedback = new Map<string, SessionFeedback>()
 
   async recordSessionFeedback(feedback: SessionFeedback): Promise<SessionFeedback> {
@@ -2529,8 +2688,9 @@ export class MemoryStore implements Store {
   }
 
   async upsertBot(b: Bot): Promise<Bot> {
-    this.bots.set(b.id, { ...b })
-    return { ...b }
+    const saved: Bot = { ...b, visibility: b.visibility ?? "private" }
+    this.bots.set(b.id, saved)
+    return { ...saved }
   }
   async listBots(): Promise<Bot[]> {
     return [...this.bots.values()]
@@ -2550,7 +2710,14 @@ export class MemoryStore implements Store {
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
-    const saved = { ...a, lastRunAt: current?.lastRunAt ?? a.lastRunAt }
+    const saved = current ? {
+      ...a,
+      lastRunAt: current.lastRunAt,
+      lastRunSessionId: current.lastRunSessionId,
+      lastRunStatus: current.lastRunStatus,
+      lastRunError: current.lastRunError,
+      lastStartError: current.lastStartError,
+    } : { ...a }
     this.automations.set(a.id, saved)
     return { ...saved }
   }
@@ -2606,6 +2773,8 @@ export class MemoryStore implements Store {
       updatedAt: new Date().toISOString(),
     }
     this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
+    const owner = this.sessions.get(saved.sessionId)?.userId
+    if (owner) this.notifyUserSessions(owner)
     return { ...saved }
   }
   async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
@@ -2618,6 +2787,8 @@ export class MemoryStore implements Store {
     if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status))) return null
     const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
     this.pullRequests.set(key, next)
+    const owner = this.sessions.get(next.sessionId)?.userId
+    if (owner && patch.status !== undefined) this.notifyUserSessions(owner)
     return { ...next }
   }
   async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
@@ -2775,6 +2946,16 @@ export class MemoryStore implements Store {
   }
 }
 
+function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
+  const bySession = new Map<string, SessionPullRequestSummary[]>()
+  for (const { sessionId, repository, prNumber, branch, status } of rows) {
+    const summaries = bySession.get(sessionId) ?? []
+    summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
+    bySession.set(sessionId, summaries)
+  }
+  return bySession
+}
+
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
@@ -2816,12 +2997,17 @@ function mapApproval(r: typeof approvalsTable.$inferSelect): Approval {
   }
 }
 
-function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
+function mapAutomation({ lastAttempt: _, ...r }: typeof automationsTable.$inferSelect): Automation {
   return {
     ...r,
     triggerType: r.triggerType as Automation["triggerType"],
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
+    triggerFilter: (r.triggerFilter as Automation["triggerFilter"]) ?? null,
+    webhookToken: r.webhookToken ?? null,
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
+    lastRunSessionId: r.lastRunSessionId ?? null,
+    lastRunStatus: (r.lastRunStatus as Automation["lastRunStatus"]) ?? null,
+    lastRunError: r.lastRunError ?? null,
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),
   }

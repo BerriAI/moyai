@@ -25,6 +25,7 @@ export class WorkspaceAccessRevoked extends Error {
 }
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
+export const signInBlock = "moyai_sign_in"
 
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
@@ -168,6 +169,8 @@ export interface WorkspaceContext {
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<"linked" | boolean>
+  /** Holds this message under a sign-in prompt, so it starts once the sender signs back in. */
+  reserveSignIn?(nonce: string, expiresAt: number): Promise<boolean>
   profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
@@ -200,6 +203,8 @@ interface SenderLink {
   allowOrganization?: boolean
   policyId?: string
   profileLink?: ProfileLink
+  /** Where Slack lets the sign-in prompt whose button was pressed last be rewritten. */
+  signInPrompt?: { nonce: string; responseUrl: string }
 }
 
 // Carry over the steering choice only for the same Slack sender and Moyai
@@ -332,7 +337,10 @@ export class WorkspaceMessages {
     let updated = false
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.sender(key, raw)
-      if (!current || current.linkId !== link.linkId || current.account?.userId !== account.userId) return raw
+      if (!current || current.linkId !== link.linkId) return raw
+      // Another request may have moved it to this sign-in already.
+      updated = current.account?.userId === next.userId
+      if (updated || current.account?.userId !== account.userId) return raw
       updated = true
       return this.box.seal(key, { ...current, account: next })
     })
@@ -345,18 +353,35 @@ export class WorkspaceMessages {
   }
 
   /** The sign-in prompt, with why the linked account stopped working when that is known. */
-  private async signInNotice(installation: string, senderId: string) {
+  private async signInNotice(
+    installation: string, senderId: string, context: Pick<WorkspaceContext, "message" | "reserveSignIn">,
+  ): Promise<string | WorkspaceReply> {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
     const status = account && this.login?.grantStatus
       ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
     const linkId = await this.boundLinkId(installation, senderId)
+    if (!linkId) return signInNotice(this.channel.name, this.publicUrl, status)
+    const nonce = randomUUID()
+    const expiresAt = Date.now() + 5 * 60_000
+    const resuming = await context.reserveSignIn?.(nonce, expiresAt).catch(() => false) === true
     // The token identifies the prompt, never the person signing in. Only the
     // original sender's active account can acknowledge it after the browser returns.
-    const token = linkId && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
-      senderId, linkId, nonce: randomUUID(), expiresAt: Date.now() + 5 * 60_000,
+    const token = this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce, expiresAt, messageId: resuming ? context.message.id : undefined,
     })
-    return signInNotice(this.channel.name, this.publicUrl, status, token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`)
+    const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
+    const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
+    // Slack rewrites a private message only in answer to a press on its own button, so the link is one.
+    return {
+      text: notice(),
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: notice(true) } },
+        { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
+          type: "button", action_id: "sign_in", style: "primary", url: link, text: { type: "plain_text", text: "Sign in to Moyai" },
+        }] },
+      ],
+    }
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -377,12 +402,14 @@ export class WorkspaceMessages {
         allowOrganization: link.allowOrganization !== false,
       }
     }
+    let linkedRevision: string | undefined
     if (match && this.login) {
-      const { user, revision } = await this.login.account(owner.userId, match.loginRevision, "sender")
+      const { user, revision, senderRevision } = await this.login.account(owner.userId, match.loginRevision, "sender")
       if (user.id !== owner.userId || user.teamId !== owner.teamId) return
       match.loginRevision = revision
+      linkedRevision = senderRevision
     }
-    return match
+    return match && { ...match, senderRevision: linkedRevision }
   }
 
   async setPreferences(installation: string, user: Pick<AuthUser, "id" | "teamId">,
@@ -443,20 +470,29 @@ export class WorkspaceMessages {
   }
 
   /**
-   * Repoints a conversation at a linked session after an agent switch. The
-   * compare-and-swap under the grant lock keeps a concurrent rebind or a
-   * replayed command from moving the thread twice.
+   * Bind a new conversation (no predecessor) or move one after an agent
+   * switch. The compare-and-swap under the grant lock keeps a concurrent
+   * rebind or a replayed command from moving the thread twice. A session
+   * takes one conversation this way: the same transaction claims the
+   * target session's slot and frees the source's, then runs onBound.
    */
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
-    fromSessionId: string, toSessionId: string,
+    fromSessionId: string | null, toSessionId: string, onBound?: (tx: Store) => Promise<void>,
   ) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const slot = (sessionId: string) => `${this.channel.id}:bound:${installation}:${senderId}:${userId}:${sessionId}`
     let rebound = false
-    await this.store.updateGatewayGrant(key, async raw => {
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
-      if (binding?.id !== fromSessionId) return raw
-      rebound = true
+      if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
+      await tx.updateGatewayGrant(slot(toSessionId), async held => {
+        rebound = !held
+        return held ?? this.box.seal(slot(toSessionId), { conversationId })
+      })
+      if (!rebound) return raw
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
+      await onBound?.(tx)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
     return rebound
@@ -495,29 +531,69 @@ export class WorkspaceMessages {
     return Boolean(await this.boundLinkId(installation, senderId))
   }
 
-  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">) {
-    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
+  async confirmSignIn(
+    installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">,
+    resume?: (tx: Store, messageId: string, nonce: string, linkId: string, afterCommit: (() => void)[]) => Promise<(() => void) | undefined>,
+  ) {
+    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number; messageId?: string }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
     if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
-    const owner = { userId: user.id, teamId: user.teamId }
-    let sender = await this.linkedSender(installation, owner, pending.senderId)
-    if (!sender) {
-      // The same person may have signed back in under another team. Move the
-      // stopped link to that sign-in, as their next mention would. A working link never moves.
-      const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
-      const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (link && !await this.activeProfile(pending.senderId, link)
-        && await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)) {
-        sender = await this.linkedSender(installation, owner, pending.senderId)
-      }
+    // The same person may have signed back in under another team. Move the stopped
+    // link to that sign-in first, as their next mention would. A working link never
+    // moves. Whichever request moves it, the answer comes from the one read after.
+    const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    if (link && !await this.activeProfile(pending.senderId, link)) {
+      await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)
     }
+    const sender = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId }, pending.senderId)
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
-    // The delivery record is first-wins on every replica, so one prompt sends one DM.
-    const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
-    return first ? sender.senderId : undefined
+    const { senderId, linkId } = sender
+    const receipt = `${this.channel.id}:sign-in:${pending.nonce}`
+    let first = false
+    let resuming = false
+    let responseUrl: string | undefined
+    let dispatch: (() => void) | undefined
+    const afterCommit: (() => void)[] = []
+    // One transaction: a failure leaves the held message for a retry, and the
+    // delivery record is first-wins on every replica, so one prompt confirms once.
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const current = this.sender(key, raw)
+      // A relink since the check above makes this prompt stale: its message must not start under another account.
+      if (current?.linkId !== linkId) throw invalidProfileLink()
+      first = !await tx.hasWebhookDelivery(receipt)
+      if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
+      if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
+      if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
+      resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
+      if (current.signInPrompt?.nonce !== pending.nonce) return raw
+      responseUrl = current.signInPrompt.responseUrl
+      return this.box.seal(key, { ...current, signInPrompt: undefined })
+    })
+    for (const callback of afterCommit) callback()
+    dispatch?.()
+    return { senderId, first, resuming, responseUrl }
+  }
+
+  /**
+   * Keeps where Slack lets a pressed sign-in prompt be rewritten. When that
+   * sign-in is already confirmed, returns whether its message resumed instead.
+   */
+  async signInPressed(installation: string, senderId: string, nonce: string, responseUrl: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const receipt = `${this.channel.id}:sign-in:${nonce}`
+    let resumed: boolean | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const link = this.sender(key, raw)
+      if (!link) return raw
+      if (!await tx.hasWebhookDelivery(receipt)) return this.box.seal(key, { ...link, signInPrompt: { nonce, responseUrl } })
+      resumed = await tx.hasWebhookDelivery(`${receipt}:resumed`)
+      return raw
+    })
+    return resumed
   }
 
   async issueProfileLink(
@@ -734,7 +810,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const signIn = () => this.signInNotice(installation, sender.id)
+    const signIn = () => this.signInNotice(installation, sender.id, context)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`

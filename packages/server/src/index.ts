@@ -24,8 +24,10 @@ import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
+import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { stripTrailingSlashes } from "./gateway/url.js"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -44,6 +46,8 @@ import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
+import { AutomationService } from "./runtime/automation-service.js"
+import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -150,6 +154,20 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     tools = new SlackTools(store, config.sessionSecret, slack)
     orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
   }
+  const connectorFlow = gatewayLogin
+    ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
+    : undefined
+  if (connectorFlow) {
+    connectorFlow.onConnected(async ({ server, pending }) => {
+      for (const card of pending) {
+        if (slack) {
+          await slack.updateMessage(card.installation, card.channel, card.ts,
+            `✅ Connected to ${server.name}. Picking up its tools when the session resumes.`,
+          ).catch(() => console.warn("Could not update a Slack connector card."))
+        }
+      }
+    })
+  }
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
@@ -249,7 +267,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
@@ -258,16 +276,18 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator, automationService)
   registerSessionLookup(app, config, store)
-  registerAutomationRoutes(app, config, store, scheduler)
-  registerA2ARoutes(app, config, store, orchestrator)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway)
-  registerSlackRoutes(app, config, slack)
+  registerAutomationRoutes(app, config, store, scheduler, automationService)
+  registerPlatformToolCatalogRoutes(app, config)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
-      registerSlackTools(app, tools)
+      registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
     app.addHook("onReady", async () => slack.start())

@@ -136,7 +136,7 @@ test("accepted live input is recorded exactly once, even after the run finishes"
     })
     return Response.json({ outcome: "injected" })
   })
-  assert.equal(await send(), "injected")
+  assert.equal(await send({ onQueued: () => assert.fail("a workspace turn's own watch covers its corrections") }), "injected")
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal(await send(), "injected")
   assert.equal(await send({ operationKey: "new" }), "promptRequired")
