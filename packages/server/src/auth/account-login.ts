@@ -143,9 +143,19 @@ export class AccountLogin implements DelegatedGatewayLogin {
         if (headers.get("user-agent") === "Moyai") headers.delete("user-agent")
         init = { ...init, headers }
       }
-      const request = () => withUpstreamRequest(
-        signal => gateway.request(connection, path, { ...init, signal }), init.signal, onUpstreamRequest,
-      )
+      const request = async () => {
+        let finish: (() => void) | undefined
+        try {
+          return await gateway.request(connection, path, init, onUpstreamRequest && (() => {
+            const attempt = onUpstreamRequest()
+            if (!attempt || attempt instanceof AbortSignal) return attempt
+            finish = attempt.finish
+            return attempt.signal
+          }))
+        } finally {
+          finish?.()
+        }
+      }
       if (connection.method === "service-account") {
         if (!password) {
           const login = await this.login()
