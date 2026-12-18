@@ -1,5 +1,5 @@
 import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { SlackDestination as target, slackVisibleText } from "@moyai/shared"
 import { z } from "zod"
@@ -93,11 +93,6 @@ export function registerSlackTools(app: FastifyInstance, tools: SlackTools) {
   app.post("/api/internal/slack", async (request, reply) => {
     const access = await tools.access(request.headers.authorization).catch(() => null)
     if (!access) return reply.code(403).send()
-    const server = slackServer(access)
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
+    return serveMcp(slackServer(access), request, reply)
   })
 }

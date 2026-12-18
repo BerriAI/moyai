@@ -23,9 +23,12 @@ import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
-import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
@@ -39,6 +42,7 @@ import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerA2ARoutes } from "./routes/a2a.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -47,6 +51,8 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { createWorkloadIdentity } from "./auth/workload-identity.js"
+import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -124,10 +130,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
+  const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
+    workloadIdentity,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -177,7 +185,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
   }
 
-  const app = Fastify({ logger: false, return503OnClosing: false })
+  const app = Fastify({
+    logger: false, return503OnClosing: false,
+    rewriteUrl: gatewayLogin ? request => rewriteArtifactUploadUrl(request.url ?? "/") : undefined,
+  })
   app.get("/readyz", async (_request, reply) => {
     const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
@@ -236,6 +247,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
   registerUploads(app, config, store)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
@@ -244,6 +257,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerOrchestration(app, config, store, orchestrator)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
+  registerA2ARoutes(app, config, store, orchestrator)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack)
   if (slack) {
@@ -256,6 +270,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

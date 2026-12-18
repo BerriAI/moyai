@@ -1,10 +1,9 @@
 import React from "react"
-import ReactMarkdown from "react-markdown"
-import remarkGfm from "remark-gfm"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
+import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
@@ -33,9 +32,7 @@ function CopyResponse({ text }: { text: string }) {
 const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
   text: string; sessionId: string; media?: ComputerMedia[]
 }) {
-  return <div className="message-content">
-    <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={captureLinks(sessionId, media)}>{text}</ReactMarkdown>
-  </div>
+  return <Markdown text={text} urlTransform={captureLinks(sessionId, media)} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
@@ -121,10 +118,6 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {session.isBotChat && !items.length && !running && <div className="bot-welcome">
-          <h2>What should {session.title} work on?</h2>
-          <p>Start with a question or describe a task. You can come back to this chat anytime.</p>
-        </div>}
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}

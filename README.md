@@ -283,11 +283,13 @@ Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
-Invite Moyai to a channel and @mention it. Follow the private link to sign in and confirm your Slack profile, then mention Moyai again to start a session. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Send `unlink` in a DM to disconnect.
+Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `/model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Either way, Moyai confirms the connection in a DM. Send `unlink` in a DM to disconnect.
+
+If your profile is already linked and Moyai asks you to sign in again, open the private link within five minutes. Sign in with the same Moyai account. The browser and a Slack DM confirm you’re signed back in. Resend your message in the original conversation.
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
+A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn and for your new web and Slack sessions, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 
@@ -328,3 +330,7 @@ To start with single sign-on already connected, also set `auth.sso.issuer`, `aut
 ## GitHub organization access
 
 A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their agents can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
+
+## Workload identity (OIDC)
+
+Enabled in **Settings → Cloud access** (or with `MOYAI_WORKLOAD_IDENTITY=true`), the Moyai server becomes an OIDC issuer and every active turn can mint short-lived identity tokens with the `moyai-oidc` CLI on the sandbox PATH. Admins add cloud targets — AWS IAM roles, GCP service accounts, Vault roles — in the same Settings page, and sessions are told about them automatically each turn: no static cloud credentials in sandboxes, no hand-written access prompts, and audit logs that name the session and its owner. See [Workload identity](docs/workload-identity.md).

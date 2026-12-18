@@ -5,6 +5,7 @@
 .settings-nav-group h3 { padding: 3px 10px; color: var(--ui-muted); font-size: 12.5px; font-weight: 510; letter-spacing: 0; }
 .settings-nav-group + .settings-nav-group { margin-top: 16px; }
 .settings-content { max-width: 940px; }
+.settings-content-wide { max-width: 1240px; }
 .settings-section { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; }
 .settings-card, .settings-card-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .settings-card-footer, .profile-summary, .settings-person { display: flex; align-items: center; gap: 12px; }
@@ -67,3 +68,5 @@
   .settings-actions-cell { position: absolute; right: 0; top: 0; }
   .settings-permissions :is(th, td) { padding-inline: 6px; font-size: 13px; }
 }
+
+.workload-subject-keys { display: flex; flex-wrap: wrap; gap: 4px 16px; }

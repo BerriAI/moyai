@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
+import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
 import { after, before, describe, it } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
@@ -37,6 +40,123 @@ const token = {
 
 const delegated = (login: GatewayLogin, store: Store) =>
   new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
+
+it("streams artifact uploads through the loopback and direct gateways without forwarding credentials", async t => {
+  const path = "/public/artifact/upload"
+  const rootPath = "/tenant/litellm"
+  const internalPath = "/api/internal/gateway" + path
+  const uploadId = "1".repeat(32)
+  const query = `?upload_id=${uploadId}&label=A%20B`
+  const boundary = "moyai-artifact-test"
+  const contentType = `multipart/form-data; boundary=${boundary}`
+  const prefix = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="image.png"\r\n\r\n`)
+  const suffix = Buffer.concat([Buffer.from([0xff, 0x00, 0x8f]), Buffer.from(`\r\n--${boundary}--\r\n`)])
+  const body = Buffer.concat([prefix, suffix])
+  let upstreamStarted!: () => void
+  const firstChunk = new Promise<void>(resolve => { upstreamStarted = resolve })
+  const calls: Array<{ method?: string; url?: string; contentType?: string; body: Buffer; privateHeaders: unknown[] }> = []
+  const upstream = createHttpServer(async (request, reply) => {
+    const chunks: Buffer[] = []
+    try {
+      for await (const chunk of request) {
+        chunks.push(chunk)
+        upstreamStarted()
+      }
+    } catch (error) {
+      if (request.aborted) return
+      throw error
+    }
+    calls.push({
+      method: request.method, url: request.url, contentType: request.headers["content-type"],
+      body: Buffer.concat(chunks),
+      privateHeaders: [request.headers.authorization, request.headers.cookie, request.headers["x-api-key"], request.headers.dpop],
+    })
+    if (request.url?.includes("disconnect")) {
+      request.socket.destroy()
+      return
+    }
+    const failed = request.url?.includes("expired")
+    reply.writeHead(failed ? 404 : 201, { "content-type": "application/json", "set-cookie": "upstream=private" })
+    reply.end(failed ? '{"detail":"Upload expired."}' : JSON.stringify({ upload_id: uploadId }))
+  })
+  upstream.listen(0, "127.0.0.1")
+  await once(upstream, "listening")
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}` + rootPath
+  const server = await createServer({ config: { ...config, litellmApiBase: upstreamUrl + "/v1",
+    litellmApiUrl: upstreamUrl, gatewayLoginRegistration: undefined } })
+  t.after(() => server.close())
+  const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const mcp = [{ type: "http" as const, name: "litellm", url: serverUrl + "/api/internal/gateway/mcp",
+    headers: [{ name: "authorization", value: "Bearer <RUN_GRANT>" }] }]
+  session.begin({ url: serverUrl + "/api/internal/gateway/v1", headers: { authorization: "Bearer <MODEL_GRANT>" } },
+    mcp, {}, new AbortController().signal)
+  const loopbackUrl = new URL(path, session.gatewayUrl).href
+  const headers = {
+    "content-type": contentType, authorization: "Bearer <CLIENT_GRANT>", cookie: "session=<COOKIE>",
+    "x-api-key": "<API_KEY>", dpop: "<DPOP_PROOF>",
+  }
+  let sendRemaining!: () => void
+  const remaining = new Promise<void>(resolve => { sendRemaining = resolve })
+  t.after(sendRemaining)
+  const signal = AbortSignal.timeout(5000)
+  const pending = fetch(loopbackUrl + query, {
+    method: "POST", headers, signal, duplex: "half",
+    body: Readable.toWeb(Readable.from((async function* () { yield prefix; await remaining; yield suffix })())),
+  } as RequestInit)
+  await Promise.race([firstChunk, pending.then(() => assert.fail("Relay did not stream the upload"))])
+  sendRemaining()
+  const relayed = await pending
+  assert.equal(relayed.status, 201)
+  assert.equal(relayed.headers.get("set-cookie"), null)
+  assert.equal(await relayed.text(), JSON.stringify({ upload_id: uploadId }))
+
+  const direct = await fetch(serverUrl + path + query + "&expired=1", { method: "POST", headers, body, signal })
+  assert.equal(direct.status, 404)
+  assert.equal(direct.headers.get("set-cookie"), null)
+  assert.equal(await direct.text(), '{"detail":"Upload expired."}')
+  const prefixedUrls = [new URL(rootPath + path, session.gatewayUrl).href, serverUrl + rootPath + path]
+  for (const url of prefixedUrls) {
+    const prefixed = await fetch(url + query, { method: "POST", headers, body, signal })
+    assert.equal(prefixed.status, 201)
+    assert.equal(await prefixed.text(), JSON.stringify({ upload_id: uploadId }))
+  }
+  const failed = await fetch(loopbackUrl + query + "&disconnect=1", { method: "POST", headers, body, signal })
+  assert.equal(failed.status, 502)
+  assert.deepEqual(await failed.json(), { error: "LiteLLM could not complete the artifact upload." })
+
+  for (const url of [loopbackUrl, serverUrl + path, serverUrl + internalPath, ...prefixedUrls]) {
+    assert.equal((await fetch(url + query, { method: "GET", signal })).status, 405)
+    const invalidPath = await fetch(url + "/extra" + query, { method: "POST", headers, body, signal })
+    assert.equal(invalidPath.status, 404)
+    const invalidId = await fetch(url + "?upload_id=invalid", { method: "POST", headers, body, signal })
+    assert.equal(invalidId.status, 400)
+  }
+  for (const baseUrl of [new URL(loopbackUrl).origin, serverUrl]) {
+    const invalidPrefix = await fetch(baseUrl + "/other" + path + query, { method: "POST", headers, body, signal })
+    assert.equal(invalidPrefix.status, 404)
+  }
+  const oversized = Buffer.alloc(GATEWAY_REQUEST_BYTES + 1)
+  const declared = await fetch(serverUrl + path + query, { method: "POST", headers, body: oversized, signal })
+  assert.equal(declared.status, 413)
+  assert.deepEqual(await declared.json(), { error: "Artifact upload is too large." })
+  const chunked = await fetch(loopbackUrl + query, {
+    method: "POST", headers, signal, duplex: "half",
+    body: Readable.toWeb(Readable.from((function* () {
+      for (let i = 0; i < oversized.length; i += 64 * 1024) yield oversized.subarray(i, i + 64 * 1024)
+    })())),
+  } as RequestInit)
+  assert.equal(chunked.status, 413)
+  assert.deepEqual(await chunked.json(), { error: "Artifact upload is too large." })
+  await session.end()
+  assert.equal((await fetch(loopbackUrl + query, { method: "POST", headers, body, signal })).status, 404)
+  assert.deepEqual(calls, [query, query + "&expired=1", query, query, query + "&disconnect=1"].map(search => ({
+    method: "POST", url: rootPath + path + search, contentType, body, privateHeaders: Array(4).fill(undefined),
+  })))
+})
 
 describe("gateway-relay SSE stream timing", () => {
   let exporter: InMemorySpanExporter

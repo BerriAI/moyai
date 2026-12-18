@@ -1,6 +1,7 @@
 import { imageType } from "../image-type.js"
 import { extname } from "node:path"
 import { Readable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
@@ -229,6 +230,29 @@ export function filePublisher(bot: WebClient, signal: AbortSignal) {
   })
 }
 
+async function confirmFileShare(bot: WebClient, fileId: string, channel: string, threadTs: string | undefined, signal: AbortSignal) {
+  const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+  const client = filePublisher(bot, deadline)
+  for (const wait of [0, 250, 500, 1_000]) {
+    if (wait) await delay(wait, undefined, { signal: deadline }).catch(() => { throw unconfirmed() })
+    const result = await client.files.info({ file: fileId }).catch(error => {
+      if (error instanceof WebAPIPlatformError) {
+        if (error.data.error === "missing_scope") throw error
+        if (error.data.error === "file_not_found") return undefined
+      }
+      throw unconfirmed()
+    })
+    const file = result?.file
+    const shares = file?.shares
+    const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
+    if (result?.ok && file?.id === fileId && matches.some(share =>
+      share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
+    )) return
+  }
+  throw unconfirmed()
+}
+
 async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
@@ -292,18 +316,8 @@ async function upload(
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.
   span?.setAttribute("moyai.slack.upload_stage", "verify")
-  const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
-  if (!receipt.fileId) throw unconfirmed()
-  const result = await bot.files.info({ file: receipt.fileId }).catch(error => {
-    if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") throw error
-    throw unconfirmed()
-  })
-  const file = result.file
-  const shares = file?.shares
-  const matches = [...(shares?.public?.[channel] ?? []), ...(shares?.private?.[channel] ?? [])]
-  if (!result.ok || file?.id !== receipt.fileId || !matches.some(share =>
-    share.ts && (threadTs ? share.thread_ts === threadTs : !share.thread_ts || share.thread_ts === share.ts)
-  )) throw unconfirmed()
+  if (!receipt.fileId) throw new WorkspaceError("Slack file share unconfirmed.", 409)
+  await confirmFileShare(bot, receipt.fileId, channel, threadTs, signal)
   span?.setAttribute("moyai.slack.upload_stage", "confirmed")
   return receipt
 }

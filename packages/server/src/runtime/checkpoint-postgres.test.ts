@@ -101,19 +101,42 @@ describe("checkpoint migration CLI", () => {
 })
 
 describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
-  const connect = async (t: TestContext) => {
-    const setup = new PostgresStore(databaseUrl!)
-    await setup.init()
-    await setup.close()
-    const pool = new pg.Pool({ connectionString: databaseUrl, max: 6 })
+  const connect = async (t: TestContext, isolated = false) => {
+    const url = new URL(databaseUrl!)
+    const database = isolated ? `moyai_checkpoint_${randomUUID().replaceAll("-", "")}` : undefined
+    if (database) {
+      const admin = new pg.Pool({ connectionString: databaseUrl })
+      try {
+        await admin.query(`CREATE DATABASE "${database}"`)
+      } finally {
+        await admin.end()
+      }
+      if (url.protocol === "socket:") url.searchParams.set("db", database)
+      else url.pathname = `/${database}`
+    }
+    const pool = new pg.Pool({ connectionString: url.toString(), max: 6 })
     const keys: string[] = []
     const sessionIds: string[] = []
     t.after(async () => {
-      await pool.query("DELETE FROM checkpoint_chunks WHERE key = ANY($1)", [keys])
-      await pool.query("DELETE FROM checkpoint_archives WHERE key = ANY($1)", [keys])
-      await pool.query("DELETE FROM sessions WHERE latest_checkpoint_key = ANY($1) OR id = ANY($2)", [keys, sessionIds])
-      await pool.end()
+      try {
+        if (!database) {
+          await pool.query("DELETE FROM checkpoint_chunks WHERE key = ANY($1)", [keys])
+          await pool.query("DELETE FROM checkpoint_archives WHERE key = ANY($1)", [keys])
+          await pool.query("DELETE FROM sessions WHERE latest_checkpoint_key = ANY($1) OR id = ANY($2)", [keys, sessionIds])
+        }
+      } finally {
+        await pool.end()
+        if (database) {
+          const admin = new pg.Pool({ connectionString: databaseUrl })
+          try {
+            await admin.query(`DROP DATABASE "${database}"`)
+          } finally {
+            await admin.end()
+          }
+        }
+      }
     })
+    await new PostgresStore(pool).init()
     const track = () => { const key = newKey(); keys.push(key); return key }
     const rows = async (key: string) => ({
       archives: (await pool.query("SELECT 1 FROM checkpoint_archives WHERE key = $1", [key])).rowCount,
@@ -370,7 +393,7 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
   })
 
   it("serializes session pointer publication with cleanup in both orders", async t => {
-    const { pool, track, rows, sessionIds } = await connect(t)
+    const { pool, track, rows, sessionIds } = await connect(t, true)
     const checkpoints = new PostgresCheckpointStore(pool)
     const sessions = new PostgresStore(pool)
     const users = "user-gc-race"
