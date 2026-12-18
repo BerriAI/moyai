@@ -92,7 +92,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture as Moyai in Slack. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
     inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])

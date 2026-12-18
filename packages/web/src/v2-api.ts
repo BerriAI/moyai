@@ -19,6 +19,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -226,6 +230,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    folderId?: string | null
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -290,8 +295,10 @@ export const api = {
   listBots: () => req<{ bots: Bot[] }>("/api/bots"),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (id: string, body: Partial<Bot>) =>
-    req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  updateBot: (bot: Bot, body: Partial<Bot>) =>
+    req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
+    }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
   delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[]) =>
@@ -344,6 +351,27 @@ export const api = {
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

@@ -1211,6 +1211,73 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
   assert.equal(await replica.messages.isLinked(installation, account.id), false)
 })
 
+test("a mention explains a lapsed sign-in and heals the link after a team switch", async t => {
+  const { workspace, store, send, starts, delivered } = await setup()
+  const { installation } = (await workspace.current())!
+  const login = new GatewayLogin(config, store)
+  let now = Date.now()
+  let team = "team-one"
+  let rejected = false
+  t.mock.method(Date, "now", () => now)
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    const issuer = login.root
+    if (url === issuer + "/.well-known/litellm-cli-auth") return Response.json({
+      issuer, resource: issuer, authorization_endpoint: issuer + "/authorize",
+      dpop_signing_alg_values_supported: ["ES256"], code_challenge_methods_supported: ["S256"],
+    })
+    if (url === issuer + "/register") return Response.json({ client_id: "example-client" })
+    assert.equal(url, issuer + "/token")
+    if (rejected && (init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
+      return Response.json({ error: "invalid_grant" }, { status: 400 })
+    }
+    return Response.json({
+      token_type: "DPoP", access_token: "example-access", refresh_token: "example-refresh",
+      expires_in: 600, user_id: "example-member", team_id: team,
+    })
+  })
+  const signIn = async () => {
+    const { url, flow } = await login.begin()
+    return login.finish(flow, new URL(url).searchParams.get("state"), "example-code")
+  }
+  const first = await login.identify(await signIn())
+  const code = (await send(slackEvent("link")))!.split("`")[1]
+  await workspace.messages.link(installation, code, first, true)
+
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(async () => { await app.close(); await workspace.close() })
+  const mention = (text: string) => signedEvent(app, slackEvent(text, "channel"))
+
+  await mention("works")
+  assert.equal(starts.length, 1)
+
+  // The gateway rejects the next renewal. The reply still asks for a sign-in,
+  // but now says when the sign-in was and why it stopped working.
+  rejected = true
+  now += 550_000
+  await mention("lapsed")
+  assert.equal(starts.length, 1)
+  assert.match(delivered.at(-1)!.text, /still linked/i)
+  assert.match(delivered.at(-1)!.text, /stopped working because the gateway ended it on \d{4}-\d{2}-\d{2}/)
+
+  // The user does what the message says, but their default team changed, which
+  // lands the sign-in on a new team-scoped account. The next mention heals the
+  // link to it instead of asking to sign in forever.
+  rejected = false
+  team = "team-two"
+  const second = await login.identify(await signIn())
+  assert.notEqual(second.id, first.id)
+  await mention("after team switch")
+  assert.equal(starts.length, 2)
+  assert.equal(starts.at(-1)?.userId, second.id)
+  assert.equal(starts.at(-1)?.teamId, "team-two")
+
+  // The healed link keeps working without another heal or re-link.
+  await mention("again")
+  assert.equal(starts.length, 3)
+  assert.equal(starts.at(-1)?.userId, second.id)
+})
+
 test("signed Slack requests distinguish an expired sign-in from an account replaced in flight", async t => {
   const { send, link, starts, delivered, signIn, workspace, store } = await setup()
   const app = Fastify()

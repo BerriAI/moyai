@@ -23,9 +23,12 @@ import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
-import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
@@ -179,7 +182,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
   }
 
-  const app = Fastify({ logger: false, return503OnClosing: false })
+  const app = Fastify({
+    logger: false, return503OnClosing: false,
+    rewriteUrl: gatewayLogin ? request => rewriteArtifactUploadUrl(request.url ?? "/") : undefined,
+  })
   app.get("/readyz", async (_request, reply) => {
     const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
@@ -237,6 +243,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)

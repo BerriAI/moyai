@@ -56,6 +56,7 @@ function useConnectors(open: boolean) {
 }
 
 export interface PromptEditor {
+  focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
 }
 
@@ -86,6 +87,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
+    focus: () => editor.focus(),
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)

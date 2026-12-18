@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { goalContinuationPrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -88,7 +88,7 @@ export interface SessionPullRequest {
   /** A wake the owning session could not take while busy, delivered once its turn finishes. */
   pendingPrompt: string | null
   pendingOperationKey: string | null
-  status: "open" | "clean" | "closed"
+  status: "open" | "clean" | "merged" | "closed"
   updatedAt: string
 }
 
@@ -211,6 +211,7 @@ export interface Store {
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
+  countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -281,7 +282,9 @@ export interface Store {
   markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null>
   compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
     expected: string | null, next: string | null): Promise<boolean>
-  /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
+  /** List tracked pull requests, optionally filtered to a set of session IDs. */
+  listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
+  /** Rows with a queued wake still to deliver (any status but closed/merged), e.g. to resume after a restart. */
   listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
   /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
   listPendingPullRequestTriggers(): Promise<SessionPullRequest[]>
@@ -1250,6 +1253,16 @@ export class PostgresStore implements Store {
     return rows.map(mapRun)
   }
 
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const rows = await this.db
+      .select({ sessionId: runsTable.sessionId, count: sql<number>`count(*)::int` })
+      .from(runsTable)
+      .where(inArray(runsTable.sessionId, sessionIds))
+      .groupBy(runsTable.sessionId)
+    return Object.fromEntries(rows.map(row => [row.sessionId, Number(row.count)]))
+  }
+
   async hasCompletedRun(sessionId: string) {
     const result = await this.db.execute(sql`
       SELECT 1 FROM runs WHERE session_id = ${sessionId} AND status = 'completed' LIMIT 1
@@ -1579,7 +1592,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           enabled: b.enabled,
-          updatedAt: new Date(),
+          updatedAt: new Date(b.updatedAt),
         },
       })
     return b
@@ -1810,9 +1823,18 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const query = this.db.select().from(sessionPullRequestsTable)
+    const rows = sessionIds
+      ? await query.where(inArray(sessionPullRequestsTable.sessionId, sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
+      : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
+    return rows.map(mapSessionPullRequest)
+  }
+
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     const rows = await this.db.select().from(sessionPullRequestsTable)
-      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), ne(sessionPullRequestsTable.status, "closed")))
+      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), notInArray(sessionPullRequestsTable.status, ["closed", "merged"])))
     return rows.map(mapSessionPullRequest)
   }
 
@@ -2235,6 +2257,15 @@ export class MemoryStore implements Store {
       .map(e => [e.runId, String(e.payload.text)]))
     return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
   }
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const wanted = new Set(sessionIds)
+    const counts: Record<string, number> = {}
+    for (const run of this.runs.values()) {
+      if (wanted.has(run.sessionId)) counts[run.sessionId] = (counts[run.sessionId] ?? 0) + 1
+    }
+    return counts
+  }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
       if (run.sessionId === sessionId && run.status === "completed") return true
@@ -2595,9 +2626,17 @@ export class MemoryStore implements Store {
     this.pullRequests.set(key, { ...existing, [field]: next, updatedAt: new Date().toISOString() })
     return true
   }
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const wanted = sessionIds ? new Set(sessionIds) : null
+    return [...this.pullRequests.values()]
+      .filter(pr => !wanted || wanted.has(pr.sessionId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(pr => ({ ...pr }))
+  }
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     return [...this.pullRequests.values()]
-      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed" && pr.status !== "merged")
       .map(pr => ({ ...pr }))
   }
   async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {

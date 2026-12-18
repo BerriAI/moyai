@@ -43,6 +43,13 @@
 .recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
+/* Overlays the pane's right edge without widening the sidebar. */
+.sidebar-resizer {
+  flex: none; width: 5px; margin-left: -5px; cursor: col-resize; touch-action: none;
+  border-radius: 2px; transition: background .15s ease .1s;
+}
+.sidebar-resizer:hover, .sidebar-resizer:focus-visible, .sidebar-resizer[data-dragging] { background: var(--ui-accent); }
+.sidebar-resizer:focus-visible { outline: none; }
 .sidebar-search { cursor: text; color: var(--ui-muted); }
 .sidebar-search input { width: 100%; min-width: 0; height: 34px; padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
@@ -98,7 +105,7 @@
     display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
     padding: 12px; background: var(--ui-background); height: 100dvh;
   }
-  .mobile-sidebar :is(.sidebar-rail, .recent-sessions) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
+  .mobile-sidebar :is(.sidebar-rail, .recent-sessions, .board-sidebar) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
   .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
   .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }

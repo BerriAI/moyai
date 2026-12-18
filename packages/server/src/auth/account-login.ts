@@ -90,9 +90,15 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
   }
 
-  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
+  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant" | "grantStatus" | "accountForSubject"> = {
     account: (userId, revision, scope) => this.account(userId, revision, scope, "sender"),
     hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, scope, "sender"),
+    grantStatus: async (userId) => (await this.provider.current())?.grantStatus?.(userId),
+    accountForSubject: async (subject) => {
+      const account = await (await this.provider.current())?.accountForSubject?.(subject)
+      if (account) await this.assertActive(account.user)
+      return account
+    },
   }
 
   async account(userId: string, expectedRevision?: string, providerScope?: AccountScope, scope: "account" | "sender" = "account") {
