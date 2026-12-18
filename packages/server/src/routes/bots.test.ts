@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { AutomationScheduler } from "./automations.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 
@@ -122,6 +122,93 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "private" })).statusCode, 200)
     const formerChat = (await store.listSessions(teammate.id))[0]
     assert.equal((await call(teammate, "POST", `/api/sessions/${formerChat.id}/messages`, { content: "Review this" })).statusCode, 404)
+  })
+
+  it("grants private chat to a verified directory user across SSO sign-ins and revokes existing chats", async t => {
+    const { app, config, store, close } = await fixture()
+    t.after(close)
+    const owner: AuthUser = { id: "owner", email: "owner@example.org", name: "Owner", role: "member", teamId: null }
+    const guest = { ...owner, id: "guest", email: "guest@example.org" }
+    const other = { ...owner, id: "other", email: "other@example.org", role: "admin" as const }
+    for (const user of [owner, guest, other]) {
+      await store.createUser({
+        ...user, passwordHash: null, emailVerified: user !== other, disabled: false, sessionEpoch: 0,
+        grantIds: [`${user.id}-team`], createdAt: new Date().toISOString(), lastSignInAt: null,
+      })
+    }
+    const call = (user: AuthUser, method: "GET" | "POST" | "PATCH", url: string, payload?: object) => app.inject({
+      method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload,
+    })
+    const { bot } = (await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Private" })).json()
+    const path = `/api/bots/${bot.id}`
+    const invite = (addEmail: string) => call(owner, "PATCH", path, { chatAccess: { addEmail } })
+    for (const email of [owner.email, other.email, "unknown@example.org"]) assert.equal((await invite(email)).statusCode, 400)
+    assert.equal((await call(owner, "PATCH", path, { chatGuests: [other] })).statusCode, 400)
+    assert.equal((await invite(" GUEST@example.org ")).statusCode, 200)
+    assert.deepEqual((await invite(guest.email)).json().bot.chatGuests, [{ userId: guest.id, email: guest.email }])
+    const signedIn = { ...guest, id: "guest-team" }
+    const [shared] = (await call(signedIn, "GET", "/api/bots")).json().bots
+    assert.equal(shared.systemPrompt, "")
+    assert.equal(shared.chatGuests, undefined)
+    assert.equal(shared.mcpAccess, undefined)
+    assert.equal((await call(signedIn, "PATCH", path, { chatAccess: { addEmail: other.email } })).statusCode, 404)
+    const { session } = (await call(signedIn, "POST", path + "/chat")).json()
+    assert.equal((await botContext(store, session))?.personal, false)
+    await store.updateUser(guest.id, { disabled: true })
+    assert.equal((await call(signedIn, "GET", path)).statusCode, 404)
+    await store.updateUser(guest.id, { disabled: false })
+    await store.updateUser(other.id, { emailVerified: true, email: guest.email })
+    assert.equal((await invite(guest.email)).statusCode, 400)
+    assert.equal((await call(other, "GET", path)).statusCode, 404)
+    const revoked = await call(owner, "PATCH", path, { chatAccess: { removeUserId: guest.id } })
+    assert.deepEqual(revoked.json().bot.chatGuests, [])
+    assert.equal((await call(signedIn, "POST", path + "/chat")).statusCode, 404)
+    assert.equal((await call(signedIn, "POST", `/api/sessions/${session.id}/messages`, { content: "Hello" })).statusCode, 404)
+  })
+
+  it("lets public editors change shared settings without controlling the owner's runs or permissions", async t => {
+    const { app, config, store, close } = await fixture()
+    t.after(close)
+    const owner: AuthUser = { id: "owner", email: "owner@example.org", name: "Owner", role: "member", teamId: null }
+    const editor = { ...owner, id: "editor", email: "editor@example.org" }
+    const call = (user: AuthUser, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) => app.inject({
+      method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload,
+    })
+    const { bot } = (await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Original" })).json()
+    const path = `/api/bots/${bot.id}`
+    const { session: mine } = (await call(owner, "POST", path + "/chat")).json()
+    const { bot: published } = (await call(owner, "PATCH", path, { visibility: "public" })).json()
+    const { session: theirs } = (await call(editor, "POST", path + "/chat")).json()
+    assert.equal((await call(editor, "GET", path)).json().bot.systemPrompt, "Original")
+    const edits = { name: "Reviewer", description: "Shared", avatarIcon: "owl", systemPrompt: "Review" }
+    const saved = (await call(editor, "PATCH", path, { ...edits, expectedUpdatedAt: published.updatedAt })).json().bot
+    assert.equal(saved.name, edits.name)
+    assert.equal(saved.systemPrompt, edits.systemPrompt)
+    assert.equal(saved.mcpAccess, undefined)
+    assert.equal(saved.ownerSettings, undefined)
+    assert.equal(saved.chatGuests, undefined)
+    assert.equal((await call(editor, "GET", path)).json().bot.ownerSettings, undefined)
+    assert.equal((await call(editor, "GET", "/api/bots?scope=mine")).json().bots.length, 0)
+    assert.equal((await call(editor, "PATCH", path, { expectedUpdatedAt: published.updatedAt, name: "Stale" })).statusCode, 409)
+    for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" },
+      { harnessId: "other" }, { maxChildSessions: 50 }, { chatAccess: { addEmail: editor.email } }]) {
+      assert.equal((await call(editor, "PATCH", path, { ...denied, name: "Forbidden" })).statusCode, 403)
+    }
+    assert.equal((await call(editor, "DELETE", path)).statusCode, 404)
+    assert.equal((await call(editor, "GET", `/api/sessions/${mine.id}`)).statusCode, 404)
+    assert.equal((await call(editor, "POST", path + "/delegate", { prompt: "Review" })).statusCode, 404)
+    assert.equal((await botContext(store, theirs))?.bot.systemPrompt, "Review")
+    assert.equal((await botContext(store, theirs))?.personal, false)
+    await call(owner, "PATCH", path, { mcpAccess: [] })
+    assert.equal((await botContext(store, mine))?.bot.systemPrompt, "Original")
+    assert.equal((await botContext(store, mine))?.bot.name, "Scout")
+    assert.equal((await call(owner, "PATCH", path, edits)).json().bot.ownerSettings, null)
+    assert.equal((await botContext(store, mine))?.bot.systemPrompt, "Review")
+    await call(owner, "PATCH", path, { enabled: false })
+    assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
+    await call(owner, "PATCH", path, { enabled: true, visibility: "private" })
+    assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
+    assert.equal((await call(editor, "GET", path)).statusCode, 404)
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {

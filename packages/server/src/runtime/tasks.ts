@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import { canUseBot } from "./bot-access.js"
+import { canUseBot, forOwnerRun } from "./bot-access.js"
 
 export interface TaskRequest {
   uploads?: string[]
@@ -48,7 +48,7 @@ export async function botContext(store: Store, session: Session) {
   }
   const privateChat = root.isBotChat && !root.automationId
   const owned = bot.ownerId === session.userId
-  return { bot, personal: privateChat && owned, memory: owned && (privateChat || !!root.automationId) }
+  return { bot: owned ? forOwnerRun(bot) : bot, personal: privateChat && owned, memory: owned && (privateChat || !!root.automationId) }
 }
 
 // Prepared tasks run under their server-generated task key. The first

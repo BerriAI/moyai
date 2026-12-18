@@ -1,30 +1,40 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, Mentions, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import { BotSchema, canEditBot, Mentions, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { canUseBot } from "../runtime/bot-access.js"
+import { canUseBot, changeChatAccess, ownerSettingsAfterEdit } from "../runtime/bot-access.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { Email } from "./auth.js"
 
-const BotUpdateSchema = BotSchema.pick({
+const GeneralSettings = BotSchema.pick({
   name: true,
   description: true,
   avatarIcon: true,
   avatarColor: true,
   systemPrompt: true,
+}).partial().strict()
+
+const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   harnessId: true,
   modelId: true,
   maxChildSessions: true,
   enabled: true,
   visibility: true,
   mcpAccess: true,
-}).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
+}).partial()).extend({
+  expectedUpdatedAt: z.string().optional(),
+  chatAccess: z.union([
+    z.object({ addEmail: Email }).strict(),
+    z.object({ removeUserId: z.string().min(1) }).strict(),
+  ]).optional(),
+}).strict()
 
 const DelegationSchema = z.object({
   mentions: Mentions.optional(),
@@ -80,8 +90,13 @@ export function registerBotRoutes(
   orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
   skills: SkillsHub,
 ): void {
-  const visibleBot = (bot: Bot, userId: string) =>
-    bot.ownerId === userId ? bot : { ...bot, systemPrompt: "", mcpAccess: undefined }
+  const visibleBot = (bot: Bot, userId: string) => {
+    if (bot.ownerId === userId) return bot
+    return {
+      ...bot, chatGuests: undefined, ownerSettings: undefined, mcpAccess: undefined,
+      systemPrompt: canEditBot(bot, userId) ? bot.systemPrompt : "",
+    }
+  }
   const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
     if (config.authMode === "proxy" || !user.teamId) return false
     const owner = await findDirectoryUser(directory, user.id)
@@ -94,7 +109,9 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const bots = await store.listBots()
     if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
-    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId)))
+    let account: ReturnType<typeof findDirectoryUser> | undefined
+    const viewer = () => account ??= findDirectoryUser(store, user.id)
+    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId, viewer)))
     return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await canShareWithTeam(user) }
   })
 
@@ -133,6 +150,8 @@ export function registerBotRoutes(
       avatarColor: body.avatarColor,
       ownerId: user.id,
       visibility: "private",
+      chatGuests: [],
+      ownerSettings: null,
       mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
@@ -155,19 +174,31 @@ export function registerBotRoutes(
     const { id } = request.params as { id: string }
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
-      if (!existing || existing.ownerId !== user.id) return null
-      const { expectedUpdatedAt, ...patch } = BotUpdateSchema.parse(request.body ?? {})
+      if (!existing || !canEditBot(existing, user.id)) return null
+      const { expectedUpdatedAt, chatAccess, ...patch } = BotUpdateSchema.parse(request.body ?? {})
+      if (existing.ownerId !== user.id && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
+        throw taskError(403, "Only the bot owner can change these settings.")
+      }
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
         throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
       }
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
       }
+      const visibility = patch.visibility ?? existing.visibility ?? "private"
+      let chatGuests = visibility === "private" ? existing.chatGuests ?? [] : []
+      if (chatAccess) {
+        if (visibility !== "private") throw taskError(400, "Individual chat access requires a private bot.")
+        const guests = await changeChatAccess(tx, existing, chatAccess)
+        if (!guests) throw taskError(400, "Enter the verified email of another active workspace member.")
+        chatGuests = guests
+      }
       const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
+      const ownerSettings = ownerSettingsAfterEdit(existing, patch, user.id)
+      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, chatGuests, ownerSettings, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
-    return { bot }
+    return { bot: visibleBot(bot, user.id) }
   })
 
   app.post("/api/bots/:id/chat", async (request, reply) => {

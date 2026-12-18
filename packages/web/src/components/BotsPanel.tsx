@@ -160,6 +160,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
     <BotAvatar bot={bot} />
     <div className="management-row-copy">
       <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+      {bot.visibility === "public" && <span className="management-muted"> · Public · Everyone can edit</span>}
       {bot.description && <p>{bot.description}</p>}
     </div>
     <div className="management-actions">

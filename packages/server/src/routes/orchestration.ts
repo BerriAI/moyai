@@ -9,6 +9,7 @@ import type { Store } from "../db/store.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
 import { hookVerificationRequired } from "./integrations.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { forOwnerRun } from "../runtime/bot-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -577,6 +578,7 @@ export function registerOrchestration(
     }, async () => {
       const bots = (await store.listBots())
         .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
+        .map(forOwnerRun)
         .map((bot) => ({
           id: bot.id,
           name: bot.name,

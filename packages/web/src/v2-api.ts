@@ -4,6 +4,7 @@ import type {
   Blueprint,
   Bot,
   BotActivity,
+  BotChatAccessChange,
   Connection,
   ComputerAction,
   ComputerState,
@@ -304,7 +305,7 @@ export const api = {
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (bot: Bot, body: Partial<Bot>) =>
+  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange }) =>
     req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
