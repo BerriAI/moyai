@@ -25,6 +25,7 @@ function httpStatus(error: unknown) {
 
 const settingsKey = "teams:workspace"
 const linkPurpose = "teams:profile-link"
+const inputPurpose = "teams:run-inputs"
 
 export class TeamsWorkspace {
   readonly messages: WorkspaceMessages
@@ -165,20 +166,31 @@ export class TeamsWorkspace {
     if (actor.userId !== session.userId || actor.teamId !== session.teamId || !await this.authorizeTurn(
       session, run, source as Record<string, string>, actor.interactive, actor.loginRevision ?? undefined,
     ).catch(() => false)) throw new WorkspaceAccessRevoked()
-    return { teamsInputs: true, instructions: "Reply in the originating Microsoft Teams conversation. Use authorized Gateway connectors for other requests." }
+    return {
+      teamsInputToken: this.box.seal(inputPurpose, { runId: run.id, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId }),
+      instructions: "Reply in the originating Microsoft Teams conversation. Use authorized Gateway connectors for other requests.",
+    }
   }
 
-  async attachment(runId: string, messageId: string, fileId: string, signal: AbortSignal) {
-    const run = await this.store.getRun(runId)
-    if (!run || run.status !== "running" || run.finishedAt) return
-    const session = await this.store.getSession(run.sessionId)
-    const source = (await this.store.turnStart(run.sessionId, runId))?.source as Record<string, string> | undefined
-    if (!session || !source || session.writerEpoch !== run.writerEpoch || !await this.authorizeTurn(session, run, source)) return
+  async attachment(token: string, messageId: string, fileId: string, signal: AbortSignal) {
+    const grant = this.box.open<{ runId: string; writerEpoch: number; sandboxId: string }>(inputPurpose, token)
+    if (!grant?.sandboxId) return
+    const { runId, writerEpoch, sandboxId } = grant
+    const authorizedSource = async () => {
+      const run = await this.store.getRun(runId)
+      if (!run || run.status !== "running" || run.finishedAt || run.writerEpoch !== writerEpoch || run.sandboxId !== sandboxId) return
+      const session = await this.store.getSession(run.sessionId)
+      if (!session || session.writerEpoch !== writerEpoch || session.sandboxId !== sandboxId) return
+      const source = (await this.store.turnStart(run.sessionId, runId))?.source as Record<string, string> | undefined
+      if (source && await this.authorizeTurn(session, run, source)) return source
+    }
+    const source = await authorizedSource()
+    if (!source) return
     const settings = await this.current()
     if (!settings) return
     const app = await this.bot(settings.installation)
     const file = await readFileInput(this.box, app, settings.installation, source, messageId, fileId, signal)
-    if (file && (await this.store.getRun(runId))?.status === "running" && await this.authorizeTurn(session, run, source)) return file
+    if (file && await authorizedSource()) return file
   }
 
   private sessionLink(id: string) {

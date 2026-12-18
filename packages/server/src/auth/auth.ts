@@ -99,7 +99,7 @@ export function registerProxyApiAuthentication(
     // Workspace relays check the current run grant, including during input staging.
     if (request.method === "POST" && [
       "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/avatar",
-      "/api/internal/slack/upload", "/api/internal/slack/attachments", "/api/internal/teams-inputs/:runId/attachments",
+      "/api/internal/slack/upload", "/api/internal/slack/attachments", "/api/internal/teams/attachments",
     ].includes(path)) return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
