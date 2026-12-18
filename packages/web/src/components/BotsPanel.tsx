@@ -118,10 +118,14 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening }
 }
 
-export function BotsPanel({ accountId, onOpenSession }: { accountId: string | undefined; onOpenSession: (id: string) => void }) {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: {
+  accountId: string | undefined
+  search: string
+  onSearchChange: (search: string) => void
+  onOpenSession: (id: string) => void
+}) {
   const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [search, setSearch] = React.useState("")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [editing, setEditing] = React.useState<Bot | "new" | null>(null)
@@ -154,7 +158,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
       : bots.length === 0 ? <EmptyState icon={BotIcon} title="No bots yet" description="Choose a name and an icon to start chatting." />
       : <>
         <div className="management-toolbar">
-          <SearchField value={search} onChange={setSearch} placeholder="Search bots" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
           <span className="management-count">{filtered.length} {filtered.length === 1 ? "bot" : "bots"}</span>
         </div>
         <div>{filtered.map(bot => <article key={bot.id} className="management-row bot-row">
