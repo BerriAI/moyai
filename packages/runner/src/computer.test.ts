@@ -205,6 +205,46 @@ it("bounds a stalled browser call without running a late fill or releasing deskt
   assert.equal(fills, 0)
 })
 
+it("bounds switch_tab when Playwright bringToFront stalls", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  let enter!: () => void
+  let release!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const foreground = new Promise<void>(resolve => { release = resolve })
+  let tabSnapshots = 0
+  const view = { frames: () => [], title: async () => "Demo", ariaSnapshot: async () => "- heading Demo" }
+  const tab = {
+    ...view,
+    bringToFront: () => { enter(); return foreground },
+    ariaSnapshot: async () => { tabSnapshots++; return "- heading Second tab" },
+  }
+  const page = { ...view, context: () => ({ pages: () => [page, tab] }) }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+
+  const switched = client.callTool({ name: "browser", arguments: { action: "switch_tab", tab: 2 } })
+  await entered
+  try {
+    t.mock.timers.tick(25_000)
+    const result = await Promise.race([switched, new Promise<void>(resolve => setImmediate(resolve))])
+    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.equal(computer.busy, true)
+  } finally {
+    release()
+    await switched
+  }
+  const next = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+  assert.equal(next.isError, undefined)
+  assert.equal(tabSnapshots, 0)
+})
+
 it("only a turn with computer access can attach a published desktop capture", async t => {
   const dir = await mkdtemp(join(tmpdir(), "desktop-attachment-"))
   const app = Fastify()
