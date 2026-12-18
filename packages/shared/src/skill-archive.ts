@@ -1,5 +1,6 @@
 import { buffer } from "node:stream/consumers"
 import crc32 from "crc-32"
+import { strToU8, zipSync } from "fflate"
 import { fromBufferPromise } from "yauzl"
 
 // Mirror LiteLLM's agent_skills_archive.py. The hub repacks uploads, so the
@@ -56,4 +57,11 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
   } finally {
     zip.close()
   }
+}
+
+// The hub repacks uploads, so entries stay stored. Callers validate the
+// result with readSkillArchive before it leaves the control plane.
+export function buildSkillZip(files: Record<string, string>): Buffer {
+  const entries = Object.fromEntries(Object.entries(files).map(([name, text]) => [name, strToU8(text)]))
+  return Buffer.from(zipSync(entries, { level: 0 }))
 }

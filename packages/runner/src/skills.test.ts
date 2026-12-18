@@ -24,6 +24,11 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
+    if ((request.body as { action: string }).action === "add") {
+      const { name } = request.body as { name: string }
+      if (name === "taken") return reply.code(409).send({ message: `A different /${name} already exists. Pick another name.` })
+      return { message: `Published /${name} to the Skills Hub.` }
+    }
     return reply.type("application/zip").send(archive)
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -64,8 +69,16 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + local.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["search_skills", "load_skill"])
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["search_skills", "load_skill", "add_skill"])
   assert.equal(calls.length, 0)
+  const draft = { name: "handoff-notes", description: "Shift handoff notes", instructions: "# Handoff\n\nWrite notes." }
+  const added = await client.callTool({ name: "add_skill", arguments: draft })
+  assert.deepEqual(calls, [{ action: "add", ...draft }])
+  assert.deepEqual(added.content, [{ type: "text", text: "Published /handoff-notes to the Skills Hub." }])
+  const taken = await client.callTool({ name: "add_skill", arguments: { ...draft, name: "taken" } })
+  assert.equal(taken.isError, true)
+  assert.match(JSON.stringify(taken.content), /already exists/)
+  calls.length = 0
   const search = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
   assert.deepEqual(calls, [{ action: "search", query: "handoff", offset: 2 }])
   assert.deepEqual(search.content, [{ type: "text", text: JSON.stringify({ skills: [{ name: "handoff", description: "Shift notes" }], nextOffset: 5 }) }])

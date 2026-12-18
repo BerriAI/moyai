@@ -22,7 +22,9 @@ const BUILTIN_SKILLS = [
   },
 ] as const
 
-const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
+const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work. When the session owner explicitly asks to add or publish a skill, write it with add_skill."
+
+class SkillsError extends Error {}
 
 class TurnSkills {
   private readonly done = new AbortController()
@@ -94,6 +96,16 @@ class TurnSkills {
     return operation
   }
 
+  async add(name: string, description: string, instructions: string) {
+    const response = await this.request({ action: "add", name, description, instructions })
+    // The relay replies with its own sanitized message; upstream bodies never
+    // reach the agent. Anything else falls back to the generic failure.
+    const body = await response.json().catch(() => undefined) as { message?: unknown } | undefined
+    const message = typeof body?.message === "string" && body.message.length <= 300 ? body.message : undefined
+    if (response.ok && message) return message
+    throw new SkillsError(message ?? "Couldn’t publish the skill to LiteLLM. Check access or retry.")
+  }
+
   private async unpack(skill: string | SkillRef) {
     const name = typeof skill === "string" ? skill : skill.name
     const zip = await readSkillZip(await this.request({ action: "load", skill }))
@@ -120,8 +132,9 @@ class TurnSkills {
 
 async function result(call: () => Promise<string>) {
   try { return { content: [{ type: "text" as const, text: await call() }] } }
-  catch {
-    return { isError: true, content: [{ type: "text" as const, text: "Couldn’t load that skill from LiteLLM. Check access or retry." }] }
+  catch (error) {
+    const text = error instanceof SkillsError ? error.message : "Couldn’t load that skill from LiteLLM. Check access or retry."
+    return { isError: true, content: [{ type: "text" as const, text }] }
   }
 }
 
@@ -137,6 +150,10 @@ function skillsMcp(turn: TurnSkills) {
     description: "Read a LiteLLM skill and make its supporting files available in the sandbox for this turn.",
     inputSchema: { name: SkillName },
   }, ({ name }) => result(() => turn.load(name)))
+  server.registerTool("add_skill", {
+    description: "Publish a skill to the LiteLLM Skills Hub as the session owner, only when they explicitly ask to add or save a skill. Pass the SKILL.md markdown body as instructions. Admin accounts publish immediately; others open a review submission.",
+    inputSchema: { name: SkillName, description: z.string().min(1), instructions: z.string().min(1) },
+  }, ({ name, description, instructions }) => result(() => turn.add(name, description, instructions)))
   return server
 }
 

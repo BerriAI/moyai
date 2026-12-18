@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
-import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
+import { buildSkillZip, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
@@ -22,6 +22,15 @@ const metadata = z.object({
   portable: Boolean(item.content_url && item.download_url),
 }))
 const page = z.object({ skills: z.array(z.unknown()), next_offset: z.number().int().nonnegative().nullable() })
+const submission = z.object({ status: z.string().nullish() })
+
+export interface SkillDraft { name: string; description: string; instructions: string }
+
+// Values stay on one quoted line so the manifest parses as YAML frontmatter.
+export function skillManifest({ name, description, instructions }: SkillDraft) {
+  const line = (text: string) => JSON.stringify(text.replace(/\s+/g, " ").trim())
+  return `---\nname: ${line(name)}\ndescription: ${line(description)}\n---\n\n${instructions.trim()}\n`
+}
 class HubError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message) }
 }
@@ -119,6 +128,40 @@ export class SkillsHub {
     await this.verify(auth, ref)
     if (ref.digest && digest(zip) !== ref.digest) throw changed()
     return zip
+  }
+
+  // Admin accounts publish immediately; LiteLLM queues everyone else for review.
+  async submit(auth: LoginRef, draft: SkillDraft) {
+    if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
+    const name = SkillName.parse(draft.name)
+    const zip = buildSkillZip({ "SKILL.md": skillManifest(draft) })
+    try {
+      await readSkillArchive(zip) // The bounds the hub and the sandbox enforce.
+    } catch {
+      throw new HubError(422, "The skill is empty or exceeds LiteLLM’s archive size limit.")
+    }
+    const form = new FormData()
+    form.append("file", new Blob([new Uint8Array(zip)], { type: "application/zip" }), `${name}.zip`)
+    form.append("metadata", JSON.stringify({ name, description: draft.description.replace(/\s+/g, " ").trim() }))
+    try {
+      const response = await this.login.request(auth.userId, `${root}/upload`, {
+        method: "POST", body: form, headers: injectTraceHeaders(), signal: AbortSignal.timeout(30_000),
+      }, auth.revision)
+      if (response.ok) {
+        const { status } = submission.parse(await response.json().catch(() => ({})))
+        return status === "pending_review"
+          ? `Submitted /${name} for review. A LiteLLM admin publishes it from the Skills page.`
+          : `Published /${name} to the Skills Hub.`
+      }
+      await response.body?.cancel()
+      if (response.status === 401 || response.status === 403) throw new HubError(403, "Your LiteLLM account can’t publish skills.")
+      if (response.status === 404) throw new HubError(404, "Skills Hub is unavailable on this gateway.")
+      if (response.status === 409) throw new HubError(409, `A different /${name} already exists. Pick another name.`)
+      if (response.status === 429) throw new HubError(429, "Skills Hub is busy. Try again in a moment.")
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof HubError) throw error
+    }
+    throw new HubError(502, "Couldn’t publish the skill to LiteLLM. Try again.")
   }
 
   async inspect(userId: string, name: string): Promise<SkillDetail> {
