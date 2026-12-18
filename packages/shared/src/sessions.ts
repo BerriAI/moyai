@@ -55,6 +55,7 @@ export const SessionSchema = z.object({
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
   automationId: z.string().nullable().optional(),

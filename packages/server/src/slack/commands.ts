@@ -1,15 +1,16 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
-import type { HarnessEntry, Session } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileNamePattern, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
+import type { HarnessEntry, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { rememberModel } from "../session-defaults.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { ProfileStore } from "../profiles.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import {
-  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply, profileNamePattern,
-  profileOptions, type SessionProfile, type SlackClick, type SlackProfiles,
+  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply,
+  profileOptions, type SlackClick,
 } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
 
@@ -180,7 +181,7 @@ export class SlackSessionCommands {
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
     private readonly listModels?: SlackModelCatalog,
-    private readonly profiles?: SlackProfiles,
+    private readonly profiles?: ProfileStore,
   ) {}
 
   private allHarnesses() {
@@ -233,7 +234,7 @@ export class SlackSessionCommands {
     if (!request.command && !chat) return
     const opening = request.isMention && opensSession(request.command) ? request.command : undefined
     let selection: ReturnType<SlackSessionCommands["openingSelection"]> | undefined
-    const select = opening ? () => selection ??= this.openingSelection(request, sender, opening) : undefined
+    const select = opening ? () => selection ??= this.openingSelection(sender, opening) : undefined
     return {
       validateOpening: select,
       configure: (session?: Session) => this.run(request, sender, session, chat, isCurrent),
@@ -250,7 +251,7 @@ export class SlackSessionCommands {
 
   /** Resolves the settings a mentioned command asks for, before this thread's session exists. */
   private async openingSelection(
-    request: SlackRequest, sender: SenderProfile, command: OpeningCommand,
+    sender: SenderProfile, command: OpeningCommand,
   ): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string> {
     if (command.action === "model") {
       if (!command.modelId) return {}
@@ -270,7 +271,7 @@ export class SlackSessionCommands {
     }
     if (command.op !== "apply") return {}
     if (!this.profiles) return "Profiles aren’t available here."
-    const profile = await this.profiles.get(request.installation, sender.account.userId, command.name)
+    const profile = await this.profiles.get(sender.account.userId, command.name)
     if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
@@ -461,10 +462,10 @@ export class SlackSessionCommands {
     }
   }
 
-  async suggestions(installation: string, sender: SenderProfile, kind: SlackClick["kind"], query: string) {
+  async suggestions(sender: SenderProfile, kind: SlackClick["kind"], query: string) {
     if (kind === "agent") return agentOptions((await this.harnessCatalog()).enabled, query)
     if (kind === "profile") {
-      const profiles = await this.profiles?.all(installation, sender.account.userId)
+      const profiles = await this.profiles?.all(sender.account.userId)
       const catalog = await this.harnessCatalog()
       return profileOptions(profiles ?? {}, query, id => this.harnessName(catalog, id))
     }
@@ -477,7 +478,7 @@ export class SlackSessionCommands {
     const models = await this.pickerModels(sender)
     if (!models.size) return fallback
     return modelPickerReply(fallback, threadTs,
-      { harnessId: session.harnessId, modelId: session.modelId }, [...models.keys()], id => this.harnessName(catalog, id))
+      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(catalog, id))
   }
 
   /** Applies an agent button or model dropdown pick for the thread owner. */
@@ -517,27 +518,29 @@ export class SlackSessionCommands {
     request: SlackRequest, sender: SenderProfile, session: Session, catalog: HarnessCatalog,
     command: SlackCommand & { action: "profile" },
   ): Promise<string | WorkspaceReply> {
-    const { installation, threadTs } = request
+    const { threadTs } = request
     if (!this.profiles || !threadTs) return "Profiles aren’t available here."
     const { userId } = sender.account
     const name = (id: string) => this.harnessName(catalog, id)
     if (command.op === "save") {
       const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
-      const refusal = await this.profiles.save(installation, userId, command.name, saved)
-      return refusal ?? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
-        `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
+      const profiles = await this.profiles.save(userId, command.name, saved)
+      return profiles
+        ? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
+          `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
+        : `You already have ${profileLimit} profiles. Delete one first with \`!profile delete <name>\`.`
     }
     if (command.op === "delete") {
-      return await this.profiles.remove(installation, userId, command.name)
+      return await this.profiles.remove(userId, command.name)
         ? `Deleted profile \`${command.name}\`.`
         : `No profile named \`${command.name}\`.`
     }
     if (command.op === "apply") {
-      const profile = await this.profiles.get(installation, userId, command.name)
+      const profile = await this.profiles.get(userId, command.name)
       if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
-    const profiles = await this.profiles.all(installation, userId)
+    const profiles = await this.profiles.all(userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
   /** A model the owner picks by name is also their default for new sessions, like the web picker. */

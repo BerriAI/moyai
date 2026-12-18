@@ -1063,7 +1063,7 @@ export class SessionOrchestrator {
       if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
-      modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
+      modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
@@ -2717,6 +2717,7 @@ export class SessionOrchestrator {
   async checkpointAndRelease(sessionId: string, fork?: {
     source: Session
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
+    switchChat?: Pick<Session, "harnessId" | "blueprintId" | "runtimeProfile" | "modelId" | "botChatModelOverride">
   }, idleReap = false): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
@@ -2822,6 +2823,7 @@ export class SessionOrchestrator {
           sandboxId: null,
           sandboxEndpoint: null,
           status: "paused",
+          ...(fork?.switchChat && { ...fork.switchChat, nativeSessionId: null, checkpointNativeSessionId: null }),
         }, fork && (async (store, current) => {
           if (current.latestEventSeq !== session.latestEventSeq) {
             const events = await store.listEvents(session.id, session.latestEventSeq)
@@ -2920,7 +2922,7 @@ export class SessionOrchestrator {
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
         ...patch,
-        ...(patch.latestCheckpointKey ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
+        ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
       if (updated) return this.enqueueTaskFollowup(store, updated)
     }
@@ -2938,6 +2940,7 @@ export class SessionOrchestrator {
     blueprintId?: string
     userId: string
     loginRevision?: string
+    preserveBotChat?: boolean
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
@@ -2946,6 +2949,7 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
+    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params)
     const account = await this.gateway.login?.account(params.userId, params.loginRevision)
     const linked = this.newSession({
       userId: params.userId,
@@ -3007,6 +3011,55 @@ export class SessionOrchestrator {
     }
     this.bus.emit(`session:${source.id}`)
     return (await this.store.getSession(linked.id))!
+  }
+
+  private async switchBotChat(source: Session, params: { userId: string; harnessId: string; modelId?: string; blueprintId?: string }) {
+    const botId = source.botId!
+    const harness = this.getHarness(params.harnessId)
+    const blueprint = this.getBlueprint(params.blueprintId ?? source.blueprintId)
+    const modelId = params.modelId ?? source.modelId
+    const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
+    const patch = { harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, modelId,
+      botChatModelOverride: params.modelId !== undefined || source.botChatModelOverride === true }
+    const authorize = async (store: Store, current: Session) => {
+      const bot = await store.getBot(botId)
+      if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
+        throw taskError(404, "Bot not found")
+      }
+      if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
+      await assertHarnessEnabled(store, harness.id)
+    }
+    const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
+      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+    })
+    if (changingRuntime && source.sandboxId) {
+      await authorize(this.store, source)
+      await this.checkpointAndRelease(source.id, { source, switchChat: patch, publish: async (store, current) => {
+        await authorize(store, current)
+        await publish(store, current)
+      } })
+    } else {
+      await this.store.withSession(source.id, async (store, current) => {
+        await authorize(store, current)
+        if (current.status !== source.status || current.harnessId !== source.harnessId || current.blueprintId !== source.blueprintId ||
+            current.latestEventSeq !== source.latestEventSeq || current.writerEpoch !== source.writerEpoch ||
+            current.sandboxId !== source.sandboxId || current.latestCheckpointKey !== source.latestCheckpointKey ||
+            current.modelId !== source.modelId || current.botChatModelOverride !== source.botChatModelOverride ||
+            await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
+        if (changingRuntime) {
+          if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+          }
+          await publish(store, current)
+        }
+        await store.updateSession(source.id, {
+          ...patch,
+          ...(changingRuntime && { nativeSessionId: null, checkpointNativeSessionId: null }),
+        })
+      })
+    }
+    this.bus.emit(`session:${source.id}`)
+    return (await this.store.getSession(source.id))!
   }
 
   /**

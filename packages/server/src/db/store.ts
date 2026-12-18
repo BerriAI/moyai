@@ -1017,7 +1017,7 @@ export class PostgresStore implements Store {
   async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
     const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
     const pattern = `${escape(prefix)}%${escape(suffix)}`
-    const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
+    const result = await this.db.execute(sql`SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE ${pattern}`)
     return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
 
