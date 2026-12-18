@@ -80,7 +80,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
-    return { configured: Boolean(await service.webhookSecret()), url: `${requestOrigin(request, config)}${webhookPath}` }
+    return { configured: await service.webhookConfigured(), url: `${requestOrigin(request, config)}${webhookPath}` }
   })
 
   app.put(webhookSettingsPath, async (request, reply) => {

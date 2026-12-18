@@ -105,7 +105,7 @@ export function registerOrchestration(
     // interactive permissions through steering, peer ACP or a nested child.
     const background = (await store.turnStart(caller.id, run.id))?.background === true
     const restricted = background || !!caller.botId
-    const watchEnabled = Boolean(await connections.webhookSecret())
+    const watchEnabled = await connections.webhookConfigured()
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: watchEnabled ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },

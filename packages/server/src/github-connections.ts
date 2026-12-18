@@ -115,6 +115,14 @@ export class GitHubConnections {
     return settings?.secret ?? null
   }
 
+  async webhookConfigured(): Promise<boolean> {
+    try { return Boolean(await this.webhookSecret()) }
+    catch (error) {
+      if (!(error instanceof GitHubAccessError)) throw error
+      return false
+    }
+  }
+
   async saveWebhookSecret(secret: string | null): Promise<void> {
     this.requireSecret()
     await this.store.updateGatewayGrant(webhookKey, async () => secret === null ? null : this.box.seal(webhookKey, { secret }))

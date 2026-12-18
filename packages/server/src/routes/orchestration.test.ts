@@ -182,6 +182,16 @@ describe("control plane orchestration MCP", () => {
     assert.equal(await hasWatch(), true)
     assert.equal((await deliver(secret)).statusCode, 200)
 
+    await store.updateGatewayGrant("workspace:github:webhook", async () => "unreadable")
+    assert.equal(await hasWatch(), false)
+    const listed = await toolCaller(app, config)(runId, undefined, "list_sessions")
+    assert.equal(listed.statusCode, 200)
+    assert.equal(listed.result?.isError, undefined)
+    assert.equal((await deliver(secret)).statusCode, 503)
+    assert.deepEqual((await app.inject({ url: settings, headers: admin })).json(), {
+      configured: false, url: "https://moyai.example.test/hooks/github",
+    })
+
     const rotated = randomBytes(32).toString("hex")
     assert.equal((await save(rotated)).statusCode, 200)
     assert.equal((await deliver(secret)).statusCode, 401)
