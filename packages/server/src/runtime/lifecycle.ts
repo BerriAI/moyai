@@ -38,6 +38,7 @@ import {
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
+import { turnGatewayGrants } from "../routes/bot-mcp.js"
 import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -1702,6 +1703,10 @@ export class SessionOrchestrator {
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
+    // An automation's saved grants back its unattended runs. An owner mismatch gets nothing.
+    const automation = session.automationId ? await this.store.getAutomation(session.automationId) : null
+    const grants = turnGatewayGrants({ allowTools, userId, automation, botAccess: bot?.mcpAccess })
+    const { allowMcp } = grants
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1719,17 +1724,20 @@ export class SessionOrchestrator {
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
-          userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined, connectorId,
+          userId, run.id, traceparent, allowMcp, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
+          allowTools && mentions ? selectedSkills(mentions) : grants.skills, connectorId,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
-    if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
+    // An automation's token is scoped to its selection intersected with its bot's.
+    const manual = Array.isArray(grants.effective) ? grants.effective : undefined
+    const gatewayMcpToken = !grants.effective || manual?.length === 0 ? undefined : access.gatewayMcpToken
+    if ((workspace?.slackToken || gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         !session.botId && run.harnessId === "claude-code") {
       attachMcp?.({
         ...(workspace?.slackToken ? { slackToken: workspace.slackToken } : {}),
-        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken: access.gatewayMcpToken,
+        gatewayBaseUrl: access.gatewayBaseUrl, gatewayMcpToken,
       })
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
@@ -1741,8 +1749,6 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const manual = Array.isArray(bot?.mcpAccess) ? bot.mcpAccess : undefined
-    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     const gatewayMcpScope = gatewayMcpToken && manual
       ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
     const selection = gatewayMcpToken && connectors.size
@@ -1848,9 +1854,12 @@ export class SessionOrchestrator {
       gitHubRefresh,
       workloadIdentity,
       gatewayModelMetadata,
-      gatewayImageToken: access.gatewayImageToken,
-      gatewayScriptToken: access.gatewayScriptToken,
-      gatewayMcpToken, gatewayMcpScope, skills: access.skills, attribution, restoreUrl,
+      // Automation runs get only the grants the owner saved: no image, script or hub-browsing tokens.
+      gatewayImageToken: allowTools ? access.gatewayImageToken : undefined,
+      gatewayScriptToken: allowTools ? access.gatewayScriptToken : undefined,
+      gatewayMcpToken, gatewayMcpScope,
+      skills: allowTools || grants.skills ? access.skills : undefined,
+      attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...githubEnv,

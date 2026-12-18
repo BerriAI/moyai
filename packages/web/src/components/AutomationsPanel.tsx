@@ -36,6 +36,15 @@ export function automationScheduleLabel(auto: Automation) {
   return `Custom schedule · ${auto.cronExpression ?? "Not set"}`
 }
 
+function automationToolsLabel(auto: Automation) {
+  const tools = auto.mcpAccess === "all" ? Infinity
+    : auto.mcpAccess?.reduce((count, entry) => count + entry.tools.length, 0) ?? 0
+  return [
+    tools === Infinity ? "All MCP tools" : tools ? `${tools} MCP tool${tools > 1 ? "s" : ""}` : null,
+    auto.skills.length ? `${auto.skills.length} skill${auto.skills.length > 1 ? "s" : ""}` : null,
+  ].filter(Boolean).join(", ") || null
+}
+
 function dateLabel(date: string) {
   const value = new Date(date)
   return Number.isNaN(value.getTime()) ? "Unavailable" : value.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
@@ -202,7 +211,7 @@ export function AutomationsPanel({
                 <strong className="automation-name">{item.name}</strong>
                 {!item.enabled && <span className="management-status">Paused</span>}
                 {status && <span className={`management-status automation-status-${status.tone}`}>{status.text}</span>}
-                <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name].filter(Boolean).join(" · ")}</p>
+                <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name, automationToolsLabel(item)].filter(Boolean).join(" · ")}</p>
                 {item.lastStartError && <p className="automation-error-note">Later start failed. {item.lastStartError}</p>}
                 {item.lastRunError && <p className="automation-error-note">{item.lastRunError}</p>}
                 <details>

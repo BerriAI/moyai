@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http"
 import { describe, it } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
-import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -1477,5 +1477,78 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.match(body.error?.message ?? "", /\[REDACTED\]/)
     assert.ok(!(body.error?.message ?? "").includes(bearerCredential), "Bearer credential must be fully redacted")
     assert.ok(!(body.error?.message ?? "").includes(jsonApiKey), "JSON credential fields must be redacted")
+  })
+})
+
+describe("automation gateway relay access", () => {
+  it("scopes an automation run's MCP and skills to its saved grants and rechecks edits", async t => {
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const read = { name: "files-read", inputSchema: { type: "object" } }
+    const listed = { id: 1, jsonrpc: "2.0", result: { tools: [read, { ...read, name: "files-write" }] } }
+    const skill = {
+      id: "s1", name: "ops-handoff", description: "Team format", visibility: "private",
+      version: "1", updated_at: "2026-10-12", download_url: "https://example.invalid/ignored", content_url: "unused",
+    }
+    const zip = zipSync({ "SKILL.md": strToU8("Follow the steps") })
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/skill-hub/skills/ops-handoff`) return Response.json(skill)
+      if (url === `${issuer}/skill-hub/skills/ops-handoff/archive`) return new Response(zip)
+      assert.equal(url, `${issuer}/mcp`)
+      return Response.json(listed)
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const now = new Date().toISOString()
+    const ref = { id: skill.id, name: skill.name, version: skill.version, updatedAt: skill.updated_at }
+    const auto = AutomationSchema.parse({
+      id: "auto-grants", name: "Nightly check", ownerId: userId, triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "Check", createdAt: now, updatedAt: now,
+      mcpAccess: [{ serverId: "files", tools: ["files-read"] }], skills: [ref],
+    })
+    await store.upsertAutomation(auto)
+    const session = await orchestrator.createSession({ userId })
+    await store.updateSession(session.id, { automationId: auto.id })
+    const run = await store.createRun({
+      id: "auto-run", sessionId: session.id, operationKey: "auto-run", status: "running", prompt: "Check",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: now, finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [ref])
+    assert.deepEqual(access.skills?.selected, [ref])
+    const relay = (method: string, name?: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}` },
+      payload: { id: 1, jsonrpc: "2.0", method, params: { name } },
+    })
+    assert.deepEqual((await relay("tools/list")).json().result, { tools: [read] })
+    assert.equal((await relay("tools/call", "files-write")).statusCode, 403)
+    assert.equal((await relay("tools/call", read.name)).statusCode, 200)
+    // Inference cannot smuggle gateway-managed tools past the selection.
+    const inline = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/responses",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { mcp_servers: [{ name: "files" }] },
+    })
+    assert.equal(inline.statusCode, 403)
+    // The pinned skill downloads through the run's skills token.
+    const download = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/skills",
+      headers: { authorization: `Bearer ${access.skills!.token}` },
+      payload: { action: "load", skill: ref },
+    })
+    assert.equal(download.statusCode, 200)
+    assert.equal(download.headers["content-type"], "application/zip")
+    // Withdrawing or deleting the grant refuses the same live run's next request.
+    await store.upsertAutomation({ ...auto, mcpAccess: null })
+    assert.equal((await relay("tools/list")).statusCode, 403)
+    await store.upsertAutomation(auto)
+    assert.equal((await relay("tools/list")).statusCode, 200)
+    await store.deleteAutomation(auto.id)
+    assert.equal((await relay("tools/list")).statusCode, 403)
   })
 })

@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type { Approval, RunStatus, Session } from "./sessions.js"
+import { SkillSelection } from "./skills.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -163,6 +164,10 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Gateway access for this automation's unattended runs. Default none: the
+  // owner grants MCP tools and pins skills explicitly, unlike interactive chats.
+  mcpAccess: BotMcpAccessSchema.nullable().default(null),
+  skills: SkillSelection.default([]),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),

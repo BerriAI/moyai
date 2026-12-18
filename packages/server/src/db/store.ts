@@ -3003,6 +3003,8 @@ function mapAutomation({ lastAttempt: _, ...r }: typeof automationsTable.$inferS
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
     triggerFilter: (r.triggerFilter as Automation["triggerFilter"]) ?? null,
     webhookToken: r.webhookToken ?? null,
+    mcpAccess: (r.mcpAccess as Automation["mcpAccess"]) ?? null,
+    skills: (r.skills as Automation["skills"]) ?? [],
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
     lastRunSessionId: r.lastRunSessionId ?? null,
     lastRunStatus: (r.lastRunStatus as Automation["lastRunStatus"]) ?? null,

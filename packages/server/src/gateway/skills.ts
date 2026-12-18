@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
+import { SkillName, SkillRefSchema, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
@@ -110,6 +110,13 @@ export class SkillsHub {
     const auth = await this.auth(userId)
     for (const skill of skills) await this.verify(auth, skill)
     return { mentions, loginRevision: auth.revision }
+  }
+
+  /** Pins skill names to their current hub revision, so a later upload cannot change a saved selection. */
+  async pin(userId: string, names: string[]): Promise<SkillRef[]> {
+    const auth = await this.auth(userId)
+    const unique = [...new Set(names)]
+    return Promise.all(unique.map(async name => SkillRefSchema.parse(await this.lookup(auth, name))))
   }
 
   async archive(auth: LoginRef, selection: string | SkillRef) {

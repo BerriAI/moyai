@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { BotMcpAccessSchema, GitHubRepoName, SkillName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -23,7 +23,7 @@ const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_r
 
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
-  "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
+  "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works. Automation runs get no LiteLLM MCP tools or skills unless the owner grants them: set mcpAccess or skills only when the owner asks for specific tools or skills.",
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
@@ -172,6 +172,8 @@ export function registerOrchestration(
             textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
           }).nullable().optional().describe("Optional filter to scope Slack or webhook events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
+          mcpAccess: BotMcpAccessSchema.nullable().optional().describe("LiteLLM MCP tools the runs may use: 'all' for every connected tool, or per-server selections like [{serverId, tools}]. Default none."),
+          skills: z.array(SkillName).max(20).nullable().optional().describe("LiteLLM Skills Hub skill names to preload on each run, pinned to their current version when saved. Default none."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
         },
@@ -204,6 +206,8 @@ export function registerOrchestration(
             textContains: z.string().trim().min(1).optional(),
           }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
+          mcpAccess: BotMcpAccessSchema.nullable().optional().describe("LiteLLM MCP tools the runs may use: 'all', per-server selections, or null to remove access."),
+          skills: z.array(SkillName).max(20).nullable().optional().describe("Skills Hub skill names to preload on runs, re-pinned when saved; null clears them."),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
         },

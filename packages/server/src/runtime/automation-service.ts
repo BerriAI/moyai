@@ -1,8 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import { z } from "zod"
+import { AutomationSchema, SkillName, type Automation, type BotMcpAccess, type LiveSessionWake, type SkillRef } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import type { SkillsHub } from "../gateway/skills.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
@@ -15,11 +17,15 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  mcpAccess: true,
   harnessId: true,
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
 }).partial()
+
+// Callers pick skills by hub name; the service pins each one to its current revision.
+const SkillNamesInput = z.array(SkillName).max(20).nullish()
 
 export type CreateAutomationInput = {
   name: string
@@ -29,6 +35,8 @@ export type CreateAutomationInput = {
   cronExpression?: string | null
   timezone?: string
   webhookProvider?: "slack" | "webhook" | null
+  mcpAccess?: BotMcpAccess | null
+  skills?: string[] | null
   harnessId?: string
   blueprintId?: string
   maxConcurrency?: number
@@ -73,7 +81,17 @@ export class AutomationService {
     private readonly config: AppConfig,
     private readonly store: Store,
     private readonly scheduler: AutomationScheduler,
+    private readonly skills?: SkillsHub,
   ) {}
+
+  // undefined keeps the saved selection; null or [] clears it.
+  private async pinSkills(ownerId: string, input: unknown): Promise<SkillRef[] | undefined> {
+    const names = SkillNamesInput.parse(input)
+    if (names === undefined) return undefined
+    if (!names?.length) return []
+    if (!this.skills) throw serviceError(403, "Sign in with a linked LiteLLM account to use skills.")
+    return this.skills.pin(ownerId, names)
+  }
 
   private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
@@ -159,6 +177,8 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      mcpAccess: body.mcpAccess ?? null,
+      skills: await this.pinSkills(ownerId, body.skills) ?? [],
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
@@ -181,10 +201,12 @@ export class AutomationService {
   async update(ownerId: string, id: string, body: Record<string, unknown>): Promise<Automation> {
     const current = await this.store.getAutomation(id)
     if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    const parsed = EditableAutomationSchema.safeParse(body)
+    const { skills: skillNames, ...rest } = body
+    const parsed = EditableAutomationSchema.safeParse(rest)
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
+    const skills = await this.pinSkills(ownerId, skillNames)
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
     const triggerFilter = parsed.data.triggerFilter === undefined
@@ -192,7 +214,7 @@ export class AutomationService {
       : parsed.data.triggerFilter === null
         ? null
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
-    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const merged: Automation = { ...current, ...parsed.data, ...(skills !== undefined && { skills }), triggerFilter, updatedAt: revision }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = pauseOnly ? merged : {

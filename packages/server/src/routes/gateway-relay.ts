@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
-import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, intersectMcpAccess, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -191,13 +191,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
 
         // Recheck each MCP request, including gateway-managed tools requested during inference.
-        const inlineMcp = modelRelay && !!session.botId && hasInlineMcp(request.body)
+        const inlineMcp = modelRelay && (!!session.botId || !!session.automationId) && hasInlineMcp(request.body)
         const usesMcp = (mcp && !closing) || inlineMcp
         const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
         if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
-        if (usesMcp && session.botId && !bot?.personal) return refuseInactive("bot_access")
+        // An automation run's access comes from its saved grants, never the chat gate.
+        const automation = usesMcp && session.automationId ? await store.getAutomation(session.automationId) : undefined
+        const automationAccess = automation && automation.ownerId === session.userId
+          ? intersectMcpAccess(automation.mcpAccess, bot?.bot.mcpAccess ?? "all") : null
+        if (usesMcp && session.automationId && (!automationAccess || (Array.isArray(automationAccess) && !automationAccess.length))) {
+          return refuseInactive("automation_access")
+        }
+        if (usesMcp && session.botId && !bot?.personal && !session.automationId) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -229,7 +236,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
-        const selection = bot?.bot.mcpAccess
+        const selection = session.automationId ? automationAccess ?? undefined : bot?.bot.mcpAccess
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         const servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })

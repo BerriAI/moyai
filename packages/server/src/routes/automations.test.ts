@@ -6,9 +6,12 @@ import { loadConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { AutomationService } from "../runtime/automation-service.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
+import type { SkillsHub } from "../gateway/skills.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
+import { turnGatewayGrants } from "./bot-mcp.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
 function automation(patch: Partial<Automation> = {}) {
@@ -481,5 +484,76 @@ describe("automation management", () => {
     saved = await store.getAutomation(auto.id)
     assert.equal(saved?.name, "Renamed")
     assert.equal(saved?.lastRunError, null)
+  })
+})
+
+describe("automation gateway grants", () => {
+  const files = [{ serverId: "files", tools: ["files-read", "files-write"] }]
+  const ref = { id: "skill-ops", name: "ops-handoff", version: "3", updatedAt: timestamp }
+
+  it("saves MCP access and pins skill names to their current hub revision", async t => {
+    const context = setup()
+    t.after(context.close)
+    const hub = {
+      pin: async (_userId: string, names: string[]) => names.map(name => ({ ...ref, name })),
+    } as unknown as SkillsHub
+    const service = new AutomationService(loadConfig({ MOYAI_AUTH_MODE: "dev" }), context.store, context.scheduler, hub)
+    const created = await service.create("user-dev", {
+      name: "Nightly", prompt: "Check", cronExpression: "0 9 * * *",
+      mcpAccess: files, skills: ["ops-handoff"],
+    })
+    assert.deepEqual(created.mcpAccess, files)
+    assert.deepEqual(created.skills, [{ ...ref, name: "ops-handoff" }])
+    const repinned = await service.update("user-dev", created.id, { skills: ["other-skill"] })
+    assert.deepEqual(repinned.skills, [{ ...ref, name: "other-skill" }])
+    assert.deepEqual(repinned.mcpAccess, files)
+    const cleared = await service.update("user-dev", created.id, { mcpAccess: null, skills: null })
+    assert.equal(cleared.mcpAccess, null)
+    assert.deepEqual(cleared.skills, [])
+    assert.deepEqual((await context.store.getAutomation(created.id))?.skills, [])
+    await assert.rejects(service.create("user-dev", {
+      name: "Bad", prompt: "x", cronExpression: "0 9 * * *", skills: ["Not A Skill"],
+    }))
+    await assert.rejects(service.update("user-dev", created.id, { mcpAccess: [{ serverId: "files", tools: ["call_tool"] }] }),
+      { statusCode: 400 })
+    const bare = new AutomationService(loadConfig({ MOYAI_AUTH_MODE: "dev" }), context.store, context.scheduler)
+    await assert.rejects(bare.create("user-dev", {
+      name: "NoHub", prompt: "x", cronExpression: "0 9 * * *", skills: ["ops-handoff"],
+    }), { statusCode: 403 })
+  })
+
+  it("grants unattended runs only what the owner saved, capped by the bot's selection", () => {
+    const automation = (patch: Partial<Automation>) => ({ ownerId: "user-dev", mcpAccess: null, skills: [], ...patch })
+    // Interactive turns keep the chat gate and ignore automation grants.
+    assert.deepEqual(turnGatewayGrants({ allowTools: true, userId: "user-dev", automation: automation({ mcpAccess: "all" }) }),
+      { allowMcp: true, skills: undefined, effective: "all" })
+    // Unattended runs without an automation, or for another owner's automation, get nothing.
+    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev" }),
+      { allowMcp: false, effective: "all" })
+    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ ownerId: "intruder", mcpAccess: "all", skills: [ref] }) }),
+      { allowMcp: false, effective: null })
+    // Interactive turns in an automation's session stay scoped to its grants too.
+    assert.deepEqual(turnGatewayGrants({ allowTools: true, userId: "user-dev", automation: automation({}) }),
+      { allowMcp: true, skills: undefined, effective: null })
+    // Default none; explicit grants flow through; a bot's manual selection caps them.
+    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({}) }),
+      { allowMcp: false, skills: undefined, effective: null })
+    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: "all" }) }),
+      { allowMcp: true, skills: undefined, effective: "all" })
+    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ skills: [ref] }) }),
+      { allowMcp: true, skills: [ref], effective: null })
+    assert.deepEqual(
+      turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: "all" }), botAccess: files }),
+      { allowMcp: true, skills: undefined, effective: files })
+    assert.deepEqual(
+      turnGatewayGrants({
+        allowTools: false, userId: "user-dev",
+        automation: automation({ mcpAccess: [{ serverId: "files", tools: ["files-read", "files-delete"] }, { serverId: "mail", tools: ["mail-send"] }] }),
+        botAccess: files,
+      }),
+      { allowMcp: true, skills: undefined, effective: [{ serverId: "files", tools: ["files-read"] }] })
+    assert.deepEqual(
+      turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: [{ serverId: "mail", tools: ["mail-send"] }] }), botAccess: files }),
+      { allowMcp: false, skills: undefined, effective: [] })
   })
 })

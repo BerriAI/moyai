@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
+import type { Automation, BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -133,6 +133,8 @@ export const automationsTable = pgTable("automations", {
   triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
   webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
+  mcpAccess: jsonb("mcp_access").$type<Automation["mcpAccess"]>(),
+  skills: jsonb("skills").$type<Automation["skills"]>().notNull().default([]),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
@@ -517,6 +519,8 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS mcp_access JSONB`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS skills JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
