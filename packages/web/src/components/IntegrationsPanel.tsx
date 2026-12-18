@@ -3,6 +3,7 @@ import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webho
 import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
+import type { IntegrationCategory } from "../appRoute"
 import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
@@ -28,6 +29,10 @@ function endpointHost(value?: string): string {
 }
 
 interface IntegrationsPanelProps {
+  query: string
+  category: IntegrationCategory
+  onQueryChange: (query: string) => void
+  onCategoryChange: (category: IntegrationCategory, options?: { clearQuery: boolean }) => void
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
@@ -35,7 +40,7 @@ interface IntegrationsPanelProps {
 }
 
 export function IntegrationsPanel({
-  onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -46,8 +51,6 @@ export function IntegrationsPanel({
   const [triggersLoading, setTriggersLoading] = React.useState(true)
   const [toolsError, setToolsError] = React.useState("")
   const [triggersError, setTriggersError] = React.useState("")
-  const [query, setQuery] = React.useState("")
-  const [category, setCategory] = React.useState<"connectors" | "triggers">("connectors")
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const selectedServer = mcps.find(server => server.id === selectedId)
   const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
@@ -134,13 +137,13 @@ export function IntegrationsPanel({
         <SlackAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
       </div>
       <div className="management-filters" role="group" aria-label="Integration type">
-        <button aria-pressed={connectors} onClick={() => setCategory("connectors")}>Connectors</button>
-        <button aria-pressed={!connectors} onClick={() => setCategory("triggers")}>Automation triggers</button>
+        <button aria-pressed={connectors} onClick={() => onCategoryChange("connectors")}>Connectors</button>
+        <button aria-pressed={!connectors} onClick={() => onCategoryChange("triggers")}>Automation triggers</button>
       </div>
       {problem && <ErrorNotice>{problem}<Button variant="ghost" onClick={() => void refresh()}>Retry</Button></ErrorNotice>}
       {connectors ? <>
         <div className="management-toolbar">
-          <SearchField value={query} onChange={setQuery} placeholder="Search connectors" />
+          <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
           <span className="management-muted">Type @ in chat</span>
         </div>
         <section aria-label="Connectors" className="integration-grid">
@@ -176,7 +179,7 @@ export function IntegrationsPanel({
       <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add connector"
         description="Register an MCP server in LiteLLM and give your account or team access."
         footer={<>
-          <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); setCategory("connectors"); setQuery("") }}>
+          <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); onCategoryChange("connectors", { clearQuery: true }) }}>
             <RefreshCw />Refresh
           </Button>
           <Button asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">

@@ -34,7 +34,9 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
     finally { if (id === requestId.current) setLoading(false) }
   }, [])
   React.useEffect(() => {
-    if (returnError) onReturnHandled?.()
+    if (!returnError) return
+    setActionError(returnError)
+    onReturnHandled?.()
   }, [onReturnHandled, returnError])
   React.useEffect(() => {
     void refresh()
