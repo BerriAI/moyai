@@ -50,7 +50,10 @@ function DraftFile({ draft, remove, submitting }: {
 }
 
 export function useComposerUploads(submitting: boolean) {
-  const [{ drafts, error, operationKey }, set] = React.useState(emptyDraft)
+  const [{ drafts, error, operationKey }, draw] = React.useState(emptyDraft)
+  // What the composer holds right now. A click can arrive before a finished upload is drawn.
+  const live = React.useRef(emptyDraft)
+  const set = (change: (held: typeof emptyDraft) => typeof emptyDraft) => draw(live.current = change(live.current))
   const setError = (error: string) => set(held => ({ ...held, error }))
   const requests = React.useRef(new Map<string, XMLHttpRequest>())
   React.useEffect(() => {
@@ -90,7 +93,8 @@ export function useComposerUploads(submitting: boolean) {
   // Wait for every file, even on failure. A retry reuses completed uploads and the same message key.
   async function prepare() {
     const uploadIds = await Promise.all(drafts.map(upload))
-    if (uploadIds.every(id => id !== undefined)) return { uploadIds, operationKey }
+    // Removing a file changes the message key, which cancels the send it was part of.
+    if (uploadIds.every(id => id !== undefined) && live.current.operationKey === operationKey) return { uploadIds, operationKey }
   }
 
   function add(files: File[]) {
@@ -109,7 +113,8 @@ export function useComposerUploads(submitting: boolean) {
 
   function remove(draft: Draft) {
     requests.current.get(draft.key)?.abort()
-    if (draft.uploadId) void api.discardUpload(draft.uploadId).catch(() => {}) // An unsent file also expires on the server.
+    const { uploadId } = live.current.drafts.find(item => item.key === draft.key) ?? draft
+    if (uploadId) void api.discardUpload(uploadId).catch(() => {}) // An unsent file also expires on the server.
     const operationKey = `op-${crypto.randomUUID()}`
     set(held => ({ drafts: held.drafts.filter(item => item.key !== draft.key), error: "", operationKey }))
   }
@@ -139,7 +144,7 @@ export function useComposerUploads(submitting: boolean) {
 
   return {
     paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
-    clear() { set(emptyDraft) },
+    clear() { set(() => emptyDraft) },
     button: <>
       <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
         <Plus size={19} />

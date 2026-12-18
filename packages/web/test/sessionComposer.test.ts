@@ -45,7 +45,7 @@ async function sessionView(t: TestContext) {
 }
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
-  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
   const requests: XMLHttpRequest[] = []
   t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { requests.push(this) })
@@ -81,6 +81,13 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.equal(text, ATTACHMENT_PROMPT)
   assert.deepEqual(batch?.uploadIds, ["a.txt", "b.txt"])
   assert.equal(form().querySelectorAll(".draft-file").length, 0)
+  // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
+  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  await act(async () => send.click())
+  await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
+  await finish(4, "b.txt")
+  assert.equal(submit.mock.callCount(), 1)
+  assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
