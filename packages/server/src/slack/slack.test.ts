@@ -1432,8 +1432,11 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   team = "team-one"
   const third = await login.identify(await signIn())
   const refused = /linked to your Slack profile/
-  await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
-  assert.equal(await workspace.messages.confirmSignIn(installation, token, third), "U2")
+  // Confirmations that race to heal the link each still answer for their own account.
+  const confirm = (user: { id: string; teamId: string | null }) => workspace.messages.confirmSignIn(installation, token, user)
+  const [stranger, ...own] = await Promise.allSettled([confirm({ id: "someone-else", teamId: "team-one" }), confirm(third), confirm(third)])
+  assert.match(String((stranger as PromiseRejectedResult).reason), refused)
+  assert.deepEqual(own.map(result => result.status === "fulfilled" ? result.value : result.reason.message).sort(), ["U2", undefined])
   await mention("after confirming")
   assert.equal(starts.length, 4)
   assert.equal(starts.at(-1)?.teamId, "team-one")

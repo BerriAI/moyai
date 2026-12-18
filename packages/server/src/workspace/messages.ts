@@ -500,8 +500,9 @@ export class WorkspaceMessages {
       // stopped link to that sign-in, as their next mention would. A working link never moves.
       const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
       const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (link && !await this.activeProfile(pending.senderId, link)
-        && await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)) {
+      if (link && !await this.activeProfile(pending.senderId, link)) {
+        // Another request may heal it first, so read the link again either way.
+        await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)
         sender = await this.linkedSender(installation, owner, pending.senderId)
       }
     }
