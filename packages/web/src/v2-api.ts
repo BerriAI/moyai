@@ -174,6 +174,10 @@ export const api = {
   saveGitHubApp: (credentials: { clientId: string; clientSecret: string; privateKey: string }) => req<{ ok: true }>("/api/admin/integrations/github", {
     method: "PUT", body: JSON.stringify(credentials),
   }),
+  githubWebhookSettings: () => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook"),
+  saveGitHubWebhookSecret: (secret: string | null) => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook", {
+    method: "PUT", body: JSON.stringify({ secret }),
+  }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),

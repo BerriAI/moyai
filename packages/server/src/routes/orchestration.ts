@@ -6,8 +6,8 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
-import { hookVerificationRequired } from "./integrations.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
@@ -91,6 +91,7 @@ export function registerOrchestration(
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
+  connections: GitHubConnections,
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
@@ -104,7 +105,7 @@ export function registerOrchestration(
     // interactive permissions through steering, peer ACP or a nested child.
     const background = (await store.turnStart(caller.id, run.id))?.background === true
     const restricted = background || !!caller.botId
-    const watchEnabled = Boolean(config.githubWebhookSecret)
+    const watchEnabled = Boolean(await connections.webhookSecret())
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: watchEnabled ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },
@@ -140,7 +141,7 @@ export function registerOrchestration(
           prompt: wakePrompt,
         },
       }, async ({ prompt, ...watch }) => scheduled(async () => {
-        if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
+        if (!await connections.webhookSecret()) throw new Error("Configure the GitHub webhook before adding watches.")
         return wakes.watch(caller, run, prompt, watch)
       }))
     }
