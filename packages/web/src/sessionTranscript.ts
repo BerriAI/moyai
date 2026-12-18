@@ -354,6 +354,19 @@ export function applySessionRevision(revision: number, applied: { current: numbe
   apply()
 }
 
+export async function refreshSessionSnapshot<D>(
+  load: () => Promise<D>,
+  issued: { current: number },
+  applied: { current: number },
+  isCurrent: () => boolean,
+  apply: (detail: D, revision: number) => void,
+) {
+  if (!isCurrent()) return
+  const revision = ++issued.current
+  const detail = await load()
+  if (isCurrent()) applySessionRevision(revision, applied, () => apply(detail, revision))
+}
+
 /**
  * Bot chats persist harness/model switches in place. Other sessions only adopt
  * the first snapshot, so refreshes do not overwrite local composer choices.

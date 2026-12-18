@@ -27,7 +27,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
@@ -569,6 +569,16 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
+  const refreshAfterSessionChange = (sessionId: string) => refreshSessionSnapshot(
+    () => api.getSession(sessionId, true),
+    sessionRefreshRef,
+    appliedSessionRevision,
+    () => activeSessionIdRef.current === sessionId,
+    applySessionState,
+  ).catch(() => {
+    if (activeSessionIdRef.current === sessionId) setSessionError("Couldn’t refresh this session.")
+  })
+
   async function switchSessionHarness(harnessId: string, modelId?: string) {
     if (!activeSessionId) return
     const fallbackModelId = modelId === undefined ? modelFor(harnessId) : undefined
@@ -577,11 +587,7 @@ function App({ account, onAccountChange }: {
       : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
     if (activeSessionIdRef.current === activeSessionId) {
       if (session.id === activeSessionId) {
-        applySessionRevision(++sessionRefreshRef.current, appliedSessionRevision, () => {
-          setActiveSession(current => current?.id === session.id
-            ? { ...session, botPersonalTools: current.botPersonalTools } : current)
-          setSessionChoice({ harnessId: session.harnessId, modelId: session.modelId })
-        })
+        await refreshAfterSessionChange(session.id)
       } else {
         navigateSession(session.id)
       }
@@ -883,12 +889,7 @@ function App({ account, onAccountChange }: {
                 setSessionError("Could not pause this session. Stop any active work and close Computer in other tabs.")
                 return
               }
-              const revision = ++sessionRefreshRef.current
-              const fresh = await api.getSession(activeSessionId, true)
-              if (activeSessionIdRef.current === activeSessionId) {
-                applySessionRevision(revision, appliedSessionRevision, () =>
-                  setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current))
-              }
+              await refreshAfterSessionChange(activeSessionId)
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {

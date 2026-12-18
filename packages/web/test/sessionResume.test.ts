@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -284,6 +284,28 @@ test("a completed bot chat switch supersedes an in-flight snapshot", () => {
   assert.equal(choice.modelId, "model-b")
   accept(3, { ...after, modelId: "model-c" })
   assert.equal(choice.modelId, "model-c")
+})
+
+test("session changes refresh full details without superseding a newer snapshot", async () => {
+  const issued = { current: 0 }
+  const applied = { current: 0 }
+  let current = true
+  const snapshots: { modelId: string; approvals: string[] }[] = []
+  const before: (typeof snapshots)[number] = { modelId: "model-a", approvals: [] }
+  const after = { modelId: "model-b", approvals: ["pending"] }
+  const refresh = (load: () => Promise<typeof before>) =>
+    refreshSessionSnapshot(load, issued, applied, () => current, detail => snapshots.push(detail))
+  let resolveBefore!: (detail: typeof before) => void
+  const earlier = refresh(() => new Promise(resolve => { resolveBefore = resolve }))
+  await assert.rejects(refresh(() => Promise.reject(new Error("load failed"))), /load failed/)
+  await refresh(async () => after)
+  resolveBefore(before)
+  await earlier
+  assert.deepEqual(snapshots, [after])
+  assert.equal(applied.current, 3)
+  current = false
+  await refresh(() => assert.fail("should not request a session after navigation"))
+  assert.equal(issued.current, 3)
 })
 
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
