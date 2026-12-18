@@ -3028,9 +3028,9 @@ export class SessionOrchestrator {
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
     const patchFor = (bot: { harnessId: string; modelId: string }) => ({
       harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
-      modelId: params.modelId ?? (!botChatModelOverride && bot.harnessId === harness.id
-        ? bot.modelId
-        : (harness.id !== source.harnessId ? params.fallbackModelId : undefined) ?? source.modelId),
+      modelId: params.modelId ?? (source.botChatModelOverride ? source.modelId
+        : bot.harnessId === harness.id ? bot.modelId
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId),
     })
     const authorize = async (store: Store, current: Session) => {
       const bot = await store.getBot(botId)

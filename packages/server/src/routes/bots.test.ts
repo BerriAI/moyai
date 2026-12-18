@@ -592,6 +592,12 @@ describe("bot customization and delegation", () => {
     const path = `/api/sessions/${session.id}`
     const modelOnly = await post(`${path}/switch-harness`, { harnessId: "codex", modelId: "test/override" })
     assert.equal(modelOnly.statusCode, 200, modelOnly.body)
+    for (const harnessId of ["claude-code", "codex"]) {
+      const switched = await post(`${path}/switch-harness`, { harnessId, fallbackModelId: "test/fallback" })
+      assert.equal(switched.statusCode, 200, switched.body)
+      assert.equal(switched.json().session.modelId, "test/override")
+      assert.equal((await store.getSession(session.id))?.botChatModelOverride, true)
+    }
     const turn = await post(`${path}/messages`, { content: "Use my choice for this bot chat" })
     assert.equal(turn.statusCode, 202, turn.body)
     assert.deepEqual([turn.json().run.harnessId, turn.json().run.modelId], ["codex", "test/override"])
