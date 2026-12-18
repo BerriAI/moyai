@@ -42,6 +42,7 @@ interface SidebarProps {
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
+  onTogglePinSession: (session: Session) => Promise<void>
   boardScope: BoardScope
   onSelectBoardScope: (scope: BoardScope) => void
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
@@ -182,7 +183,7 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
@@ -298,7 +299,8 @@ export function Sidebar({
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
-          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
+          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
+          onTogglePin={session => void onTogglePinSession(session)} />
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
