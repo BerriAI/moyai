@@ -500,9 +500,9 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
 )`,
 // #1334 (3dc0cc28) initially added the column with a UTC default. Only
 // untouched schedules predating that merge can be repaired unambiguously.
-// Never rewrite a timezone chosen since then, including an explicit UTC.
+// Preserve the revision so in-flight one-time deliveries remain valid.
 `WITH repaired AS (
-  UPDATE automations SET timezone = '${serverTimezone()}', updated_at = now()
+  UPDATE automations SET timezone = '${serverTimezone()}'
   WHERE trigger_type = 'cron' AND timezone = 'UTC' AND '${serverTimezone()}' <> 'UTC'
     AND updated_at < TIMESTAMPTZ '2026-12-18 07:02:50+00'
   RETURNING id

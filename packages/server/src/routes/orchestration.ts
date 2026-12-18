@@ -133,7 +133,7 @@ export function registerOrchestration(
       catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
     }
 
-    if (automations && turn && !delegated) {
+    if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
@@ -150,10 +150,12 @@ export function registerOrchestration(
           })),
           // Owner-wide wake prompts reveal other sessions' titles and saved
           // instructions, so restricted or teammate-steered turns don't get them.
-          ...(restricted || source ? {} : { sessionWakes: result.sessionWakes }),
+          ...(restricted ? {} : { sessionWakes: result.sessionWakes }),
         }
       }))
+    }
 
+    if (automations && turn && !restricted) {
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",

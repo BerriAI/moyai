@@ -689,7 +689,15 @@ describe("platform tools catalog and conversational automations", () => {
     for (const [id, source] of [["participant", { ...slack, ownerId: "U1" }], ["steered", slack]] as const) {
       await activeRun(store, aliceSession.id, id)
       await store.appendEvent(aliceSession.id, id, "user_message", { text: "delete", source })
-      if (id === "steered") await store.updateGatewayGrant(`slack:turn:${id}:participant:1`, async () => "test-marker")
+      if (id === "steered") {
+        const owner = parseJson((await call(id, undefined, "list_automations")).result)
+        assert.deepEqual(owner.sessionWakes, [])
+        await store.updateGatewayGrant(`slack:turn:${id}:participant:1`, async () => "test-marker")
+      }
+      const shared = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(shared.sessionWakes, undefined)
+      assert.equal(shared.automations[0].prompt, undefined)
+      assert.equal(shared.automations[0].id, created.automation.id)
       const result = await call(id, undefined, "delete_automation", { id: created.automation.id })
       assert.ok(!result.result || result.result.isError)
       assert.ok(await store.getAutomation(created.automation.id))
