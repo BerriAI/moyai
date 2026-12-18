@@ -54,15 +54,16 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   }
 
   // The agent ends its turn to wait for the owner. The next turn starts once that turn has closed, and only if it completed
-  // and is still the session's latest. After a stop, a failure, or any newer turn, the owner continues with a message.
+  // and is still the session's latest, which the orchestrator checks as it queues the turn. After a stop, a failure, or any
+  // newer turn, the owner continues with a message.
   async function resume(session: Session, request: CredentialRequest) {
     let asked = await store.getRun(request.run)
     while (asked && !asked.finishedAt) {
       await sleep(1000, undefined, { ref: false })
       asked = await store.getRun(request.run)
     }
-    if (asked?.status !== "completed" || (await store.listRuns(session.id))[0]?.id !== asked.id) return
-    await orchestrator.startTurn({ sessionId: session.id, operationKey: `credential-${request.id}`, userId: session.userId,
+    if (asked?.status !== "completed") return
+    await orchestrator.startTurn({ sessionId: session.id, operationKey: `credential-${request.id}`, follows: asked.id, userId: session.userId,
       teamId: session.teamId, interactive: true,
       prompt: "The credential is attached. Continue the pending task using the approved service. Do not repeat completed operations." })
   }

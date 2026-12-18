@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { MemoryStore } from "../db/store.js"
+import type { Session } from "@moyai/shared"
+import { MemoryStore, type Store } from "../db/store.js"
 import { ScopedCredentials, type ExchangeRule, type UserRequest } from "../gateway/credentials.js"
 import { SessionCredentials } from "./credential-attachments.js"
 import type { SandboxProvider } from "./opensandbox.js"
@@ -9,11 +10,14 @@ export const targets = [
   { id: "models", host: "api.example.com", method: "GET", path: "/v1/models" },
 ]
 
+export const session = { id: "session-1", userId: "alex", teamId: "red", sandboxId: "box-1", status: "idle" } as Session
+
 /** Stands in for LiteLLM: it owns the rows and decides which of them the calling user may grant. */
-export function gateway(resolver: string | null = "https://gateway.example.com") {
+export function gateway(resolver: string | null = "https://gateway.example.com", given?: Store) {
   const rows = new Map<string, { name: string; target: string; team_id: string | null; expires: string | null; user: string; session?: string }>()
   const grants = new Map<string, { id: string; resource?: string }[]>()
-  const store = new MemoryStore()
+  const store = given ?? new MemoryStore()
+  if (!given) void store.createSession(session)
   const update = store.updateGatewayGrant.bind(store)
   let locked = false
   store.updateGatewayGrant = (key, change) => update(key, async (data, tx) => {
@@ -55,5 +59,5 @@ export function gateway(resolver: string | null = "https://gateway.example.com")
   const client = new ScopedCredentials(request)
   const credentials = new SessionCredentials(store, client, "test session secret", sandboxes as unknown as SandboxProvider)
   const save = async (target: string) => (await client.create("alex", { name: target, target, value: "value" })).id
-  return { rows, grants, synced, outage, request, sandboxes, client, credentials, save }
+  return { rows, grants, synced, outage, request, sandboxes, client, credentials, save, store }
 }

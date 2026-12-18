@@ -54,12 +54,14 @@ export class SessionCredentials {
     let told = false
     for (;;) {
       const seen = await this.store.getGatewayGrant(key)
+      // Read after the state, never taken from the caller: a turn that binds a sandbox and saves from here on fails the check below.
+      const sandbox = (await this.store.getSession(session.id))?.sandboxId
       const state = this.box.open<Attachments>(key, seen) ?? { attached: [], declined: [] }
       const usable = () => JSON.stringify(state.withheld ? [] : state.attached.map(({ id, resource }) => ({ id, resource })))
       const before = usable()
       const result = fn(state)
-      const update: (() => Promise<void>) | undefined = session.sandboxId && (told || usable() !== before || (resync && state.attached.length))
-        ? await this.grant(session.userId, session.sandboxId, session.id, JSON.parse(usable())) : undefined
+      const update: (() => Promise<void>) | undefined = sandbox && (told || usable() !== before || (resync && state.attached.length))
+        ? await this.grant(session.userId, sandbox, session.id, JSON.parse(usable())) : undefined
       told ||= !!update
       let saved = false
       await this.store.updateGatewayGrant(key, async data => {

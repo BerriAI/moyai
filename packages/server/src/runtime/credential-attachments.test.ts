@@ -1,19 +1,18 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import type { RunnerTurnRequest, Session } from "@moyai/shared"
+import type { RunnerTurnRequest } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { ScopedCredentials } from "../gateway/credentials.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { gateway, targets } from "./credential-gateway.fixture.js"
+import { gateway, session, targets } from "./credential-gateway.fixture.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 
-const session = { id: "session-1", userId: "alex", teamId: "red", sandboxId: "box-1", status: "idle" } as Session
 const ask = (target: string, resource?: string) => ({ target, resource, reason: "read it" })
 
 test("a single saved credential attaches itself and the sandbox gets only its approved request", async () => {
@@ -119,16 +118,21 @@ test("changes made in the same step all reach the sandbox and LiteLLM, whichever
   assert.deepEqual([grants.get("box-1"), synced.at(-1)?.rules], [[], []])
 })
 
-test("a credential attached before the sandbox existed is in the sandbox by the time the agent is told it is ready", async () => {
-  const { credentials, synced, save } = gateway()
+test("a change reaches the sandbox the session has now, whatever the caller read before it was bound", async () => {
+  const { credentials, grants, synced, store, save } = gateway()
   const saved = await save("models")
-  await credentials.attach({ ...session, sandboxId: null }, { id: saved })
+  const unbound = { ...session, sandboxId: null }
+  await store.updateSession(session.id, unbound)
+  await credentials.attach(unbound, { id: saved })
   assert.equal(synced.length, 0)
-  assert.equal(await credentials.request(session, "run-1", ask("models")), "ready")
+  await store.updateSession(session.id, { sandboxId: "box-1" })
+  assert.equal(await credentials.request(unbound, "run-1", ask("models")), "ready")
   assert.deepEqual(synced.at(-1)?.rules.map(rule => rule.id), [saved])
+  await credentials.detach(unbound, saved)
+  assert.deepEqual([grants.get("box-1"), synced.at(-1)?.rules], [[], []])
 })
 
-test("only the owner's own turn is offered credentials, and any other turn starts with the sandbox emptied", async t => {
+async function orchestrated(t: TestContext) {
   const litellm = gateway()
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID(),
     MOYAI_CREDENTIAL_EGRESS: "registry.npmjs.org" })
@@ -145,15 +149,32 @@ test("only the owner's own turn is offered credentials, and any other turn start
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config, undefined, undefined, litellm.request))
   const { id } = await sessions.createSession({ userId: "alex", harnessId: "codex" })
-  const turn = async (interactive: boolean) => {
-    const { run } = await sessions.startTurn({ sessionId: id, userId: "alex", prompt: "continue", interactive })
+  const turn = async (input: { interactive?: boolean; follows?: string }) => {
+    const { run } = await sessions.startTurn({ sessionId: id, userId: "alex", prompt: "continue", ...input })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+    return run
+  }
+  return { litellm, store, sessions, id, turns, turn }
+}
+
+test("only the owner's own turn is offered credentials, and any other turn starts with the sandbox emptied", async t => {
+  const { litellm, store, sessions, id, turns, turn } = await orchestrated(t)
+  const offered = async (interactive: boolean) => {
+    await turn({ interactive })
     return [turns.at(-1)?.credentialAccess?.services.map(service => service.id), litellm.synced.at(-1)?.rules.length]
   }
-  assert.deepEqual(await turn(true), [["orders", "models"], undefined])
+  assert.deepEqual(await offered(true), [["orders", "models"], undefined])
   await sessions.credentials!.attach((await store.getSession(id))!, { id: await litellm.save("models") })
-  assert.deepEqual(await turn(false), [undefined, 0])
-  assert.deepEqual(await turn(true), [["orders", "models"], 1])
+  assert.deepEqual(await offered(false), [undefined, 0])
+  assert.deepEqual(await offered(true), [["orders", "models"], 1])
+})
+
+test("a turn that follows another is queued only while that one is still the session's latest", async t => {
+  const { store, id, turn } = await orchestrated(t)
+  const first = await turn({})
+  const second = await turn({ follows: first.id })
+  await assert.rejects(turn({ follows: first.id }), { statusCode: 409 })
+  assert.deepEqual((await store.listRuns(id)).map(run => run.id), [second.id, first.id])
 })
 
 test("a turn start drops what LiteLLM no longer offers and the question an earlier turn asked", async () => {

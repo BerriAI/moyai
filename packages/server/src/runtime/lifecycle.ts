@@ -90,6 +90,8 @@ interface TurnInput {
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
   followup?: boolean
+  /** Queue only while this run is still the session's latest, so a continuation of it never lands behind a newer turn. */
+  follows?: string
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
@@ -979,6 +981,7 @@ export class SessionOrchestrator {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
     if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    if (params.follows && (await store.listRuns(session.id))[0]?.id !== params.follows) throw new SessionBusy()
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
