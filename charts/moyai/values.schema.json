@@ -41,7 +41,11 @@
     "opensandbox": {
       "type": "object",
       "properties": {
-        "releaseTaskSandboxesAfterTurn": { "type": "boolean" }
+        "releaseTaskSandboxesAfterTurn": { "type": "boolean" },
+        "blueprintImages": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
       }
     },
     "sandboxImagePrepull": {

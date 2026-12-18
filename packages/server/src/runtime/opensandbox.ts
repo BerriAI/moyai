@@ -450,7 +450,7 @@ export class OpenSandboxProvider implements SandboxProvider {
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
     return {
-      image: this.config.sandboxImage || blueprint.imageRef,
+      image: this.config.blueprintImages?.[blueprint.id] || this.config.sandboxImage || blueprint.imageRef,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
       // The server uses explicit requests as the entire map, so a CPU request
