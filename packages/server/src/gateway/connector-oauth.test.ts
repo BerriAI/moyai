@@ -103,6 +103,18 @@ describe("connector OAuth", () => {
     assert.notEqual(request.codeChallenge, state!.verifier)
   })
 
+  it("allows dotted aliases and spaces but never multiple Slack header targets", async () => {
+    const { gateway, calls } = fakeGateway({ servers: [
+      { id: "team.docs v2", name: "Docs", authType: "oauth2" },
+      { id: "docs,extra", name: "Multiple", authType: "oauth2" },
+    ] })
+    const flow = new ConnectorOAuth(new MemoryStore(), gateway, login, publicUrl)
+    assert.match(flow.startPath("team.docs v2"), /team\.docs%20v2/)
+    await flow.begin("user-1", "team.docs v2")
+    assert.equal(calls.authorize[0].serverId, "team.docs v2")
+    await assert.rejects(flow.prepareCard("user-1", "Multiple"), /Connect it from Integrations/)
+  })
+
   it("completes once per state, for the signed-in account only, and stores the credential", async () => {
     const { gateway, calls } = fakeGateway()
     const store = new MemoryStore()
@@ -213,6 +225,8 @@ describe("connector OAuth", () => {
     await assert.rejects(delivered(), /busy/)
     await delivered()
     await delivered()
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[2]!.state)
     await flow.notePending("user-1", "linear-1", card({ ts: "101.0" }), prepared.completion, "Linear")
     assert.equal((await store.sessionWakes({ sessionId: "session-1" })).length, 1)
   })

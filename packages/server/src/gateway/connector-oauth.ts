@@ -90,6 +90,10 @@ export class ConnectorOAuth {
     const server = servers.find(item => item.id === connector)
       ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
     if (!server) return
+    // The continuation sends exactly one server in the comma-delimited MCP header.
+    if (server.id.trim() !== server.id || server.id.includes(",") || /[^ -~]/.test(server.id)) {
+      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
+    }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
     await this.decorateAuthStatus(userId, [server])
     return { server, completion }
@@ -122,9 +126,10 @@ export class ConnectorOAuth {
   async begin(userId: string, serverId: string): Promise<string> {
     const server = await this.visibleServer(userId, serverId)
     if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
-    if (!mcpAuthTypeNeedsUserOAuth(server.authType) || !/^[a-zA-Z0-9_-]+$/.test(serverId)) {
+    if (!mcpAuthTypeNeedsUserOAuth(server.authType)) {
       throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
     }
+    if (serverId === "." || serverId === "..") throw new ConnectorOAuthError("Invalid connector ID.")
     const verifier = randomBytes(32).toString("base64url")
     const state: OAuthState = {
       userId, serverId, verifier, nonce: randomUUID(), expires: Date.now() + stateTtlMs,
@@ -188,7 +193,7 @@ export class ConnectorOAuth {
       const { cards, completion } = await this.pending(tx, key)
       const completedDuringPost = completion !== null && completion !== observed
       // A concurrent callback handles all earlier cards. This post can only claim its own.
-      const queued = completedDuringPost && await this.queueWake(tx, userId, serverId, card, completion)
+      const queued = completedDuringPost && await this.queueWake(tx, userId, serverId, card, observed)
       if (!completedDuringPost) {
         const since = Date.now() - stateTtlMs
         await tx.putSetting(key, { completion, cards: [...cards.filter(c => c.expiresAt > since), card] })
@@ -199,12 +204,12 @@ export class ConnectorOAuth {
     if (resumed) await this.notify({ userId, server: { id: serverId, name }, pending: [card] })
   }
 
-  private async queueWake(tx: Store, userId: string, serverId: string, card: PendingConnectorCard, completion: string) {
+  private async queueWake(tx: Store, userId: string, serverId: string, card: PendingConnectorCard, observed: string | null) {
     // Hold the row until the wake is committed. A deleted session cannot satisfy the foreign key.
     const session = await tx.getSession(card.sessionId, "update")
     if (!session || session.status === "archived" || session.userId !== userId || session.teamId !== card.teamId) return false
-    // Multiple posts for the same session may land on either side of the callback.
-    const receipt = `connector-wake:${completion}:${card.sessionId}`
+    // Posts started before the same consent share a receipt, even if a second callback finishes first.
+    const receipt = "connector-wake:" + JSON.stringify([userId, serverId, observed, card.sessionId])
     if (await tx.hasWebhookDelivery(receipt)) return true
     await tx.saveWake({
       id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
@@ -220,15 +225,14 @@ export class ConnectorOAuth {
   private async finishCards(userId: string, serverId: string, startedAt: number): Promise<PendingConnectorCard[]> {
     const key = pendingKey(userId, serverId)
     return this.store.withDirectoryLock(async tx => {
-      const { cards } = await this.pending(tx, key)
-      const completion = randomUUID()
+      const { cards, completion: observed } = await this.pending(tx, key)
       const eligible = cards.filter(card => card.expiresAt > startedAt)
       const sessions = new Map<string, boolean>()
       for (const card of eligible.toReversed()) {
         if (sessions.has(card.sessionId)) continue
-        sessions.set(card.sessionId, await this.queueWake(tx, userId, serverId, card, completion))
+        sessions.set(card.sessionId, await this.queueWake(tx, userId, serverId, card, observed))
       }
-      await tx.putSetting(key, { completion, cards: [] })
+      await tx.putSetting(key, { completion: randomUUID(), cards: [] })
       return eligible.filter(card => sessions.get(card.sessionId))
     })
   }
