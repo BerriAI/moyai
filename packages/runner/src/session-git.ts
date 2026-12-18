@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process"
 import { constants } from "node:fs"
-import { copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from "node:fs/promises"
+import { chmod, copyFile, lstat, mkdtemp, open, opendir, readFile, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
-import { agentIsolation } from "./agent-isolation.js"
+import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 
 const exec = promisify(execFile)
 const gitEnv = {
@@ -18,15 +18,14 @@ const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 }
 
-async function gitArgs(cwd: string, args: string[]) {
-  return [
-    ...(agentIsolation ? ["-c", `safe.directory=${await realpath(cwd)}`] : []),
-    "-c", "core.fsmonitor=false", "--no-optional-locks", ...args,
-  ]
+function gitCommand(args: string[], trusted = false) {
+  const command = ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args]
+  return trusted ? { executable: "git", args: command } : isolatedHarness("git", command)
 }
 
-async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = SESSION_GIT_TIMEOUTS.commandMs, signal?: AbortSignal) {
-  const { stdout } = await exec("git", await gitArgs(cwd, args), {
+async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv, timeout = SESSION_GIT_TIMEOUTS.commandMs, signal?: AbortSignal, trusted = false) {
+  const command = gitCommand(args, trusted)
+  const { stdout } = await exec(command.executable, command.args, {
     cwd, env, timeout, signal, maxBuffer: 2 * 1024 * 1024,
   })
   return stdout
@@ -296,7 +295,8 @@ const RENAME_DIFF_FLAGS = [...PATCH_DIFF_FLAGS.filter(flag => flag !== "--no-ren
 async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: string): Promise<Buffer> {
   const read = async (args: string[], env: NodeJS.ProcessEnv = gitEnv, patchOnExit1 = false): Promise<Buffer> => {
     try {
-      const { stdout } = await exec("git", await gitArgs(cwd, args), {
+      const command = gitCommand(args)
+      const { stdout } = await exec(command.executable, command.args, {
         cwd, env, timeout: SESSION_GIT_TIMEOUTS.commandMs, signal,
         maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
       })
@@ -318,7 +318,7 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: s
   }) ?? (await read(["hash-object", "-t", "tree", "/dev/null"])).toString("latin1").trim()
   const index = await read(["rev-parse", "--path-format=absolute", "--git-path", "index"])
   return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index.toString().trimEnd() }
+    const env = { ...isolatedEnv, GIT_DIR: bare, GIT_WORK_TREE: ".", GIT_INDEX_FILE: index.toString().trimEnd() }
     // A rename request pairs both paths so the patch shows the actual edits, not a full addition.
     const flags = from ? RENAME_DIFF_FLAGS : PATCH_DIFF_FLAGS
     const paths = from
@@ -328,7 +328,7 @@ async function fileDiff(cwd: string, file: string, signal: AbortSignal, from?: s
     if (tracked.length) return tracked
     // Keep the original exclude rules, but do not let core.worktree redirect the lookup.
     const untracked = await read(["ls-files", "--others", "--exclude-standard", "-z", "--", `:(literal)${file}`], {
-      ...gitEnv, GIT_WORK_TREE: cwd,
+      ...gitEnv, GIT_WORK_TREE: ".",
     })
     if (untracked.equals(Buffer.from(`${file}\0`))) {
       const created = await read(["diff", ...PATCH_DIFF_FLAGS, "--no-index", "--", "/dev/null", file], env, true)
@@ -366,8 +366,12 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
   ])
   const bare = await mkdtemp(join(tmpdir(), "moyai-push-"))
   try {
-    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`], gitEnv, undefined, signal)
-    await copyFile(shallow.trimEnd(), join(bare, "shallow")).catch((error: NodeJS.ErrnoException) => {
+    if (agentIsolation) await chmod(bare, agentDirectoryMode)
+    await git(bare, ["init", "--bare", `--object-format=${format.trim()}`], gitEnv, undefined, signal, true)
+    const bareShallow = join(bare, "shallow")
+    await copyFile(shallow.trimEnd(), bareShallow).then(async () => {
+      if (agentIsolation) await chmod(bareShallow, agentFileMode)
+    }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error
     })
     return await use(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
@@ -403,7 +407,7 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
       url.href, `${input.commit}:refs/heads/${input.branch}`,
-    ], env, SESSION_GIT_TIMEOUTS.pushMs).catch((error: { stderr?: string; stdout?: string }) => {
+    ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: { stderr?: string; stdout?: string }) => {
       const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
       if (/non-fast-forward|fetch first/i.test(output)) {
         throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409)

@@ -29,7 +29,7 @@ const identityKey = "MOYAI_GIT_COMMITTER"
 const workspaceGitConfig = ".moyai-gitconfig"
 
 function excludeWorkspaceGitConfig(workspaceRoot: string): void {
-  if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
+  if (agentIsolation || !lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
   let exclude: string
   try {
     exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {

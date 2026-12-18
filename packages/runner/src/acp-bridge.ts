@@ -717,8 +717,8 @@ type LiveProcess = {
 }
 
 function canUsePrewarm(req: AcpTurn): boolean {
-  return REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
-    || req.harness.command === "hermes"
+  return !Object.keys(req.personalSecrets ?? {}).length
+    && (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.harness.command === "hermes")
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
@@ -1195,6 +1195,11 @@ export class AcpBridge {
       const prepared = this.prepared.get(req.harness.id)
       if (prepared && (!prepared.claim || prepared.claim === req)) {
         const { entry } = prepared
+        if (Object.keys(req.personalSecrets ?? {}).length) {
+          reportPrewarmRejection("relay_ineligible")
+          await this.dispose(entry)
+          continue
+        }
         const early = entry.earlyAttach
         if (early) {
           await early.settled

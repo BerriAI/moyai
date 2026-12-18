@@ -75,23 +75,26 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
   const options = {
     ...pathOutput,
     cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
   const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
-  if (agentIsolation && !handle) config.push("-c", `safe.directory=${cwd}`)
+  const git = (args: string[]) => {
+    const command = isolatedHarness("git", [...config, ...args])
+    return execFileAsync(command.executable, command.args, options)
+  }
   try {
     let files: Buffer
     try {
-      ({ stdout: files } = await execFileAsync("git", [...config, "ls-files", "-z", "--cached", "--", ...gitPaths], options))
+      ({ stdout: files } = await git(["ls-files", "-z", "--cached", "--", ...gitPaths]))
     } catch (error) {
       if (exitedNonzero(error)) return []
       throw error
     }
     if (!files.length) return []
-    const { stdout: unstagedAdds } = await execFileAsync("git", [
-      ...config, "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
+    const { stdout: unstagedAdds } = await git([
+      "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
       "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
-    ], options)
+    ])
     const intentToAdd = new Set(nullPaths(unstagedAdds))
     return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
   } finally {

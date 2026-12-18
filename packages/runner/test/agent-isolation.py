@@ -71,5 +71,30 @@ console.log(await saveAttachment(process.argv[1], response, new AbortController(
 """, restore, capture_output=True, text=True).stdout.strip()
     assert Path(attachment).stat().st_mode & 0o777 == 0o640
     assert run_as_runner(control, "exec", "/bin/cat", attachment, capture_output=True).stdout == b"file"
+    checkout = str(Path(restore) / "repo")
+    run_as_runner(control, "exec", "/usr/bin/git", "-C", checkout, "remote", "add", "origin", "https://github.com/example/repo.git")
+    run_as_runner(control, "exec", "/bin/sh", "-c", """
+set -e
+git config filter.identity.clean 'id -u > filter.uid; cat'
+echo 'tracked filter=identity' > .gitattributes
+echo initial > tracked
+git add .gitattributes tracked
+git -c user.name=Example -c user.email=example@example.test commit -qm initial
+echo changed-again > tracked
+rm filter.uid
+""", cwd=checkout)
+    run_as_runner("node", "--input-type=module", "-e", """
+import assert from "node:assert/strict"
+import { checkoutChanges, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
+const root = process.argv[1]
+assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty, true)
+assert.ok(await checkoutChanges(root, "repo"))
+assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
+await createWorkspaceBundle(root, [], async () => {})
+""", restore)
+    uid = Path(checkout) / "filter.uid"
+    assert not uid.exists() or uid.read_text().strip() == "1001"
 print("UID 1001 can run Git in a restored checkout without a safe.directory override")
 print("UID 1001 can read files downloaded by the runner")
+print("Git executed against an agent checkout cannot run filters as UID 1000")
