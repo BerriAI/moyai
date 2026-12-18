@@ -63,6 +63,7 @@ async function setup(t: TestContext) {
   // Exercise the SDK router and sender, recording the selected outbound SDK operation before network I/O.
   const api = app.api.clone()
   t.mock.method(app.api, "clone", () => api)
+  const dm = t.mock.method(app.api.conversations, "create", async () => ({ id: "a:private" }))
   const targeted = t.mock.method(api.conversations, "createTargetedReplyChainActivity", async () => ({ id: "sent" }))
   const personal = t.mock.method(api.conversations, "createActivity", async () => ({ id: "sent" }))
   const member = t.mock.method(app.api.conversations, "members", () => ({
@@ -75,7 +76,7 @@ async function setup(t: TestContext) {
     assert.equal(result.status, 200)
     await new Promise(resolve => setImmediate(resolve))
   }
-  return { workspace, store, targeted, personal, receive, member, starts }
+  return { workspace, store, targeted, personal, dm, receive, member, starts }
 }
 
 test("private DM codes preserve Teams IDs, deduplicate deliveries and revoke on unlink", async t => {
@@ -131,13 +132,16 @@ test("an Adaptive Card selection applies only to the linked owner and original s
 })
 
 test("linking resumes exactly one prompt, keeps attachment URLs sealed and rechecks membership for replies", async t => {
-  const { workspace, store, receive, targeted, starts, member } = await setup(t)
+  const { workspace, store, receive, targeted, starts, member, dm, personal } = await setup(t)
   const url = `${serviceUrl}/v3/attachments/abc/views/original`
   await receive(message, { attachments: [{ contentType: "image/png", contentUrl: url }] })
   assert.equal(starts.mock.callCount(), 0)
   const token = /teams_profile_link=([\w-]+)/.exec(targeted.mock.calls[0].arguments[2]?.text ?? "")![1]
   assert.equal((await workspace.confirmProfileLink(token, user)).resuming, true)
   await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(dm.mock.calls[0].arguments[0]?.members, [{ id: from.id, role: "user" }])
+  assert.equal(personal.mock.calls[0].arguments[0], "a:private")
+  assert.match(personal.mock.calls[0].arguments[1]?.text ?? "", /successfully connected/)
   await receive(message)
   assert.equal(starts.mock.callCount(), 1)
   const turn = starts.mock.calls[0].arguments[0]

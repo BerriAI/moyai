@@ -16,7 +16,10 @@ export interface TeamsSettings {
 
 export function teamsApp({ clientId, tenantId, clientSecret }: TeamsSettings, receive?: (activity: Activity, files: IFilesAccessor) => Promise<void>) {
   // Fastify forwards the request to App.server. Keep SDK diagnostics (including raw activities) private.
-  const app = new App({ clientId, tenantId, clientSecret, logger: new ConsoleLogger("teams", { pattern: "-*" }) })
+  const app = new App({
+    clientId, tenantId, clientSecret, dangerouslyAllowUnauthenticatedRequests: false,
+    logger: new ConsoleLogger("teams", { pattern: "-*" }),
+  })
   if (receive) app.use(async ({ activity, files }) => receive(activity, files))
   return app
 }

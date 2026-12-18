@@ -26,7 +26,7 @@ export class WorkspaceNotices {
     private store: Store,
     private box: SecretBox,
     private workspace: ReplyWorkspace,
-    private deliver: (installation: string, target: ReplyTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
+    private deliver: (installation: string, target: ReplyTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void>,
   ) {}
 
   async watch(tx: Store, runId: string, watch: Watch) {
@@ -98,7 +98,11 @@ export class WorkspaceNotices {
       }
       return
     }
-    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
+    const notify = async (text: string) => {
+      const { installation, target, managedBotId } = watch
+      if (!managedBotId && await this.workspace.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
+      return this.deliver(installation, target, text, session.id, managedBotId)
+    }
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return

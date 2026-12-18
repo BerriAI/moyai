@@ -73,7 +73,7 @@ export function workspaceAccount(routes: FastifyInstance, config: AppConfig, bot
     if (!parsed.success) throw new WorkspaceError(`Paste the private code from your ${name} DM.`)
     const { code, allowTools, allowChannelTools } = parsed.data
     const { allowOrganization, sender } = await bot.messages.link(settings.installation, code, getRequestUser(request, config)!, allowTools, allowChannelTools)
-    if ("announceLink" in bot) bot.announceLink(settings.installation, sender)
+    bot.announceLink(settings.installation, sender)
     return { ok: true, allowOrganization }
   })
   routes.post(`${path}/sign-in`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
@@ -81,7 +81,7 @@ export function workspaceAccount(routes: FastifyInstance, config: AppConfig, bot
     const parsed = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).strict().safeParse(request.body)
     if (!settings || !parsed.success) throw invalidProfileLink(name)
     const sender = await bot.messages.confirmSignIn(settings.installation, parsed.data.token, getRequestUser(request, config)!)
-    if (sender && "announceLink" in bot) bot.announceLink(settings.installation, sender, "sign-in")
+    if (sender) bot.announceLink(settings.installation, sender, "sign-in")
     return { ok: true }
   })
   routes.post(`${path}/profile-link/preview`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {

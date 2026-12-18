@@ -8,12 +8,12 @@ import type { WorkspaceTools } from "../runtime/lifecycle.js"
 import { SessionCommands, type CommandSessions, type ModelCatalog } from "../workspace/commands.js"
 import type { ReplyTarget } from "../workspace/delivery-reply.js"
 import { WorkspaceInbox, type Admission, type WorkspaceRequest } from "../workspace/inbox.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, linkConfirmation, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type SenderLogin } from "../workspace/messages.js"
 import { WorkspaceNotices } from "../workspace/notices.js"
 import { SessionProfiles } from "../workspace/profiles.js"
 import { WorkspaceSteering } from "../workspace/steering.js"
 import { WorkspaceThreads } from "../workspace/threads.js"
-import type { IFilesAccessor } from "@microsoft/teams.apps"
+import type { App, IFilesAccessor } from "@microsoft/teams.apps"
 import { fileInputs, readFileInput } from "./files.js"
 import type { AdaptiveCard } from "@microsoft/teams.cards"
 import { channelHistory } from "./history.js"
@@ -21,6 +21,12 @@ import { pickerCard, teamsApp, teamsRequest, type TeamsSettings } from "./bot.js
 
 function httpStatus(error: unknown) {
   return error instanceof Error && "status" in error ? Number(error.status) : 0
+}
+
+async function sendDirect(bot: App, senderId: string, text: string, serviceUrl?: string) {
+  const api = serviceUrl ? bot.api.clone({ serviceUrl }) : bot.api
+  const dm = await api.conversations.create({ members: [{ id: senderId, role: "user" }], tenantId: bot.credentials?.tenantId })
+  return (await bot.send(dm.id, new MessageActivityInput(text).withTextFormat("markdown"), { serviceUrl })).id
 }
 
 const settingsKey = "teams:workspace"
@@ -203,16 +209,13 @@ export class TeamsWorkspace {
     if (card) message.addCard("adaptive", card)
     const options = { serviceUrl: target.serviceUrl }
     if (!target.threadTs) return (await bot.send(target.channel, message, options)).id
-    const recipient = { id: target.senderId, role: "user" } as const
-    if (privateReply) message.withRecipient(recipient, true)
+    if (privateReply) message.withRecipient({ id: target.senderId, role: "user" }, true)
     try {
       return (await bot.reply(target.channel, target.threadTs, message, options)).id
     } catch (error) {
       // Some clients only support private notifications in a personal chat.
       if (!privateReply || ![400, 403, 404, 405].includes(httpStatus(error))) throw error
-      const api = target.serviceUrl ? bot.api.clone({ serviceUrl: target.serviceUrl }) : bot.api
-      const dm = await api.conversations.create({ members: [recipient], tenantId: bot.credentials?.tenantId })
-      return (await bot.send(dm.id, new MessageActivityInput(text).withTextFormat("markdown"), options)).id
+      return sendDirect(bot, target.senderId, text, target.serviceUrl)
     }
   }
 
@@ -250,7 +253,13 @@ export class TeamsWorkspace {
     const { installation, userId, nonce, displayName } = data
     const resuming = await this.messages.confirmProfileLink(installation, userId, nonce, user, allowTools,
       (tx, messageId, linkId) => this.inbox.resume(tx, installation, messageId, nonce, linkId))
+    if (user) this.announceLink(installation, userId)
     return { userId, displayName, workspace: "Microsoft Teams", resuming }
+  }
+
+  announceLink(installation: string, senderId: string, reason: "link" | "sign-in" = "link") {
+    void this.bot(installation).then(bot => sendDirect(bot, senderId, linkConfirmation(reason)))
+      .catch(() => console.warn("Teams link confirmation failed"))
   }
 
   async sessionIds(user: AuthUser) {

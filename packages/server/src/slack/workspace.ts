@@ -17,7 +17,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, linkConfirmation, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -764,9 +764,7 @@ export class SlackWorkspace {
 
   // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
   announceLink(installation: string, slackUserId: string, reason: "link" | "sign-in" = "link") {
-    const text = reason === "sign-in"
-      ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
-      : "✅ You’re successfully connected to Moyai."
+    const text = linkConfirmation(reason)
     void this.activeBotToken(installation)
       .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
       .catch(() => console.warn("Slack link confirmation failed"))
@@ -793,7 +791,6 @@ export class SlackWorkspace {
 
   private async notifyRequester(installation: string, target: ReplyTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
     const token = await this.replyToken(installation, managedBotId)
-    if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)

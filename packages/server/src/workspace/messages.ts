@@ -25,6 +25,12 @@ export class WorkspaceAccessRevoked extends Error {
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 
+export function linkConfirmation(reason: "link" | "sign-in") {
+  return reason === "sign-in"
+    ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
+    : "✅ You’re successfully connected to Moyai."
+}
+
 export function invalidProfileLink(name = "Slack") {
   return new WorkspaceError(`This ${name} link is invalid or expired. Mention Moyai again for a new one.`)
 }
