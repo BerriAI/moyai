@@ -132,18 +132,19 @@ export interface RepositoryWorkspaceContext {
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
-export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github.com/BerriAI/commit)"
 
 /**
- * Published pull requests credit Moyai, whichever coding harness wrote the
- * description: harness attribution footers are replaced and the Moyai footer
+ * Published pull requests credit Commit, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Commit footer
  * is appended when missing. Harness footers are matched only as standalone
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
   const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
-  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
-  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
+  const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => commitFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
 }
 
@@ -151,6 +152,11 @@ export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
+  private readonly repositoryPages = new Map<string, {
+    etag: string
+    repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
+    link: string | null
+  }>()
   private legacyInstallationId?: number
   private readonly turnCredentials?: SecretBox
 
@@ -595,21 +601,33 @@ export class GitHubAccess {
     }
     if (!settings || !app) return { token: "", scopeLabel: null, repositories: [] }
     const configured = new Set(settings.installations.map(item => this.installationPrefix(app, item.id)))
-    for (const key of this.installationTokens.keys()) {
+    for (const [key, entry] of this.installationTokens) {
       const [appId, id] = key.split(":")
-      if (appId === app.id && !configured.has(`${appId}:${id}:`)) this.installationTokens.delete(key)
+      if (appId === app.id && !configured.has(`${appId}:${id}:`)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(key)
+      }
     }
     const speculativeBot = includeIdentity && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
+      const cached = requireContents ? this.cachedInstallationEntry(app, item.id) : undefined
+      const speculativeFirst = cached ? this.repositoryPage(cached.issued.token, "/installation/repositories", 1, true) : undefined
+      const speculativeSecond = cached ? this.repositoryPage(cached.issued.token, "/installation/repositories", 2, true) : undefined
+      void speculativeFirst?.catch(() => {})
+      void speculativeSecond?.catch(() => {})
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at || !hasContentsAccess(installation)) {
         this.evictInstallation(app, item.id)
         return null
       }
       const scope = installationScope(installation)
+      const expectedKey = this.installationTokenKey(app, installation, scope)
       const issued = requireContents ? await this.workspaceInstallationToken(app, installation, scope) : undefined
       const token = issued?.token ?? await this.createInstallationToken(app, installation.id, scope)
-      const repositories = await this.installationRepositories(token, installation, requireContents)
+      const reuseSpeculative = Boolean(cached && issued && expectedKey === cached.key && issued.token === cached.issued.token)
+      const repositories = reuseSpeculative
+        ? await this.repositoriesForToken(token, "/installation/repositories", installation.account.login, speculativeFirst, speculativeSecond, undefined, true, true)
+        : await this.installationRepositories(token, installation, requireContents)
       return { installation, issued, scope, token, repositories }
     }))
     const active = grants.filter(grant => grant !== null)
@@ -697,11 +715,13 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
         "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+        `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
         "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
+        "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
+        "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
         "When the session owner explicitly asks you to update an existing PR's title and body, call open_pull_request with updateDescription: true, preserving any PR template sections. Omit updateDescription when only pushing follow-up commits.",
         "[/Moyai organization repositories]",
@@ -843,13 +863,25 @@ export class GitHubAccess {
     }
   }
 
+  private evictRepositoryPages(token: string | undefined): void {
+    if (!token) return
+    const prefix = `${token}\0`
+    for (const key of this.repositoryPages.keys()) {
+      if (key.startsWith(prefix)) this.repositoryPages.delete(key)
+    }
+  }
+
   private evictToken(token: string | undefined): void {
+    this.evictRepositoryPages(token)
     for (const [key, entry] of this.installationTokens) {
       if (entry.token === token) this.installationTokens.delete(key)
     }
   }
 
-  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer", noEvict = false): Promise<Response> {
+  private async request(
+    path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer", noEvict = false,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
@@ -860,6 +892,7 @@ export class GitHubAccess {
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
+          ...extraHeaders,
         },
         ...(method === "POST" || method === "PATCH" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
@@ -936,19 +969,39 @@ export class GitHubAccess {
     return `${app.id}:${installationId}:`
   }
 
+  private installationTokenKey(app: AppKey, installation: Installation, scope?: InstallationScope): string {
+    const prefix = this.installationPrefix(app, installation.id)
+    const permissions = scope?.permissions ?? installation.permissions
+    return prefix + (scope ? "scoped:" : "default:") + permissionKey(permissions)
+  }
+
+  private cachedInstallationEntry(app: AppKey, installationId: number): { key: string; issued: InstallationToken } | undefined {
+    const prefix = this.installationPrefix(app, installationId)
+    for (const [key, issued] of this.installationTokens) {
+      if (key.startsWith(prefix) && !needsTokenRefresh(issued.expires, this.now())) {
+        return { key, issued }
+      }
+    }
+  }
+
   private evictInstallation(app: AppKey, installationId: number): void {
     const prefix = this.installationPrefix(app, installationId)
-    for (const key of this.installationTokens.keys()) {
-      if (key.startsWith(prefix)) this.installationTokens.delete(key)
+    for (const [key, entry] of this.installationTokens) {
+      if (key.startsWith(prefix)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(key)
+      }
     }
   }
 
   private async workspaceInstallationToken(app: AppKey, installation: Installation, scope?: InstallationScope): Promise<InstallationToken> {
     const prefix = this.installationPrefix(app, installation.id)
-    const permissions = scope?.permissions ?? installation.permissions
-    const key = prefix + (scope ? "scoped:" : "default:") + permissionKey(permissions)
-    for (const existingKey of this.installationTokens.keys()) {
-      if (existingKey !== key && existingKey.startsWith(prefix)) this.installationTokens.delete(existingKey)
+    const key = this.installationTokenKey(app, installation, scope)
+    for (const [existingKey, entry] of this.installationTokens) {
+      if (existingKey !== key && existingKey.startsWith(prefix)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(existingKey)
+      }
     }
     const existing = this.installationTokens.get(key)
     if (existing && !needsTokenRefresh(existing.expires, this.now())) return existing
@@ -1015,18 +1068,37 @@ export class GitHubAccess {
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const response = await this.request(`${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict)
+      const cacheKey = `${token}\0${path}\0${page}`
+      const cached = this.repositoryPages.get(cacheKey)
+      const response = await this.request(
+        `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
+        cached ? { "if-none-match": cached.etag } : undefined,
+      )
+      if (response.status === 304 && cached) {
+        span.setAttribute("moyai.github.cache_hit", true)
+        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
+        return { repositories: cached.repositories, link: cached.link }
+      }
       if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
       const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
       if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+      const link = response.headers.get("link")
+      const etag = response.headers.get("etag")
+      if (etag) {
+        if (this.repositoryPages.size >= 256 && !this.repositoryPages.has(cacheKey)) {
+          this.repositoryPages.delete(this.repositoryPages.keys().next().value!)
+        }
+        this.repositoryPages.set(cacheKey, { etag, repositories: parsed.data.repositories, link })
+      }
       span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
-      return { repositories: parsed.data.repositories, link: response.headers.get("link") }
+      return { repositories: parsed.data.repositories, link }
     })
   }
 
   private async repositoriesForToken(
     token: string, path: string, organization: string, firstPage?: ReturnType<GitHubAccess["repositoryPage"]>,
     secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string, deferSecondPageEviction = false,
+    deferFirstPageEviction = false,
   ): Promise<GitHubRepository[]> {
     return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
       const repositories = new Map<string, GitHubRepository>()
@@ -1039,7 +1111,10 @@ export class GitHubAccess {
         try {
           result = await (page === 1 && firstPage ? firstPage : pending.get(page) ?? this.repositoryPage(token, path, page))
         } catch (err) {
-          if (deferSecondPageEviction && page === 2 && pending.has(page) && err instanceof GitHubPageHttpError && (err.httpStatus === 401 || err.httpStatus === 403)) this.evictToken(token)
+          if (((deferFirstPageEviction && page === 1 && firstPage) || (deferSecondPageEviction && page === 2 && pending.has(page)))
+            && err instanceof GitHubPageHttpError && (err.httpStatus === 401 || err.httpStatus === 403)) {
+            this.evictToken(token)
+          }
           throw err
         }
         pending.delete(page)

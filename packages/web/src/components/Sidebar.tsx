@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, FolderPlus,
+  Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -11,19 +11,21 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
 import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { BoardSidebarContent } from "./KanbanBoard"
+import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
+import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
   ["sessions", "Home", House],
+  ["board", "Board", Columns3],
   ["bots", "Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
   ["integrations", "Integrations", Plug],
 ] as const
-
-export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -39,6 +41,14 @@ interface SidebarProps {
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
+  onTogglePinSession: (session: Session) => Promise<void>
+  boardScope: BoardScope
+  onSelectBoardScope: (scope: BoardScope) => void
+  onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
+  externalAction?: OrganizationAction
+  onExternalActionHandled?: () => void
+  externalDeleting?: Session
+  onExternalDeletingHandled?: () => void
 }
 
 function AppearanceButton() {
@@ -172,7 +182,9 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
+  boardScope, onSelectBoardScope, onMoveSessionToFolder,
+  externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
@@ -180,21 +192,29 @@ export function Sidebar({
   const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
+  const activeAction = action ?? externalAction
+  const activeDeleting = deleting ?? externalDeleting
+  const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
+  const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
+  const boardSummary = React.useMemo(
+    () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
+    [sessions, folders, slack],
+  )
+  const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
 
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
-    onSelectTab("sessions")
   }
 
   async function remove() {
-    if (!deleting || busy) return
+    if (!activeDeleting || busy) return
     setBusy(true)
-    try { await onDeleteSession(deleting.id) }
-    finally { setBusy(false); setDeleting(undefined) }
+    try { await onDeleteSession(activeDeleting.id) }
+    finally { setBusy(false); clearDeleting() }
   }
 
   function resizePane(width: number | null) {
@@ -207,7 +227,8 @@ export function Sidebar({
 
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
-  const showList = mobileOpen || (activeTab === "sessions" && !collapsed)
+  const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
+  const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const navigation = <>
@@ -222,16 +243,11 @@ export function Sidebar({
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
-                const recent = id === "bots" && sessions.find(session => session.isBotChat)
-                if (recent) {
-                  if (collapsed) onToggle()
-                  return open(recent.id)
-                }
                 onSelectTab(id)
               }}>
               <Icon size={18} />
             </RailButton>)}
-          {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
+          {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "board" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
         </nav>
         <footer>
           <AppearanceButton />
@@ -242,6 +258,17 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
+    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}>
+      <BoardSidebarContent
+        folders={folders}
+        summary={boardSummary}
+        scope={resolvedBoardScope}
+        onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
+        onAction={setAction}
+        onMoveToFolder={onMoveSessionToFolder}
+        onOrganized={onOrganized}
+      />
+    </SidebarPane>}
     {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
       <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
@@ -266,18 +293,19 @@ export function Sidebar({
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
-          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
+          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
+          onTogglePin={session => void onTogglePinSession(session)} />
       </div>
     </SidebarPane>}
-    {showList && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
-    {action && <OrganizeDialog action={action} folders={folders} onClose={() => setAction(undefined)}
+    {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
       onSaved={async () => { setSearch(""); await onOrganized() }} />}
-    <ManagementDialog open={!!deleting} onOpenChange={next => { if (!next && !busy) setDeleting(undefined) }}
+    <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
-        <Button autoFocus variant="ghost" onClick={() => setDeleting(undefined)} disabled={busy}>Cancel</Button>
+        <Button autoFocus variant="ghost" onClick={clearDeleting} disabled={busy}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Deleting…" : "Delete session"}</Button>
       </>}>
-      <p>“{deleting?.title}” will be removed from your sessions.</p>
+      <p>“{activeDeleting?.title}” will be removed from your sessions.</p>
     </ManagementDialog>
   </>
 
@@ -296,8 +324,8 @@ export function Sidebar({
   </aside>
 }
 
-function OrganizeDialog({ action, folders, onClose, onSaved }: {
-  action: OrganizationAction; folders: SessionFolder[]; onClose(): void; onSaved(): Promise<void>
+function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; entity?: "folder" | "project"; onClose(): void; onSaved(): Promise<void>
 }) {
   const [name, setName] = React.useState("folder" in action ? action.folder.name :
     action.kind === "Rename session" ? action.session.title : "")
@@ -309,6 +337,11 @@ function OrganizeDialog({ action, folders, onClose, onSaved }: {
   const moving = action.kind === "Move to folder"
   const needsName = !deleting && (!moving || destination === "new")
   const disabled = busy || (needsName ? !name.trim() : moving && destination === (current ?? ""))
+  const label = entity === "project" ? "project" : "folder"
+  const Label = entity === "project" ? "Project" : "Folder"
+  const dialogTitle = action.kind === "Rename session"
+    ? (entity === "project" ? "Rename task" : "Rename session")
+    : action.kind.replace("folder", label)
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -346,23 +379,23 @@ function OrganizeDialog({ action, folders, onClose, onSaved }: {
     }
   }
 
-  return <ManagementDialog open title={action.kind} onOpenChange={open => { if (!open && !busy) onClose() }}
+  return <ManagementDialog open title={dialogTitle} onOpenChange={open => { if (!open && !busy) onClose() }}
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
       <Button form="organize-session" type="submit" variant={deleting ? "destructive" : "default"} disabled={disabled}>
-        {busy ? "Saving…" : deleting ? "Delete folder" : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
+        {busy ? "Saving…" : deleting ? `Delete ${label}` : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
       </Button>
     </>}>
     <form id="organize-session" onSubmit={save}>
-      {deleting && <p>Delete “{action.folder.name}”? Its sessions will return to the main list.</p>}
+      {deleting && <p>Delete “{action.folder.name}”? Its tasks will remain in your board and session list.</p>}
       {moving && <Field label="Destination">
         <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
-          <option value="">No folder</option>
+          <option value="">No {label}</option>
           {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
-          <option value="new">New folder…</option>
+          <option value="new">New {label}…</option>
         </select>
       </Field>}
-      {needsName && <Field label={action.kind === "Rename session" ? "Session name" : "Folder name"}>
+      {needsName && <Field label={action.kind === "Rename session" ? (entity === "project" ? "Task name" : "Session name") : `${Label} name`}>
         <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
           maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
       </Field>}

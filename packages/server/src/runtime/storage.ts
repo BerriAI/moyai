@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
-import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3"
+import { Readable } from "node:stream"
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import { getEndpointFromInstructions } from "@smithy/core/endpoints"
 import type { AppConfig } from "../config.js"
@@ -90,6 +91,46 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
     },
   }
 }
+
+/**
+ * Files attached in web chat are kept where checkpoints are: in the bucket with S3, in the database otherwise.
+ * The server moves the bytes itself. A file goes up as its plain bytes and its length, as a checkpoint does, so a
+ * store that takes checkpoints takes attachments.
+ */
+export function createUploadBucket(config: AppConfig) {
+  if (checkpointBackend(config) !== "s3") return undefined
+  const client = new S3Client({ ...checkpointS3Config(config), requestChecksumCalculation: "WHEN_REQUIRED" })
+  const at = (id: string) => ({ Bucket: config.s3Bucket, Key: `uploads/${id}` })
+  // The person sees this, not the bucket's own error text.
+  const failed = (error: { $metadata?: { httpStatusCode?: number } }): never => {
+    throw new Error(`Attachment storage failed (${error.$metadata?.httpStatusCode ?? "no answer"}).`, { cause: error })
+  }
+  return {
+    async put(id: string, size: number, source: AsyncIterable<Buffer>, signal: AbortSignal) {
+      // The SDK keeps waiting on a body that failed. A file refused while it streams stops the request, and fails
+      // with its own reason.
+      const stop = new AbortController()
+      let refused: unknown
+      const Body = Readable.from(source).on("error", error => { refused = error; stop.abort() })
+      try {
+        await client.send(new PutObjectCommand({ ...at(id), Body, ContentLength: size }), { abortSignal: AbortSignal.any([signal, stop.signal]) })
+          .catch(error => { throw refused ?? failed(error) })
+      } finally { Body.destroy() }
+    },
+    async get(id: string) {
+      const body = (await client.send(new GetObjectCommand(at(id))).catch(failed)).Body as Readable
+      // The first network read can be shorter than an image signature.
+      let head = Buffer.alloc(0)
+      for await (const piece of body.iterator({ destroyOnReturn: false })) if ((head = Buffer.concat([head, piece])).length >= 16) break
+      async function* read() { yield head; yield* body }
+      return { head, body: Readable.from(read(), { objectMode: false }).once("close", () => body.destroy()) }
+    },
+    async remove(id: string) {
+      await client.send(new DeleteObjectCommand(at(id)))
+    },
+  }
+}
+export type UploadBucket = NonNullable<ReturnType<typeof createUploadBucket>>
 
 function checkpointS3Config(config: AppConfig) {
   return {

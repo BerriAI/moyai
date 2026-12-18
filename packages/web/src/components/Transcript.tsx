@@ -2,6 +2,7 @@ import React from "react"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
+import { UploadedFiles } from "./Attachment"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
@@ -117,10 +118,6 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {session.isBotChat && !items.length && !running && <div className="bot-welcome">
-          <h2>What should {session.title} work on?</h2>
-          <p>Start with a question or describe a task. You can come back to this chat anytime.</p>
-        </div>}
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
@@ -143,6 +140,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
             return <article key={id} className="message user-message" aria-label="You">
               <MessageText text={text} mentions={payload.mentions} />
+              {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
               {queuePos >= 0 && <span className="queue-badge" role="status">
                 Queued · {queuePos + 1} of {followUpRuns?.length}
                 {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button

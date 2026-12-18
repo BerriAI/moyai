@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { SpanKind } from "@opentelemetry/api"
+import { z } from "zod"
 import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
@@ -23,6 +24,24 @@ export interface ModelEntry {
 interface ModelCapabilities extends ModelPolicy {
   chat: boolean | undefined
 }
+
+export const McpAuthStatusSchema = z.object({
+  has_credential: z.boolean(),
+  is_expired: z.boolean().default(false),
+  expires_at: z.string().nullish(),
+  connected_at: z.string().nullish(),
+})
+export type McpAuthStatus = z.infer<typeof McpAuthStatusSchema>
+
+export const McpOAuthTokenSchema = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().nullish(),
+  expires_in: z.number().int().positive().nullish(),
+  scope: z.string().nullish(),
+  /** The gateway sets this when its own callback already stored the credential. */
+  litellm_credential_stored: z.boolean().nullish(),
+})
+export type McpOAuthToken = z.infer<typeof McpOAuthTokenSchema>
 
 const chatModes = new Set(["chat", "responses"])
 const chatEndpoints = new Set(["chat/completions", "responses", "messages"])
@@ -73,6 +92,43 @@ function modelCapabilities(body: unknown) {
   return models
 }
 
+/**
+ * Logo URL from a gateway MCP server's `mcp_info` metadata. The gateway's logo
+ * picker stores well-known logos as gateway-relative paths
+ * ("/ui/assets/logos/slack.svg") and custom ones as absolute URLs, so relative
+ * values resolve against the gateway root. Registry metadata is arbitrary:
+ * anything that does not resolve to http(s) is dropped.
+ */
+function connectorLogoUrl(info: unknown, gatewayRoot?: string): string | undefined {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return
+  const raw = (info as Record<string, unknown>).logo_url
+  if (typeof raw !== "string" || !raw.trim()) return
+  try {
+    // A leading slash is gateway-relative, not host-relative: keep the gateway's
+    // path prefix (e.g. https://host/litellm) instead of resolving to the host root.
+    const url = raw.startsWith("/") && gatewayRoot
+      ? new URL(gatewayRoot + raw)
+      : new URL(raw, gatewayRoot ? gatewayRoot + "/" : undefined)
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Servers whose tools exist only after the user signs in on the gateway's connect page. */
+function requiresUserOAuth(rec: Record<string, unknown>): boolean {
+  return rec.auth_type === "oauth2" && rec.oauth2_flow === "authorization_code"
+}
+
+function userConnectionState(rec: Record<string, unknown>, id: string, connected: ReadonlySet<string> | null): "connected" | "needed" | undefined {
+  if (rec.is_byok === true) {
+    return rec.has_user_credential === true ? "connected" : rec.has_user_credential === false ? "needed" : undefined
+  }
+  // Without the credential list we cannot tell, so claim nothing.
+  if (requiresUserOAuth(rec)) return connected ? (connected.has(id) ? "connected" : "needed") : undefined
+  return undefined
+}
+
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
   if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
   const { chat: _, ...policy } = model
@@ -97,13 +153,27 @@ export class LiteLLMGateway {
   }
 
   async endpoints() {
-    if (!this.settings) return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl }
-    const connection = await this.settings.current()
-    return connection ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers" } : {}
+    if (this.settings) {
+      const connection = await this.settings.current()
+      return connection
+        ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers", connectUrl: connection.url + "/ui/connect" }
+        : {}
+    }
+    // Key-based deployments often point at an in-cluster gateway address the
+    // browser cannot open, so only a sign-in or saved connection yields links.
+    return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl, connectUrl: this.login?.mcpConnectUrl }
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
-    if (this.settings && !(await this.settings.current())) {
+  /** Browser-facing gateway root, used to resolve gateway-relative connector logos. */
+  private async gatewayUiRoot(): Promise<string | undefined> {
+    if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
+    if (this.login) return this.login.gatewayUiRoot
+    return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+  }
+
+  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[], connectorId?: string) {
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
     }
     const login = this.login
@@ -119,7 +189,11 @@ export class LiteLLMGateway {
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access) : undefined,
+      gatewayScriptToken: allowMcp && user.subject && connection?.method !== "service-account"
+        ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
+      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access)
+        : connectorId && user.subject && connection?.method !== "service-account"
+          ? login.seal("run-mcp", { ...access, connectorId }) : undefined,
       skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
@@ -196,6 +270,7 @@ export class LiteLLMGateway {
       "x-moyai-session-id": params.sessionId,
       "x-moyai-run-id": params.runId,
       "x-moyai-harness-id": params.harnessId,
+      "x-litellm-session-id": params.sessionId,
       ...this.identityHeaders(params.harnessId),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
       ...(params.tracestate ? { tracestate: params.tracestate } : {}),
@@ -325,24 +400,35 @@ export class LiteLLMGateway {
                 ? (raw as { data: unknown[] }).data
                 : null
             if (!items) continue
-            const servers = items
+            const parsed = items
               .map((item) => {
                 if (!item || typeof item !== "object" || Array.isArray(item)) return null
                 const rec = item as Record<string, unknown>
                 const id = String(rec.server_id ?? rec.id ?? rec.alias ?? rec.server_name ?? "")
                 const name = String(rec.alias ?? rec.server_name ?? rec.name ?? id)
                 if (!id) return null
-                return {
-                  id,
-                  name,
-                  ...(rec.url ? { url: String(rec.url) } : {}),
-                  ...(rec.transport ? { transport: String(rec.transport) } : {}),
-                  ...(rec.description ? { description: String(rec.description) } : {}),
-                } satisfies GatewayMcpServer
+                return { rec, id, name }
               })
-              .filter((x): x is GatewayMcpServer => x !== null)
-            if (items.length > 0 && servers.length === 0) continue
-            return servers
+              .filter((x): x is { rec: Record<string, unknown>; id: string; name: string } => x !== null)
+            if (items.length > 0 && parsed.length === 0) continue
+            const connected = parsed.some(({ rec }) => requiresUserOAuth(rec))
+              ? await this.connectedServerIds(userId)
+              : null
+            const gatewayRoot = await this.gatewayUiRoot()
+            return parsed.map(({ rec, id, name }) => {
+              const logoUrl = connectorLogoUrl(rec.mcp_info, gatewayRoot)
+              const userConnection = userConnectionState(rec, id, connected)
+              return {
+                id,
+                name,
+                ...(rec.url ? { url: String(rec.url) } : {}),
+                ...(rec.transport ? { transport: String(rec.transport) } : {}),
+                ...(rec.description ? { description: String(rec.description) } : {}),
+                ...(logoUrl ? { logoUrl } : {}),
+                ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
+                ...(userConnection ? { userConnection } : {}),
+              } satisfies GatewayMcpServer
+            })
           } catch (error) {
             if (error instanceof SignInRequired) throw error
             // Try the alternate endpoint without exposing gateway response details.
@@ -352,6 +438,125 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /** Never fall back to a shared credential for a personal connector. */
+  private async connectorRequest(userId: string, path: string, init: RequestInit) {
+    if (!this.login?.connectorRequest) {
+      throw new SignInRequired()
+    }
+    return this.login.connectorRequest(userId, path, init)
+  }
+
+  /**
+   * This account's stored OAuth credential for a gateway MCP server.
+   * Null when the gateway does not expose per-user credential status.
+   */
+  async mcpAuthStatus(userId: string, serverId: string): Promise<McpAuthStatus | null> {
+    const path = `/v1/mcp/server/${encodeURIComponent(serverId)}/oauth-user-credential/status`
+    const response = await this.connectorRequest(userId, path, { signal: AbortSignal.timeout(6000) })
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      await response.body?.cancel()
+      return null
+    }
+    const parsed = McpAuthStatusSchema.safeParse(await response.json().catch(() => null))
+    return parsed.success ? parsed.data : null
+  }
+
+  // The browser must visit the gateway itself to receive its OAuth state cookie.
+  async mcpAuthorizeLocation(userId: string, serverId: string, params: {
+    redirectUri: string
+    state: string
+    codeChallenge: string
+  }): Promise<string> {
+    const query = new URLSearchParams({
+      redirect_uri: params.redirectUri,
+      state: params.state,
+      code_challenge: params.codeChallenge,
+      code_challenge_method: "S256",
+      response_type: "code",
+    })
+    const root = await this.gatewayUiRoot()
+    if (!root || !await this.mcpAuthStatus(userId, serverId)) throw new SignInRequired()
+    return `${root}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+  }
+
+  /** Exchanges the authorization code at the gateway's MCP token endpoint. */
+  async mcpExchangeCode(userId: string, serverId: string, params: {
+    code: string
+    redirectUri: string
+    codeVerifier: string
+  }): Promise<McpOAuthToken> {
+    const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/token`
+    const response = await this.connectorRequest(userId, path, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: params.code,
+        redirect_uri: params.redirectUri,
+        code_verifier: params.codeVerifier,
+      }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw Object.assign(new Error("The gateway rejected the connector authorization code."), { statusCode: 502 })
+    }
+    const parsed = McpOAuthTokenSchema.safeParse(await response.json().catch(() => null))
+    if (!parsed.success) {
+      throw Object.assign(new Error("The gateway returned an unusable connector token response."), { statusCode: 502 })
+    }
+    return parsed.data
+  }
+
+  /** Stores this account's OAuth credential on the gateway. The token never persists in Moyai. */
+  async mcpStoreCredential(userId: string, serverId: string, token: McpOAuthToken): Promise<void> {
+    const path = `/v1/mcp/server/${encodeURIComponent(serverId)}/oauth-user-credential`
+    const response = await this.connectorRequest(userId, path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        access_token: token.access_token,
+        ...(token.refresh_token ? { refresh_token: token.refresh_token } : {}),
+        ...(typeof token.expires_in === "number" ? { expires_in: token.expires_in } : {}),
+        ...(token.scope ? { scopes: token.scope.split(" ").filter(Boolean) } : {}),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    await response.body?.cancel()
+    if (response.status === 401) throw new SignInRequired()
+    if (!response.ok) {
+      throw Object.assign(new Error("The gateway could not store the connector credential."), { statusCode: 502 })
+    }
+  }
+
+  /**
+   * Server ids this user has connected on the gateway (stored OAuth credentials).
+   * Null means the answer is unknown — older gateways lack the endpoint — which
+   * callers must treat as "make no claim", not "nothing is connected".
+   */
+  private async connectedServerIds(userId?: string): Promise<ReadonlySet<string> | null> {
+    for (const path of ["/v1/mcp/user-credentials", "/mcp/user-credentials"]) {
+      try {
+        const res = await this.catalog(userId, path)
+        if (!res.ok) continue
+        const raw = (await res.json()) as unknown
+        if (!Array.isArray(raw)) continue
+        const ids = new Set<string>()
+        for (const item of raw) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue
+          const rec = item as Record<string, unknown>
+          if (typeof rec.server_id === "string" && rec.has_credential !== false) ids.add(rec.server_id)
+        }
+        return ids
+      } catch {
+        // Connection status is supplemental; never let it break the listing.
+      }
+    }
+    return null
   }
 
   private fallbackModels(): ModelEntry[] {

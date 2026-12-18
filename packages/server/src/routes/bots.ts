@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, Mentions } from "@moyai/shared"
+import { BotSchema, Mentions, UploadIds } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { chatSettings } from "../runtime/tasks.js"
+import { chatSettings, taskError } from "../runtime/tasks.js"
 import { getRequestUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
@@ -20,13 +20,14 @@ const BotUpdateSchema = BotSchema.pick({
   modelId: true,
   maxChildSessions: true,
   enabled: true,
-}).partial().strict()
+}).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
 
 const DelegationSchema = z.object({
   mentions: Mentions.optional(),
   prompt: z.string().trim().min(1, "Enter a task for this bot."),
   parentSessionId: z.string().min(1).optional(),
   operationKey: z.string().min(1).max(256).optional(),
+  uploadIds: UploadIds,
 })
 
 export function registerBotRoutes(
@@ -77,8 +78,12 @@ export function registerBotRoutes(
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || existing.ownerId !== user.id) return null
-      const patch = BotUpdateSchema.parse(request.body ?? {})
-      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt: new Date().toISOString() }))
+      const { expectedUpdatedAt, ...patch } = BotUpdateSchema.parse(request.body ?? {})
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
+        throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
+      }
+      const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
+      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
     return { bot }
@@ -104,9 +109,9 @@ export function registerBotRoutes(
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
-    const { mentions, ...task } = parsed.data
+    const { mentions, uploadIds: uploads, ...task } = parsed.data
     const selection = await skills.select(user.id, task.prompt, mentions)
-    const result = await orchestrator.startTask({ ...task, ...selection, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
+    const result = await orchestrator.startTask({ ...task, ...selection, uploads, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
   })

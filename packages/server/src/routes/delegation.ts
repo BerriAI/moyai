@@ -1,14 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
 import { validDelegation } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
@@ -31,7 +31,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
         commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
-        body: z.string().max(65_536).describe("Pull request description in Markdown"),
+        body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },
@@ -51,6 +51,39 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     // Available only to bot chats with sub-task delegation configured.
     if (parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
       const bot = await store.getBot(parent.botId)
+      // Only the bot's owner may change what the bot remembers, and only on turns
+      // the owner authored: wake turns carry untrusted event text.
+      if (bot?.enabled && bot.ownerId === parent.userId && !run.operationKey.startsWith(wakePrefix)) {
+        server.registerTool("update_bot_instructions", {
+          description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
+          inputSchema: {
+            instructions: z.string().trim().min(1).describe("The bot's complete standing instructions."),
+            replaces: z.string().describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
+          },
+        }, async ({ instructions, replaces }) => {
+          try {
+            // Compare-and-swap on the saved text: a concurrent save from Edit bot
+            // or bot setup must not be silently overwritten by an older merge.
+            const result = await store.withTaskLock(bot.id, null, async tx => {
+              const existing = await tx.getBot(bot.id)
+              if (!existing?.enabled || existing.ownerId !== parent.userId) return null
+              const saved = existing.systemPrompt.trim()
+              if (saved !== replaces.trim()) return { conflict: saved }
+              const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
+              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+            })
+            if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
+            if ("conflict" in result) {
+              return { isError: true, content: [{ type: "text", text:
+                "The saved instructions changed while you were chatting. Merge your update into the current instructions below and retry with them as replaces:\n\n" + result.conflict,
+              }] }
+            }
+            return { content: [{ type: "text", text: "Saved. Every future chat and task will use these instructions." }] }
+          } catch {
+            return { isError: true, content: [{ type: "text", text: "Could not save the instructions. Try again." }] }
+          }
+        })
+      }
       if (bot?.enabled && bot.maxChildSessions) {
         server.registerTool("delegate_task", {
           description: "Delegate independent work or verification that advances the current task. Give self-contained instructions within the task's scope. The result will appear here and trigger a follow-up turn.",
@@ -70,13 +103,6 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }
 
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try {
-      await transport.handleRequest(request.raw, reply.raw, request.body)
-    } finally {
-      await server.close()
-    }
+    return serveMcp(server, request, reply)
   })
 }

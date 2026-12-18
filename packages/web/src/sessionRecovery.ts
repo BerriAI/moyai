@@ -13,7 +13,7 @@ export interface SessionRecoveryDeps {
   options: AuthOptions | undefined
   search: string
   startOidcLogin: () => Promise<{ url: string }>
-  savePendingSessionId: () => void
+  savePendingRoute: () => void
   replace: (url: string) => void
   showLogin: () => void
 }
@@ -29,7 +29,7 @@ export async function recoverEndedSession(deps: SessionRecoveryDeps): Promise<bo
     return false
   }
   try {
-    deps.savePendingSessionId()
+    deps.savePendingRoute()
     const { url } = await deps.startOidcLogin()
     deps.replace(url)
     return true

@@ -4,8 +4,10 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
@@ -19,18 +21,49 @@ export function equalSecret(actual: string, expected: string): boolean {
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
 }
 
-function verifySlackRequest(request: FastifyRequest, rawBody: Buffer | undefined, secret: string): boolean {
-  const timestamp = request.headers["x-slack-request-timestamp"]
-  const signature = request.headers["x-slack-signature"]
-  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return false
-  const seconds = Number(timestamp)
-  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return false
-  const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
-  return equalSecret(signature, expected)
+export function captureWebhookBodies(hooks: FastifyInstance) {
+  const rawBodies = new WeakMap<FastifyRequest, Buffer>()
+  const parseJson = hooks.getDefaultJsonParser("error", "error")
+  hooks.removeContentTypeParser("application/json")
+  hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
+    rawBodies.set(request, body)
+    parseJson(request, body.toString("utf8"), done)
+  })
+  return rawBodies
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+// Reject malformed or stale requests before looking up a workspace signing secret.
+export function slackSignatureVerifier(request: FastifyRequest, rawBody: Buffer | undefined) {
+  const timestamp = request.headers["x-slack-request-timestamp"]
+  const signature = request.headers["x-slack-signature"]
+  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return
+  const seconds = Number(timestamp)
+  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return
+  return (secret: string) => {
+    const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+    return equalSecret(signature, expected)
+  }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+// The page a connector OAuth hand-off lands on. Plain HTML with no external
+// resources: from Slack the person just closes the tab, from the web app the
+// link leads back.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string): string {
+  const esc = (value: string) => value.replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+body{font-family:system-ui,sans-serif;background:#101114;color:#e8e9eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+main{text-align:center;max-width:26rem;padding:2rem}
+.badge{width:56px;height:56px;border-radius:50%;margin:0 auto 1rem;display:flex;align-items:center;justify-content:center;font-size:26px;background:${ok ? "#173527;color:#3fcf8e" : "#3a1d1d;color:#f08080"}}
+p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
+a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
+<body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
+<a href="${esc(backUrl)}">Back to Commit</a></main></body></html>`
 }
 
 export function registerIntegrationRoutes(
@@ -39,6 +72,7 @@ export function registerIntegrationRoutes(
   store: Store,
   scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
+  connectorFlow?: ConnectorOAuth,
 ): void {
   // 1. Agent tools: MCP servers registered on the LiteLLM / AI Gateway
   app.get("/api/integrations/mcps", async (request, reply) => {
@@ -46,6 +80,7 @@ export function registerIntegrationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
       const mcps = await gateway.listMcpServers(user.id)
+      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
       return { mcps, ...await gateway.endpoints() }
     } catch (error) {
       if (error instanceof SignInRequired) throw error
@@ -54,6 +89,59 @@ export function registerIntegrationRoutes(
       })
     }
   })
+
+  if (connectorFlow) {
+    const page = (heading: string, detail: string, ok: boolean) =>
+      connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
+    // Browser routes for a connector's per-user OAuth. The person must already
+    // be signed in to Moyai; the sealed state binds the flow to their account.
+    app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) {
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+      }
+      const { serverId } = request.params as { serverId: string }
+      try {
+        return await reply.redirect(await connectorFlow.begin(user.id, serverId))
+      } catch (error) {
+        if (error instanceof SignInRequired) throw error
+        const known = error instanceof ConnectorOAuthError
+        return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
+          "Could not start the connector sign-in",
+          known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
+          false))
+      }
+    })
+
+    app.get(connectorFlow.callbackPath, async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) {
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+      }
+      const query = request.query as Record<string, unknown>
+      const sendError = (status: number, detail: string) =>
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false))
+      if (typeof query.error === "string" && query.error) {
+        return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
+      }
+      if (typeof query.code !== "string" || !query.code || query.code.length > 4096
+        || typeof query.state !== "string" || !query.state) {
+        return sendError(400, "The sign-in response was incomplete. Start again from the Connect button.")
+      }
+      try {
+        const { server } = await connectorFlow.complete(user.id, query.code, query.state)
+        return reply.type("text/html").send(page(
+          `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
+      } catch (error) {
+        if (error instanceof SignInRequired) throw error
+        const known = error instanceof ConnectorOAuthError
+        return sendError(known ? error.statusCode : 502,
+          known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
+      }
+    })
+  }
 
   app.get("/api/integrations/triggers/status", async (request, reply) => {
     if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
@@ -118,13 +206,7 @@ export function registerIntegrationRoutes(
    */
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
-    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
-    const parseJson = hooks.getDefaultJsonParser("error", "error")
-    hooks.removeContentTypeParser("application/json")
-    hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
-      rawBodies.set(request, body)
-      parseJson(request, body.toString("utf8"), done)
-    })
+    const rawBodies = captureWebhookBodies(hooks)
 
     hooks.post("/hooks/:provider", async (request, reply) => {
       const { provider } = request.params as { provider: string }
@@ -141,7 +223,7 @@ export function registerIntegrationRoutes(
       }
       if (secret) {
         const authorized = parsedProvider.data === "slack"
-          ? verifySlackRequest(request, rawBodies.get(request), secret)
+          ? slackSignatureVerifier(request, rawBodies.get(request))?.(secret)
           : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
         if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }

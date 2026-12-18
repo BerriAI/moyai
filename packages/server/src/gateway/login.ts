@@ -7,6 +7,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
+import { SubjectIndex } from "./subject-index.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -43,6 +44,25 @@ export interface GrantIdentity {
   browserRevisions?: BrowserRevision[]
   /** Browser session deadline. Zero means the browser signed out. */
   expires: number
+  /** When this account last completed an interactive sign-in. */
+  signedInAt?: number
+}
+
+export type ParkReason = "rejected" | "interrupted" | "expired"
+
+/** Why gateway work for an account is blocked, for a sign-in prompt that explains itself. */
+export interface GrantStatus {
+  active: boolean
+  signedInAt?: number
+  parkedAt?: number
+  reason?: ParkReason
+}
+
+/** An account whose credentials were refused upstream. Only the identity is kept, never the credentials. */
+export interface ParkedGrant extends GrantIdentity {
+  awaitingSignIn: true
+  parkedAt?: number
+  parkReason?: ParkReason
 }
 
 /** How many earlier sign-ins keep their browser sessions; explicit logout ends them all. */
@@ -71,7 +91,7 @@ function matchesBrowserSession(grant: GrantIdentity, revision: string, now = Dat
   return Boolean(grant.browserRevisions?.some(entry => entry.revision === revision && entry.expires > now))
 }
 
-type SavedGrant = Grant | (GrantIdentity & { awaitingSignIn: true })
+type SavedGrant = Grant | ParkedGrant
 
 interface Grant extends GrantIdentity {
   awaitingSignIn?: false
@@ -81,10 +101,12 @@ interface Grant extends GrantIdentity {
   refreshToken: string
   bound: boolean
   renewAt: number
+  /** Set before the single-use refresh token is spent, so a replay after a crash reads as an interrupted refresh. */
+  refreshingAt?: number
 }
 export interface LoginRef { userId: string; revision: string }
 
-export type AccountScope = "sender" | "task"
+export type AccountScope = "sender" | "task" | "queue"
 
 // Browser authentication always checks the session deadline. A linked sender
 // or sealed run carries a revision. Scheduled and delegated tasks have their
@@ -133,13 +155,21 @@ export interface SessionLogin {
 
 export interface DelegatedGatewayLogin extends SessionLogin {
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  /** Send with the user's own grant only. Shared credentials are never eligible. */
+  connectorRequest?(userId: string, path: string, init?: RequestInit, revision?: string): Promise<Response>
+  readonly gatewayUiRoot?: string
   seal(purpose: string, value: object): string
   open<T>(purpose: string, sealed?: string | null): T | null
-  account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string }>
+  account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string; queuedRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
+  /** Why this account cannot work right now, for a sign-in prompt that explains itself. */
+  grantStatus?(userId: string): Promise<GrantStatus | undefined>
+  /** The person's most recent usable sign-in, which may live under a different team-scoped account. */
+  accountForSubject?(subject: string): Promise<{ user: AuthUser; revision: string; senderRevision?: string } | undefined>
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
 }
 
@@ -180,6 +210,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private readonly issuer: string
   private readonly key: Buffer
   private readonly configured?: Registration
+  private readonly subjects: SubjectIndex
   private cached?: { registration: Registration; until: number }
 
   constructor(config: AppConfig, private readonly store: Store) {
@@ -200,6 +231,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
     this.issuer = issuer
     this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.subjects = new SubjectIndex(store, this)
   }
 
   seal(purpose: string, value: object): string {
@@ -226,6 +258,8 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   // Use the browser-facing issuer, which can differ from the API address.
   get skillsHubUrl() { return this.issuer + "/ui/skills" }
   get mcpDashboardUrl() { return this.issuer + "/ui/mcp-servers" }
+  get mcpConnectUrl() { return this.issuer + "/ui/connect" }
+  get gatewayUiRoot() { return this.issuer }
 
   private async registration(): Promise<Registration> {
     if (this.configured) return this.configured
@@ -316,7 +350,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const userId = token.user.id
     const replaced = previousSession ? this.open<LoginRef>("session", previousSession) : null
     const excludeRevision = replaced?.userId === userId ? replaced.revision : undefined
-    const grant: Grant = { ...token, privateKey, clientId, revision, expires: Date.now() + SESSION_SECONDS * 1000 }
+    const grant: Grant = { ...token, privateKey, clientId, revision, expires: Date.now() + SESSION_SECONDS * 1000, signedInAt: Date.now() }
     let previous: SavedGrant | null = null
     await this.store.updateGatewayGrant(userId, async (current) => {
       previous = this.open<SavedGrant>(`grant:${userId}`, current)
@@ -329,6 +363,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     })
     const prev = previous as SavedGrant | null
     if (prev && !prev.awaitingSignIn && prev.refreshToken !== grant.refreshToken) await this.revoke(prev)
+    await this.subjects.save(grant.user)
     return this.seal("session", { userId, revision })
   }
 
@@ -337,6 +372,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const current = this.open<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision, scope) || current.awaitingSignIn) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
+    const firstAttempt = await this.claimRefresh(userId, current)
     let refreshed: Grant | null = null
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<SavedGrant>(purpose, encrypted)
@@ -350,20 +386,58 @@ export class GatewayLogin implements DelegatedGatewayLogin {
           grant_type: "refresh_token", refresh_token: saved.refreshToken,
         })
         if (token.user.id !== userId || (saved.bound && !token.bound)) return null
-        refreshed = { ...saved, ...token }
+        refreshed = { ...saved, ...token, refreshingAt: undefined }
         return this.seal(purpose, refreshed)
       } catch (error) {
-        if (error instanceof RefreshRejected) {
-          // Retain only the identity needed to resume the sender on the next sign-in.
-          const { user, revision, senderRevision } = saved
-          return this.seal(purpose, { user, revision, senderRevision, expires: 0, awaitingSignIn: true })
-        }
+        if (error instanceof RefreshRejected) return this.park(saved, firstAttempt)
         if (error instanceof SignInRequired) return null
         throw new Error("LiteLLM Gateway renewal is temporarily unavailable.")
       }
     })
     if (!refreshed) throw new SignInRequired()
     return refreshed
+  }
+
+  /**
+   * Commits the renewal attempt before the single-use refresh token is spent,
+   * so a replay after a crashed commit reads as an interrupted refresh rather
+   * than a revoked account. Returns whether this is the first attempt; the
+   * exchange itself still runs serialized under the grant lock.
+   */
+  private async claimRefresh(userId: string, current: Grant): Promise<boolean> {
+    const purpose = `grant:${userId}`
+    let firstAttempt = false
+    await this.store.updateGatewayGrant(userId, async (encrypted) => {
+      const saved = this.open<SavedGrant>(purpose, encrypted)
+      if (!saved || saved.awaitingSignIn || saved.revision !== current.revision || saved.renewAt > Date.now()) return encrypted
+      firstAttempt = !saved.refreshingAt
+      return firstAttempt ? this.seal(purpose, { ...saved, refreshingAt: Date.now() }) : encrypted
+    })
+    return firstAttempt
+  }
+
+  /** Retains only the identity needed to resume the sender, plus when and why work stopped. */
+  private park(saved: Grant, firstAttempt: boolean): string {
+    const { user, revision, senderRevision, signedInAt } = saved
+    return this.seal(`grant:${user.id}`, {
+      user, revision, senderRevision, signedInAt, expires: 0, awaitingSignIn: true,
+      parkedAt: Date.now(), parkReason: firstAttempt ? "rejected" : "interrupted",
+    } satisfies ParkedGrant)
+  }
+
+  async grantStatus(userId: string): Promise<GrantStatus | undefined> {
+    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!saved) return
+    if (saved.awaitingSignIn) return { active: false, signedInAt: saved.signedInAt, parkedAt: saved.parkedAt, reason: saved.parkReason ?? "rejected" }
+    return { active: true, signedInAt: saved.signedInAt }
+  }
+
+  async accountForSubject(subject: string) {
+    const userId = await this.subjects.resolve(subject)
+    if (!userId) return
+    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!saved || saved.user.subject !== subject || saved.awaitingSignIn) return
+    return this.account(userId, saved.senderRevision ?? saved.revision, "sender")
   }
 
   async identify(cookie?: string): Promise<AuthUser> {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -290,4 +291,25 @@ test("only successfully staged images count against one prompt's inline allowanc
   assert.match(result.prompt, /File unavailable/)
   assert.deepEqual([result.inputImages.length, followUp.inputImages.length], [1, 1])
   assert.equal((await readdir(root)).length, 2)
+})
+
+test("oversize inline images get a smaller preview while the staged original stays intact", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-large-preview-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const image = spawnSync("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1850x1300", "-frames:v", "1",
+    "-c:v", "png", "-compression_level", "0", "-f", "image2pipe", "pipe:1",
+  ], { maxBuffer: 8 * 1024 * 1024 })
+  if ((image.error as NodeJS.ErrnoException)?.code === "ENOENT") return t.skip("Requires the runner image's ffmpeg")
+  assert.equal(image.status, 0, image.stderr.toString())
+  const original = image.stdout
+  assert.ok(original.length > 6 * 1024 * 1024)
+  const prepare = prepareInputs(root, new AbortController().signal, async () => new Response(original, {
+    headers: { "content-type": "image/png", "content-length": String(original.length), "x-moyai-extension": ".png" },
+  }))
+  const { inputImages } = await prepare("read", { messageId: "msg", files: [{ id: "screenshot" }] })
+  assert.equal(inputImages[0]?.mimeType, "image/jpeg")
+  assert.ok(inputImages[0].data.length < 8 * 1024 * 1024)
+  const [path] = await readdir(root)
+  assert.deepEqual(await readFile(join(root, path)), original)
 })
