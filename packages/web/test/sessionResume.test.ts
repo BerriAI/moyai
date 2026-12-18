@@ -308,6 +308,48 @@ test("session changes refresh full details without superseding a newer snapshot"
   assert.equal(issued.current, 3)
 })
 
+test("a failed switch refresh falls back without blocking full session snapshots", async () => {
+  const issued = { current: 0 }
+  const applied = { current: 0 }
+  const before = { harnessId: "codex", modelId: "model-a" }
+  const switched = { harnessId: "claude-code", modelId: "model-b" }
+  let active = { ...before, approvals: ["existing"] }
+  let choice = before
+  let current = true
+  const refresh = (load: () => Promise<typeof active>, onLoadError?: () => void) =>
+    refreshSessionSnapshot(load, issued, applied, () => current, detail => {
+      active = detail
+      choice = { harnessId: detail.harnessId, modelId: detail.modelId }
+    }, onLoadError)
+  const fallback = () => {
+    active = { ...active, ...switched }
+    choice = switched
+  }
+  let resolvePending!: (detail: typeof active) => void
+  const pending = refresh(() => new Promise(resolve => { resolvePending = resolve }))
+  const failed = () => Promise.reject(new Error("load failed"))
+  await assert.rejects(refresh(failed, fallback), /load failed/)
+  assert.deepEqual(active, { ...switched, approvals: ["existing"] })
+  assert.deepEqual(choice, switched)
+  assert.equal(applied.current, 0)
+  resolvePending({ ...switched, approvals: ["pending"] })
+  await pending
+  assert.equal(applied.current, 1)
+  assert.deepEqual(active.approvals, ["pending"])
+
+  let rejectOutdated!: (error: Error) => void
+  const outdated = refresh(() => new Promise((_, reject) => { rejectOutdated = reject }), fallback)
+  await refresh(async () => ({ ...switched, modelId: "model-c", approvals: [] }))
+  rejectOutdated(new Error("load failed"))
+  await assert.rejects(outdated, /load failed/)
+  assert.equal(choice.modelId, "model-c")
+
+  const departing = refresh(failed, fallback)
+  current = false
+  await assert.rejects(departing, /load failed/)
+  assert.equal(choice.modelId, "model-c")
+})
+
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
   const run: Run = {
     id: "run-new", sessionId: "A", operationKey: "queued", status: "queued", prompt: "Follow-up",
