@@ -527,6 +527,8 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     let nonce = ""
     let bearer = ""
     let role = "internal_user"
+    let connected = false
+    const selectors: string[] = []
     const writes: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
@@ -539,7 +541,29 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       if (url === gatewayUrl + "/user/info?admin_mcp=true") {
         return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
       }
+      if (url === gatewayUrl + "/v1/mcp/server" && !init?.method) {
+        return Response.json([
+          { server_id: "docs", auth_type: "none" },
+          { server_id: "notes", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+          { server_id: "mail", is_byok: true, has_user_credential: false },
+          { server_id: "unapproved", approval_status: "pending_review" },
+          { server_id: "missing" },
+        ])
+      }
+      if (url === gatewayUrl + "/v1/mcp/user-env-vars/status") return Response.json([{ server_id: "missing", missing_count: 1 }])
+      if (url === gatewayUrl + "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "notes", has_credential: true }] : [])
+      if (url === gatewayUrl + "/mcp") {
+        const selected = new Headers(init?.headers).get("x-mcp-servers")!
+        selectors.push(selected)
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
+      }
       writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/v1/mcp/server/register") {
+        return Response.json({ server_id: "calendar", approval_status: "pending_review" }, { status: 201 })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server") {
+        return Response.json({ server_id: "calendar", approval_status: "active", credentials: { value: "not-for-models" } }, { status: 201 })
+      }
       if (url === gatewayUrl + "/skill-hub/skills/upload") {
         assert.ok(init?.body instanceof FormData && init.body.get("file") instanceof Blob)
         return Response.json({ submission_id: "pending", status: "pending_review" })
@@ -582,11 +606,35 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(member.statusCode, 200)
     assert.ok(member.json().skills.includes("upload"))
     assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
+    assert.ok(member.json().mcp.includes("request"))
+    assert.ok(!member.json().mcp.includes("create"))
+    const create = { group: "mcp", operation: { action: "create", server: { server_name: "calendar", url: "https://example.org/mcp" } } }
+    assert.equal((await call(create)).statusCode, 403)
+    const submit = { ...create, operation: { ...create.operation, action: "request" } }
+    assert.equal((await call(submit)).json().approval_status, "pending_review")
+    const list = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+    })
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }])
+    connected = true
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }])
+    assert.deepEqual(selectors, ["docs", "docs,notes"])
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
     role = "proxy_admin"
-    assert.ok((await call(discovery)).json().skills.includes("delete"))
+    const admin = (await call(discovery)).json()
+    assert.ok(admin.skills.includes("delete"))
+    assert.ok(admin.mcp.includes("create"))
+    assert.ok(!admin.mcp.includes("request"))
+    const registered = await call(create)
+    assert.equal(registered.json().status, "registered")
+    assert.match(registered.json().message, /unverified/)
+    assert.doesNotMatch(registered.body, /not-for-models/)
+    const check = { group: "mcp", operation: { action: "tools", server_id: "calendar" } }
+    assert.equal((await call(check)).json().status, "no_tools_available")
+    assert.equal((await call(submit)).statusCode, 403)
     role = "internal_user_viewer"
     assert.equal((await call(remove)).statusCode, 403)
     assert.equal((await call(upload)).statusCode, 403)
@@ -595,7 +643,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await call(remove)).statusCode, 403)
-    assert.deepEqual(writes, ["/skill-hub/skills/upload", "/skill-hub/skills/notes"])
+    assert.deepEqual(writes, ["/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
   })
 
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
