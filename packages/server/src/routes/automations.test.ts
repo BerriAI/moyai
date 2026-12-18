@@ -30,6 +30,32 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("preserves an explicit timezone across edits and validates deliveries in that timezone", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1) })
+    const { app, scheduler, calls, close } = setup()
+    t.after(close)
+    const create = (timezone?: string) => app.inject({
+      method: "POST", url: "/api/automations",
+      payload: { name: "Daily review", prompt: "Review CI", cronExpression: "0 9 * * *", timezone },
+    })
+    assert.equal((await create("Imaginary/City")).statusCode, 400)
+    const legacy = (await create()).json().automation
+    assert.equal(legacy.timezone, null)
+    assert.equal(scheduler.nextRun(legacy.id), new Date(2026, 5, 1, 9).toISOString())
+    const created = await create("America/New_York")
+    assert.equal(created.statusCode, 201)
+    const { id } = created.json().automation
+    const renamed = await app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload: { name: "Renamed review" } })
+    assert.equal(renamed.statusCode, 200)
+    const { automation: adjusted } = renamed.json()
+    assert.equal(adjusted.timezone, "America/New_York")
+    assert.equal(scheduler.nextRun(id), "2026-06-01T13:00:00.000Z")
+    await scheduler.fire(id, adjusted.updatedAt, "too-early", new Date("2026-06-01T09:00:00Z"))
+    await scheduler.fire(id, adjusted.updatedAt, "correct-time", new Date("2026-06-01T13:00:00Z"))
+    assert.deepEqual(calls.map(call => call.operationKey), ["correct-time"])
+    assert.deepEqual(scheduleExpressions("2026-06-01T13:00:00Z", adjusted.timezone), ["0 0 9 1 6 * 2026"])
+  })
+
   it("keeps Croner second and day-of-week semantics for Temporal", () => {
     assert.deepEqual(scheduleExpressions("10 * * * * *"), ["10 * * * * * *"])
     assert.deepEqual(scheduleExpressions("5/20 * * * * *"), ["5,25,45 * * * * * *"])
