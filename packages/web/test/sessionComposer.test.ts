@@ -154,6 +154,10 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   // Idle non-bot sessions take both commands.
   submit.mock.resetCalls()
   await render(session({}))
+  await sendPrompt("!agent Custom ACP Harness")
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(notice(), /agent list is unavailable/)
+  await render(session({}), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "!agent codex")

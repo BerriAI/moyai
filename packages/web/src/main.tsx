@@ -535,6 +535,7 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice(`Using ${modelId} from the next turn.`)
       return
     }
+    if (!harnesses.length) throw new Error("The agent list is unavailable. Wait for it to load or reload the page.")
     const available = harnesses.map(h => h.id).join(", ")
     if (!command.harnessId) {
       setFeedbackNotice(`${current} Available agents: ${available}.`)

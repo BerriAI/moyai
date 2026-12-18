@@ -38,7 +38,7 @@ export const composerCommandHelp = [
  * command shows usage instead of starting one.
  */
 export function composerCommand(prompt: string, mentions?: readonly Mention[],
-  harnesses: readonly { id: string; slug: string; name: string }[] = []): ComposerCommand | undefined {
+  harnesses?: readonly { id: string; slug: string; name: string }[]): ComposerCommand | undefined {
   const trimmed = prompt.trim()
   const [keyword, ...args] = trimmed.split(/\s+/)
   if (keyword.length < 2 || (keyword[0] !== "!" && keyword[0] !== "/")) return
@@ -54,7 +54,9 @@ export function composerCommand(prompt: string, mentions?: readonly Mention[],
     return args.length <= 1 ? { action: "model", modelId: args[0] } : { action: "help" }
   }
   // Prefer the full display name before interpreting the last word as a model.
-  if (args.length >= 2) {
+  // Without the catalog, keep the complete argument so the UI can retain the draft for retry.
+  if (harnesses?.length === 0 && args.length) return { action: "agent", harnessId: args.join(" ") }
+  if (harnesses && args.length >= 2) {
     const full = findHarness(harnesses, args.join(" "))
     if (full) return { action: "agent", harnessId: full.id }
     const target = findHarness(harnesses, args.slice(0, -1).join(" "))

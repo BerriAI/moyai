@@ -189,6 +189,10 @@ export function SessionView({
         setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
         return
       }
+      if (command.action === "agent" && command.harnessId && !harnesses.length) {
+        setSubmissionError("The agent list is unavailable. Wait for it to load or reload the page.")
+        return
+      }
       if (command.action === "agent" && command.harnessId && (running || desktopBusy)
         && findHarness(harnesses, command.harnessId)?.id !== selectedHarness) {
         setSubmissionError(desktopBusy
