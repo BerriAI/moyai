@@ -361,8 +361,8 @@ describe("automation management", () => {
     assert.match(saved?.lastRunError ?? "", /bot is unavailable/)
     await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "succeeded" })
     const response = await context.app.inject({ method: "POST", url: `/api/automations/${auto.id}/run` })
-    assert.equal(response.statusCode, 400)
-    assert.match(response.json().error, /bot is unavailable/)
+    assert.equal(response.statusCode, 404)
+    assert.equal(response.json().error, "Bot not found")
     assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
 
     await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "running", lastRunSessionId: "active" })

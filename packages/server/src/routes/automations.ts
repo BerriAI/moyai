@@ -101,6 +101,7 @@ export class AutomationScheduler {
       const message = "The selected bot is unavailable. Edit this automation to choose another bot."
       await recordFailure("failed", message)
       if (background) return null
+      if (bot?.ownerId !== auto.ownerId) throw taskError(404, "Bot not found")
       throw taskError(400, message)
     }
     try {
