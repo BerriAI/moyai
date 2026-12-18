@@ -34,7 +34,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
   const root = createRoot(container)
-  cleanup.push(() => act(() => root.unmount()))
+  cleanup.push(() => act(async () => {
+    root.unmount()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }))
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
