@@ -855,15 +855,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
             additionalServers.slack = slack
-            let files
-            if (reuseFiles && pending) {
-              const attached = await pending.attached.then(result => result.attached, () => false)
-              if (attached && !pending.cancel.signal.aborted) files = pending.files
-              else await dropPreparedMcp(pending)
+            if (parsed.slackScope !== "wake") {
+              let files
+              if (reuseFiles && pending) {
+                const attached = await pending.attached.then(result => result.attached, () => false)
+                if (attached && !pending.cancel.signal.aborted) files = pending.files
+                else await dropPreparedMcp(pending)
+              }
+              controller.signal.throwIfAborted()
+              files ??= attachments.begin(slack, controller.signal)
+              if (files) additionalServers.slack_files = files
             }
-            controller.signal.throwIfAborted()
-            files ??= attachments.begin(slack, controller.signal)
-            if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
           workloadIdentity.begin(parsed.workloadIdentity)

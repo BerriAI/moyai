@@ -121,6 +121,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   slackToken: z.string().min(1).optional(),
+  slackScope: z.enum(["wake"]).optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
   // A workspace request names its reply transport. This never grants access.

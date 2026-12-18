@@ -2241,6 +2241,26 @@ describe("ACP process reuse", () => {
     assert.deepEqual(cacheOutcomes, ["miss", "hit", "config_changed"])
   })
 
+  it("restarts the cached adapter when slackScope changes and reuses it across wake turns", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const firstPid = (await messages()).at(-1)!.pid
+    await turn(bridge, { ...req, runId: "wake-1", nativeSessionId, slackScope: "wake" })
+    const wakePid = (await messages()).at(-1)!.pid
+    assert.notEqual(wakePid, firstPid)
+    await turn(bridge, { ...req, runId: "wake-2", nativeSessionId, slackScope: "wake" })
+    assert.equal((await messages()).at(-1)!.pid, wakePid)
+    const cacheOutcomes = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.acp")
+      .map(span => span.attributes["moyai.acp.cache.outcome"])
+    assert.deepEqual(cacheOutcomes, ["miss", "config_changed", "hit"])
+    await waitForExit(firstPid)
+  })
+
   it("starts and resumes in the sole checkout, falling back to the workspace when ambiguous", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
