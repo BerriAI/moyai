@@ -138,7 +138,7 @@ describe("self-service GitHub access", () => {
     assert.equal((await github.status()).canManage, false)
     assert.equal((await github.status(member.id)).canManage, false)
     const stateFrom = (url: string) => new URL(url).searchParams.get("state") ?? undefined
-    await assert.rejects(github.configureApp(member, credentials), /administrator/)
+    await assert.rejects(github.configureApp(member, credentials), /Your role does not include configuring GitHub\./)
     assert.equal(verifications, 0)
     await github.configureApp(admin, credentials)
     assert.equal(verifications, 1)

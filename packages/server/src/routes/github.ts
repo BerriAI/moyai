@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 
@@ -46,7 +47,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/status", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return github.status(user.id, user.role === "admin")
+    return github.status(user.id, can(user, "github.manage"))
   })
 
   app.get("/api/github/repositories", async (request, reply) => {
@@ -58,7 +59,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.put("/api/admin/integrations/github", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const body = z.object({
       clientId: z.string().trim().min(1).max(128),
       clientSecret: z.string().trim().min(1).max(256),

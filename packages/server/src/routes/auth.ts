@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import type { AuthOptions } from "@moyai/shared"
+import { BASELINE_PERMISSIONS, builtInPermissions, type AuthOptions } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
@@ -49,7 +49,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
     const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
-      user,
+      user: { ...user, permissions: user.permissions ?? builtInPermissions(user.role) ?? [...BASELINE_PERMISSIONS] },
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       preferredModelId: store && await preferredModel(store, directoryId(user)),

@@ -1,5 +1,7 @@
 import type {
   Approval,
+  RoleInputBody,
+  RoleView,
   Automation,
   Blueprint,
   Bot,
@@ -145,6 +147,12 @@ export const api = {
     req<{ ok: true }>("/api/settings/password", { method: "POST", body: JSON.stringify({ currentPassword, password }) }),
   listUsers: () => req<{ users: MoyaiUser[]; teamAliases: Record<string, string> }>("/api/admin/users"),
   listTeams: () => req<{ teams: TeamSummary[] }>("/api/admin/teams"),
+  listRoles: () => req<{ roles: RoleView[] }>("/api/settings/roles"),
+  createRole: (body: RoleInputBody) =>
+    req<{ role: RoleView }>("/api/admin/roles", { method: "POST", body: JSON.stringify(body) }),
+  updateRole: (id: string, body: RoleInputBody) =>
+    req<{ role: RoleView }>(`/api/admin/roles/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteRole: (id: string) => req<{ ok: true }>(`/api/admin/roles/${encodeURIComponent(id)}`, { method: "DELETE" }),
   saveTeamAlias: (teamId: string, alias: string | null) =>
     req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
       { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
