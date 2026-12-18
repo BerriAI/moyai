@@ -10,7 +10,9 @@ export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch:
     // A live correction can arrive while another replica holds the delivery lease.
     if (!raw || !watch.webMessages) return box.seal(key, watch)
     const active = box.open<Destination>(key, raw)
-    if (!active?.webMessages || active.installation !== watch.installation || active.linkId !== watch.linkId) return raw
+    if (!active?.webMessages) return raw
+    // Sharing can be renewed while messages wait. Delivery checks each one against the renewed link.
+    active.linkId = watch.linkId
     active.webMessages.push(...watch.webMessages)
     return box.seal(key, active)
   })

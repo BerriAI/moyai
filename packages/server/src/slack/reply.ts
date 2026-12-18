@@ -38,13 +38,15 @@ export interface Destination {
 // A refusal stays silent in Slack: an unverified audience must not learn that
 // a reply was withheld. Record it for the session owner and operators instead.
 export async function recordReplyRefusal(
-  store: Store, session: Pick<Session, "id">, runId: string, watch: Destination, reason: ReplyRefusal,
+  store: Store, session: Pick<Session, "id">, runId: string, watch: Destination, reason: ReplyRefusal, webMessage?: number,
 ) {
-  if (watch.refusal) return
+  // A run's answers share one notice. Each web message in it is shared or refused by itself.
+  if (watch.refusal && !webMessage) return
   const appended = await store.withSession(session.id, async tx => {
     // Each run has one destination. Serialize the check and append across workers.
     const events = await tx.listEvents(session.id, watch.cursor)
-    if (events.some(event => event.runId === runId && event.kind === "status" && event.payload.code === "reply_refused")) {
+    if (events.some(event => event.runId === runId && event.kind === "status" && event.payload.code === "reply_refused"
+      && event.payload.webMessage === webMessage)) {
       return false
     }
     await tx.appendEvent(session.id, runId, "status", {
@@ -53,6 +55,7 @@ export async function recordReplyRefusal(
         : "A Slack reply was withheld because delivery could not be authorized. The full answer stays in this session.",
       code: "reply_refused",
       reason,
+      ...(webMessage && { webMessage }),
     })
     return true
   })
@@ -228,7 +231,7 @@ export async function replyInPlace(
       if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
         watch.issue = "missing_scope"
       } else if (error instanceof WorkspaceError && error.statusCode === 403) {
-        await recordReplyRefusal(store, session, run.id, watch, refused ?? "channel_access")
+        await recordReplyRefusal(store, session, run.id, watch, refused ?? "channel_access", watch.webMessages && seq)
         return false
       } else if (error instanceof DeliveryError) {
         watch.issue = "unavailable"

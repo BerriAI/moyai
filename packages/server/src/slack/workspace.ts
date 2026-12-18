@@ -401,12 +401,13 @@ export class SlackWorkspace {
     }
   }
 
-  // Undefined when this session never synced the thread. False once its Slack profile changed.
+  // Undefined when this session never synced. False when it synced another thread or its Slack profile changed.
   private async syncsWebMessages(id: string, thread: SlackThread) {
     const sync = await webSync(this.store, this.box, id)
-    if (sync?.installation !== thread.installation || sync.target.senderId !== thread.senderId ||
-      sync.target.channel !== thread.channel || sync.target.threadTs !== thread.threadTs) return
-    return sync.linkId === await this.messages.profileId(thread.installation, thread.senderId)
+    if (!sync) return
+    return sync.installation === thread.installation && sync.target.senderId === thread.senderId &&
+      sync.target.channel === thread.channel && sync.target.threadTs === thread.threadTs &&
+      sync.linkId === await this.messages.profileId(thread.installation, thread.senderId)
   }
 
   async sessionSync(owner: Pick<AuthUser, "id" | "teamId">, id: string, input?: SlackSyncRequest): Promise<SlackSync> {
@@ -426,7 +427,7 @@ export class SlackWorkspace {
     const existing = await this.threadFor(session)
     if (existing && existing.installation !== installation) throw new WorkspaceError("Slack workspace changed. Try again.", 409)
     if (existing) {
-      // Only a thread this session synced can share again after its Slack profile changes.
+      // A session that never synced keeps its web messages private. Any other can resume sharing in its thread.
       const webMessages = await this.syncsWebMessages(id, existing)
       if (webMessages !== false) {
         return { state: "synced", url: slackDestinationUrl(workspaceId, existing.channel, existing.threadTs), webMessages: !!webMessages }

@@ -68,11 +68,14 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
     retry()
     const onVisible = () => { if (!document.hidden) retry() }
     document.addEventListener("visibilitychange", onVisible)
+    // A sync renewed in this tab changes whether web messages are shared.
+    window.addEventListener("moyai-slack-changed", retry)
     return () => {
       controller.abort()
       reader.current = undefined
       setThread(undefined)
       document.removeEventListener("visibilitychange", onVisible)
+      window.removeEventListener("moyai-slack-changed", retry)
     }
   }, [connected, sessionId, retry])
 

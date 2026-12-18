@@ -415,7 +415,9 @@ export class SlackSessionCommands {
       if (error instanceof Error && typeof statusCode === "number" && statusCode < 500) return error.message
       throw error
     }
-    const rebound = await this.messages.rebindConversation(
+    // A session continues in one Slack thread. A linked session that already has one keeps it.
+    const bound = await this.messages.conversations(installation, { id: session.userId, teamId: session.teamId })
+    const rebound = !bound.some(b => b.sessionId === linked.id && !b.conversationId.startsWith("bot-")) && await this.messages.rebindConversation(
       installation, senderId, session.userId, `${channel}:${threadTs}`, session.id, linked.id,
     )
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
