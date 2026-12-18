@@ -362,4 +362,76 @@ describe("inbound trigger verification", () => {
     const updated = await service.update("alice", legacy.id, { name: "Legacy hook renamed" })
     assert.equal(updated.webhookToken, null)
   })
+
+  it("releases scoped webhook deduplication and returns 503 when background trigger returns null", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const token = ["null", "retry", "token"].join("-")
+    let attempts = 0
+    const scheduler = {
+      schedule: async () => {},
+      unschedule: async () => {},
+      trigger: async () => {
+        attempts += 1
+        return attempts === 1 ? null : "session-retry-after-null"
+      },
+    } as unknown as AutomationScheduler
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-null-retry",
+      name: "Null retry hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      webhookToken: token,
+      prompt: "Handle event",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    const app = Fastify()
+    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    await app.ready()
+    try {
+      const first = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(first.statusCode, 503)
+      assert.equal(first.json().ok, false)
+
+      const second = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(second.statusCode, 200)
+      assert.equal(second.json().deduplicated, false)
+      assert.deepEqual(second.json().triggeredSessions, ["session-retry-after-null"])
+    } finally { await app.close() }
+  })
+
+  it("merges partial triggerFilter updates instead of dropping existing constraints", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const scheduler = { schedule: async () => {}, unschedule: async () => {}, trigger: async () => null } as unknown as AutomationScheduler
+    const auto = AutomationSchema.parse({
+      id: "auto-filter-merge",
+      name: "Filtered hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "slack",
+      triggerFilter: { channelId: "C123", eventType: "app_mention" },
+      prompt: "Triage",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+    await store.upsertAutomation(auto)
+    const service = new AutomationService(config, store, scheduler)
+    const updated = await service.update("alice", auto.id, { triggerFilter: { textContains: "urgent" } })
+    assert.deepEqual(updated.triggerFilter, { channelId: "C123", eventType: "app_mention", textContains: "urgent" })
+    const cleared = await service.update("alice", auto.id, { triggerFilter: null })
+    assert.equal(cleared.triggerFilter, null)
+  })
 })

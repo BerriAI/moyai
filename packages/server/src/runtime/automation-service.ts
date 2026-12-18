@@ -185,7 +185,12 @@ export class AutomationService {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
-    const merged: Automation = { ...current, ...parsed.data, updatedAt: revision }
+    const triggerFilter = parsed.data.triggerFilter === undefined
+      ? current.triggerFilter
+      : parsed.data.triggerFilter === null
+        ? null
+        : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
+    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = {

@@ -298,8 +298,7 @@ export function registerIntegrationRoutes(
           randomUUID(),
       )
 
-      const deliveryKey = parsedProvider.data === "webhook" ? `hook:webhook:${deliveryId}` : deliveryId
-      const isNew = await store.recordWebhookDelivery(deliveryKey, parsedProvider.data)
+      const isNew = await store.recordWebhookDelivery(deliveryId, parsedProvider.data)
       const activeSpan = trace.getActiveSpan()
       activeSpan?.setAttributes({
         "moyai.hook.provider": parsedProvider.data,
@@ -353,11 +352,20 @@ export function registerIntegrationRoutes(
       }
       try {
         const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+        if (!sessionId) {
+          await store.deleteWebhookDelivery(deliveryKey)
+          return reply.status(503).send({
+            ok: false,
+            deduplicated: false,
+            deliveryId: rawDelivery,
+            triggeredSessions: [],
+          })
+        }
         return {
           ok: true,
           deduplicated: false,
           deliveryId: rawDelivery,
-          triggeredSessions: sessionId ? [sessionId] : [],
+          triggeredSessions: [sessionId],
         }
       } catch (error) {
         await store.deleteWebhookDelivery(deliveryKey)
