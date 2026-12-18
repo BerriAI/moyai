@@ -56,7 +56,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { acpPeerToken, internalMcpAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -1719,12 +1719,15 @@ export class SessionOrchestrator {
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.skills) secrets.push(access.skills.token)
-    const delegationPayload = userId && ((session.isBotChat && bot?.maxChildSessions && userId === session.userId) || repositories.promptPrefix)
-      ? delegationAccess(this.config, run.id) : undefined
+    const toolBinding = session.sandboxId && userId ? {
+      sessionId, runId: run.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    } : undefined
+    const delegationPayload = toolBinding && ((session.isBotChat && bot?.maxChildSessions && userId === session.userId) || repositories.promptPrefix)
+      ? internalMcpAccess(this.config, "delegation", toolBinding) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
-    const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
+    const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const orchestration = userId && userId === session.userId ? orchestrationAccess(this.config, run.id) : undefined
+    const orchestration = toolBinding && userId === session.userId ? internalMcpAccess(this.config, "orchestration", toolBinding) : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)

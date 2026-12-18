@@ -8,8 +8,9 @@ import type { Store } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { createServer } from "../index.js"
-import { acpPeerToken, orchestrationAccess } from "../runtime/delegation-access.js"
+import { acpPeerToken, internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 
 function fixture(mode = "dev", endpoints: string[] = []) {
   return createServer({
@@ -26,7 +27,8 @@ function fixture(mode = "dev", endpoints: string[] = []) {
 }
 
 async function activeRun(store: Store, sessionId: string, id: string) {
-  const session = (await store.getSession(sessionId))!
+  const original = (await store.getSession(sessionId))!
+  const session = original.sandboxId ? original : (await store.updateSession(sessionId, { sandboxId: `sbx-${sessionId}`, writerEpoch: 1 }))!
   await store.createRun({
     id,
     sessionId,
@@ -50,14 +52,19 @@ type ToolResult = { isError?: boolean; content: Array<{ type: string; text: stri
 
 function toolCaller(
   app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> },
-  config: ReturnType<typeof loadConfig>,
+  config: ReturnType<typeof loadConfig>, store: Store,
 ) {
   return async (runId: string, token: string | undefined, name: string, args: Record<string, unknown> = {}) => {
+    const run = token === undefined ? await store.getRun(runId) : undefined
+    const authorization = token ?? internalMcpAccess(config, "orchestration", {
+      runId, sessionId: run?.sessionId ?? "missing", userId: run?.initiatorUserId ?? "alex",
+      writerEpoch: run?.writerEpoch ?? 1, sandboxId: run?.sandboxId ?? "sbx-missing",
+    }).token
     const response = await app.inject({
       method: "POST",
       url: `/api/internal/orchestration/${runId}`,
       headers: {
-        authorization: `Bearer ${token ?? orchestrationAccess(config, runId).token}`,
+        authorization: `Bearer ${authorization}`,
         accept: "application/json, text/event-stream",
       },
       payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
@@ -75,12 +82,47 @@ function parseJson(result: ToolResult | undefined) {
 }
 
 describe("control plane orchestration MCP", () => {
+  for (const kind of ["orchestration", "session-lookup", "delegation"] as const) {
+    it(`fences ${kind} by principal, sandbox, writer epoch, and expiry`, async t => {
+      const { app, store, orchestrator, config, close } = await fixture()
+      t.after(close)
+      const session = await orchestrator.createSession({ userId: "alex" })
+      const runId = "run-fenced"
+      await activeRun(store, session.id, runId)
+      const binding = { runId, sessionId: session.id, userId: "alex", sandboxId: `sbx-${session.id}`, writerEpoch: 1 }
+      const { url, token } = internalMcpAccess(config, kind, binding)
+      const call = (bearer = token, target = url) => app.inject({
+        method: "POST", url: target,
+        headers: { authorization: `Bearer ${bearer}`, accept: "application/json, text/event-stream" },
+        payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      })
+      assert.equal((await call()).statusCode, 200)
+      const otherKind = kind === "delegation" ? "session-lookup" : "delegation"
+      assert.equal((await call(token, internalMcpAccess(config, otherKind, binding).url)).statusCode, 401)
+      const foreign = internalMcpAccess(config, kind, { ...binding, userId: "sam" }).token
+      assert.equal((await call(foreign)).statusCode, 403)
+      const clock = t.mock.method(Date, "now", () => new Date().getTime() - RUN_CREDENTIAL_TTL_MS - 1)
+      const expired = internalMcpAccess(config, kind, binding).token
+      clock.mock.restore()
+      assert.equal((await call(expired)).statusCode, 403)
+      for (const patch of [{ sandboxId: "sbx-new" }, { writerEpoch: 2 }]) {
+        await store.updateSession(session.id, patch)
+        assert.equal((await call()).statusCode, 403)
+        await store.updateSession(session.id, { sandboxId: binding.sandboxId, writerEpoch: binding.writerEpoch })
+        await store.updateRun(runId, patch)
+        assert.equal((await call()).statusCode, 403)
+        await store.updateRun(runId, { sandboxId: binding.sandboxId, writerEpoch: binding.writerEpoch })
+      }
+      assert.equal((await call()).statusCode, 200)
+    })
+  }
+
   it("enforces run-scoped bearer auth without browser cookies in proxy mode", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
     const session = await orchestrator.createSession({ userId: "alex", title: "Parent" })
     await activeRun(store, session.id, "run-auth")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
 
     assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
@@ -91,7 +133,7 @@ describe("control plane orchestration MCP", () => {
   it("supports session CRUD, ACP endpoint discovery, ownership scoping, and bot delegation", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
 
     const parent = await orchestrator.createSession({ userId: "alex", title: "Orchestrator" })
     const foreign = await orchestrator.createSession({ userId: "sam", title: "Foreign" })
@@ -234,7 +276,7 @@ describe("control plane orchestration MCP", () => {
 
     const parent = await orchestrator.createSession({ userId: "alex", title: "Parent Orchestrator" })
     await activeRun(store, parent.id, "run-parent")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
 
     // Parent creates and starts a child session
     const created = parseJson((await call("run-parent", undefined, "create_session", {
@@ -271,7 +313,7 @@ describe("control plane orchestration MCP", () => {
 
     const parent = await orchestrator.createSession({ userId: "alex", title: "Idempotent Parent" })
     await activeRun(store, parent.id, "run-idempotent-parent")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
 
     // 1. Concurrent promptless retries with the same operationKey create only one child
     const [p1, p2] = await Promise.all([
@@ -412,7 +454,7 @@ describe("bot child sessions", () => {
       const { run } = await orchestrator.startTurn({ userId, sessionId: parent.id, interactive: true, prompt: "Check schema",
         initiator: { source: "web", userId } })
       await wait(() => pending.has(run.id))
-      const call = toolCaller(app, config)
+      const call = toolCaller(app, config, store)
       const invoke = (name: string, args: Record<string, unknown>) => call(run.id, undefined, name, args)
       const prompt = "Check constraints"
       const create = () => mode === "prepared"
@@ -488,7 +530,7 @@ describe("bot child sessions", () => {
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Chat", maxChildSessions: 0 } })).json().bot
     const chat = await orchestrator.createSession({ userId: bot.ownerId, isBotChat: true, botId: bot.id })
     await activeRun(store, chat.id, "parent")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
     for (const args of [{ title: "Deferred" }, { prompt: "Now" }]) {
       assert.equal((await call("parent", undefined, "create_session", args)).result?.isError, true)
     }
@@ -501,7 +543,7 @@ describe("session scheduling tools", () => {
     it(`resumes the same ${kind} once after a busy period with no interactive grants`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
       t.after(close)
-      const call = toolCaller(app, config)
+      const call = toolCaller(app, config, store)
       const userId = "user-dev"
       const other = await orchestrator.createSession({ userId })
       const session = kind === "bot" ? (await app.inject({
@@ -572,7 +614,7 @@ describe("session scheduling tools", () => {
     t.after(close)
     const session = await orchestrator.createSession({ userId: "user-dev" })
     await activeRun(store, session.id, "watching")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
     const repository = "example/project", prNumber = 42, headSha = "a".repeat(40)
     const watch = (event: string, extra = {}) => call("watching", undefined, "watch", {
       event, prompt: "Report the latest result", repository, prNumber, ...extra,

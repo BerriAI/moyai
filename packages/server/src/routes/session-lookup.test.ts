@@ -4,7 +4,7 @@ import pg from "pg"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
-import { sessionLookupAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
@@ -19,22 +19,29 @@ function fixture(mode = "dev") {
 }
 
 async function activeRun(store: Store, sessionId: string, id: string) {
+  const original = (await store.getSession(sessionId))!
+  const session = original.sandboxId ? original : (await store.updateSession(sessionId, { sandboxId: `sbx-${sessionId}`, writerEpoch: 1 }))!
   await store.createRun({
-    initiatorUserId: (await store.getSession(sessionId))!.userId, initiatorSource: "web",
+    initiatorUserId: session.userId, initiatorSource: "web",
     id, sessionId, operationKey: `op-${id}`, status: "running", prompt: "inspect", harnessId: "claude-code",
-    modelId: "example", sandboxId: null, writerEpoch: 1, traceId: null, error: null,
+    modelId: "example", sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, traceId: null, error: null,
     startedAt: new Date().toISOString(), finishedAt: null,
   })
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
 
-function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> }, config: ReturnType<typeof loadConfig>) {
+function toolCaller(app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> }, config: ReturnType<typeof loadConfig>, store: Store) {
   return async (runId: string, token: string | undefined, name: string, args: Record<string, unknown>) => {
+    const run = token === undefined ? await store.getRun(runId) : undefined
+    const authorization = token ?? internalMcpAccess(config, "session-lookup", {
+      runId, sessionId: run?.sessionId ?? "missing", userId: run?.initiatorUserId ?? "alex",
+      writerEpoch: run?.writerEpoch ?? 1, sandboxId: run?.sandboxId ?? "sbx-missing",
+    }).token
     const response = await app.inject({
       method: "POST", url: `/api/internal/session-lookup/${runId}`,
       headers: {
-        authorization: `Bearer ${token ?? sessionLookupAccess(config, runId).token}`,
+        authorization: `Bearer ${authorization}`,
         accept: "application/json, text/event-stream",
       },
       payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
@@ -49,7 +56,7 @@ describe("session lookup MCP", () => {
     t.after(close)
     const session = await orchestrator.createSession({ userId: "alex", title: "Notes" })
     await activeRun(store, session.id, "run-protected")
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
     assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await call("run-protected", "wrong", "search_sessions", {})).statusCode, 401)
     assert.equal((await call("run-protected", undefined, "search_sessions", {})).statusCode, 200)
@@ -58,7 +65,7 @@ describe("session lookup MCP", () => {
   it("scopes search and reads to the calling session's owner and requires an active interactive run", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
 
     const mine = await orchestrator.createSession({ userId: "alex", title: "Fix kubernetes deploy" })
     const other = await orchestrator.createSession({ userId: "alex", title: "Investigate flaky tests" })
@@ -70,7 +77,9 @@ describe("session lookup MCP", () => {
 
     // Authentication: a bad token and a token for a different run are rejected before any lookup.
     assert.equal((await call("run-mine", "wrong-token", "search_sessions", {})).statusCode, 401)
-    assert.equal((await call("run-mine", sessionLookupAccess(config, "run-other").token, "search_sessions", {})).statusCode, 401)
+    assert.equal((await call("run-mine", internalMcpAccess(config, "session-lookup", {
+      runId: "run-other", sessionId: foreign.id, userId: foreign.userId, sandboxId: "sbx-other", writerEpoch: 1,
+    }).token, "search_sessions", {})).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "search_sessions", {})).statusCode, 403)
 
     // Listing without a query returns only the owner's sessions.
@@ -127,7 +136,7 @@ describe("session lookup MCP", () => {
   it("hands interactive turns a working lookup endpoint and withholds it from automatic turns", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    const call = toolCaller(app, config)
+    const call = toolCaller(app, config, store)
     const turns: RunnerTurnRequest[] = []
     const lookups: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {

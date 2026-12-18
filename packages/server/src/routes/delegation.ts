@@ -6,18 +6,19 @@ import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
-import { validDelegation } from "../runtime/delegation-access.js"
+import { activeCredentialGrant } from "../credentials/broker.js"
+import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validDelegation(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt ||
-        !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const parent = await store.getSession(run.sessionId)
+    const grant = internalMcpGrant(config, "delegation", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: parent } = live
     if (!parent || !run.initiatorUserId) return reply.code(403).send()
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })

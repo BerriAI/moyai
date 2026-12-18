@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -267,7 +267,9 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(internalConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/gateway/v1")
-    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(internalConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
     const uploadUrl = await createCheckpointStorage(internalConfig).getUploadUrl("sess-1/cp.tar.gz")
     assert.ok(uploadUrl.startsWith("http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/checkpoints/"))
   })
@@ -282,6 +284,8 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(fallbackConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "https://moyai.example.test/api/internal/gateway/v1")
-    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(fallbackConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "https://moyai.example.test/api/internal/delegation/run-1")
   })
 })

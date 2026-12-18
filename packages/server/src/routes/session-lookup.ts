@@ -6,7 +6,8 @@ import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { botContext } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
-import { validSessionLookup } from "../runtime/delegation-access.js"
+import { activeCredentialGrant } from "../credentials/broker.js"
+import { internalMcpGrant } from "../runtime/delegation-access.js"
 
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
@@ -41,10 +42,11 @@ function listedSession(session: Session, callerSessionId: string) {
 export function registerSessionLookup(app: FastifyInstance, config: AppConfig, store: Store) {
   app.post<{ Params: { runId: string } }>("/api/internal/session-lookup/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validSessionLookup(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const caller = await store.getSession(run.sessionId)
+    const grant = internalMcpGrant(config, "session-lookup", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal
       || (caller.botId && !(await botContext(store, caller))?.personal)) return reply.code(403).send()

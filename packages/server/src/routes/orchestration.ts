@@ -6,7 +6,8 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
+import { activeCredentialGrant } from "../credentials/broker.js"
+import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { hookVerificationRequired } from "./integrations.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -94,10 +95,11 @@ export function registerOrchestration(
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validOrchestration(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const caller = await store.getSession(run.sessionId)
+    const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
 

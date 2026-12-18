@@ -4,7 +4,7 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
 import { botAvatarPresets, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
@@ -161,8 +161,9 @@ describe("bot customization and delegation", () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.ok((await store.getRun(runId))?.finishedAt)
     const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
-    assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
-    assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+    const binding = { runId, sessionId: alex.id, userId: alex.userId, sandboxId: "sbx-alex", writerEpoch: 1 }
+    assert.equal((await tool(internalMcpAccess(config, "delegation", { ...binding, runId: "another-run" }).token)).statusCode, 401)
+    assert.equal((await tool(internalMcpAccess(config, "delegation", binding).token)).statusCode, 403)
   })
 
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {

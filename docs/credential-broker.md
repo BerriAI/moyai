@@ -52,6 +52,8 @@ sequenceDiagram
 
 ## Residual risk
 
+Non-owner participants cannot use orchestration. Its write tools create or steer sessions and schedule wakes relative to the caller session; granting them to a participant requires separating that authority from the shared thread owner's session. Session lookup still queries the linked run initiator's own sessions.
+
 The workspace persists by design. In the sandbox image the runner uses UID 1000 and the harness uses UID 1001. On principal changes the runner waits for all processes of the agent UID to stop, then wipes its private home before starting the next harness. The sandbox needs an isolated PID namespace and must allow the root-owned runner helper to switch UIDs. A failed reset aborts the next turn. Arbitrary code can still copy a secret into the group-writable workspace, transform it to evade redaction, or send it over the network. Only use personal secrets with trusted workspaces and participants.
 
 Slack data access uses the workspace bot and validates the linked principal and the permitted audience; delivery still uses the session's original destination. System/unlinked turns on account-based gateway deployments require a service model credential; that access does not grant personal MCP tools. Review-trigger attribution for non-owner PRs and end-to-end product-dev verification remain open.
