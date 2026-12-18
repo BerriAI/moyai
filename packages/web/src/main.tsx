@@ -44,7 +44,6 @@ const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 const defaultBoardScope: BoardScope = { kind: "view", view: "all" }
-const emptyFolders: SessionFolder[] = []
 
 function replaceRouteUrl(url: string) {
   if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
@@ -78,8 +77,8 @@ function App({ account, onAccountChange }: {
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [loadedFolders, setFolders] = React.useState<SessionFolder[]>()
-  const folders = loadedFolders ?? emptyFolders
+  const [folders, setFolders] = React.useState<SessionFolder[]>([])
+  const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -237,9 +236,9 @@ function App({ account, onAccountChange }: {
 
   React.useLayoutEffect(() => {
     const current = routeRef.current
-    const resolved = resolveBoardRoute(current, loadedFolders)
+    const resolved = resolveBoardRoute(current, foldersLoaded ? folders : undefined)
     if (resolved !== current) navigate(resolved, { replace: true })
-  }, [loadedFolders, navigate, route])
+  }, [folders, foldersLoaded, navigate, route])
 
   React.useEffect(() => {
     const onPopState = () => {
@@ -289,6 +288,7 @@ function App({ account, onAccountChange }: {
         accept,
         (nextSessions, nextFolders) => {
           setFolders(nextFolders)
+          setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(nextSessions)
           onSessionsAppliedRef.current?.()
@@ -774,6 +774,10 @@ function App({ account, onAccountChange }: {
               void refreshSessions().catch(() => {})
             }}
             onOrganized={() => refreshSessions().catch(() => {})}
+            onFolderCreated={folder => {
+              setFolders(current => current.some(item => item.id === folder.id) ? current : [...current, folder])
+              void refreshSessions().catch(() => {})
+            }}
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />

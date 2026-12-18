@@ -349,7 +349,7 @@ function NewTaskDialog({
   modelsLoading: boolean
   modelError: string
   signedIn: boolean
-  onFolderCreated: () => Promise<void>
+  onFolderCreated: (folder: SessionFolder) => void
   onCreated: (session: Session, folderCreated: boolean) => Promise<void>
 }) {
   const [prompt, setPrompt] = React.useState("")
@@ -416,7 +416,7 @@ function NewTaskDialog({
         setPendingFolder(saved.folder)
         setFolderChoice(saved.folder.id)
         setNewFolderName("")
-        void onFolderCreated().catch(() => {})
+        onFolderCreated(saved.folder)
       }
       const created = await api.createSession({
         prompt: prompt.trim(),
@@ -551,6 +551,7 @@ export function KanbanBoard({
   onClearFilters,
   onOpenSession,
   onOrganized,
+  onFolderCreated,
   onAction,
   onDeleteSession,
 }: {
@@ -572,6 +573,7 @@ export function KanbanBoard({
   onClearFilters: () => void
   onOpenSession: (id: string) => void
   onOrganized: () => Promise<void>
+  onFolderCreated: (folder: SessionFolder) => void
   onAction: (action: OrganizationAction) => void
   onDeleteSession: (session: Session) => void
 }) {
@@ -803,7 +805,7 @@ export function KanbanBoard({
         modelsLoading={modelsLoading}
         modelError={modelError}
         signedIn={signedIn}
-        onFolderCreated={onOrganized}
+        onFolderCreated={onFolderCreated}
         onCreated={async (session, folderCreated) => {
           setStartedTask(session)
           if (folderCreated && session.folderId) {
