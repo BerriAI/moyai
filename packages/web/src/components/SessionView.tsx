@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import { SessionCredentials } from "./Credentials"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
@@ -58,6 +59,7 @@ interface SessionViewProps {
   onSelectSession: (id: string) => void
   onViewBots: () => void
   pendingSkill?: SkillRef
+  credentialsEnabled?: boolean
   mentionsEnabled: boolean
   allowToolChoice?: boolean
   onOpenSlackSettings?: () => void
@@ -100,7 +102,7 @@ export function SessionView({
   onSelectSession,
   onViewBots,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings,
+  credentialsEnabled, mentionsEnabled, allowToolChoice, onOpenSlackSettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -335,6 +337,7 @@ export function SessionView({
     </section>
   )
 
+  const canAttach = credentialsEnabled && !session.botId && !session.taskKey && !session.parentSessionId && !session.automationId
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const childSessions = sessions
     .filter(item => item.parentSessionId === session.id)
@@ -429,6 +432,7 @@ export function SessionView({
               </div>
               <p>{backlogDraft.content}</p>
             </section>}
+            {canAttach && <SessionCredentials key={session.id} session={session.id} running={running} />}
             {composer}
           </div>
         </div>

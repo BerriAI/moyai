@@ -779,6 +779,7 @@ function App({ account, onAccountChange }: {
             onViewBots={() => selectTab("bots")}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setPendingSkillState(null)}
+            credentialsEnabled={account?.credentialsEnabled}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}

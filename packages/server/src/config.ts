@@ -153,6 +153,8 @@ const ConfigSchema = z.object({
   // AI Gateway (LiteLLM default)
   litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
   litellmApiUrl: z.string().optional(),
+  /** Hosts a sandbox may always reach. Setting it turns on the OpenSandbox credential proxy with every other host denied. */
+  credentialEgress: z.array(z.string().regex(/^(?:\*\.)?[a-z0-9.-]+$/)).optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
   gatewayLoginRegistration: z.string().optional(),
@@ -339,6 +341,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    credentialEgress: env.MOYAI_CREDENTIAL_EGRESS?.split(",").map(s => s.trim().toLowerCase()).filter(Boolean),
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,

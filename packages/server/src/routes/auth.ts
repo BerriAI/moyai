@@ -23,11 +23,12 @@ export interface AuthRouteOptions {
   accounts?: Accounts
   sso?: SsoConfiguration
   skillsEnabled?: boolean
+  credentialsEnabled?: boolean
   gatewaySettings?: GatewaySettings
   store?: Store
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, credentialsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -51,6 +52,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     return {
       user,
       directoryId: account?.id ?? null,
+      credentialsEnabled,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       preferredModelId: store && await preferredModel(store, directoryId(user)),
       signIn,

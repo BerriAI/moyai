@@ -56,7 +56,8 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
+import { SessionCredentials, supportsCredentials } from "./credential-attachments.js"
+import { acpPeerToken, credentialAccess, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -93,6 +94,8 @@ interface TurnInput {
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
   followup?: boolean
+  /** Queue only while this run is still the session's latest, so a continuation of it never lands behind a newer turn. */
+  follows?: string
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
@@ -344,6 +347,7 @@ export class SessionOrchestrator {
   private readonly preparationKey?: ReturnType<typeof bindSigningKey>
   private readonly durable?: PostgresStore
   private readonly box: SecretBox
+  readonly credentials?: SessionCredentials
   private readonly bus = new EventEmitter()
   private readonly harnesses = new Map<string, HarnessEntry>(
     DEFAULT_HARNESSES.map((h) => [h.id, h]),
@@ -369,6 +373,7 @@ export class SessionOrchestrator {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
+    this.credentials = gateway.credentials && new SessionCredentials(store, gateway.credentials, config.sessionSecret, sandboxes)
     this.box = new SecretBox(config.sessionSecret)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
@@ -1021,6 +1026,7 @@ export class SessionOrchestrator {
       await this.checkUploadRetry(store, existing, params)
       return { run: existing, event: undefined, actor: undefined, deduplicated: true }
     }
+    if (params.follows && (await store.listRuns(session.id))[0]?.id !== params.follows) throw new SessionBusy()
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
@@ -1766,6 +1772,14 @@ export class SessionOrchestrator {
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
+    // Only the owner's own interactive turn can ask for or use the credentials attached to the session.
+    // Any other turn in the session starts with them taken out of the sandbox, or does not start.
+    const services = !this.credentials || !supportsCredentials(session) ? undefined
+      : allowTools && !source && userId === session.userId
+        ? await this.credentials.begin(session, run.id).catch(() => console.warn("Credentials are unavailable for this turn"))
+        : await this.credentials.withhold(session)
+    const credentialEndpoint = services ? { ...credentialAccess(this.config, run.id), services } : undefined
+    if (credentialEndpoint) secrets.push(credentialEndpoint.token)
     // Every session (top-level, child, and bot) gets the orchestration MCP and a peer ACP token for parity.
     const orchestration = orchestrationAccess(this.config, run.id)
     secrets.push(orchestration.token)
@@ -1800,7 +1814,7 @@ export class SessionOrchestrator {
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation: delegationPayload, sessionLookup, credentialAccess: credentialEndpoint, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [
@@ -2451,7 +2465,9 @@ export class SessionOrchestrator {
       throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
     }
     if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
-    return this.store.deleteSession(sessionId)
+    const deleted = await this.store.deleteSession(sessionId)
+    if (deleted) await this.credentials?.clear(session).catch(() => console.warn("Session credentials will expire instead of being deleted now"))
+    return deleted
   }
 
   async sendQueuedTurnNow(sessionId: string, activeRunId: string, queuedRunId: string): Promise<boolean> {

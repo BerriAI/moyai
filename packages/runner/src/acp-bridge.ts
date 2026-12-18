@@ -2094,6 +2094,9 @@ export class AcpBridge {
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
                     req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
+                    req.additionalServers?.credentials && entry.capabilities?.mcpCapabilities?.http ?
+                      "Use request_credential when a registered service needs authentication. Never ask for a token in chat. " +
+                      "If pending, end the turn for the owner's private decision. Respect a skip or denial." : null,
                     req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [

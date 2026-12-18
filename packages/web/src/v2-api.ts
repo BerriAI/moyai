@@ -1,5 +1,7 @@
 import type {
   Approval,
+  CredentialRequest,
+  CredentialView,
   Automation,
   Blueprint,
   Bot,
@@ -125,11 +127,19 @@ function slackChanged<T>(result: T) {
   return result
 }
 
+const credentialsPath = (session?: string) => session ? `/api/sessions/${encodeURIComponent(session)}/credentials` : "/api/credentials"
+
 export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
   return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`)
 }
 
 export const api = {
+  credentials: (session?: string) => req<CredentialView>(credentialsPath(session)),
+  pendingCredential: (session: string) => req<{ request?: CredentialRequest; attachedCount: number }>(`${credentialsPath(session)}?pending=true`),
+  attachCredential: (session: string, data: object) => req(credentialsPath(session), { method: "POST", body: JSON.stringify(data) }),
+  removeCredential: (session: string, id?: string) => req(credentialsPath(session) + (id ? `/${id}` : ""), { method: "DELETE" }),
+  deleteCredential: (id: string) => req(`/api/credentials/${id}`, { method: "DELETE" }),
+  rotateCredential: (id: string, value: string) => req(`/api/credentials/${id}`, { method: "PATCH", body: JSON.stringify({ value }) }),
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
