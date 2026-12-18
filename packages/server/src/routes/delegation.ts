@@ -12,6 +12,15 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
 
+const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
+const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+
+function pushRequestErrorCode(error: unknown) {
+  if (error instanceof Error && "code" in error && typeof error.code === "string" && prErrorCodes.has(error.code)) {
+    return error.code
+  }
+}
+
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
@@ -43,13 +52,17 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         const result = await sessions.openPullRequestFromRun(run, parsed)
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
-        const accessError = error instanceof GitHubAccessError
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: accessError ? `HTTP ${error.statusCode}` : "Unexpected pull request error",
-        })
-        const message = accessError ? error.message : "Could not open the pull request. Try again."
-        return { isError: true, content: [{ type: "text", text: message }] }
+        if (error instanceof GitHubAccessError) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
+          return { isError: true, content: [{ type: "text", text: error.message }] }
+        }
+        const className = error instanceof Error ? error.constructor?.name : "NonError"
+        const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
+        const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
+        const message = `Unexpected pull request error (${name})`
+        span.setStatus({ code: SpanStatusCode.ERROR, message })
+        span.recordException({ name, message: code ? `${message}: ${code}` : message })
+        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
       }
     }))
 

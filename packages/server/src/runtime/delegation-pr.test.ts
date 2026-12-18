@@ -271,6 +271,44 @@ it("traces MCP pull request failures before push and on push conflict without ch
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, reason, undefined])
 })
 
+it("records a filtered exception for an unexpected MCP pull request failure", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const { config, sessions, run, store, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+
+  const privateDetail = randomBytes(32).toString("hex")
+  const getSession = store.getSession.bind(store)
+  let reads = 0
+  t.mock.method(store, "getSession", async (id: string) => {
+    if (++reads > 1) throw new TypeError(privateDetail, { cause: Object.assign(new Error(privateDetail), { code: "ECONNREFUSED" }) })
+    return getSession(id)
+  })
+  const { token, url } = delegationAccess(config, run.id)
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json().result, {
+    isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }],
+  })
+  const span = exporter.getFinishedSpans().find(span => span.name === "moyai.open_pull_request")
+  assert.ok(span)
+  assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: "Unexpected pull request error (TypeError)" })
+  const event = span.events.find(event => event.name === "exception")
+  assert.deepEqual(event?.attributes, {
+    "exception.type": "TypeError", "exception.message": "Unexpected pull request error (TypeError): ECONNREFUSED",
+  })
+  assert.ok(!JSON.stringify({ status: span.status, events: span.events }).includes(privateDetail))
+})
+
 it("opens a browser PR during a running turn only for the selected commit", async t => {
   const { sessions, session, pushBodies, runnerServer } = await setup()
   t.after(() => { runnerServer.close() })
