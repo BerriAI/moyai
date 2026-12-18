@@ -202,7 +202,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const decisions = new Map<string, boolean>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
-  let preparedMcp: { binding: AttachBinding; slackToken: string; files: ReturnType<typeof attachments.begin>;
+  let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
     attached: Promise<{ attached: boolean; servers: string[] }>;
     expiry: ReturnType<typeof setTimeout>; cancel: AbortController } | undefined
   const matchesAttach = (a: AttachBinding, b: AttachBinding) =>
@@ -302,20 +302,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         (state.sessionId !== null && state.sessionId !== body.sessionId) || state.writerEpoch > body.writerEpoch) {
       return { attached: false, servers: [] }
     }
-    if (typeof body.slackToken !== "string" || !body.slackToken) {
+    const slackToken = typeof body.slackToken === "string" && body.slackToken ? body.slackToken : undefined
+    const gatewayMcpToken = typeof body.gatewayMcpToken === "string" && body.gatewayMcpToken ? body.gatewayMcpToken : undefined
+    if (body.slackToken !== undefined && !slackToken) {
       return reply.status(400).send({ error: "Invalid Slack grant" })
     }
-    const slack = slackServer(body.slackToken)
-    if (!slack) return { attached: false, servers: [] }
+    if (!slackToken && !gatewayMcpToken) {
+      return reply.status(400).send({ error: "Invalid MCP attach grants" })
+    }
+    const slack = slackToken ? slackServer(slackToken) : undefined
+    if (slackToken && !slack) return { attached: false, servers: [] }
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     const cancel = new AbortController()
-    const files = attachments.begin(slack, cancel.signal)
+    const files = slack ? attachments.begin(slack, cancel.signal) : undefined
     const pending = {
-      binding, slackToken: body.slackToken, files, cancel,
+      binding, slackToken, files, cancel,
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken: typeof body.gatewayMcpToken === "string" ? body.gatewayMcpToken : undefined,
+        gatewayMcpToken,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
