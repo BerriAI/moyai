@@ -139,6 +139,10 @@ spec:
               {{- end }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            {{- with .Values.a2a.advertisedBaseUrl }}
+            - name: MOYAI_A2A_ADVERTISED_BASE_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.runnerBind.existingSecret }}
             - name: MOYAI_RUNNER_BIND_PRIVATE_KEY
               valueFrom:

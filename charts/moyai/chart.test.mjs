@@ -24,6 +24,12 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("renders the advertised A2A base URL only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
+  assert.match(renderDeployment(["a2a.advertisedBaseUrl=http://moyai.internal:8787"]),
+    /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
+})
+
 it("renders default and operator-configured gateway attribution", () => {
   assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
   assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)

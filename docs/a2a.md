@@ -19,6 +19,8 @@ agents:
 
 Clients then call `POST <LITELLM_BASE_URL>/a2a/moyai` with a LiteLLM virtual key, or with a JWT when the gateway has [JWT authentication](https://docs.litellm.ai/docs/proxy/token_auth) enabled. LiteLLM authenticates the caller and forwards the JSON-RPC request to Moyai with the shared secret.
 
+The card advertises Moyai's public URL by default. If your gateway cannot reach that URL, set Helm's `a2a.advertisedBaseUrl` (or `MOYAI_A2A_ADVERTISED_BASE_URL` outside Helm) to an HTTP or HTTPS base URL the gateway can reach, such as the Kubernetes service URL. Set the base only, without the `/a2a/bots/<botId>` suffix. Set the gateway's registration URL to a reachable bot URL too: the gateway uses registration for card discovery and the card's advertised URL to send requests. The override does not change Moyai's browser URL.
+
 ## Supported methods
 
 - `message/send` starts a background task for the bot from the message's text parts and returns a task whose id is the Moyai session id. Resending the same `messageId` returns the existing task instead of starting a new one. Continuing an existing task (`message.taskId`) is not supported.

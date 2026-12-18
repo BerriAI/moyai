@@ -74,15 +74,29 @@ describe("a2a routes", () => {
     const store = new MemoryStore()
     await store.upsertBot(bot())
     await store.upsertBot(bot({ id: "bot-2", name: "Off", enabled: false }))
-    const server = app(store)
+    const server = app(store, { env: { ...secretEnv, MOYAI_PUBLIC_URL: "https://moyai.example.test/" } })
     const card = await server.inject({ method: "GET", url: "/a2a/bots/bot-1/.well-known/agent-card.json", headers: bearer })
     assert.equal(card.statusCode, 200)
     const body = card.json()
     assert.equal(body.name, "Fixer")
     assert.ok(body.url.endsWith("/a2a/bots/bot-1"))
+    assert.equal(body.url, "https://moyai.example.test/a2a/bots/bot-1")
     assert.equal(body.capabilities.streaming, false)
     const disabled = await server.inject({ method: "GET", url: "/a2a/bots/bot-2/.well-known/agent-card.json", headers: bearer })
     assert.equal(disabled.statusCode, 404)
+  })
+
+  it("advertises the configured A2A URL instead of the public URL", async () => {
+    const store = new MemoryStore()
+    await store.upsertBot(bot())
+    const server = app(store, { env: {
+      ...secretEnv,
+      MOYAI_PUBLIC_URL: "https://moyai.example.test",
+      MOYAI_A2A_ADVERTISED_BASE_URL: "http://moyai.internal:8787/",
+    } })
+    const card = await server.inject({ method: "GET", url: "/a2a/bots/bot-1/.well-known/agent-card.json", headers: bearer })
+    assert.equal(card.statusCode, 200)
+    assert.equal(card.json().url, "http://moyai.internal:8787/a2a/bots/bot-1")
   })
 
   it("starts a bot task from message/send and returns a submitted task", async () => {

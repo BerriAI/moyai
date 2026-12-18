@@ -115,7 +115,7 @@ export function registerA2ARoutes(
   store: Store,
   orchestrator: Pick<SessionOrchestrator, "startTask">,
 ): void {
-  let baseUrl = config.publicUrl
+  let baseUrl = config.a2aAdvertisedBaseUrl ?? config.publicUrl
   while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)
 
   app.get<{ Params: { botId: string } }>("/a2a/bots/:botId/.well-known/agent-card.json", async (request, reply) => {
