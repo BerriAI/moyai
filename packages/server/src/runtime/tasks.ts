@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
+import type { UploadedFile } from "../db/attachments.js"
 import type { Store } from "../db/store.js"
 
 export interface TaskRequest {
-  uploads?: string[]
+  uploads?: UploadedFile[]
   userId: string
   teamId?: string | null
   parentSessionId?: string

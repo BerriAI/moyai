@@ -15,7 +15,7 @@ async function sessionView(t: TestContext) {
   t.after(async () => {
     for (const close of cleanup.reverse()) await close()
   })
-  const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, IS_REACT_ACT_ENVIRONMENT: true }
+  const globals = { window, document: window.document, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
     Object.defineProperty(globalThis, key, { configurable: true, value })
@@ -44,19 +44,9 @@ async function sessionView(t: TestContext) {
   return { window, container, form, render, submit }
 }
 
-test("files stay local until Send and a retry uploads only the failed file", async t => {
-  const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+test("files stay local until Send and submit directly with the message", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
-  const requests: XMLHttpRequest[] = []
-  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { requests.push(this) })
-  const finish = (index: number, name?: string) => act(async () => {
-    const request = requests[index]
-    Object.defineProperties(request, {
-      status: { value: name ? 201 : 500 },
-      response: { value: name ? { id: name, name, size: 1 } : { error: "Upload failed" } },
-    })
-    request.dispatchEvent(new window.Event("loadend"))
-  })
   await render(false)
   const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
   const send = form().querySelector<HTMLButtonElement>('button[type="submit"]')!
@@ -64,30 +54,14 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   Object.defineProperty(picker, "files", { value: files })
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
-  assert.equal(requests.length, 0)
+  await act(async () => { form().querySelector<HTMLButtonElement>('[aria-label="Remove a.txt"]')!.click() })
+  assert.equal(form().querySelectorAll(".draft-file").length, 1)
   await act(async () => send.click())
-  assert.equal(requests.length, 2)
-  assert.equal(send.disabled, true)
-  await finish(1, "b.txt")
-  assert.equal(submit.mock.callCount(), 0)
-  await finish(0)
-  assert.equal(submit.mock.callCount(), 0)
-  assert.equal(send.disabled, false)
-  await act(async () => send.click())
-  assert.equal(requests.length, 3)
-  await finish(2, "a.txt")
   assert.equal(submit.mock.callCount(), 1)
-  const [text, , batch] = submit.mock.calls[0].arguments
+  const [text, , attached] = submit.mock.calls[0].arguments
   assert.equal(text, ATTACHMENT_PROMPT)
-  assert.deepEqual(batch?.uploadIds, ["a.txt", "b.txt"])
+  assert.deepEqual(attached?.map(f => f.name), ["b.txt"])
   assert.equal(form().querySelectorAll(".draft-file").length, 0)
-  // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
-  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
-  await act(async () => send.click())
-  await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
-  await finish(4, "b.txt")
-  assert.equal(submit.mock.callCount(), 1)
-  assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {

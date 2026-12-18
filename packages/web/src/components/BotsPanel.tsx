@@ -1,5 +1,4 @@
 import React from "react"
-import type { MessageFiles } from "../v2-api"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
 import type { Bot, Mention, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -63,9 +62,9 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
 // A lost response can be retried from either composer without starting a second task.
 export function useDelegateTask() {
   const pending = React.useRef<{ prompt: string; key: string } | null>(null)
-  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) => {
+  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[], files?: File[]) => {
     if (pending.current?.prompt !== prompt) pending.current = { prompt, key: crypto.randomUUID() }
-    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions, uploads)
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions, files)
     pending.current = null
     return task.session
   }

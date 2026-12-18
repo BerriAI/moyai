@@ -39,6 +39,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
+import type { UploadedFile } from "../db/attachments.js"
 import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -84,7 +85,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  uploads?: string[]
+  uploads?: UploadedFile[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
@@ -831,15 +832,6 @@ export class SessionOrchestrator {
     )
   }
 
-  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploads?: string[] }) {
-    if (!input.uploads) return
-    const message = await store.turnStart(run.sessionId, run.id)
-    const sent = Upload.array().parse(message?.uploads ?? [])
-    if (input.prompt !== run.prompt || sent.length !== input.uploads.length || sent.some((file, i) => file.id !== input.uploads?.[i])) {
-      throw taskError(409, "These files were already sent with a different message.")
-    }
-  }
-
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
     if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
@@ -920,7 +912,6 @@ export class SessionOrchestrator {
           // Concurrent activations share the prepared task key. startWebTurn
           // checks the client message key after this transaction releases its lock.
           if (!input.prepared && run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
-          if (!input.prepared) await this.checkUploadRetry(store, run, input)
           return { session: previous, run, deduplicated: true }
         }
         if (!input.child && previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
@@ -969,10 +960,6 @@ export class SessionOrchestrator {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }).catch(async error => {
-        // A failed first send must release the new task key so the same upload can be retried.
-        if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
-        throw error
       })
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
@@ -991,10 +978,7 @@ export class SessionOrchestrator {
   private async enqueueTurn(store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[]) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
-    if (existing) {
-      await this.checkUploadRetry(store, existing, params)
-      return { run: existing, event: undefined, actor: undefined, deduplicated: true }
-    }
+    if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
@@ -1018,7 +1002,7 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    const uploads = params.uploads?.length ? await store.attachments.save(session.id, params.uploads) : undefined
     if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
@@ -1075,7 +1059,6 @@ export class SessionOrchestrator {
       }
       if (await firstTaskMessageKey(this.store, initial) === params.operationKey) {
         if (initial.prompt !== params.prompt) throw taskError(409, "Message key already used for a different request.")
-        await this.checkUploadRetry(this.store, initial, params)
         return { run: initial, deduplicated: true }
       }
     }

@@ -6,7 +6,6 @@ import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
-import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
@@ -60,7 +59,7 @@ interface SessionViewProps {
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], files?: File[]) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -185,12 +184,11 @@ export function SessionView({
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
       const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
       if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
-      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
-      if (uploads.hasFiles && !batch) return
+      const files = uploads.hasFiles ? uploads.files : undefined
       if (background && session?.isBotChat && session.botId && !isFeedback) {
-        await delegate(session.botId, trimmed, session.id, mentions, batch)
+        await delegate(session.botId, trimmed, session.id, mentions, files)
       } else {
-        await onSubmitPrompt(trimmed, mentions, batch)
+        await onSubmitPrompt(trimmed, mentions, files)
       }
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }

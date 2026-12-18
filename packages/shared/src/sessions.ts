@@ -1,7 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
-import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -146,7 +145,6 @@ export const CreateSessionInputSchema = z.object({
   parentSessionId: z.string().nullable().optional(),
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
-  uploadIds: UploadIds,
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 
@@ -155,7 +153,6 @@ export const SendMessageInputSchema = z.object({
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
   operationKey: z.string().optional(),
-  uploadIds: UploadIds,
 })
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 

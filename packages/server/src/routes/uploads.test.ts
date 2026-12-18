@@ -1,11 +1,9 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { createServer as createStandIn, request as post } from "node:http"
+import { createServer as createStandIn } from "node:http"
 import type { AddressInfo } from "node:net"
 import { test } from "node:test"
-import { setTimeout as delay } from "node:timers/promises"
-import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
@@ -21,18 +19,34 @@ function auth(id: string) {
   return { authorization: `Bearer ${token}` }
 }
 
-for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads drafts, then binds them to the sent turn and its transcript`, async t => {
+function multipartBody(payload: Record<string, unknown>, files: Array<{ name: string; data: Buffer }>) {
+  const boundary = `----moyai-${randomUUID()}`
+  const parts: Buffer[] = [
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="payload"\r\n\r\n${JSON.stringify(payload)}\r\n`),
+  ]
+  for (const file of files) {
+    parts.push(
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${file.name}"\r\nContent-Type: application/octet-stream\r\n\r\n`),
+      file.data,
+      Buffer.from("\r\n"),
+    )
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`))
+  return {
+    payload: Buffer.concat(parts),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  }
+}
+
+for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} attaches multipart files on send, serves downloads and runner reads, and cleans up on delete`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL
   if (backend !== "memory" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
-  // Stands in for S3: keeps what is put at a path with a declared length, returns it and deletes it.
   const objects = new Map<string, Buffer>()
-  let refusing = false
   const s3 = createStandIn((request, response) => {
-    if (refusing) return response.writeHead(403).end()
     const parts: Buffer[] = []
     request.on("data", part => parts.push(part)).on("end", () => {
       const path = request.url!.split("?")[0]
-      if (request.method === "PUT" && request.headers["content-length"]) objects.set(path, Buffer.concat(parts))
+      if (request.method === "PUT") objects.set(path, Buffer.concat(parts))
       if (request.method === "DELETE") objects.delete(path)
       response.writeHead(request.method !== "GET" || objects.has(path) ? 200 : 404).end(request.method === "GET" ? objects.get(path) : undefined)
     })
@@ -48,117 +62,74 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   })
   t.after(close)
   const owner = auth(randomUUID())
-  const operationKey = randomUUID()
-  const upload = (name: string, contents: Buffer, headers: Record<string, string> = owner) => app.inject({
-    method: "POST", url: `/api/uploads?name=${name}`, payload: contents, headers: { ...headers, "content-type": UPLOAD_CONTENT_TYPE },
-  })
-  const send = (uploadIds: string[], prompt = "read", headers = owner, key = operationKey) => app.inject({
-    method: "POST", url: "/api/sessions", payload: { operationKey: key, prompt, uploadIds }, headers,
-  })
-  const bytes = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 65), Buffer.from("🗿 notes")])
-  assert.equal((await upload("incomplete.md", bytes.subarray(0, 1024 * 1024))).statusCode, 400)
-  for (const name of ["photo.png", "file.zip", "payload.exe"]) assert.equal((await upload(name, bytes)).statusCode, 400)
-  assert.equal((await upload("large.md", bytes, { ...owner, "content-length": String(MAX_UPLOAD_BYTES + 1) })).statusCode, 400)
-  const removed = (await upload("notes.md", bytes)).json().id
-  assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })).statusCode, 200)
-  const saved = await upload("notes.md", bytes)
-  assert.equal(saved.statusCode, 201, saved.body)
-  const { id } = saved.json()
-  // With a bucket the bytes are kept there. A refused or removed file leaves nothing behind.
-  assert.deepEqual([...objects.keys()], backend === "bucket" ? [`/files/uploads/${id}`] : [])
-  // A send that fails on one file keeps the others for its retry, and leaves no empty chat.
-  assert.equal((await send([id, removed])).statusCode, 409)
-  assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
-  assert.equal((await send([id], "read", auth("other"))).statusCode, 409)
-  await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
-  assert.equal((await send([id, id])).statusCode, 400)
-  assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
-  if (backend === "memory") {
-    // No transaction undoes a failed write here. The new chat is removed, and its files go back to being unsent.
-    t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
-    assert.equal((await send([id])).statusCode, 500)
+  const postMultipart = (url: string, body: Record<string, unknown>, files: Array<{ name: string; data: Buffer }>, headers = owner) => {
+    const form = multipartBody(body, files)
+    return app.inject({ method: "POST", url, payload: form.payload, headers: { ...headers, "content-type": form.contentType } })
   }
-  const first = await send([id])
+
+  const bytes = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 65), Buffer.from("🗿 notes")])
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex")
+
+  // Invalid files are rejected before creating a session.
+  assert.equal((await postMultipart("/api/sessions", { prompt: "read" }, [{ name: "incomplete.md", data: bytes.subarray(0, 1024 * 1024) }])).statusCode, 400)
+  for (const name of ["photo.png", "file.zip", "payload.exe"]) {
+    assert.equal((await postMultipart("/api/sessions", { prompt: "read" }, [{ name, data: bytes }])).statusCode, 400)
+  }
+  assert.equal((await postMultipart("/api/sessions", {}, [{ name: "notes.md", data: bytes }])).statusCode, 400)
+  assert.deepEqual([...objects.keys()], [])
+
+  // Send a new session with both a document and an image.
+  const first = await postMultipart("/api/sessions", { prompt: "read", operationKey: randomUUID() }, [
+    { name: "notes.md", data: bytes },
+    { name: "shot.png", data: png },
+  ])
   assert.equal(first.statusCode, 201, first.body)
   const { session, event, run } = first.json()
-  assert.deepEqual(event.payload.uploads, [{ id, name: "notes.md", size: bytes.length }])
-  assert.equal((await send([id])).json().session.id, session.id)
-  assert.equal((await send([id], "changed")).statusCode, 409)
-  // Files left unsent never block a new one: the 25th to load replaces the oldest. A rejected file replaces nothing.
-  const crowd = auth(randomUUID())
-  const left: string[] = []
-  for (let i = 0; i < 25; i++) left.push((await upload("a.png", Buffer.from("89504e470d0a1a0a", "hex"), crowd)).json().id)
-  assert.equal((await upload("a.png", Buffer.from("a"), crowd)).statusCode, 400)
-  assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
-  assert.deepEqual([left[0], left[24]].map(stored), [false, backend === "bucket"])
-  const shown = (await send([left[1], left[24]], "read", crowd)).json()
-  const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
-  // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
-  assert.equal((await show(left[24])).headers["content-type"], "image/png")
-  if (objects.delete(`/files/uploads/${left[1]}`)) assert.equal((await show(left[1])).statusCode, 500)
-  if (store instanceof PostgresStore) {
-    // A chat deleted while a Send is attaching one more file takes that file's bytes with it.
-    const sending = await store.withSession(shown.session.id, async (tx, chat) => {
-      await tx.attachments.claim(chat, [left[3]])
-      const deleted = store.deleteSession(chat.id)
-      await delay(200)
-      return { deleted }
-    })
-    await sending.deleted
-    assert.equal(stored(left[3]), false)
-  }
-  // A bot task refused for one of its files, or whose write failed, can be sent again under the same key.
-  const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
-  const delegate = (uploadIds: string[]) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { operationKey, prompt: "read", uploadIds }, headers: crowd })
-  assert.equal((await delegate([left[2], left[0]])).statusCode, 409)
-  if (backend === "memory") {
-    t.mock.method(store, "createRun", async () => { throw new Error("Write failed") }, { times: 1 })
-    assert.equal((await delegate([left[2]])).statusCode, 500)
-  }
-  assert.equal((await delegate([left[2]])).statusCode, 201)
-  const url = `/api/sessions/${session.id}/uploads/${id}?seq=${event.seq}`
-  assert.equal((await app.inject({ url, headers: auth("other") })).statusCode, 404)
-  assert.equal((await app.inject({ url })).statusCode, 401)
-  const file = await app.inject({ url, headers: owner })
-  assert.deepEqual(file.rawPayload, bytes)
-  assert.equal(Number(file.headers["content-length"]), bytes.length)
-  assert.equal(file.headers["x-content-type-options"], "nosniff")
-  assert.match(String(file.headers["content-disposition"]), /^attachment/)
+  assert.equal(event.payload.uploads.length, 2)
+  const [doc, img] = event.payload.uploads as Array<{ id: string; name: string; size: number }>
+  assert.equal(doc.name, "notes.md")
+  assert.equal(doc.size, bytes.length)
+  assert.equal(img.name, "shot.png")
+  assert.equal(stored(doc.id), backend === "bucket")
+  assert.equal(stored(img.id), backend === "bucket")
+
+  // Session downloads check ownership and headers.
+  const docUrl = `/api/sessions/${session.id}/uploads/${doc.id}?seq=${event.seq}`
+  const imgUrl = `/api/sessions/${session.id}/uploads/${img.id}?seq=${event.seq}`
+  assert.equal((await app.inject({ url: docUrl, headers: auth("other") })).statusCode, 404)
+  assert.equal((await app.inject({ url: docUrl })).statusCode, 401)
+  const downloaded = await app.inject({ url: docUrl, headers: owner })
+  assert.deepEqual(downloaded.rawPayload, bytes)
+  assert.equal(Number(downloaded.headers["content-length"]), bytes.length)
+  assert.equal(downloaded.headers["x-content-type-options"], "nosniff")
+  assert.match(String(downloaded.headers["content-disposition"]), /^attachment/)
+  assert.equal((await app.inject({ url: imgUrl, headers: owner })).headers["content-type"], "image/png")
+
+  // Runner fetches bytes using a run-scoped HMAC token while the run is active.
   await store.updateRun(run.id, { status: "running", finishedAt: null })
   const read = (token: string) => app.inject({
-    method: "POST", url: "/api/internal/uploads", payload: { runId: run.id, id }, headers: { authorization: `Bearer ${token}` },
+    method: "POST", url: "/api/internal/uploads", payload: { runId: run.id, id: doc.id }, headers: { authorization: `Bearer ${token}` },
   })
   const token = uploadToken(config, run.id)
   assert.equal((await read(uploadToken(config, "another"))).statusCode, 401)
   assert.deepEqual((await read(token)).rawPayload, bytes)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await read(token)).statusCode, 403)
-  if (backend === "bucket") {
-    // The bucket refuses a file the browser is still sending. The browser can finish sending and read the reason.
-    refusing = true
-    const address = await app.listen({ port: 0, host: "127.0.0.1" })
-    const sending = post(`${address}/api/uploads?name=slow.zip`, {
-      method: "POST", headers: { ...owner, "content-type": UPLOAD_CONTENT_TYPE, "content-length": 32 * 1024 * 1024 },
-    })
-    for (const piece of [Buffer.concat([Buffer.from("504b0304", "hex"), Buffer.alloc(65532)]), Buffer.alloc(65536)]) {
-      sending.write(piece)
-      await delay(100)
-    }
-    sending.end(Buffer.alloc(32 * 1024 * 1024 - 131072))
-    await once(sending, "finish", { signal: AbortSignal.timeout(5000) })
-    refusing = false
-  }
-  // A sent file stays with its chat: its uploader can no longer remove it, and no other chat can take it.
-  await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: owner })
-  assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)
-  assert.equal((await app.inject({ url, headers: owner })).statusCode, 200)
+
+  // Follow-up message and bot delegation accept multipart files too.
+  const followup = await postMultipart(`/api/sessions/${session.id}/messages`, { content: "follow up" }, [{ name: "extra.md", data: Buffer.from("hi") }])
+  assert.equal(followup.statusCode, 202, followup.body)
+  const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: owner })).json().bot
+  const delegated = await postMultipart(`/api/bots/${bot.id}/delegate`, { prompt: "read", operationKey: randomUUID() }, [{ name: "shot.png", data: png }])
+  assert.equal(delegated.statusCode, 201, delegated.body)
+
+  // Forks retain their files after the original session is deleted; deleting both cleans up S3.
   const fork = await store.createSession({ ...session, id: randomUUID(), latestEventSeq: 0 })
   await store.copyTranscript((await store.getSession(session.id))!, fork.id, ["user_message"], "Codex")
   await store.deleteSession(session.id)
-  const copied = await app.inject({ url: `/api/sessions/${fork.id}/uploads/${id}?seq=1`, headers: owner })
+  const copied = await app.inject({ url: `/api/sessions/${fork.id}/uploads/${doc.id}?seq=1`, headers: owner })
   assert.deepEqual(copied.rawPayload, bytes)
   await store.deleteSession(fork.id)
-  // A deleted chat's files are deleted with it.
-  assert.equal(stored(id), false)
-  assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)
+  assert.equal(stored(doc.id), false)
+  assert.equal(stored(img.id), false)
 })

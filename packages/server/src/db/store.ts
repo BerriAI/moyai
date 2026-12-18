@@ -2,6 +2,7 @@ import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
+import type { UploadBucket } from "../runtime/storage.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -380,11 +381,12 @@ export class PostgresStore implements Store {
   private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
   private closed = false
 
-  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
+  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>, bucket?: UploadBucket) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
+    this.attachments.bucket = bucket
   }
 
   warmSlots(pool: string) {
@@ -397,7 +399,7 @@ export class PostgresStore implements Store {
     return this.db.transaction(async tx => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
       if (!row) throw new Error(`Session ${id} not found`)
-      return fn(new PostgresStore(this.pool, tx), mapSession(row))
+      return fn(new PostgresStore(this.pool, tx, this.attachments.bucket), mapSession(row))
     })
   }
 
@@ -405,7 +407,7 @@ export class PostgresStore implements Store {
     return this.db.transaction(async tx => {
       if (automationId) await tx.execute(sql`SELECT id FROM automations WHERE id = ${automationId} FOR UPDATE`)
       if (botId) await tx.execute(sql`SELECT id FROM bots WHERE id = ${botId} FOR UPDATE`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(new PostgresStore(this.pool, tx, this.attachments.bucket))
     })
   }
 
@@ -1368,8 +1370,8 @@ export class PostgresStore implements Store {
     `)
     if (copied.rowCount && kinds.includes("user_message")) {
       await this.db.execute(sql`WITH copies AS (
-        INSERT INTO web_uploads (id, session_id, owner_id, team_id, name, size, chunks)
-        SELECT id, ${targetId}, owner_id, team_id, name, size, chunks FROM web_uploads WHERE session_id = ${source.id}
+        INSERT INTO web_uploads (id, session_id, name, size, chunks)
+        SELECT id, ${targetId}, name, size, chunks FROM web_uploads WHERE session_id = ${source.id}
         RETURNING id, storage_id
       ) INSERT INTO web_upload_chunks (storage_id, seq, data)
         SELECT copies.storage_id, c.seq, c.data FROM copies JOIN web_uploads u USING (id)
@@ -2218,7 +2220,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
-    this.attachments.delete(id, !existing?.latestEventSeq)
+    this.attachments.delete(id)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
     return deleted

@@ -319,13 +319,10 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE TABLE IF NOT EXISTS web_uploads (
   storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   id UUID NOT NULL,
-  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-  owner_id TEXT NOT NULL,
-  team_id TEXT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   size BIGINT NOT NULL,
-  chunks INTEGER,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  chunks INTEGER NOT NULL
 )`,
 `CREATE TABLE IF NOT EXISTS web_upload_chunks (
   storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,

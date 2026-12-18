@@ -4,7 +4,6 @@ import { Readable } from "node:stream"
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import { getEndpointFromInstructions } from "@smithy/core/endpoints"
-import { Agent } from "undici"
 import type { AppConfig } from "../config.js"
 import { checkpointSecret, signCheckpointUrl } from "./checkpoint-auth.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./checkpoint-postgres.js"
@@ -93,43 +92,31 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
   }
 }
 
-// The browser sets the pace of an upload, and S3 answers only once it holds the whole file.
-const uploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
-
 /**
  * Files attached in web chat are kept where checkpoints are: in the bucket with S3, in the database otherwise.
- * The server moves the bytes itself, over the signed URLs runners use for checkpoints.
  */
 export function createUploadBucket(config: AppConfig) {
   if (checkpointBackend(config) !== "s3") return undefined
   const client = new S3Client(checkpointS3Config(config))
   const at = (id: string) => ({ Bucket: config.s3Bucket, Key: `uploads/${id}` })
-  const send = async (command: PutObjectCommand | GetObjectCommand | DeleteObjectCommand, init?: RequestInit & { dispatcher?: Agent }) => {
-    const response = await fetch(await getSignedUrl(client, command, { expiresIn: 600 }), init)
-    if (response.ok) return response
-    await response.body?.cancel()
-    throw new Error(`Attachment storage failed (${response.status}).`)
-  }
   return {
-    async put(id: string, size: number, source: AsyncIterable<Buffer>, signal: AbortSignal) {
-      // A file refused while it streams fails with its own reason, not the transfer's.
-      let refused: unknown
-      const body = Readable.from(source).once("error", error => { refused = error })
-      const init = { method: "PUT", duplex: "half", signal, dispatcher: uploadDispatcher, headers: { "content-length": String(size) }, body } as const
-      try {
-        await (await send(new PutObjectCommand(at(id)), init).catch(error => { throw refused ?? error })).body?.cancel()
-      } finally { body.destroy() }
+    async put(id: string, body: Buffer) {
+      await client.send(new PutObjectCommand({ ...at(id), Body: body, ContentLength: body.length }))
     },
     async get(id: string) {
-      const body = Readable.fromWeb((await send(new GetObjectCommand(at(id)))).body!)
-      // The first network read can be shorter than an image signature.
+      const { Body } = await client.send(new GetObjectCommand(at(id)))
+      if (!Body) throw new Error("Attachment unavailable.")
+      const body = Body instanceof Readable ? Body : Readable.fromWeb(Body.transformToWebStream() as never)
       let head = Buffer.alloc(0)
-      for await (const piece of body.iterator({ destroyOnReturn: false })) if ((head = Buffer.concat([head, piece])).length >= 16) break
+      for await (const piece of body.iterator({ destroyOnReturn: false })) {
+        head = Buffer.concat([head, Buffer.from(piece)])
+        if (head.length >= 16) break
+      }
       async function* read() { yield head; yield* body }
       return { head, body: Readable.from(read(), { objectMode: false }).once("close", () => body.destroy()) }
     },
     async remove(id: string) {
-      await (await send(new DeleteObjectCommand(at(id)), { method: "DELETE" })).body?.cancel()
+      await client.send(new DeleteObjectCommand(at(id)))
     },
   }
 }
