@@ -114,7 +114,9 @@ async function postRefusal(
   if (watch.webMessages && (!canSyncToSlack(latest) || (await workspace.current())?.installation !== installation)) return "session_changed"
   const current = await workspace.messages.linkedSender(installation, latest, target.senderId)
   const conversation = target.threadTs ? `${target.channel}:${target.threadTs}` : target.channel
-  if (current?.linkId === linkId && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
+  // A web message is shared under the session's sync as it stands now, so a renewal covers messages still waiting.
+  const linked = watch.webMessages ? await workspace.syncsWebMessages(session.id, thread) : current?.linkId === linkId
+  if (current && linked && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
   return "conversation_unlinked"
 }
 
@@ -207,12 +209,9 @@ export async function replyInPlace(
         if (refused) throw new WorkspaceError("Slack delivery refused.", 403)
         await renew()
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
-        // A muted answer stays in the session. The owner must learn that their own message was not shared.
-        if (asleep && watch.webMessages) {
-          refused = "thread_paused"
-          throw new WorkspaceError("Slack delivery refused.", 403)
-        }
       })
+      // A muted answer stays in the session. The owner must learn that their own message was not shared.
+      if (watch.webMessages && !sent.ts) await recordReplyRefusal(store, session, run.id, watch, "thread_paused", seq)
       if (sent.ts && target.threadTs) {
         await store.withSession(session.id, async tx => {
           if (await tx.recordWebhookDelivery(key, "slack")) {

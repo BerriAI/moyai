@@ -19,6 +19,7 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, formatSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { SlackThreadEvents } from "./thread.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -401,9 +402,9 @@ test("web delivery recovers transient failures, respects membership and never re
 
 test("a retry after a failed bind reuses its Slack post, and renewal after a changed profile shares the messages still waiting", async t => {
   const { workspace, send, installation, session, sync, preview, posts, controls, queue } = await webChat(t)
-  const binding = t.mock.method(workspace.messages, "rebindConversation", async () => { throw new Error("store unavailable") })
+  const watching = t.mock.method(SlackThreadEvents.prototype, "watch", async () => { throw new Error("store unavailable") })
   assert.equal((await sync("C1", (await preview()).revision)).statusCode, 500)
-  binding.mock.restore()
+  watching.mock.restore()
   assert.equal((await sync("C1", (await preview()).revision)).json().webMessages, true)
   controls.limited = true
   const run = await queue("before renewal")
@@ -414,6 +415,7 @@ test("a retry after a failed bind reuses its Slack post, and renewal after a cha
   assert.equal(renew.resume, "C1")
   assert.equal((await sync("dm", renew.revision, "op-reopened")).statusCode, 409)
   assert.equal((await sync(renew.resume, renew.revision, "op-reopened")).json().webMessages, true)
+  await workspace.recover()
   await queue("after renewal", session.id, run)
   await workspace.recover()
   assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nbefore renewal", "Session owner · Moyai web\nafter renewal"])
@@ -478,18 +480,17 @@ test("a paused Slack thread keeps web messages in Moyai, tells the owner and sha
   const run = await queue("while paused")
   await queue("still paused", session.id, run)
   await workspace.recover()
-  // Recovery can run a message twice. It still gets one notice.
+  assert.equal(posts.length, 1)
+  await send(reply("1700.104", "wake up"))
+  // Recovery can run a message twice. It stays in Moyai, with one notice.
   const { seq } = (await store.listEvents(session.id)).find(e => e.payload.text === "still paused")!
   await (await workspace.webMessage(session.id, user.teamId))!.onQueued(store, run, seq)
-  await workspace.recover()
-  assert.equal(posts.length, 1)
-  const paused = (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
-  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused"])
-  assert.match(String(paused[0].payload.message), /paused/)
-  await send(reply("1700.104", "wake up"))
   await queue("after the mention")
   await workspace.recover()
   assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter the mention"])
+  const paused = (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
+  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused"])
+  assert.match(String(paused[0].payload.message), /paused/)
 })
 
 test("an account with a second linked Slack profile can renew sharing in the thread its first profile synced", async t => {

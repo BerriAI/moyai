@@ -402,7 +402,7 @@ export class SlackWorkspace {
   }
 
   // Undefined when this session never synced. False when it synced another thread or its Slack profile changed.
-  private async syncsWebMessages(id: string, thread: SlackThread) {
+  async syncsWebMessages(id: string, thread: SlackThread) {
     const sync = await webSync(this.store, this.box, id)
     if (!sync) return
     return sync.installation === thread.installation && sync.target.senderId === thread.senderId &&
@@ -479,6 +479,7 @@ export class SlackWorkspace {
     if (!ts) throw new WorkspaceError("Couldn’t confirm the Slack thread.", 409)
     const bound = await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id, async tx => {
       await validate(tx)
+      if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId, tx)
       await tx.updateGatewayGrant(consent, async raw => {
         // Another attempt for this session bound a thread first.
         if (raw !== granted) throw changed()
@@ -486,7 +487,6 @@ export class SlackWorkspace {
       })
     })
     if (!bound) throw new WorkspaceError("This thread already belongs to another session.", 409)
-    if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts), webMessages: true }
   }
 

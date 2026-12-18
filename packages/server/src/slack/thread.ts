@@ -28,9 +28,9 @@ export function textChanged(message: object, previous: unknown) {
 export class SlackThreadEvents {
   constructor(private readonly store: Store, private readonly box: SecretBox, private readonly messages: WorkspaceMessages) {}
 
-  async watch(installation: string, channel: string, threadTs: string, sessionId: string, senderId: string) {
+  async watch(installation: string, channel: string, threadTs: string, sessionId: string, senderId: string, store = this.store) {
     const key = threadKey(installation, channel, threadTs)
-    await this.store.updateGatewayGrant(key, async raw => {
+    await store.updateGatewayGrant(key, async raw => {
       const senders = this.box.open<Record<string, string>>(key, raw) ?? {}
       return senders[sessionId] === senderId ? raw : this.box.seal(key, { ...senders, [sessionId]: senderId })
     })
