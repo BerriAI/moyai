@@ -835,10 +835,15 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     }
 
     await signIn("first")
+    now += 120_000
     const session = await signIn("second")
     assert.equal(revoked, 0, "must not revoke the existing refresh token")
 
-    now += 550_000
+    now += 430_000
+    await login.identify(session)
+    assert.equal(refreshed, 0, "must not refresh at the first sign-in's renewal deadline")
+
+    now += 120_000
     const user = await login.identify(session)
     assert.equal(user.email, "alice@example.test")
     assert.equal(refreshed, 1)
