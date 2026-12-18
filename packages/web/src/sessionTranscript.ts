@@ -355,9 +355,8 @@ export function applySessionRevision(revision: number, applied: { current: numbe
 }
 
 /**
- * Adopts the harness/model choice from the first snapshot of each session, keyed
- * by session id so later refreshes of the same session (send, interrupt, a retry
- * after a failed load) never clobber a selection the user changed in between.
+ * Bot chats persist harness/model switches in place. Other sessions only adopt
+ * the first snapshot, so refreshes do not overwrite local composer choices.
  * The caller clears `initialized` only when leaving to no session.
  */
 export function initializeSessionChoice(
@@ -365,7 +364,7 @@ export function initializeSessionChoice(
   session: { id: string; isBotChat?: boolean; harnessId: string; modelId: string },
   setChoice: (choice: { harnessId: string; modelId: string }) => void,
 ) {
-  if (initialized.current === session.id) return
+  if (initialized.current === session.id && !session.isBotChat) return
   initialized.current = session.id
   setChoice({ harnessId: session.harnessId, modelId: session.modelId })
 }

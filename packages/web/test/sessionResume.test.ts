@@ -265,6 +265,10 @@ test("the session choice initializes once per session and survives same-session 
   assert.deepEqual(choices.at(-1), { harnessId: "codex", modelId: "model-c" })
   assert.equal(choices.length, 4)
   assert.equal(initialized.current, "C")
+
+  apply({ ...snapshot("C", "model-d", true), harnessId: "claude-code" })
+  assert.deepEqual(choices.at(-1), { harnessId: "claude-code", modelId: "model-d" })
+  assert.equal(choices.length, 5)
 })
 
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
