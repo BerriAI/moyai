@@ -289,9 +289,11 @@ for (const channel of ["dm", "C1"]) {
     for (const owner of [{ ...user, id: "other" }, { ...user, teamId: "other" }]) {
       await assert.rejects(workspace.sessionSync(owner, session.id), { statusCode: 404 })
     }
-    for (const blocked of [{ id: "archived", status: "archived" as const }, { id: "draft", backlogDraft: { content: "saved task" } }]) {
-      await store.createSession({ ...session, ...blocked })
-      await assert.rejects(workspace.sessionSync(user, blocked.id), { statusCode: 409 })
+    const blocked = [{ status: "archived" as const }, { backlogDraft: { content: "saved task" } }, { botId: "bot" },
+      { isBotChat: true }, { taskKey: "task" }, { automationId: "automation" }, { parentSessionId: session.id }]
+    for (const [index, kind] of blocked.entries()) {
+      await store.createSession({ ...session, id: `blocked-${index}`, ...kind })
+      await assert.rejects(workspace.sessionSync(user, `blocked-${index}`), { statusCode: 409 })
     }
     const dm = channel === "dm"
     controls.offline = dm
@@ -319,7 +321,7 @@ for (const channel of ["dm", "C1"]) {
     assert.equal(starts[0].sessionId, session.id)
     assert.equal(starts[0].message?.source?.threadTs, threadTs)
     assert.equal(starts[0].message?.source?.channel, dm ? "D1" : channel)
-    assert.deepEqual((await store.listSessions()).map(s => s.id).sort(), ["archived", "draft", session.id].sort())
+    assert.equal((await store.listSessions()).length, blocked.length + 1)
   })
 }
 
