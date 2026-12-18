@@ -10,6 +10,7 @@ import {
   DEFAULT_HARNESSES,
   joinTextSegments,
   RunnerStreamEventSchema,
+  RunnerGitPushConflictReason,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -1332,7 +1333,9 @@ export class SessionOrchestrator {
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
-  private async gitRequest(session: Session, path: string, init?: RequestInit) {
+  private async gitRequest(
+    session: Session, path: string, init?: RequestInit, onPushConflict?: (reason: RunnerGitPushConflictReason) => void,
+  ) {
     let response: Response
     try {
       const { endpoint, headers } = await this.runner(session)
@@ -1345,12 +1348,17 @@ export class SessionOrchestrator {
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
     }
-    const body = await response.json().catch(() => null) as { error?: unknown } | null
+    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
-    throw new GitHubAccessError(
-      typeof body?.error === "string" ? body.error : "Could not read the session workspace.",
-      response.status === 401 ? 502 : response.status,
-    )
+    const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
+    if (onPushConflict && path === "/git/push" && response.status === 409) {
+      const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
+      if (reason.success) {
+        onPushConflict(reason.data)
+        throw new GitHubAccessError(`${message} (${reason.data})`, 409)
+      }
+    }
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -1467,7 +1475,7 @@ export class SessionOrchestrator {
           repository: input.repository, branch: input.branch, commit: input.commit, token,
           runId: run.id,
         }),
-      })
+      }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     })
     await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})

@@ -49,7 +49,7 @@ const installation = {
   permissions: { contents: "write", pull_requests: "write" },
 }
 
-async function makeRunnerServer(pushError?: string) {
+async function makeRunnerServer(pushError?: { error: string; reason?: string }) {
   const pushBodies: unknown[] = []
   const server = createServer((req, res) => {
     if (req.url?.startsWith("/git?") && req.method === "GET") {
@@ -68,7 +68,7 @@ async function makeRunnerServer(pushError?: string) {
         pushBodies.push(JSON.parse(body))
         const conflict = pushBodies.length === 1 && pushError
         res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
-        res.end(JSON.stringify(conflict ? { error: pushError } : { ok: true }))
+        res.end(JSON.stringify(conflict || { ok: true }))
       })
       return
     }
@@ -91,7 +91,7 @@ async function setup(options: {
   matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
-  pushError?: string
+  pushError?: { error: string; reason?: string }
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
@@ -228,7 +228,10 @@ it("traces MCP pull request failures before push and on push conflict without ch
   t.after(async () => { await provider.shutdown(); trace.disable() })
 
   const pushError = "The remote branch has newer commits. Update your branch before opening a pull request."
-  const { config, sessions, run, store, githubCalls, pushBodies, runnerServer } = await setup({ pushError })
+  const reason = "non_fast_forward"
+  const { config, sessions, run, store, githubCalls, pushBodies, runnerServer } = await setup({
+    pushError: { error: pushError, reason },
+  })
   const app = Fastify()
   registerDelegation(app, config, store, sessions)
   t.after(async () => { await app.close(); runnerServer.close() })
@@ -250,7 +253,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const conflict = await call()
   assert.equal(conflict.isError, true)
-  assert.equal(conflict.content[0].text, pushError)
+  assert.equal(conflict.content[0].text, `${pushError} (${reason})`)
   assert.ok(!githubCalls.includes("pr-create"))
 
   const success = await call({ ...prInput, commit: "b".repeat(40) })
@@ -265,6 +268,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
     { code: SpanStatusCode.OK },
   ])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "push", "publish"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, reason, undefined])
 })
 
 it("opens a browser PR during a running turn only for the selected commit", async t => {
