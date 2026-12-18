@@ -116,6 +116,7 @@ export const RunnerTurnRequestSchema = z.object({
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),

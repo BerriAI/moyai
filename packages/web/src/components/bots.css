@@ -51,6 +51,20 @@
 .bot-general dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin: 0; }
 .bot-general dt { color: var(--ui-muted); }
 .bot-general dd { margin: 0; }
+.bot-tools { display: grid; min-width: 0; gap: 10px; border: 0; padding: 0; margin: 0; }
+.bot-tools strong { font-size: 14px; font-weight: 550; }
+.bot-connectors { overflow-y: auto; max-height: min(44dvh, 420px); border: 1px solid var(--ui-border); border-radius: 12px; }
+.bot-connectors > :is(p, .management-toolbar) { padding: 14px; }
+.bot-connector + .bot-connector { border-top: 1px solid var(--ui-border); }
+.bot-connector-heading { display: flex; align-items: center; gap: 10px; width: 100%; padding: 14px; text-align: left; font-weight: 500; }
+button.bot-connector-heading:hover:not(:disabled), .bot-connector-heading[aria-expanded="true"] { background: var(--ui-hover); }
+.bot-connector-heading[aria-expanded="true"] > svg:last-child { transform: rotate(90deg); }
+.bot-connector-heading small { margin-left: auto; color: var(--ui-muted); font-weight: 400; font-size: 13px; }
+.bot-connector-heading svg, .bot-connector-heading img { flex-shrink: 0; width: 16px; height: 16px; }
+.bot-tool-options { padding: 10px 14px; }
+.bot-tool-options .management-check { font-size: 13px; }
+.bot-tool-options .management-actions { margin-bottom: 6px; }
+.bot-tool-options .management-search { flex: 1; min-width: min(140px, 100%); }
 .bot-approval-notice { margin: 8px auto; padding: 0 16px; }
 .bot-scoped-automations .panel-content { padding: 0; }
 .bot-chat-welcome { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; }
