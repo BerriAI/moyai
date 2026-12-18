@@ -263,14 +263,12 @@ async function webChat(t: import("node:test").TestContext) {
   const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
     is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
   const posts: Record<string, unknown>[] = []
-  const controls = { member: true, offline: false }
+  const controls = { offline: false }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "users.conversations") {
       if (controls.offline) throw new Error("channel list unavailable")
       return { ok: true, channels: [room, { ...room, id: body.user ? "C2" : "C3" }, { ...room, id: "C4", is_ext_shared: true }] }
     }
-    if (method === "conversations.info") return { ok: true, channel: room }
-    if (method === "conversations.members") return { ok: true, members: controls.member ? ["U2"] : [] }
     assert.equal(method, "chat.postMessage")
     posts.push(body)
     return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
@@ -285,17 +283,18 @@ for (const channel of ["dm", "C1"]) {
     for (const owner of [{ ...user, id: "other" }, { ...user, teamId: "other" }]) {
       await assert.rejects(workspace.sessionSync(owner, session.id), { statusCode: 404 })
     }
-    const archived = await store.createSession({ ...session, id: "archived", status: "archived" })
-    await assert.rejects(workspace.sessionSync(user, archived.id), { statusCode: 409 })
+    for (const blocked of [{ id: "archived", status: "archived" as const }, { id: "draft", backlogDraft: { content: "saved task" } }]) {
+      await store.createSession({ ...session, ...blocked })
+      await assert.rejects(workspace.sessionSync(user, blocked.id), { statusCode: 409 })
+    }
     const dm = channel === "dm"
     controls.offline = dm
     const { state, channels } = await preview()
     assert.equal(state, "ready")
     assert.deepEqual(channels, dm ? null : [{ id: "C1", name: "release" }])
     for (const id of ["U3", "D2"]) assert.equal((await sync(id)).statusCode, 400)
-    controls.member = false
-    assert.equal((await sync("C1")).statusCode, 403)
-    controls.member = true
+    // Only the user is in C2, only the bot is in C3, and C4 is shared with another organization.
+    if (!dm) for (const id of ["C2", "C3", "C4"]) assert.equal((await sync(id)).statusCode, 403)
     const result = { state: "synced", url: `https://slack.com/archives/${dm ? "D1" : channel}/p1700101` }
     assert.deepEqual((await sync(channel)).json(), result)
     // A second click, or another tab, gets the thread that already exists.
@@ -315,7 +314,7 @@ for (const channel of ["dm", "C1"]) {
     assert.equal(starts[0].sessionId, session.id)
     assert.equal(starts[0].message?.source?.threadTs, threadTs)
     assert.equal(starts[0].message?.source?.channel, dm ? "D1" : channel)
-    assert.equal((await store.listSessions()).filter(s => s.status !== "archived").length, 1)
+    assert.deepEqual((await store.listSessions()).map(s => s.id).sort(), ["archived", "draft", session.id].sort())
   })
 }
 

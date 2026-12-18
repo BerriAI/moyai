@@ -1,7 +1,6 @@
 import type { UsersConversationsResponse, WebClient } from "@slack/web-api"
 import { slackMessageUrl } from "@moyai/shared"
-import { WorkspaceError } from "../workspace/messages.js"
-import { localRoom, memberRoom } from "./access.js"
+import { localRoom } from "./access.js"
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
   if (threadTs) return slackMessageUrl(channel, threadTs)
@@ -25,12 +24,6 @@ export async function syncChannels(bot: WebClient, workspaceId: string, senderId
   const [mine, joined] = await Promise.all([memberships(senderId), memberships()])
   return [...mine].filter(([id]) => joined.has(id)).map(([id, name]) => ({ id, name }))
     .sort((a, b) => a.name.localeCompare(b.name))
-}
-
-export async function checkSyncChannel(bot: WebClient, workspaceId: string, senderId: string, channel: string) {
-  if (channel === "dm") return
-  const room = await memberRoom(bot, channel, [senderId])
-  if (!localRoom(room, workspaceId)) throw new WorkspaceError("Choose a channel in your workspace.", 403)
 }
 
 export async function postSessionThread(bot: WebClient, channel: string, senderId: string, title: string, link?: string) {

@@ -469,19 +469,26 @@ export class WorkspaceMessages {
   /**
    * Bind a new conversation (no predecessor) or move one after an agent
    * switch. The compare-and-swap under the grant lock keeps a concurrent
-   * rebind or a replayed command from moving the thread twice.
+   * rebind or a replayed command from moving the thread twice. A session
+   * takes one conversation this way: the same transaction claims the
+   * target session's slot and frees the source's.
    */
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
-    fromSessionId: string | null, toSessionId: string, onBind?: (tx: Store) => Promise<void>,
+    fromSessionId: string | null, toSessionId: string,
   ) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const slot = (sessionId: string) => `${this.channel.id}:bound:${installation}:${senderId}:${userId}:${sessionId}`
     let rebound = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
       if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
-      await onBind?.(tx)
-      rebound = true
+      await tx.updateGatewayGrant(slot(toSessionId), async held => {
+        rebound = !held
+        return held ?? this.box.seal(slot(toSessionId), { conversationId })
+      })
+      if (!rebound) return raw
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
     return rebound

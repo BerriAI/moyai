@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArgu
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
-import { checkSyncChannel, postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
+import { postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
@@ -405,9 +405,6 @@ export class SlackWorkspace {
       return { state: "setup" }
     }
     const { installation, workspaceId } = settings
-    // Read before the thread lookup, so an attempt that binds in between is caught below.
-    const marker = `slack:sync:${id}`
-    const before = await this.store.getGatewayGrant(marker)
     const existing = await this.threadFor(session)
     if (existing) return { state: "synced", url: slackDestinationUrl(workspaceId, existing.channel, existing.threadTs) }
     const sender = await this.messages.linkedSender(installation, session)
@@ -422,17 +419,17 @@ export class SlackWorkspace {
       const channels = await syncChannels(bot, workspaceId, senderId).catch(() => null)
       return { state: "ready", workspace: settings.workspace ?? workspaceId, title, allowOrganization, channels }
     }
-    await checkSyncChannel(bot, workspaceId, senderId, input.channel)
+    // The picker's own list decides which channels can be chosen.
+    if (input.channel !== "dm" && !(await syncChannels(bot, workspaceId, senderId)).some(room => room.id === input.channel)) {
+      throw new WorkspaceError("Choose a channel you and Moyai both belong to.", 403)
+    }
     const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id))
     // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
-    const taken = () => new WorkspaceError("This session was synced from another tab. Reopen Sync with Slack.", 409)
-    if (!await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id, tx =>
-      tx.updateGatewayGrant(marker, async raw => {
-        // Another attempt for this session bound a thread first. A session keeps one Slack thread.
-        if (raw !== before) throw taken()
-        return this.box.seal(marker, { channel, ts })
-      }))) throw taken()
+    // False when another tab or an agent switch gave this session a thread first.
+    if (!await this.messages.rebindConversation(installation, senderId, owner.id, `${channel}:${ts}`, null, id)) {
+      throw new WorkspaceError("This session already has a Slack thread. Reopen Sync with Slack.", 409)
+    }
     return { state: "synced", url: slackDestinationUrl(workspaceId, channel, ts) }
   }
 
