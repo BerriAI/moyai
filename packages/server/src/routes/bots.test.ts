@@ -39,18 +39,21 @@ describe("bot customization and delegation", () => {
     await addUser(teammate)
     const call = (user: typeof owner, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) =>
       app.inject({ method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload })
-    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
-    await addUser(unteamed)
-    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
-    assert.equal((await call(unteamed, "GET", "/api/bots")).json().canShareWithTeam, true)
-    await addUser(other)
     const created = await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Owner instructions" })
     assert.equal(created.statusCode, 201)
     const { bot } = created.json()
     assert.equal(bot.visibility, "private")
-    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
-    assert.deepEqual((await call(teammate, "GET", "/api/bots")).json().bots, [])
     const botPath = `/api/bots/${bot.id}`
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
+    assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 400)
+    await addUser(unteamed)
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
+    assert.equal((await call(unteamed, "GET", "/api/bots")).json().canShareWithTeam, false)
+    const teamlessBot = (await call(unteamed, "POST", "/api/bots", { name: "Teamless Scout" })).json().bot
+    const teamlessPath = `/api/bots/${teamlessBot.id}`
+    assert.equal((await call(unteamed, "PATCH", teamlessPath, { visibility: "team" })).statusCode, 400)
+    assert.equal((await call(unteamed, "GET", teamlessPath)).json().bot.visibility, "private")
+    assert.deepEqual((await call(teammate, "GET", "/api/bots")).json().bots, [])
     for (const suffix of ["", "/activity", "/slack"]) {
       assert.equal((await call(teammate, "GET", botPath + suffix)).statusCode, 404)
     }
@@ -59,8 +62,9 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 200)
     assert.equal((await call(teammate, "GET", "/api/bots")).json().bots[0].id, bot.id)
     assert.equal((await call(teammate, "GET", botPath)).json().bot.systemPrompt, "")
+    await addUser(other)
     for (const user of [other, unteamed]) {
-      assert.deepEqual((await call(user, "GET", "/api/bots")).json().bots, [])
+      assert.ok(!(await call(user, "GET", "/api/bots")).json().bots.some((listed: { id: string }) => listed.id === bot.id))
       assert.equal((await call(user, "POST", botPath + "/chat")).statusCode, 404)
     }
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "organization" })).statusCode, 200)
