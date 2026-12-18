@@ -357,6 +357,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS queued_login_revision TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT`,
