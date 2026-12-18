@@ -305,7 +305,7 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
     if (!text) continue
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return `HTTP ${httpStatus}`
-    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return "permission denied"
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b|Team sharing needs an artifact published|Sharing with an organization needs an artifact published|Public links are disabled on this gateway|This gateway keeps its organizations separate|An admin (?:has turned sharing off|allows this page to be shared with)/i.test(text)) return "permission denied"
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return "request timed out"
     if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return "request cancelled"
     if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return "invalid arguments"
