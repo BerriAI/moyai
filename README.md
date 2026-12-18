@@ -1,8 +1,8 @@
-# Moyai
+# Commit
 
 Self-hosted orchestration layer for coding agents (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
+  web/      # Commit React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -19,7 +19,7 @@ charts/
 ### Runtime Profiles
 
 - **Portable Kubernetes (`portable`, default)**: Warm Kubernetes Pod pool via OpenSandbox (`@alibaba-group/opensandbox`) or namespace-local StatefulSet warm endpoints. Works on any standard EKS/GKE/AKS cluster without KVM or privileged host access.
-- **Fast Sandbox (`fast-sandbox`, optional)**: Same Moyai control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
+- **Fast Sandbox (`fast-sandbox`, optional)**: Same Commit control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
 
 ### Core Guarantees
 
@@ -38,7 +38,7 @@ npm test
 npm run build
 ```
 
-Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
+Commit runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
@@ -55,7 +55,7 @@ In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, t
 
 ### Skills and connectors
 
-Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Moyai.
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Commit.
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
@@ -170,6 +170,8 @@ A memory-only override keeps the default `500m` CPU request for `portable-defaul
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
 
+For web chat attachments, set `MOYAI_INTERNAL_URL` on static runners to the Moyai server URL reachable from the runner. Include its hostname in `MOYAI_ALLOWED_GATEWAY_HOSTS` if you use an allowlist. OpenSandbox sets the internal URL automatically.
+
 For static runner pools, set `runnerBind.existingSecret` and `runnerBind.secretKey` to
 an operator-created Secret and its Ed25519 private PEM key in the server's namespace.
 Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM in each static runner's
@@ -231,6 +233,8 @@ Runners upload and download workspace checkpoints with short-lived signed URLs. 
 | `postgres` | Server default without a bucket; Helm default with a database and no bucket | Moyai relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
 | `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
 
+Files attached in web chat follow the same choice. With `s3` the server streams each file into the bucket under `uploads/` and reads and deletes it there, so its credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the bucket. Otherwise the files are kept in PostgreSQL. A file is read from where it was saved, so files already in PostgreSQL stay available after you add a bucket.
+
 Helm uses `Recreate` for local storage: updates cause downtime rather than letting two pods serve different local checkpoint sets. Local checkpoints do not survive pod replacement. PostgreSQL and S3 keep `RollingUpdate`.
 
 The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversized, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. PostgreSQL archives are capped at 1 GiB by default; set `MOYAI_CHECKPOINT_MAX_BYTES` to a smaller cap if needed. The local development relay stays at 64 MiB. A PostgreSQL relay transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy). Plan for roughly 5 extra database connections per server replica, archive storage in PostgreSQL, and temporary archive space on each runner. Transfer URLs are bearer credentials, so keep them out of logs.
@@ -285,13 +289,15 @@ Mention Moyai or send a DM. For longer tasks, Moyai acknowledges the request and
 
 To share files, attach a screenshot and ask Moyai to review it or ask for a demo recording in the thread. For an existing Slack app, an admin can add the `files:read` and `files:write` bot scopes under **OAuth & Permissions** and reinstall the app. Text still works without these scopes.
 
-Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `/model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Either way, Moyai confirms the connection in a DM. Send `unlink` in a DM to disconnect.
+Invite Moyai to a channel and @mention it with a task. Follow the private link to sign in and confirm your Slack profile. Moyai picks up your latest mention if it’s a task you haven’t edited or deleted, and reads what was added under it in the thread. Agent prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking. You can also send `link` in a DM and paste the five-minute code into **Integrations → Link Slack**. Either way, Moyai confirms the connection in a DM. Send `unlink` in a DM to disconnect.
 
 If your profile is already linked and Moyai asks you to sign in again, open the private link within five minutes. Sign in with the same Moyai account. The browser and a Slack DM confirm you’re signed back in. Resend your message in the original conversation.
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-A thread's session also takes slash commands in a mention. `@Moyai /model` shows the session's agent and model, `@Moyai /model <model-id>` uses another model from the next turn and for your new web and Slack sessions, and `@Moyai /agent <agent> [model-id]` switches the coding agent — the thread continues in a linked session. `@Moyai /help` lists the commands. Only the session owner can change the agent or model; other slash text still reaches the coding agent as a prompt.
+In a Slack thread, send `!model` or `@Moyai !model` to see the current agent and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!agent <agent> [model-id]` to continue the thread in a linked session with another coding agent. Only the session owner can change the agent or model. Send `!help` for the full list. Slack may intercept slash commands. Moyai passes slash text it receives to the coding agent as a prompt.
+
+In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!agent` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 
 Moyai replies in the same thread or DM. To start a separate thread, tag a channel you and Moyai both belong to, for example `@Moyai post the summary in #releases`. Only the session owner can do this, and only in a workspace channel. If a teammate has steered the current turn, wait for it to finish first.
 

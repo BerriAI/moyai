@@ -15,17 +15,16 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
+import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
-export type SettingsSection = "profile" | "usage" | "team" | "roles" | "members" | "teams" | "sso" | "slack" | "github" | "cloud-access" | "gateway" | "harnesses" | "session-defaults" | "feedback"
-
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -38,8 +37,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   onCollapse: () => void
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
+  onReplaceSection: (section: SettingsSection) => void
   githubReturn: { result: string | null; error: string | null }
   onGitHubReturnHandled: () => void
+  slackError: string | null
+  onSlackReturnHandled: () => void
 }) {
   const admin = account?.role === "admin"
   const directory = account?.mode !== "dev"
@@ -65,7 +67,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
-  const active = visible.includes(section) ? section : "profile"
+  const active = resolveSettingsSection(section, visible)
+  React.useLayoutEffect(() => {
+    if (active !== section) onReplaceSection(active)
+  }, [active, onReplaceSection, section])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
@@ -98,7 +103,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
-              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} />
+              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} returnError={slackError} onReturnHandled={onSlackReturnHandled} />
             </React.Suspense>
           : <section className="settings-section">
               <PanelHeader title="Slack" />
@@ -450,7 +455,7 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
+      description="Give each team a readable alias. People see the alias wherever Commit shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
@@ -687,7 +692,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         </Field>}
       </div>
       {method === "token-exchange" && <p className="management-muted">
-        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
+        Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
       </p>}
     </div>
@@ -720,7 +725,7 @@ function SsoSettings() {
         removeClientSecret: form.get("removeClientSecret") === "on",
         teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
       }))
-      setSaved("Single sign-on is ready. People who open Moyai now go straight to your identity provider.")
+      setSaved("Single sign-on is ready. People who open Commit now go straight to your identity provider.")
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 

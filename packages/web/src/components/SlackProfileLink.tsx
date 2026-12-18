@@ -3,18 +3,18 @@ import { Slack } from "lucide-react"
 import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand } from "../brand"
-import { clearSlackReturn } from "../sessionRoute"
+import { clearSlackReturn } from "../routing"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
 export function SlackSignIn({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
-  const [confirmed, setConfirmed] = React.useState(false)
+  const [confirmed, setConfirmed] = React.useState<"resuming" | "signed_in">()
   const [error, setError] = React.useState("")
 
   React.useEffect(() => {
-    void api.confirmSlackSignIn(token).then(() => {
+    void api.confirmSlackSignIn(token).then(({ resuming }) => {
       clearSlackReturn()
-      setConfirmed(true)
+      setConfirmed(resuming ? "resuming" : "signed_in")
     }).catch(error => setError(errorMessage(error)))
   }, [token])
 
@@ -30,9 +30,11 @@ export function SlackSignIn({ token, account, onDone }: { token: string; account
         <h1>{confirmed ? "Signed in to Moyai" : "Slack sign-in"}</h1>
         {account && <p className="muted">{account}</p>}
       </div>
-      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed
-        ? "Return to Slack and resend your message where you first sent it."
-        : "Checking your Slack connection…"}</p>}
+      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed === "resuming"
+        ? "Moyai is picking up your message. Check Slack for a reply."
+        : confirmed
+          ? "Return to Slack and resend your message where you first sent it."
+          : "Checking your Slack connection…"}</p>}
       <div className="slack-confirm-actions">
         <Button onClick={dismiss}>Return to Moyai</Button>
       </div>
@@ -105,12 +107,12 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
         ? <p role="status">{linked === "resuming"
-          ? "Moyai is picking up your latest request. Check the Slack thread for a reply."
-          : "Mention Moyai in Slack to start a task. If you sent a command, send it again."}</p>
+          ? "Commit is picking up your latest request. Check the Slack thread for a reply."
+          : "Mention Commit in Slack to start a task. If you sent a command, send it again."}</p>
         : profile
           ? <>
             <SlackIdentity profile={profile} />
-            <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
+            <p>Link this profile to {account ? <strong>{account}</strong> : "your Commit account"}?</p>
             {allowToolChoice && <label className="management-check">
               <input type="checkbox" checked={tools} disabled={busy} onChange={e => setTools(e.target.checked)} />
               Use my tools and skills for my DMs and channel requests
@@ -120,7 +122,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="slack-confirm-actions">
         <Button variant={linked ? "default" : "ghost"} onClick={dismiss} disabled={busy}>
-          {linked ? "Return to Moyai" : "Cancel"}
+          {linked ? "Return to Commit" : "Cancel"}
         </Button>
         {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link profile"}</Button>}
       </div>

@@ -3526,7 +3526,7 @@ describe("ACP process reuse", () => {
     assert.ok(!active.some(line => line.method === "session/new" || line.method === "initialize"))
   })
 
-  it("describes Moyai capabilities and Slack slash commands in MOYAI_PRODUCT_PROMPT", () => {
+  it("describes Moyai capabilities and Slack thread commands in MOYAI_PRODUCT_PROMPT", () => {
     for (const token of [
       "isolated coding sandboxes",
       "Claude Code",
@@ -3537,13 +3537,13 @@ describe("ACP process reuse", () => {
       "Skills Hub",
       "Computer use",
       "automations",
-      "/model",
-      "/agent",
-      "/harness",
-      "/allow",
-      "/revoke",
-      "/help",
-      "/commands",
+      "!model",
+      "!agent",
+      "!harness",
+      "!allow",
+      "!revoke",
+      "!help",
+      "!commands",
       MOYAI_DOCS_URL,
     ]) {
       assert.ok(MOYAI_PRODUCT_PROMPT.includes(token), `MOYAI_PRODUCT_PROMPT missing ${token}`)

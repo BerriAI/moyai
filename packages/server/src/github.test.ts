@@ -676,7 +676,7 @@ describe("organization GitHub App access", () => {
     assert.match(first.promptPrefix, /find authorized repos/)
     assert.match(first.promptPrefix, /attach that evidence to the PR/)
     assert.match(first.promptPrefix, /Co-Authored-By: moyai-test\[bot\] <424242\+moyai-test\[bot\]@users\.noreply\.github\.com>/)
-    assert.match(first.promptPrefix, /Generated with \[Moyai\]\(https:\/\/github\.com\/BerriAI\/moyai\)/)
+    assert.match(first.promptPrefix, /Generated with \[Commit\]\(https:\/\/github\.com\/BerriAI\/commit\)/)
     assert.equal(calls.filter(call => call.url.includes("/installation/repositories?")).length, 2)
     assert.equal(calls.find(call => call.url.endsWith("/access_tokens"))?.body, "{}", "token scope comes from the organization grant, never a browser repo selector")
     const second = await github.workspaceContext()

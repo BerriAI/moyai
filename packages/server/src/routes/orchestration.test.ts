@@ -621,3 +621,82 @@ describe("session scheduling tools", () => {
     assert.deepEqual(await rows(), [])
   })
 })
+
+describe("platform tools catalog and conversational automations", () => {
+  it("exposes the JSON platform tool catalog via GET /api/platform/tools", async (t) => {
+    const { app, close } = await fixture()
+    t.after(close)
+    const interactive = await app.inject({ method: "GET", url: "/api/platform/tools" })
+    assert.equal(interactive.statusCode, 200)
+    const interactiveBody = interactive.json()
+    assert.equal(interactiveBody.catalog.version, "1.0")
+    assert.ok(interactiveBody.resolved.allowedTools.includes("create_automation"))
+
+    const bot = await app.inject({ method: "GET", url: "/api/platform/tools?role=bot" })
+    assert.equal(bot.statusCode, 200)
+    const botBody = bot.json()
+    assert.ok(!botBody.resolved.allowedTools.includes("create_automation"))
+    assert.ok(botBody.resolved.allowedTools.includes("list_automations"))
+  })
+
+  it("supports conversational automation CRUD with owner isolation and restricts background/bot callers to read-only", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const aliceSession = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    const bobSession = await orchestrator.createSession({ userId: "bob", title: "Bob chat" })
+    const bgSession = await orchestrator.createSession({ userId: "alice", title: "Background job" })
+    await activeRun(store, aliceSession.id, "run-alice")
+    await activeRun(store, bobSession.id, "run-bob")
+    await activeRun(store, bgSession.id, "run-bg")
+    await store.appendEvent(bgSession.id, "run-bg", "user_message", { text: "background check", background: true })
+    const call = toolCaller(app, config)
+
+    const created = parseJson((await call("run-alice", undefined, "create_automation", {
+      name: "Weekday PR Digest",
+      prompt: "Summarize open PRs",
+      triggerType: "cron",
+      cronExpression: "0 9 * * 1-5",
+      timezone: "America/Los_Angeles",
+    })).result)
+    assert.equal(created.automation.name, "Weekday PR Digest")
+    assert.equal(created.automation.timezone, "America/Los_Angeles")
+    assert.ok(created.nextRun)
+
+    const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
+    assert.equal(listedAlice.automations.length, 1)
+    assert.equal(listedAlice.automations[0].id, created.automation.id)
+
+    const listedBob = parseJson((await call("run-bob", undefined, "list_automations")).result)
+    assert.equal(listedBob.automations.length, 0)
+    assert.equal((await call("run-bob", undefined, "delete_automation", { id: created.automation.id })).result?.isError, true)
+
+    const updated = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id,
+      enabled: false,
+      timezone: "UTC",
+    })).result)
+    assert.equal(updated.automation.enabled, false)
+    assert.equal(updated.automation.timezone, "UTC")
+
+    // Background caller can list, but mutation tools are not registered.
+    const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
+    assert.equal(listedBg.automations.length, 1)
+    const bgCreate = await app.inject({
+      method: "POST",
+      url: "/api/internal/orchestration/run-bg",
+      headers: {
+        authorization: `Bearer ${orchestrationAccess(config, "run-bg").token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    })
+    const bgTools = (JSON.parse(bgCreate.body).result.tools as Array<{ name: string }>).map((tool) => tool.name)
+    assert.ok(bgTools.includes("list_automations"))
+    assert.ok(!bgTools.includes("create_automation"))
+    assert.ok(!bgTools.includes("delete_automation"))
+
+    const deleted = parseJson((await call("run-alice", undefined, "delete_automation", { id: created.automation.id })).result)
+    assert.equal(deleted.deleted, true)
+    assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
+  })
+})
