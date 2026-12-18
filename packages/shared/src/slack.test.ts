@@ -96,9 +96,9 @@ test("unfinished Slack markup cannot absorb the next link or channel", () => {
   assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
 })
 
-test("Slack command summary documents every supported slash command keyword", () => {
+test("Slack command summary documents every supported command keyword", () => {
   for (const keyword of SLACK_COMMAND_KEYWORDS) {
-    assert.ok(SLACK_COMMANDS_SUMMARY.includes(`/${keyword}`), `missing /${keyword} in SLACK_COMMANDS_SUMMARY`)
+    assert.ok(SLACK_COMMANDS_SUMMARY.includes(`!${keyword}`), `missing !${keyword} in SLACK_COMMANDS_SUMMARY`)
   }
   assert.match(SLACK_COMMANDS_SUMMARY, /@Moyai/)
   assert.match(SLACK_COMMANDS_SUMMARY, /plain English/)

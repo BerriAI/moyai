@@ -1,7 +1,8 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
+import { composerCommand, findHarness } from "../composerCommands"
+import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
@@ -41,6 +42,9 @@ interface SessionViewProps {
   modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
+  homeFolders?: SessionFolder[]
+  homeFolderId?: string | null
+  onChangeHomeFolder?: (id: string | null) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -61,6 +65,8 @@ interface SessionViewProps {
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  hasRuns: boolean
+  onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -78,6 +84,9 @@ export function SessionView({
   modelsLoading = false,
   selectedHarness,
   selectedModel,
+  homeFolders = [],
+  homeFolderId,
+  onChangeHomeFolder,
   queued = false,
   activeRunId = null,
   queuesFollowUps,
@@ -95,6 +104,8 @@ export function SessionView({
   onChangeHarness,
   onChangeModel,
   onSubmitPrompt,
+  hasRuns,
+  onStartBacklog,
   onInterrupt,
   onCheckpoint,
   onSwitchHarness,
@@ -125,7 +136,14 @@ export function SessionView({
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
-  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const trimmed = message.trim()
+  const leading = prompt.length - prompt.trimStart().length
+  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const command = composerCommand(trimmed, mentions, harnesses)
+  // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
+  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
+  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing",
+    queuesFollowUps: local ? true : queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
@@ -141,7 +159,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+    document.title = session ? `${session.title} · Commit` : "New session · Commit"
   }, [session])
 
   React.useEffect(() => {
@@ -167,7 +185,6 @@ export function SessionView({
   const delegate = useDelegateTask()
   const submit = async (e?: React.FormEvent, background = false) => {
     e?.preventDefault()
-    const trimmed = message.trim()
     if (awaitingModels) return
     if (!acceptsSubmission(message, flags, background)) {
       const reason = submissionRefusal(message, flags, background)
@@ -177,17 +194,35 @@ export function SessionView({
       }
       return
     }
+    // !model and !agent mirror the dropdowns' rules: unavailable in a bot chat
+    // (those sessions always run the bot's configured agent and model), and no
+    // agent switch while a turn is running or Computer is open. Naming the
+    // current agent switches nothing, so it stays allowed like !model.
+    if (session && command && (command.action === "model" || command.action === "agent")) {
+      if (session.isBotChat) {
+        setSubmissionError(`!${command.action} is unavailable here — this bot chat always uses the bot’s configured agent and model. Change them in the bot’s settings.`)
+        return
+      }
+      if (command.action === "agent" && command.harnessId && !harnesses.length) {
+        setSubmissionError("The agent list is unavailable. Wait for it to load or reload the page.")
+        return
+      }
+      if (command.action === "agent" && command.harnessId && (running || desktopBusy)
+        && findHarness(harnesses, command.harnessId)?.id !== selectedHarness) {
+        setSubmissionError(desktopBusy
+          ? "Close Computer before switching agents."
+          : "Wait for the running task to finish before switching agents.")
+        return
+      }
+    }
     setSubmitting(true)
     setSubmissionError("")
     setRefusal(null)
     try {
-      const leading = prompt.length - prompt.trimStart().length
-      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
-      if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
+      if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
-      if (background && session?.isBotChat && session.botId && !isFeedback) {
+      if (background && session?.isBotChat && session.botId && !local) {
         await delegate(session.botId, trimmed, session.id, mentions, batch)
       } else {
         await onSubmitPrompt(trimmed, mentions, batch)
@@ -252,6 +287,11 @@ export function SessionView({
             <Layers size={14} />Run in background
           </Button>
         ) : <div className="composer-selects">
+          {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
+            disabled={blocked} options={[
+              { value: "", label: "No project" },
+              ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
+            ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
           {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
@@ -274,6 +314,8 @@ export function SessionView({
   </>
 
   const { files, filesTruncated } = timeline
+  const backlogDraft = session?.latestEventSeq === 0 && !hasRuns && timeline.items.length === 0
+    ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
       <div className="home-content">
@@ -375,7 +417,17 @@ export function SessionView({
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
-          <div className="composer-wrap">{composer}</div>
+          <div className="composer-wrap">
+            {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
+              <div className="backlog-draft-header">
+                <h2>Backlog draft</h2>
+                <Button type="button" size="sm" disabled={blocked || running || session.status === "archived"}
+                  onClick={() => void perform(() => onStartBacklog(backlogDraft))}>Start task</Button>
+              </div>
+              <p>{backlogDraft.content}</p>
+            </section>}
+            {composer}
+          </div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}

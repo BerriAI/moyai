@@ -334,3 +334,90 @@ describe("internal sandbox callback URL", () => {
     assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
   })
 })
+
+describe("gateway MCP connector OAuth endpoints", () => {
+  const loginFor = (handler: (path: string, init: RequestInit) => Response | Promise<Response>) => ({
+    gatewayUiRoot: "https://gateway.example/prefix",
+    connectorRequest: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+    request: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+  }) as unknown as DelegatedGatewayLogin
+
+  it("keeps the gateway's auth_type on listed MCP servers", async () => {
+    const login = loginFor(() => Response.json([
+      { server_id: "linear-1", alias: "Linear", url: "https://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+      { server_id: "docs-1", alias: "Docs" },
+    ]))
+    const servers = await new LiteLLMGateway(config, login).listMcpServers("user-1")
+    assert.deepEqual(servers.map(server => server.authType), ["oauth2", undefined])
+  })
+
+  it("reads this user's credential status and treats missing endpoints as unknown", async () => {
+    const paths: string[] = []
+    const login = loginFor(path => {
+      paths.push(path)
+      return path.includes("missing")
+        ? new Response("not found", { status: 404 })
+        : Response.json({ has_credential: true, is_expired: false, connected_at: "2026-12-17T00:00:00Z" })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const status = await gateway.mcpAuthStatus("user-1", "linear/1")
+    assert.equal(status?.has_credential, true)
+    assert.equal(await gateway.mcpAuthStatus("user-1", "missing"), null)
+    assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
+  })
+
+  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+    const login = loginFor(path => {
+      assert.ok(path.endsWith("/oauth-user-credential/status"))
+      return Response.json({ has_credential: false })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
+    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(url.origin, "https://gateway.example")
+    assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
+    assert.equal(url.searchParams.get("state"), "state-1")
+    assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+  })
+
+  it("scopes a connector wake to MCP without enabling other interactive capabilities", async () => {
+    const login = {
+      account: async () => ({ revision: "rev", user: { subject: "user-1" } }),
+      publicUrl: "https://app.example",
+      seal: (purpose: string, value: { connectorId?: string }) => purpose + ":" + value.connectorId,
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const wake = await gateway.runnerAccess("user-1", "run", "trace", false, undefined, undefined, "linear")
+    assert.equal(wake.gatewayMcpToken, "run-mcp:linear")
+    assert.equal(wake.gatewayImageToken, undefined)
+    assert.equal(wake.gatewayScriptToken, undefined)
+    assert.equal(wake.skills, undefined)
+    assert.equal((await gateway.runnerAccess("user-1", "run", "trace")).gatewayMcpToken, undefined)
+  })
+
+  it("exchanges the code as a form post and stores the credential as JSON", async () => {
+    const requests: Array<{ path: string; init: RequestInit }> = []
+    const login = loginFor((path, init) => {
+      requests.push({ path, init })
+      return path.endsWith("/token")
+        ? Response.json({ access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scope: "read write" })
+        : Response.json({ ok: true })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const token = await gateway.mcpExchangeCode("user-1", "linear-1", {
+      code: "code-1", redirectUri: "https://moyai.example/cb", codeVerifier: "verifier-1",
+    })
+    assert.equal(token.access_token, "token-1")
+    const exchange = requests[0]!
+    assert.equal(new Headers(exchange.init.headers).get("content-type"), "application/x-www-form-urlencoded")
+    const form = new URLSearchParams(String(exchange.init.body))
+    assert.equal(form.get("grant_type"), "authorization_code")
+    assert.equal(form.get("code_verifier"), "verifier-1")
+    await gateway.mcpStoreCredential("user-1", "linear-1", token)
+    const stored = requests[1]!
+    assert.equal(stored.path, "/v1/mcp/server/linear-1/oauth-user-credential")
+    assert.deepEqual(JSON.parse(String(stored.init.body)), {
+      access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scopes: ["read", "write"],
+    })
+  })
+})

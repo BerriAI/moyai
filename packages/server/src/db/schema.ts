@@ -1,5 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -20,6 +20,8 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   status: text("status").notNull().default("idle"),
+  boardStage: text("board_stage").$type<BoardStage>(),
+  backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
   sandboxEndpoint: text("sandbox_endpoint"),
@@ -117,6 +119,7 @@ export const automationsTable = pgTable("automations", {
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
+  timezone: text("timezone").notNull().default("UTC"),
   webhookProvider: text("webhook_provider"),
   prompt: text("prompt").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
@@ -279,6 +282,9 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   name TEXT NOT NULL,
   UNIQUE (user_id, name)
 )`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
@@ -463,6 +469,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   bot_id TEXT,
   trigger_type TEXT NOT NULL,
   cron_expression TEXT,
+  timezone TEXT NOT NULL DEFAULT 'UTC',
   webhook_provider TEXT,
   prompt TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
@@ -473,6 +480,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

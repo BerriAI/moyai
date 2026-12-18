@@ -581,6 +581,9 @@ export class OidcLogin implements DelegatedGatewayLogin {
     })
     if (!tokenRes.id_token) throw new SignInRequired("OIDC provider did not return an ID token.")
     const verified = await this.verifyIdToken(tokenRes.id_token, flow.nonce, metadata.jwksUri)
+    if (!tokenRes.refresh_token && (flow.scopes ?? this.scopes).split(" ").includes("offline_access")) {
+      console.warn("OIDC authorization code exchange did not return a refresh token despite requesting offline_access")
+    }
 
     const revision = random()
     let accessSub: string | null = null
@@ -628,6 +631,10 @@ export class OidcLogin implements DelegatedGatewayLogin {
       previous = this.open<OidcGrant>(`oidc-grant:${user.id}`, current)
       if (previous?.user.subject && previous.user.subject === user.subject
           && previous.user.id === user.id && previous.user.teamId === user.teamId) {
+        const refreshToken = previous.tokens?.refreshToken
+        if (tokens && !tokens.refreshToken && refreshToken) {
+          grant.tokens = { ...tokens, refreshToken, renewAt: computeRenewAt(Date.now(), tokens.renewAt) }
+        }
         grant.senderRevision = previous.senderRevision ?? previous.revision
         grant.runRevision = previous.runRevision ?? previous.revision
         grant.browserRevisions = carryBrowserRevisions(previous, excludeRevision)
