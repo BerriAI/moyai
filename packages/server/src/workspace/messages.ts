@@ -553,7 +553,7 @@ export class WorkspaceMessages {
       if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
       resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
       const current = this.sender(key, raw)
-      if (!first || current?.signInPrompt?.nonce !== pending.nonce) return raw
+      if (current?.signInPrompt?.nonce !== pending.nonce) return raw
       responseUrl = current.signInPrompt.responseUrl
       return this.box.seal(key, { ...current, signInPrompt: undefined })
     })
