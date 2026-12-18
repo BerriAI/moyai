@@ -122,6 +122,25 @@ export function registerSettingsRoutes(
       routes.delete("/api/admin/sso", async () => sso.clear())
     }
     if (gateway && gatewayLogin) {
+      const personalPath = "/api/settings/gateway-key"
+      routes.get(personalPath, async (request, reply) => {
+        reply.header("cache-control", "private, no-store")
+        const user = getRequestUser(request, config)!
+        const connection = await gateway.current({ fresh: true })
+        if (user.subject || connection?.method !== "personal-key") return { enabled: false }
+        return { enabled: true, url: connection.url, revision: connection.revision, connected: !!await gateway.personal(user.id, connection) }
+      })
+      routes.put(personalPath, async (request, reply) => {
+        const user = getRequestUser(request, config)!
+        if (user.subject) return reply.code(403).send({ error: "Use your password account to manage a virtual key." })
+        const body = z.discriminatedUnion("action", [
+          z.object({ action: z.literal("save"), revision: z.string().uuid(), token: GatewayInput.shape.token.unwrap() }).strict(),
+          z.object({ action: z.literal("remove"), revision: z.string().uuid() }).strict(),
+        ]).safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Check the virtual key and try again." })
+        return gateway.savePersonal(user.id, body.data.revision, body.data.action === "save" ? body.data.token : undefined)
+      })
+
       routes.get("/api/admin/integrations/gateway", async () => gateway.view())
       routes.put("/api/admin/integrations/gateway", async request => gateway.save(GatewayInput.parse(request.body)))
       routes.post("/api/admin/integrations/gateway/test", async request => {

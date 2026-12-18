@@ -135,6 +135,18 @@ export class AccountLogin implements DelegatedGatewayLogin {
     if (this.gateway) {
       const connection = await this.gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      if (connection.method === "personal-key") {
+        if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+        const personal = await this.gateway.personal(userId, connection)
+        if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+        if (!password.revision.endsWith(":" + personal.revision)) throw new SignInRequired()
+        const response = await this.gateway.request({ ...connection, token: personal.token }, path, init, onUpstreamRequest)
+        if (response.status === 401) {
+          await response.body?.cancel()
+          throw new AccountError("Your virtual key was rejected. Replace it in Settings → Profile.", 403)
+        }
+        return response
+      }
       if (isDirectProvider(connection.url)) {
         const headers = new Headers(init.headers)
         headers.delete("x-litellm-tags")
@@ -168,7 +180,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async connectorRequest(userId: string, path: string, init: RequestInit, revision?: string) {
-    if (this.gateway && (await this.gateway.current())?.method !== "token-exchange") throw new SignInRequired()
+    const connection = await this.gateway?.current()
+    if (this.gateway && connection?.method === "personal-key") {
+      const password = await this.passwordAccount(userId, revision)
+      if (!password) throw new SignInRequired()
+      return this.request(userId, path, init, password.revision)
+    }
+    if (this.gateway && connection?.method !== "token-exchange") throw new SignInRequired()
     return this.exchange(userId, path, init, revision)
   }
 
@@ -190,9 +208,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const user = await this.store.getUser(userId)
     if (!user?.passwordHash) return null
     const accountRevision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
-    const gatewayRevision = scope === "sender" ? undefined : (await this.gateway?.current())?.revision
+    const connection = scope === "sender" ? undefined : await this.gateway?.current()
+    const personal = connection?.method === "personal-key" ? await this.gateway?.personal(userId, connection) : null
+    const gatewayRevision = personal ? connection!.revision + ":" + personal.revision : connection?.revision
     const revision = gatewayRevision ? `${accountRevision}:${gatewayRevision}` : accountRevision
-    const legacy = scope !== "request" && expectedRevision?.startsWith(`${accountRevision}:`) && UUID.test(expectedRevision.slice(accountRevision.length + 1))
+    const legacy = connection?.method !== "personal-key" && scope !== "request" && expectedRevision?.startsWith(`${accountRevision}:`) && UUID.test(expectedRevision.slice(accountRevision.length + 1))
     if (user.disabled || (expectedRevision && expectedRevision !== revision && !legacy && !(scope === "account" && expectedRevision === accountRevision))) {
       throw new SignInRequired("Sign in to Moyai again.")
     }

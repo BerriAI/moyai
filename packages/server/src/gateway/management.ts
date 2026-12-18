@@ -14,6 +14,7 @@ const profile = z.object({
 })
 
 interface McpContext {
+  personalKey?: boolean
   team: boolean
   enabled: boolean
   tools(id: string): Promise<readonly unknown[]>
@@ -35,13 +36,30 @@ async function permissions(send: Send, mcp: McpContext) {
   }
   const result = profile.safeParse(await response.json())
   if (!result.success) return
+  let team = mcp.team
+  if (mcp.personalKey) {
+    // A key can be narrower than its owner's dashboard role. Don't advertise
+    // management on model-only or unrecognized custom route grants.
+    const info = await send("/key/info", { signal })
+    if (!info.ok) {
+      await info.body?.cancel()
+      return
+    }
+    const parsed = z.object({ info: z.object({
+      user_id: z.string(), team_id: z.string().nullish(), allowed_routes: z.array(z.string()).nullish(),
+    }) }).safeParse(await info.json())
+    if (!parsed.success || parsed.data.info.user_id !== result.data.user_info.user_id) return
+    const key = parsed.data.info
+    if (key.allowed_routes?.length && !key.allowed_routes.includes("management_routes")) return
+    team = Boolean(key.team_id)
+  }
   const role = result.data.user_info.user_role
   const access: GatewayRole | undefined = role === "proxy_admin" ? "admin"
     : ["internal_user", "org_admin", "team"].includes(role) ? "member"
     : ["proxy_admin_viewer", "internal_user_viewer"].includes(role) ? "viewer" : undefined
   if (access) return {
     skills: skillActions(access),
-    mcp: mcp.enabled ? mcpActions(access, mcp.team, role === "proxy_admin_viewer") : [],
+    mcp: mcp.enabled ? mcpActions(access, team, role === "proxy_admin_viewer") : [],
   }
 }
 

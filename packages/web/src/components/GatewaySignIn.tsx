@@ -27,6 +27,7 @@ export interface GatewayAccount {
   subject?: string
   /** The user-directory row this session belongs to; one password account can also sign in with SSO. */
   directoryId?: string | null
+  personalGateway?: boolean
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
@@ -85,9 +86,9 @@ export function GatewaySignIn({ children }: {
     }
     if (signedIn && !response?.ok) throw new Error()
     if (response?.ok) {
-      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, skillsEnabled, skillsHubUrl } = await response.json()
+      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
       setAccount({
-        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, skillsEnabled, skillsHubUrl, mode: config.mode,
+        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
         gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
         canSignOut: config.mode === "accounts" || config.mode === "litellm",
       })

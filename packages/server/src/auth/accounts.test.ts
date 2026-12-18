@@ -374,6 +374,63 @@ describe("accounts, roles and settings", () => {
     }
   })
 
+  it("isolates password users' personal keys, checks effective grants and invalidates old turns", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/settings/gateway-key"
+    const settings = "/api/admin/integrations/gateway"
+    const first = randomUUID(), second = randomUUID()
+    let team = true
+    let restricted = false
+    let last = ""
+    t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+      last = new Headers(init.headers).get("authorization") ?? ""
+      if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
+      if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
+      if (String(url).includes("/user/info")) return Response.json({ user_info: { user_id: "owner", user_role: "internal_user" } })
+      return Response.json({ data: [{ id: "demo" }] })
+    })
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Bob", email: "bob@example.test", password: memberPassword, role: "member" })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
+    const configure = (url: string) => call("PUT", settings, admin, { url, method: "personal-key" })
+    assert.equal((await configure(gatewayUrl)).statusCode, 200)
+    const { revision } = (await call("GET", path, member)).json()
+    const save = (token: string) => call("PUT", path, member, { action: "save", token, revision })
+    assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
+    assert.equal((await save(randomUUID())).statusCode, 400)
+    assert.deepEqual((await save(first)).json(), { connected: true, modelCount: 1 })
+    assert.equal((await call("GET", path, admin)).json().connected, false)
+    assert.ok(!(await call("GET", path, member)).body.includes(first))
+    const user = (await call("GET", "/api/me", member)).json().user
+    assert.ok(!(await store.getGatewayGrant("personal-gateway:" + user.id))?.includes(first))
+    const gateway = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, gateway)
+    const turn = await login.account(user.id)
+    const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
+    assert.ok(access.skills?.management)
+    assert.ok(!JSON.stringify(access).includes(first))
+    const discover = () => call("POST", "/api/management", member, { group: "discover" })
+    assert.ok((await discover()).json().mcp.includes("request"))
+    team = false
+    assert.ok(!(await discover()).json().mcp.includes("request"))
+    restricted = true
+    assert.equal((await discover()).statusCode, 403)
+    assert.ok(last === "Bearer " + first)
+    assert.equal((await save(second)).statusCode, 200)
+    assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
+    assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
+    assert.ok(String(last) === "Bearer " + second)
+    assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 200)
+    assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
+    await save(first)
+    await configure(nextGatewayUrl)
+    assert.equal((await save(second)).statusCode, 409)
+    assert.equal((await call("GET", path, member)).json().connected, false)
+    assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
+  })
+
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
     const idp = identityProvider(t)
     const standalone = { ...config, litellmApiKey: "", litellmApiUrl: undefined }

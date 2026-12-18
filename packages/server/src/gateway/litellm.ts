@@ -189,7 +189,9 @@ export class LiteLLMGateway {
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
-    const perUser = !!user.subject && this.config.authMode === "accounts" && connection?.method === "token-exchange"
+    const perUser = this.config.authMode === "accounts" && (user.subject
+      ? connection?.method === "token-exchange"
+      : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     let gatewayMcpToken: string | undefined
     if (interactive || mcp === "task") {
       gatewayMcpToken = login.seal("run-mcp", { ...access, task: mcp === "task", perUser })
@@ -208,7 +210,7 @@ export class LiteLLMGateway {
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
-          ? login.seal("run-management", { ...access, teamId: user.teamId ?? null }) : undefined,
+          ? login.seal("run-management", { ...access, teamId: user.teamId ?? null, personalKey: !user.subject }) : undefined,
       } : undefined,
       teamId: user.teamId,
     }

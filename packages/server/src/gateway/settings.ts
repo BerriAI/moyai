@@ -11,7 +11,7 @@ import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 const key = "ai_gateway"
 const seedKey = "ai_gateway_seed"
 const cacheMs = 10_000
-const method = z.enum(["service-account", "token-exchange"])
+const method = z.enum(["service-account", "token-exchange", "personal-key"])
 const modelList = z.object({ data: z.array(z.object({ id: z.string().min(1) })) })
 
 export const GatewayInput = z.object({
@@ -21,6 +21,7 @@ export const GatewayInput = z.object({
 })
 type GatewayInput = z.infer<typeof GatewayInput>
 
+const personalKey = (id: string) => "personal-gateway:" + id
 const storedConnection = z.object({
   url: z.string(),
   method,
@@ -31,7 +32,7 @@ const storedConnection = z.object({
 type Connection = z.infer<typeof storedConnection>
 
 export function supportsPasswordSkills(connection: Connection | null): boolean {
-  return Boolean(connection && (connection.method === "service-account" || connection.original))
+  return Boolean(connection && (connection.method !== "token-exchange" || connection.original))
 }
 
 export class GatewaySettings {
@@ -117,6 +118,41 @@ export class GatewaySettings {
     return this.view()
   }
 
+  // A key belongs to a single local account and one saved gateway revision.
+  // Never carry it over when an admin changes the destination or auth method.
+  async personal(userId: string, connection: Connection) {
+    if (connection.method !== "personal-key" || !connection.revision) return null
+    const id = personalKey(userId)
+    const saved = this.box.open<{ token: string; revision: string; gateway: string }>(id, await this.store.getGatewayGrant(id))
+    return saved?.gateway === connection.revision ? saved : null
+  }
+
+  async savePersonal(userId: string, revision: string, token?: string) {
+    const connection = await this.current({ fresh: true })
+    if (connection?.method !== "personal-key" || !revision || revision !== connection.revision) {
+      throw new AccountError("Gateway settings changed. Reload this page.", 409)
+    }
+    const id = personalKey(userId)
+    if (!token) {
+      await this.store.updateGatewayGrant(id, async () => null)
+      return { connected: false }
+    }
+    let modelCount: number
+    try {
+      const response = await this.request({ ...connection, token }, "/v1/models", { signal: AbortSignal.timeout(5000) })
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error()
+      }
+      modelCount = modelList.parse(await response.json()).data.length
+    } catch {
+      throw new AccountError("Couldn’t list models. Check your virtual key and gateway access.", 400)
+    }
+    const entry = this.box.seal(id, { gateway: revision, revision: randomUUID(), token })
+    await this.store.updateGatewayGrant(id, async () => entry)
+    return { connected: true, modelCount }
+  }
+
   async test(delegated: (path: string, init: RequestInit) => Promise<Response>): Promise<{ modelCount: number }> {
     const connection = await this.current({ fresh: true })
     if (!connection) throw new AccountError("Save the gateway settings before testing this connection.", 400)
@@ -174,11 +210,12 @@ export class GatewaySettings {
   private resolve(input: GatewayInput, previous: Connection | null): Connection {
     let url: string
     try {
-      url = this.normalizeRoot(input.url)
+      url = input.method === "personal-key" ? gatewayRoot(input.url, "AI gateway URL") : this.normalizeRoot(input.url)
     } catch {
       throw new AccountError("Enter an HTTP or HTTPS AI gateway URL without credentials, a query, or a fragment.", 400)
     }
-    if (input.method === "token-exchange") return { url, method: input.method }
+    if (input.method === "personal-key" && isDirectProvider(url)) throw new AccountError("Use a LiteLLM gateway URL.", 400)
+    if (input.method !== "service-account") return { url, method: input.method }
     const token = input.token ?? (previous?.url === url && previous.method === input.method ? previous.token : undefined)
     if (!token) throw new AccountError("Enter a service account token for this gateway URL.", 400)
     return { url, method: input.method, token }

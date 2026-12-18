@@ -24,6 +24,7 @@ interface RunAccess extends LoginRef {
   connectorId?: string
   task?: boolean
   perUser?: boolean
+  personalKey?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -228,7 +229,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return manageGateway(request.body,
             (path, init) => login.connectorRequest(access.userId, path, init, access.revision), reply, permitted, {
               enabled: mcpEnabled,
-              team: Boolean(access.teamId),
+              team: Boolean(access.teamId), personalKey: access.personalKey,
               tools: async id => {
                 if (!await gateway.connectedMcpScope(access.userId, access.revision, id)) return []
                 return gateway.listMcpTools(access.userId, id, access.revision)
