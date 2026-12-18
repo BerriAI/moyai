@@ -15,7 +15,7 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
-import { savePersonalSecret } from "../personalSecrets"
+import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -121,19 +121,18 @@ function PersonalSecrets() {
   const [names, setNames] = React.useState<string[]>([])
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
+  const [loader] = React.useState(() => personalSecretNamesLoader(api.secretNames, setNames, () => {
+    setError("Could not load secrets.")
+  }))
   React.useEffect(() => {
-    let active = true
-    api.secretNames().then(result => { if (active) setNames(result.names) }, () => {
-      if (active) setError("Could not load secrets.")
-    })
-    return () => { active = false }
-  }, [])
+    void loader.reload()
+    return loader.invalidate
+  }, [loader])
   async function save(name: string, value: string | null, reset?: () => void) {
     setError("")
     setBusy(true)
     try {
-      await savePersonalSecret(api.changeSecret, name, value, reset)
-      setNames(current => value === null ? current.filter(item => item !== name) : [...new Set([...current, name])].sort())
+      await savePersonalSecret(api.changeSecret, name, value, reset, loader.reload)
     } catch {
       setError("Could not update the secret.")
     } finally {

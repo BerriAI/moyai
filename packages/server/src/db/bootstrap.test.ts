@@ -64,8 +64,9 @@ it("backfills only attributable unfinished legacy turns and preserves existing i
   const { pool, connectionString } = await isolatedDatabase(t)
   const scenarios = [
     { id: "web", status: "queued", payload: { userId: "actor" }, userId: null, source: "system" },
-    { id: "slack", status: "running", payload: { userId: "actor", source: { kind: "slack", senderId: "U1" } }, userId: null, source: "system" },
-    { id: "teammate", status: "queued", payload: { userId: "actor", source: { kind: "slack", senderId: "U2", ownerId: "U1" } }, userId: null, source: "system" },
+    { id: "slack", status: "running", payload: { userId: "actor", source: { kind: "slack", senderId: "U1", linkId: "link" } }, userId: null, source: "system" },
+    { id: "teammate", status: "queued", payload: { userId: "actor", source: { kind: "slack", senderId: "U2", ownerId: "U1", linkId: "link" } }, userId: null, source: "system" },
+    { id: "pr-review", status: "queued", payload: { userId: "actor", text: "Review the pull request." }, userId: null, source: "system" },
     { id: "automatic", status: "queued", payload: { userId: "actor", background: true }, userId: null, source: "system" },
     { id: "completed", status: "completed", payload: { userId: "actor" }, userId: null, source: "system" },
     { id: "unlinked", status: "queued", payload: { source: { kind: "slack", senderId: "U2" } }, userId: null, source: "slack" },
@@ -89,8 +90,8 @@ it("backfills only attributable unfinished legacy turns and preserves existing i
     const { rows } = await pool.query(`SELECT id, initiator_user_id AS "userId", initiator_source AS source FROM runs ORDER BY id`)
     assert.deepEqual(rows, scenarios.map(row => ({
       id: row.id,
-      userId: row.id === "web" || row.id === "slack" ? "actor" : row.userId,
-      source: row.id === "web" || row.id === "slack" ? row.id : row.source,
+      userId: row.id === "slack" ? "actor" : row.userId,
+      source: row.id === "slack" ? "slack" : row.source,
     })).sort((a, b) => a.id.localeCompare(b.id)))
   }
 })

@@ -401,7 +401,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )
 UPDATE runs run
 SET initiator_user_id = legacy.user_id,
-    initiator_source = CASE WHEN legacy.payload->'source'->>'kind' = 'slack' THEN 'slack' ELSE 'web' END
+    initiator_source = 'slack'
 FROM legacy_turns legacy
 WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_source = 'system'
   AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
@@ -409,12 +409,11 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   AND legacy.payload->'background' IS DISTINCT FROM 'true'::jsonb
   AND legacy.payload->'automatic' IS DISTINCT FROM 'true'::jsonb
   AND NOT legacy.payload ? 'taskOrigin'
-  AND (NOT legacy.payload ? 'source' OR (
-    legacy.payload->'source'->>'kind' = 'slack'
-    AND legacy.payload->'source'->>'senderId' IS NOT NULL
-    AND (legacy.payload->'source'->>'ownerId' IS NULL
-      OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')
-  ))`,
+  AND legacy.payload->'source'->>'kind' = 'slack'
+  AND NULLIF(legacy.payload->'source'->>'linkId', '') IS NOT NULL
+  AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
+  AND (legacy.payload->'source'->>'ownerId' IS NULL
+    OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
