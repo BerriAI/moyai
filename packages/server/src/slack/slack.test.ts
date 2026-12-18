@@ -1503,6 +1503,19 @@ test("signing back in replaces the ephemeral prompt in place and resumes the ori
   assert.equal(delivered.length, 1)
   assert.equal(starts.length, 1)
   assert.match(starts[0].prompt, /u up/)
+
+  const duplicate = await app.inject({
+    method: "POST",
+    url: "/api/integrations/slack/sign-in",
+    payload: { token },
+    headers: { authorization: `Bearer ${signSessionToken({ ...user, email: "member@example.test", name: "Member", role: "member" }, config.sessionSecret)}` },
+  })
+  assert.equal(duplicate.statusCode, 200)
+  assert.deepEqual(duplicate.json(), { ok: true, resuming: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(responses.length, 1)
+  assert.equal(delivered.length, 1)
+  assert.equal(starts.length, 1)
 })
 
 test("a late sign-in button interaction still replaces the stale ephemeral prompt after confirmation", async t => {

@@ -31,7 +31,7 @@ export function SlackSignIn({ token, account, onDone }: { token: string; account
         {account && <p className="muted">{account}</p>}
       </div>
       {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed === "resuming"
-        ? "Moyai is picking up your message. Check the Slack thread for a reply."
+        ? "Moyai is picking up your message. Check Slack for a reply."
         : confirmed
           ? "Return to Slack and resend your message where you first sent it."
           : "Checking your Slack connection…"}</p>}

@@ -826,22 +826,15 @@ export class SlackWorkspace {
   async confirmSignIn(token: string, user: Pick<AuthUser, "id" | "teamId">): Promise<{ resuming: boolean }> {
     const settings = await this.current()
     if (!settings?.botToken) throw invalidProfileLink()
-    const confirmed = await this.messages.confirmSignIn(settings.installation, token, user)
-    if (!confirmed) return { resuming: false }
-    let resuming = false
-    if (confirmed.messageId) {
-      const afterCommit: (() => void)[] = []
-      const dispatch = await this.inbox.resume(
-        this.store, settings.installation, confirmed.messageId, confirmed.nonce, confirmed.linkId, afterCommit,
-      )
-      for (const callback of afterCommit) callback()
-      if (dispatch) {
-        dispatch()
-        resuming = true
-      }
-    }
-    this.announceSignIn(settings.installation, confirmed, resuming)
-    return { resuming }
+    const confirmed = await this.messages.confirmSignIn(
+      settings.installation,
+      token,
+      user,
+      (tx, messageId, nonce, linkId, afterCommit) =>
+        this.inbox.resume(tx, settings.installation, messageId, nonce, linkId, afterCommit),
+    )
+    if (confirmed.first) this.announceSignIn(settings.installation, confirmed, confirmed.resuming)
+    return { resuming: confirmed.resuming }
   }
 
   announceSignIn(installation: string, confirmed: ConfirmedSignIn, resuming = false) {
@@ -1255,6 +1248,7 @@ export class SlackWorkspace {
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
     await this.pruneSignInResponses()
+    await this.messages.pruneSignInReceipts()
   }
 
   start() {

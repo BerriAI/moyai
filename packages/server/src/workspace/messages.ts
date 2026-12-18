@@ -115,6 +115,8 @@ export interface ConfirmedSignIn {
   senderId: string
   linkId: string
   nonce: string
+  first: boolean
+  resuming: boolean
   channel?: string
   threadTs?: string
   managedBotId?: string
@@ -537,7 +539,12 @@ export class WorkspaceMessages {
     return Boolean(await this.boundLinkId(installation, senderId))
   }
 
-  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">): Promise<ConfirmedSignIn | undefined> {
+  async confirmSignIn(
+    installation: string,
+    token: string,
+    user: Pick<AuthUser, "id" | "teamId">,
+    resume?: (tx: Store, messageId: string, nonce: string, linkId: string, afterCommit: (() => void)[]) => Promise<(() => void) | undefined>,
+  ): Promise<ConfirmedSignIn> {
     const pending = this.box.open<{
       senderId: string
       linkId: string
@@ -566,17 +573,52 @@ export class WorkspaceMessages {
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
-    // The delivery record is first-wins on every replica, so one prompt sends one confirmation.
-    const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
-    if (!first) return undefined
+    // Record the sign-in completion receipt and resume any held ticket in one
+    // transaction so a failure cannot strand the ticket and duplicate opens see
+    // the original resume outcome.
+    const receiptKey = `${this.channel.id}:sign-in:${pending.nonce}`
+    let first = false
+    let resuming = false
+    let dispatch: (() => void) | undefined
+    const afterCommit: (() => void)[] = []
+    await this.store.updateGatewayGrant(receiptKey, async (raw, tx) => {
+      if (raw) {
+        const existing = this.box.open<{ resuming?: boolean }>(receiptKey, raw)
+        resuming = Boolean(existing?.resuming)
+        return raw
+      }
+      first = true
+      if (pending.messageId && resume) {
+        dispatch = await resume(tx, pending.messageId, pending.nonce, sender.linkId, afterCommit)
+        resuming = Boolean(dispatch)
+      }
+      return this.box.seal(receiptKey, { resuming, expiresAt: pending.expiresAt + 60_000 })
+    })
+    for (const callback of afterCommit) callback()
+    dispatch?.()
     return {
       senderId: sender.senderId,
       linkId: sender.linkId,
       nonce: pending.nonce,
+      first,
+      resuming,
       ...(pending.channel ? { channel: pending.channel } : {}),
       ...(pending.threadTs ? { threadTs: pending.threadTs } : {}),
       ...(pending.managedBotId ? { managedBotId: pending.managedBotId } : {}),
       ...(pending.messageId ? { messageId: pending.messageId } : {}),
+    }
+  }
+
+  async pruneSignInReceipts() {
+    const now = Date.now()
+    for (const { key, encrypted } of await this.store.listGatewayGrants(`${this.channel.id}:sign-in:`)) {
+      const saved = this.box.open<{ expiresAt?: number }>(key, encrypted)
+      if (!saved || !saved.expiresAt || saved.expiresAt <= now) {
+        await this.store.updateGatewayGrant(key, async raw => {
+          const current = this.box.open<{ expiresAt?: number }>(key, raw)
+          return !current || !current.expiresAt || current.expiresAt <= now ? null : raw
+        })
+      }
     }
   }
 
