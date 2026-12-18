@@ -16,6 +16,7 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
 const issuer = "https://gateway.example.test"
@@ -592,6 +593,7 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId, modelId: "chat" })
+    await new Accounts(config, store).recordSignIn(user)
     await store.updateSession(session.id, { sandboxId: "script-sandbox" })
     const run = await store.createRun({
       id: "script-run", sessionId: session.id, operationKey: "script", status: "running", prompt: "test",
@@ -657,6 +659,97 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await post({ model: "chat" })).statusCode, 403)
     assert.equal((await app.inject({ url: prefix + "models", headers: headers(key) })).statusCode, 403)
     assert.equal(calls.length, 0)
+  })
+
+  it("binds script and image grants to the current team of the Slack initiator", async t => {
+    const { app, store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const accounts = new Accounts(config, store)
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvutwAAAABJRU5ErkJggg=="
+    let moveDuring: "catalog" | "image" | undefined
+    const calls: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") {
+        const owner = new URLSearchParams(init.body as URLSearchParams).get("code") === "owner"
+        return Response.json({ ...token, user_id: owner ? "owner" : "participant", team_id: owner ? "owner-team" : "participant-team" })
+      }
+      calls.push(url)
+      if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") {
+        return Response.json({ data: [{ model_name: "chat", model_info: { supported_endpoints: ["/v1/responses"] } }] })
+      }
+      if (url === issuer + "/v1/models") {
+        if (moveDuring === "catalog") await move()
+        return Response.json({ data: [{ id: "chat" }] })
+      }
+      assert.equal(url, issuer + "/v1/responses")
+      assert.equal(new Headers(init.headers).get("x-moyai-team-id"), "participant-team")
+      if (moveDuring === "image") await move()
+      return Response.json({ output: [{ type: "image_generation_call", result: png }] })
+    })
+    const signIn = async (code: string) => {
+      const { flow, url } = await login.begin()
+      const user = await login.identify(await login.finish(flow, new URL(url).searchParams.get("state"), code))
+      await accounts.recordSignIn(user)
+      return user
+    }
+    const owner = await signIn("owner")
+    const participant = await signIn("participant")
+    const move = () => store.updateUser(directoryId(participant), { teamId: "new-team" })
+    const restore = () => store.updateUser(directoryId(participant), { teamId: participant.teamId })
+    const session = await orchestrator.createSession({ userId: owner.id, modelId: "chat" })
+    assert.equal(session.teamId, "owner-team")
+    await store.updateSession(session.id, { sandboxId: "sandbox" })
+    const run = await store.createRun({
+      id: "participant-run", sessionId: session.id, operationKey: "participant", status: "running", prompt: "test",
+      initiatorUserId: participant.id, initiatorSource: "slack",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(participant.id, run.id, "trace", true)
+    const scriptUrl = "/api/internal/gateway/scripts/v1/"
+    const scriptHeaders = { authorization: `Bearer ${access.gatewayScriptToken}` }
+    const list = () => app.inject({ url: scriptUrl + "models", headers: scriptHeaders })
+    const script = () => app.inject({ method: "POST", url: scriptUrl + "responses", headers: scriptHeaders, payload: { model: "chat" } })
+    const image = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/images/generations",
+      headers: { authorization: `Bearer ${access.gatewayImageToken}` }, payload: { prompt: "A paper boat" },
+    })
+    assert.equal((await list()).statusCode, 200)
+    assert.equal((await script()).statusCode, 200)
+    const generated = await image()
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.rawPayload.toString("base64"), png)
+
+    const mutations = [
+      move,
+      () => store.updateUser(directoryId(participant), { teamId: null }),
+      () => store.updateUser(directoryId(participant), { disabled: true }),
+      () => store.deleteUser(directoryId(participant)),
+    ]
+    for (const change of mutations) {
+      await change()
+      const before = calls.length
+      assert.equal((await list()).statusCode, 403)
+      assert.equal((await script()).statusCode, 403)
+      assert.equal((await image()).statusCode, 403)
+      assert.equal(calls.length, before)
+      await store.updateUser(directoryId(participant), { teamId: participant.teamId, disabled: false })
+    }
+    await accounts.recordSignIn(participant)
+
+    moveDuring = "catalog"
+    assert.equal((await list()).statusCode, 403)
+    await restore()
+    const beforeScript = calls.filter(url => url === issuer + "/v1/responses").length
+    assert.equal((await script()).statusCode, 403)
+    assert.equal(calls.filter(url => url === issuer + "/v1/responses").length, beforeScript)
+    await restore()
+    moveDuring = "image"
+    const late = await image()
+    assert.equal(late.statusCode, 403)
+    assert.equal(late.headers["x-moyai-image"], undefined)
   })
 
   it("generates a private image using the pinned model or an authorized direct deployment", async t => {
@@ -736,6 +829,7 @@ describe("delegated LiteLLM sign-in", () => {
     }
     const cookie = await signIn()
     const { id: userId } = await login.identify(cookie)
+    await new Accounts(config, store).recordSignIn(await login.identify(cookie))
     const session = await server.orchestrator.createSession({ userId, modelId: "chat" })
     await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
@@ -1249,6 +1343,7 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, modelId })
+    await new Accounts(config, store).recordSignIn(user)
     await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: `${session.id}-run`, sessionId: session.id, operationKey: "op-long", status: "running", prompt: "long task",

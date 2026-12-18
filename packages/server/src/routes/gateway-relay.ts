@@ -8,6 +8,7 @@ import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@o
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema } from "@moyai/shared"
 import type { AccountLogin } from "../auth/account-login.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 import { scriptInput, scriptModels } from "../gateway/script-models.js"
 import { generateImage, ImageError } from "../gateway/images.js"
 import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
@@ -200,8 +201,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const inlineMcp = modelRelay && !!session.botId && hasInlineMcp(request.body)
         const usesMcp = (mcp && !closing) || inlineMcp
         const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
-        if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
+        const initiatorTeamIsCurrent = async () => {
+          const initiator = await findDirectoryUser(store, access.userId)
+          return !!initiator && !initiator.disabled && initiator.teamId === access.teamId
+        }
+        if (script && ((session.botId && !bot?.personal) || !await initiatorTeamIsCurrent())) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
+        }
+        const checkScriptTeam = async () => {
+          if (!await initiatorTeamIsCurrent()) {
+            throw Object.assign(new Error("This run cannot call additional models."), { statusCode: 403 })
+          }
         }
         if (usesMcp && session.botId && !bot?.personal) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
@@ -299,7 +309,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
             userId: principal ?? "moyai-system",
-            teamId: session.teamId,
+            teamId: script || path === imagesPath ? access.teamId : session.teamId,
             sessionId: session.id,
             runId: run.id,
             harnessId: run.harnessId,
@@ -317,7 +327,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               })
               : await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive,
               revision => context.with(relayCtx, async () => {
-                if (script) return availableModels(revision)
+                if (script) {
+                  await checkScriptTeam()
+                  const models = await availableModels(revision)
+                  await checkScriptTeam()
+                  return models
+                }
                 // ACP adapters discover only their pinned chat model.
                 const models = await gateway.listModels(access.userId, revision)
                 return models.filter(model => model.id === run.modelId)
@@ -331,7 +346,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           if (!script && path === imagesPath) {
             reply.header("cache-control", "private, no-store")
-            if (access.teamId !== session.teamId || (session.botId && !(await botContext(store, session))?.personal)) {
+            if (!await initiatorTeamIsCurrent() || (session.botId && !(await botContext(store, session))?.personal)) {
               endSpan()
               return reply.code(403).send({ error: "This run cannot generate images." })
             }
@@ -344,7 +359,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const owner = await store.getSession(session.id)
             if (abort.signal.aborted || expires <= Date.now() || live?.status !== "running" ||
                 owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
-                live.initiatorUserId !== access.userId || owner.teamId !== access.teamId ||
+                live.initiatorUserId !== access.userId || !await initiatorTeamIsCurrent() ||
                 !(await login.hasActiveGrant(access.userId, access.revision))) {
               endSpan()
               return reply.code(403).send({ error: "This run is no longer active." })
@@ -379,6 +394,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const sendModel = (revision: string, checkOwner: () => Promise<void>) => context.with(relayCtx, async () => {
             if (script) {
+              await checkScriptTeam()
               const models = await availableModels(revision)
               if (!models.some(model => model.id === modelId)) {
                 throw Object.assign(new Error("Model unavailable for this user."), { statusCode: 403 })
@@ -387,7 +403,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const policy = access.service || path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(modelId, access.userId, revision)
-            if (script) await checkOwner() // Discovery can outlast the turn.
+            if (script) {
+              await checkOwner() // Discovery can outlast the turn.
+              await checkScriptTeam()
+            }
             abort.signal.throwIfAborted()
             const upstream = gemini ? `/v1beta/models/${encodeURIComponent(run.modelId)}:streamGenerateContent?alt=sse` : path
             let body: string | FormData

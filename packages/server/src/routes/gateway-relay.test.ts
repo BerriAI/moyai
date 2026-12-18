@@ -10,6 +10,7 @@ import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
@@ -58,6 +59,7 @@ it("preserves upstream media types, parameters and bytes for script transcriptio
   const { url, flow } = await login.begin()
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
   const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
   await store.updateSession(session.id, { sandboxId: "audio-sandbox" })
   const run = await store.createRun({
