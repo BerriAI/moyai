@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { GRANT_FILE_ENV, type WorkloadIdentityGrant } from "./oidc-cli.js"
+import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 
 /**
  * Maintains the sandbox-local side of workload identity: a `moyai-oidc` CLI on
@@ -16,6 +17,7 @@ export class WorkloadIdentityLease {
   private readonly binDir = join(this.dir, "bin")
 
   constructor(cliPath = fileURLToPath(new URL("./oidc-cli.js", import.meta.url))) {
+    chmodSync(this.dir, agentDirectoryMode)
     mkdirSync(this.binDir)
     if (/['\r\n]/.test(cliPath)) throw new Error("Invalid moyai-oidc CLI path")
     const script = join(this.binDir, "moyai-oidc")
@@ -34,7 +36,7 @@ export class WorkloadIdentityLease {
   begin(grant: WorkloadIdentityGrant | undefined): void {
     if (!grant) return this.end()
     const staging = `${this.file}.tmp`
-    writeFileSync(staging, JSON.stringify(grant), { mode: 0o600 })
+    writeFileSync(staging, JSON.stringify(grant), { mode: agentFileMode })
     renameSync(staging, this.file)
   }
 

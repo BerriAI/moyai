@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { canUseBot } from "./bot-access.js"
 
 export interface TaskRequest {
   uploads?: string[]
@@ -13,12 +14,15 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
+  initiator?: { source: "web"; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
   modelId?: string
   background?: boolean
+  /** The owner delegated from a private web session. */
+  delegateMcp?: boolean
   mentions?: Mention[]
   loginRevision?: string
 }
@@ -29,7 +33,7 @@ export async function botContext(store: Store, session: Session) {
   const id = session.botId
   if (!id || (!session.isBotChat && !session.taskKey)) return
   const bot = await store.getBot(id)
-  if (!bot?.enabled) return
+  if (!bot?.enabled || !await canUseBot(store, bot, session.userId, session.teamId)) return
   let root = session
   const seen = new Set<string>()
   while (!root.isBotChat && root.taskKey && root.parentSessionId && !root.automationId) {
@@ -44,7 +48,8 @@ export async function botContext(store: Store, session: Session) {
     root = parent
   }
   const privateChat = root.isBotChat && !root.automationId
-  return { bot, personal: privateChat && bot.ownerId === session.userId, memory: privateChat || !!root.automationId }
+  const owned = bot.ownerId === session.userId
+  return { bot, personal: privateChat && owned, memory: owned && (privateChat || !!root.automationId) }
 }
 
 // Prepared tasks run under their server-generated task key. The first
@@ -117,6 +122,7 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
   }
   if (bot) {
     const current = await store.getBot(bot.id)
+    if (current?.ownerId !== input.userId) throw taskError(404, "Bot not found")
     if (!current?.enabled || current.updatedAt !== bot.updatedAt) throw taskError(409, "Bot settings changed. Reopen the bot and try again.")
     if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return "concurrency"
   }
@@ -131,5 +137,6 @@ export async function reportTask(store: Store, task: Session, parent: Session, r
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {
     taskId: task.id, title: task.title, status, text, ...(followup && { followup }),
+    ...(task.automationId && { automationId: task.automationId }),
   })
 }

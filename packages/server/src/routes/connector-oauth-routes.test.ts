@@ -19,7 +19,7 @@ function fakeGateway() {
   }
   const server = createHttpServer((request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://gateway.example")
-    const catalog = url.pathname === "/v1/mcp/server" || url.pathname.endsWith("/user-credentials")
+    const catalog = url.pathname === "/mcp" || url.pathname === "/v1/mcp/server" || url.pathname.endsWith("/user-credentials")
     if (request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : "Bearer example-delegated-grant")) {
       response.writeHead(401).end()
       return
@@ -36,6 +36,21 @@ function fakeGateway() {
     }
     if (url.pathname === "/v1/mcp/server/linear-1/oauth-user-credential/status") {
       return send(200, { server_id: "linear-1", has_credential: state.connected, is_expired: false })
+    }
+    if (url.pathname === "/mcp" && request.headers["x-mcp-servers"] === "linear-1") {
+      if (request.method !== "POST") return response.writeHead(405).end()
+      let body = ""
+      request.on("data", chunk => { body += chunk })
+      request.on("end", () => {
+        const { id, method, params } = JSON.parse(body)
+        if (method === "notifications/initialized") return response.writeHead(202).end()
+        const result = method === "initialize"
+          ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "Linear", version: "1" } }
+          : { tools: [{ name: params.cursor === "next" ? "Linear-get" : "Linear-search", inputSchema: { type: "object" } }],
+              nextCursor: params.cursor ? undefined : "next" }
+        send(200, { id, jsonrpc: "2.0", result })
+      })
+      return
     }
     if (url.pathname === "/v1/mcp/server/oauth/linear-1/token" && request.method === "POST") {
       let body = ""
@@ -96,6 +111,15 @@ async function moyai(t: TestContext, delegated = true) {
 }
 
 describe("connector OAuth routes", () => {
+  it("lists every page of gateway tool names for a visible, connected server", async t => {
+    const { call, admin, state } = await moyai(t)
+    const tools = (id: string) => call("GET", `/api/integrations/mcps/${id}/tools`, admin)
+    assert.equal((await tools("unknown")).statusCode, 404)
+    assert.equal((await tools("linear-1")).statusCode, 403)
+    state.connected = true
+    assert.deepEqual((await tools("linear-1")).json(), { tools: [{ name: "Linear-search" }, { name: "Linear-get" }] })
+  })
+
   it("does not authorize personal connectors using a shared deployment credential", async t => {
     const { call, admin, state } = await moyai(t, false)
     const list = (await call("GET", "/api/integrations/mcps", admin)).json()

@@ -8,6 +8,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { signInNotice } from "./sign-in-notice.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -25,6 +26,16 @@ export class WorkspaceAccessRevoked extends Error {
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 export const signInBlock = "moyai_sign_in"
+
+// Slack supplies a response URL for a private prompt only when its own button is pressed.
+export function signInBlocks(nonce: string, url: string, text: string, label: string): KnownBlock[] {
+  return [
+    { type: "section", text: { type: "mrkdwn", text } },
+    { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
+      type: "button", action_id: "sign_in", style: "primary", url, text: { type: "plain_text", text: label },
+    }] },
+  ]
+}
 
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
@@ -157,6 +168,8 @@ export interface WorkspaceContext {
   signal: AbortSignal
   followUpOnly?: boolean
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
+  anonymousRoute?(): Promise<ConversationRoute | undefined>
+  promptAnonymousLink?(): Promise<void>
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
@@ -369,16 +382,7 @@ export class WorkspaceMessages {
     })
     const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
     const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
-    // Slack rewrites a private message only in answer to a press on its own button, so the link is one.
-    return {
-      text: notice(),
-      blocks: [
-        { type: "section", text: { type: "mrkdwn", text: notice(true) } },
-        { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
-          type: "button", action_id: "sign_in", style: "primary", url: link, text: { type: "plain_text", text: "Sign in to Moyai" },
-        }] },
-      ],
-    }
+    return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -467,20 +471,29 @@ export class WorkspaceMessages {
   }
 
   /**
-   * Repoints a conversation at a linked session after an agent switch. The
-   * compare-and-swap under the grant lock keeps a concurrent rebind or a
-   * replayed command from moving the thread twice.
+   * Bind a new conversation (no predecessor) or move one after an agent
+   * switch. The compare-and-swap under the grant lock keeps a concurrent
+   * rebind or a replayed command from moving the thread twice. A session
+   * takes one conversation this way: the same transaction claims the
+   * target session's slot and frees the source's, then runs onBound.
    */
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
-    fromSessionId: string, toSessionId: string,
+    fromSessionId: string | null, toSessionId: string, onBound?: (tx: Store) => Promise<void>,
   ) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${userId}:${conversationId}`
+    const slot = (sessionId: string) => `${this.channel.id}:bound:${installation}:${senderId}:${userId}:${sessionId}`
     let rebound = false
-    await this.store.updateGatewayGrant(key, async raw => {
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
-      if (binding?.id !== fromSessionId) return raw
-      rebound = true
+      if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
+      await tx.updateGatewayGrant(slot(toSessionId), async held => {
+        rebound = !held
+        return held ?? this.box.seal(slot(toSessionId), { conversationId })
+      })
+      if (!rebound) return raw
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
+      await onBound?.(tx)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
     return rebound
@@ -554,8 +567,7 @@ export class WorkspaceMessages {
       if (current?.linkId !== linkId) throw invalidProfileLink()
       first = !await tx.hasWebhookDelivery(receipt)
       if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
-      if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
-      if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
+      if (first) await this.recordSignIn(tx, receipt, !!dispatch)
       resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
       if (current.signInPrompt?.nonce !== pending.nonce) return raw
       responseUrl = current.signInPrompt.responseUrl
@@ -564,6 +576,12 @@ export class WorkspaceMessages {
     for (const callback of afterCommit) callback()
     dispatch?.()
     return { senderId, first, resuming, responseUrl }
+  }
+
+  // A button press can arrive on another replica after the browser has already confirmed.
+  private async recordSignIn(tx: Store, receipt: string, resumed: boolean) {
+    await tx.recordWebhookDelivery(receipt, this.channel.id)
+    if (resumed) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
   }
 
   /**
@@ -641,10 +659,13 @@ export class WorkspaceMessages {
     const account = await this.resolveAccount(user)
     const linkId = randomUUID()
     let dispatch: (() => void) | undefined
+    let responseUrl: string | undefined
     const afterCommit: (() => void)[] = []
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const { previous, messageId } = check(raw)
       if (messageId) dispatch = await resume?.(tx, messageId, linkId, afterCommit)
+      if (previous.signInPrompt?.nonce === nonce) responseUrl = previous.signInPrompt.responseUrl
+      await this.recordSignIn(tx, `${this.channel.id}:sign-in:${nonce}`, !!dispatch)
       const enabled = Boolean(this.login && allowTools)
       return this.box.seal(key, {
         account, linkId, allowTools: enabled, allowChannelTools: enabled,
@@ -654,7 +675,7 @@ export class WorkspaceMessages {
     for (const callback of afterCommit) callback()
     // The link and the recoverable ticket must be visible before dispatch reads either.
     dispatch?.()
-    return Boolean(dispatch)
+    return { resuming: Boolean(dispatch), responseUrl }
   }
 
   private seenKey(installation: string) {
@@ -859,7 +880,9 @@ export class WorkspaceMessages {
       } else if (author && context.profileLinkRefresh && context.linkId !== (link?.linkId ?? null)) {
         context.onDecision?.("profile_refreshed", "handled")
       }
-      if (!author) {
+      const anonymous = !author && context.profileLinkRefresh !== "resumed"
+        ? await context.anonymousRoute?.() : undefined
+      if (!author && !anonymous) {
         if (context.followUpOnly || context.profileLinkRefresh === "resumed") return context.onDecision?.("sender_unlinked", "ignored")
         if (!await dedupe()) return context.onDecision?.("duplicate_message", "deduped")
         if (link?.account && await this.hasProfileBinding(installation, sender.id)) {
@@ -884,7 +907,8 @@ export class WorkspaceMessages {
           return instruction
         }
       }
-      const route = context.route ? await context.route(author) : { owner: author }
+      if (!author && !anonymous) return
+      const route = anonymous ?? (author && (context.route ? await context.route(author) : { owner: author }))
       if (!route || typeof route === "string") return route
       const { owner } = route
       ownerId = owner.senderId
@@ -1023,19 +1047,22 @@ export class WorkspaceMessages {
             }
             if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
-              ...(message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
+              ...(author && message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
             const text = source && route.source ? workspaceDirection(source, prompt) : prompt
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
+              initiator: { source: "slack" as const, userId: author?.account.userId ?? null },
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
               message: authored, userAuthored: !!authored,
-              prompt: [threadContext, message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
-              interactive: Boolean(this.login && (direct ? owner.allowTools : owner.allowChannelTools)), loginRevision: revision,
+              prompt: [author && threadContext, author && message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,
+              interactive: Boolean(this.login && (direct ? author?.allowTools : author?.allowChannelTools)),
+              loginRevision: author?.account.revision,
             }
-            if (existing && !session.botId && authored && this.sessions.steerTurn) {
+            if (author && existing && !session.botId && authored && !pullRequestApprovalId(prompt) && this.sessions.steerTurn) {
               const outcome = await this.sessions.steerTurn({
                 ...turn, message: authored, beforeSubmit: route.beforeSubmit,
+                initiatorUserId: turn.initiator.userId,
                 prompt: route.source ? turn.prompt : workspaceDirection(authored.source, turn.prompt),
               })
               if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
@@ -1043,6 +1070,7 @@ export class WorkspaceMessages {
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }
             started = await this.sessions.startTurn(turn)
+            if (anonymous) await context.promptAnonymousLink?.().catch(() => {})
             break
           } catch (error) {
             if (!waiter || !(error instanceof SessionBusy)) throw error

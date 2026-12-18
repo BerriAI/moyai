@@ -22,6 +22,6 @@ export async function saveAndRefreshCatalog<Settings>(
   try {
     await refresh()
   } catch (cause) {
-    throw new Error("Settings were saved, but the agent catalog could not be refreshed. Reload the page to use the updated settings.", { cause })
+    throw new Error("Settings were saved, but the harness catalog could not be refreshed. Reload the page to use the updated settings.", { cause })
   }
 }

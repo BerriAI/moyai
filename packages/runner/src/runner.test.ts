@@ -58,6 +58,12 @@ describe("@moyai/runner", () => {
     assert.equal(result.statusCode, 200)
     assert.equal(result.json().sessionId, null)
     assert.equal(result.json().sandboxId, sandboxId)
+    const push = await app.inject({
+      method: "POST", url: "/git/push", headers: { [RUNNER_SANDBOX_ID_HEADER]: randomUUID() }, payload: {},
+    })
+    assert.equal(push.statusCode, 409)
+    assert.equal(push.json().code, "STALE_WRITER")
+    assert.equal(push.json().reason, "sandbox_mismatch")
     for (const url of ["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"]) {
       const local = await app.inject({ method: "POST", url, payload: {}, remoteAddress: "::1" })
       assert.equal(local.statusCode, 403, url)
@@ -1336,7 +1342,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // Start a turn that never finishes (gateway accepts but never responds).
@@ -1356,10 +1362,12 @@ setInterval(() => {}, 1000)
     assert.match(stale.json().error, /workspace.*changed/i)
 
     // The empty workspace should reach checkout validation for both callers.
+    const checkoutReasons: unknown[] = []
     for (const payload of [push, { ...push, runId }]) {
       const response = await app.inject({ method: "POST", url: "/git/push", payload })
       assert.equal(response.statusCode, 409)
       assert.match(response.json().error, /checkout changed/i)
+      checkoutReasons.push(response.json().reason)
     }
 
     // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
@@ -1378,6 +1386,8 @@ setInterval(() => {}, 1000)
     const afterFinish = await app.inject({ method: "POST", url: "/git/push", payload: { ...push, runId } })
     assert.equal(afterFinish.statusCode, 409)
     assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
+    assert.deepEqual([stale.json().reason, ...checkoutReasons, afterInterrupt.json().reason, afterFinish.json().reason],
+      ["stale_writer", "checkout_changed", "checkout_changed", "run_inactive", "run_inactive"])
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {
@@ -1401,7 +1411,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // Start a turn so both same-active-run pushes can pass the isRunActive check.
@@ -1429,6 +1439,7 @@ setInterval(() => {}, 1000)
 
     await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
     await turnPromise
+    assert.ok([first, second].some(response => response.statusCode === 409 && response.json().reason === "push_in_progress"))
   })
 
   it("same-active-run push: passive desktop viewer passes guard; human control blocks with retryable error", async t => {
@@ -1450,7 +1461,7 @@ setInterval(() => {}, 1000)
     const push = {
       sessionId, writerEpoch,
       path: ".", repository: "example/project", branch: "feature/agent",
-      commit: "a".repeat(40), token: "tok",
+      commit: "a".repeat(40), relay: { url: "https://moyai.example/api/internal/git/example/project.git", capability: "fixture" },
     }
 
     // GREEN: computer is busy (passive viewer watching) but no human control.
@@ -1492,5 +1503,6 @@ setInterval(() => {}, 1000)
 
     await app.inject({ method: "POST", url: `/turns/${runId}/interrupt` })
     await turnPromise
+    assert.equal(blocked.json().reason, "desktop_in_use")
   })
 })
