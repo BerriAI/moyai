@@ -320,6 +320,8 @@ export const api = {
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations"),
+  createAutomation: (body: Partial<Automation>) =>
+    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
@@ -328,8 +330,6 @@ export const api = {
     req<{ ok: boolean }>(`/api/automations/wakes/${id}`, { method: "DELETE" }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
-  deleteAutomation: (id: string) =>
-    req<{ ok: boolean }>(`/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>

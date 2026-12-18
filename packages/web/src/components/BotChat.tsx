@@ -4,7 +4,7 @@ import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { AutomationsPanel } from "./AutomationsPanel"
+import { BotSchedules } from "./BotSchedules"
 import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
@@ -194,7 +194,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
             : <p className="management-muted">Only the owner can edit this bot.</p>}
           {!bot.enabled && <p className="management-muted">This bot is archived. Restore it from All Bots.</p>}
         </div> : activeTab === "Slack" ? <BotSlack botId={bot.id} sessionId={session.id} owner={owner} />
-        : <AutomationsPanel scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
+        : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
     {edit && bot && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}
     {confirm && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setConfirm(false) }}
