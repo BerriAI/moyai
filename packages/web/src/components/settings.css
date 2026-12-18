@@ -70,3 +70,6 @@
 }
 
 .workload-subject-keys { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+
+.settings-role-head { display: inline-flex; align-items: center; gap: 2px; justify-content: center; }
+.settings-permission-picker { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; padding: 2px; }

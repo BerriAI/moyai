@@ -39,6 +39,11 @@ import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 
+/** Whether this account may open the workspace Slack settings. */
+function canManageSlack(account?: GatewayAccount): boolean {
+  return account?.permissions?.includes("slack.manage") ?? account?.role === "admin"
+}
+
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -60,7 +65,7 @@ function App({ account, onAccountChange }: {
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const slackReturn = React.useMemo(() => {
     const params = new URLSearchParams(window.location.search)
-    return account?.role === "admin" && (params.has("slack") || params.has("slack_error"))
+    return canManageSlack(account) && (params.has("slack") || params.has("slack_error"))
   }, [account])
   const [activeTab, setActiveTab] = React.useState<NavTab>(() =>
     githubReturn.result || githubReturn.error || slackReturn ? "settings" : "sessions")
@@ -237,7 +242,7 @@ function App({ account, onAccountChange }: {
     setSettingsSection(section)
     selectTab("settings")
   }
-  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
+  const openSlackSettings = canManageSlack(account) ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
   const lastAppliedSessionsGeneration = React.useRef(0)

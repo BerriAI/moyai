@@ -1,8 +1,12 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
-import { getRequestUser } from "../auth/auth.js"
-import type { Accounts } from "../auth/accounts.js"
+import { getRequestUser, type AuthUser } from "../auth/auth.js"
+import type { Accounts, UserChange } from "../auth/accounts.js"
+import {
+  allowsAdminRoute, can, createCustomRole, deleteCustomRole, readCustomRoles,
+  resolveRolePermissions, RoleError, RoleInput, roleExists, roleViews, updateCustomRole,
+} from "../auth/roles.js"
 import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
 import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
@@ -10,13 +14,13 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
-import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { BASELINE_PERMISSIONS, DEFAULT_HARNESSES, type Permission } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
-const Role = z.enum(["admin", "member"])
+const Role = z.string().trim().min(1).max(100)
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
 const NewUser = z.object({ email: Email, name: DisplayName, role: Role, teamId: TeamId.default(null), password: Password })
-const UserChange = z.object({
+const UserChangeInput = z.object({
   name: DisplayName.optional(),
   role: Role.optional(),
   teamId: TeamId.optional(),
@@ -34,10 +38,35 @@ export function registerSettingsRoutes(
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
-        return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
+      const url = request.routeOptions.url
+      if (url?.startsWith("/api/admin/") && !allowsAdminRoute(user, url)) {
+        return reply.code(403).send({ error: "Your role does not include this permission." })
       }
     })
+
+    const caller = (request: FastifyRequest) => getRequestUser(request, config)!
+
+    /** A change may only touch permissions its author holds, so roles never escalate anyone. */
+    const requireGrantable = (user: AuthUser, permissions: Iterable<Permission>) => {
+      const missing = [...permissions].filter(permission => !can(user, permission))
+      if (missing.length) throw new RoleError("A role can only grant permissions you hold yourself.", 403)
+    }
+
+    /**
+     * Whether `user` may assign `role` or manage someone who holds it: Admin is
+     * reserved to admins, and any other role must grant nothing the caller lacks —
+     * otherwise `users.manage` could capture (or hand out) a more privileged account.
+     */
+    const requireRoleAuthority = async (user: AuthUser, role: string, action: "assign" | "manage") => {
+      if (role === "admin") {
+        if (user.role !== "admin") throw new RoleError("Only an admin can manage the Admin role.", 403)
+        return
+      }
+      if (action === "assign" && !(await roleExists(store, role))) {
+        throw new RoleError("This role does not exist.", 400)
+      }
+      requireGrantable(user, await resolveRolePermissions(store, role))
+    }
 
     const defaultsPath = "/api/admin/settings/session-defaults"
     const defaultsView = async () => ({ ...await readSessionDefaults(store), fallback: deploymentSessionDefaults(config) })
@@ -69,7 +98,44 @@ export function registerSettingsRoutes(
       return harnessesView(disabled)
     })
 
-    routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
+    routes.get("/api/settings/team", async request => accounts.team(caller(request).teamId))
+
+    routes.get("/api/settings/roles", async () => {
+      const [users, custom] = await Promise.all([accounts.listUsers(), readCustomRoles(store)])
+      const counts = new Map<string, number>()
+      for (const user of users) counts.set(user.role, (counts.get(user.role) ?? 0) + 1)
+      return { roles: roleViews(custom, id => counts.get(id) ?? 0) }
+    })
+
+    routes.post("/api/admin/roles", async (request, reply) => {
+      const input = RoleInput.parse(request.body)
+      requireGrantable(caller(request), input.permissions)
+      const role = await createCustomRole(store, input)
+      return reply.code(201).send({ role: { ...role, builtIn: false, memberCount: 0 } })
+    })
+
+    routes.patch<{ Params: { id: string } }>("/api/admin/roles/:id", async request => {
+      const input = RoleInput.parse(request.body)
+      const user = caller(request)
+      // Only the permissions this edit changes need to be the caller's to give or take.
+      const role = await updateCustomRole(store, request.params.id, input, current => {
+        const before = new Set(current.permissions)
+        const after = new Set(input.permissions)
+        requireGrantable(user, new Set([
+          ...input.permissions.filter(permission => !before.has(permission)),
+          ...[...before].filter(permission => !after.has(permission) && !BASELINE_PERMISSIONS.includes(permission)),
+        ]))
+      })
+      const memberCount = (await accounts.listUsers()).filter(entry => entry.role === role.id).length
+      return { role: { ...role, builtIn: false, memberCount } }
+    })
+
+    routes.delete<{ Params: { id: string } }>("/api/admin/roles/:id", async request => {
+      const user = caller(request)
+      // Deleting a role is revoking its grants, so it follows the same authority rule as editing them.
+      await deleteCustomRole(store, request.params.id, current => requireGrantable(user, current.permissions))
+      return { ok: true }
+    })
 
     routes.get("/api/admin/teams", async () => {
       const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
@@ -87,12 +153,12 @@ export function registerSettingsRoutes(
 
     routes.patch("/api/settings/profile", async request => {
       const { name } = Profile.parse(request.body)
-      return { user: await accounts.updateProfile(getRequestUser(request, config)!.id, name) }
+      return { user: await accounts.updateProfile(caller(request).id, name) }
     })
 
     routes.post("/api/settings/password", async (request, reply) => {
       const { currentPassword, password } = PasswordChange.parse(request.body)
-      const session = await accounts.changePassword(getRequestUser(request, config)!.id, currentPassword, password)
+      const session = await accounts.changePassword(caller(request).id, currentPassword, password)
       reply.setCookie(accounts.cookie, session, accounts.cookieOptions)
       return { ok: true }
     })
@@ -103,16 +169,42 @@ export function registerSettingsRoutes(
     }))
 
     routes.post("/api/admin/users", async (request, reply) => {
-      const user = await accounts.createUser(NewUser.parse(request.body))
-      return reply.code(201).send({ user })
+      const input = NewUser.parse(request.body)
+      const user = caller(request)
+      if (!can(user, "users.manage")) throw new RoleError("Adding users needs the manage-users permission.", 403)
+      if (input.role !== "member" && !can(user, "roles.manage")) {
+        throw new RoleError("Assigning roles needs the manage-roles permission.", 403)
+      }
+      // Validate the assigned role under the directory lock so it cannot race a role edit or removal.
+      const created = await store.withDirectoryLock(async () => {
+        if (input.role !== "member") await requireRoleAuthority(user, input.role, "assign")
+        return accounts.createUser(input)
+      })
+      return reply.code(201).send({ user: created })
     })
 
     routes.patch<{ Params: { id: string } }>("/api/admin/users/:id", async request => {
-      return { user: await accounts.updateUser(request.params.id, UserChange.parse(request.body)) }
+      const change: UserChange = UserChangeInput.parse(request.body)
+      const user = caller(request)
+      if (change.role !== undefined && !can(user, "roles.manage")) {
+        throw new RoleError("Changing roles needs the manage-roles permission.", 403)
+      }
+      const { role: assigned, ...edits } = change
+      if (Object.keys(edits).length && !can(user, "users.manage")) {
+        throw new RoleError("Editing users needs the manage-users permission.", 403)
+      }
+      // Both authority checks run under the directory lock, so they cannot race a role change.
+      const updated = await accounts.updateUser(request.params.id, change, async current => {
+        await requireRoleAuthority(user, current.role, "manage")
+        if (assigned !== undefined) await requireRoleAuthority(user, assigned, "assign")
+      })
+      return { user: updated }
     })
 
     routes.delete<{ Params: { id: string } }>("/api/admin/users/:id", async request => {
-      await accounts.deleteUser(request.params.id)
+      const user = caller(request)
+      if (!can(user, "users.manage")) throw new RoleError("Removing users needs the manage-users permission.", 403)
+      await accounts.deleteUser(request.params.id, current => requireRoleAuthority(user, current.role, "manage"))
       return { ok: true }
     })
 
@@ -125,7 +217,7 @@ export function registerSettingsRoutes(
       routes.get("/api/admin/integrations/gateway", async () => gateway.view())
       routes.put("/api/admin/integrations/gateway", async request => gateway.save(GatewayInput.parse(request.body)))
       routes.post("/api/admin/integrations/gateway/test", async request => {
-        const user = getRequestUser(request, config)!
+        const user = caller(request)
         return gateway.test((path, init) => gatewayLogin.exchange(user.id, path, init))
       })
     }
