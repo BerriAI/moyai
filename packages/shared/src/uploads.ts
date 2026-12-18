@@ -2,9 +2,12 @@ import { z } from "zod"
 
 export const MAX_UPLOADS = 8
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+export const UPLOAD_CONTENT_TYPE = "application/vnd.moyai.upload"
 export const ATTACHMENT_PROMPT = "Please inspect the attached files."
 export const Upload = z.object({ id: z.string().min(1), name: z.string(), size: z.number().int().positive() })
 export type Upload = z.infer<typeof Upload>
+export const UploadIds = z.array(z.string().uuid()).min(1).max(MAX_UPLOADS)
+  .refine(ids => new Set(ids).size === ids.length, "Attach each file once.").optional()
 
 export const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i
 export const TEXT_EXTENSIONS = /\.(txt|text|md|markdown|mdx|csv|tsv|json|jsonl|ndjson|log|xml|yaml|yml|toml|ini|sql|diff|patch|css|html?|js|jsx|mjs|cjs|ts|tsx|py|go|rs|rb|java|kt|swift|sh|bash|zsh|c|cc|cpp|h|hpp|cs|php|vue|svelte|r|scala|lua|ipynb)$/i

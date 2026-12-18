@@ -24,7 +24,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import { ApiError, api, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
@@ -495,7 +495,7 @@ function App({ account, onAccountChange }: {
     transcriptRef.current?.present(project)
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], files?: File[]) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
     // /flag files a report about this session instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
@@ -515,7 +515,7 @@ function App({ account, onAccountChange }: {
         prompt, mentions,
         ...options,
         operationKey: `op-${crypto.randomUUID()}`,
-      }, files), () => activeSessionIdRef.current, (detail) => {
+      }, uploads), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
         if (detail.events.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
@@ -532,7 +532,7 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await applySubmittedRun(
-        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, files)).run,
+        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads)).run,
         sessionRefreshRef,
         appliedSessionRevision,
         () => activeSessionIdRef.current === sessionId,
