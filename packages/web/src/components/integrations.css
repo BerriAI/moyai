@@ -1,10 +1,4 @@
 .integration-access > svg { width: 23px; height: 23px; color: var(--ui-foreground); }
-.integration-access:has(.integration-subsetting) { align-items: start; }
-.integration-subsetting {
-  display: flex; align-items: center; justify-content: space-between;
-  flex-wrap: wrap; gap: 8px 16px; margin-top: 16px;
-}
-.integration-subsetting h3 { font-size: 14px; font-weight: 550; letter-spacing: -.015em; }
 .integration-link {
   text-align: left; padding-inline: 12px; margin-inline: -12px;
   width: calc(100% + 24px); border-radius: 10px;

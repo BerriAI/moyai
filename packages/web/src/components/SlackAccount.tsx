@@ -86,29 +86,31 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
   return <>
     {compact
       ? <button onClick={start}><Slack size={16} />{linked ? "Slack linked" : "Link Slack"}</button>
-      : <section className="management-row integration-access" aria-label="Slack">
-          <Slack size={21} />
-          <div className="management-row-copy">
-            <h2>Slack · {workspace}</h2>
-            <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
-            {allowToolChoice && linked && channelTools !== undefined && <label className="management-check">
-              <input type="checkbox" checked={channelTools} disabled={busy}
-                onChange={e => void update({ allowChannelTools: e.target.checked })} />
-              Use my tools and skills in channel sessions
-            </label>}
-            {error && !open && <ErrorNotice>{error}</ErrorNotice>}
-            {linked && organization !== undefined && <div className="integration-subsetting">
-              <div>
-                <h3>Who can steer my Slack threads</h3>
-                <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
-                  : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
-              </div>
-              <SearchSelect compact label="Slack steering" disabled={busy}
-                options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
-                value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
-            </div>}
+      : <section aria-label="Slack">
+          <div className="management-row integration-access">
+            <Slack size={21} />
+            <div className="management-row-copy">
+              <h2>Slack · {workspace}</h2>
+              <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
+              {allowToolChoice && linked && channelTools !== undefined && <label className="management-check">
+                <input type="checkbox" checked={channelTools} disabled={busy}
+                  onChange={e => void update({ allowChannelTools: e.target.checked })} />
+                Use my tools and skills in channel sessions
+              </label>}
+              {error && !open && <ErrorNotice>{error}</ErrorNotice>}
+            </div>
+            <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
           </div>
-          <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
+          {linked && organization !== undefined && <div className="management-row integration-access">
+            <div className="management-row-copy">
+              <h2>Who can steer my Slack threads</h2>
+              <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
+                : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
+            </div>
+            <SearchSelect compact label="Slack steering" disabled={busy}
+              options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
+              value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
+          </div>}
         </section>}
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Link Slack"
       description={`Send “link” in a direct message to @${bot} in ${workspace}. Enter the code from your own DM to start sessions as you.`}
