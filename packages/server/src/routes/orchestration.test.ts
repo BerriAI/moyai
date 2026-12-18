@@ -150,6 +150,15 @@ describe("control plane orchestration MCP", () => {
       assert.equal(response.statusCode, 200)
       return response.json<{ result: { tools: { name: string }[] } }>().result.tools.some(tool => tool.name === "watch")
     }
+    async function assertCatalogWatch(configured: boolean) {
+      const response = await app.inject({ url: "/api/platform/tools", headers: admin })
+      assert.equal(response.statusCode, 200)
+      const { catalog, resolved } = response.json()
+      assert.equal(catalog.features.schedules.tools.some((tool: { name: string }) => tool.name === "watch"), configured)
+      assert.equal(resolved.features.schedules.tools.some((tool: { name: string }) => tool.name === "watch"), configured)
+      assert.equal(resolved.allowedTools.includes("watch"), configured)
+      assert.ok(resolved.allowedTools.includes("schedule_task"))
+    }
     function deliver(signingSecret: string) {
       const payload = "{}"
       return app.inject({
@@ -164,6 +173,7 @@ describe("control plane orchestration MCP", () => {
       })
     }
     assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
     assert.equal((await deliver(secret)).statusCode, 503)
     assert.equal((await app.inject({ url: settings })).statusCode, 401)
     assert.equal((await app.inject({ method: "PUT", url: settings, payload: { secret } })).statusCode, 401)
@@ -180,10 +190,12 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await app.inject({ url: settings, headers: member })).statusCode, 403)
     assert.equal((await app.inject({ method: "PUT", url: settings, headers: member, payload: { secret: null } })).statusCode, 403)
     assert.equal(await hasWatch(), true)
+    await assertCatalogWatch(true)
     assert.equal((await deliver(secret)).statusCode, 200)
 
     await store.updateGatewayGrant("workspace:github:webhook", async () => "unreadable")
     assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
     const listed = await toolCaller(app, config)(runId, undefined, "list_sessions")
     assert.equal(listed.statusCode, 200)
     assert.equal(listed.result?.isError, undefined)
@@ -194,11 +206,13 @@ describe("control plane orchestration MCP", () => {
 
     const rotated = randomBytes(32).toString("hex")
     assert.equal((await save(rotated)).statusCode, 200)
+    await assertCatalogWatch(true)
     assert.equal((await deliver(secret)).statusCode, 401)
     assert.equal((await deliver(rotated)).statusCode, 200)
     assert.deepEqual((await save(null)).json(), { configured: false, url: "https://moyai.example.test/hooks/github" })
     assert.equal(await store.getGatewayGrant("workspace:github:webhook"), null)
     assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
     assert.equal((await deliver(rotated)).statusCode, 503)
   })
 
@@ -745,5 +759,111 @@ describe("session scheduling tools", () => {
     assert.equal((await rows())[0].dueAt, null)
     await send("pull_request", { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } })
     assert.deepEqual(await rows(), [])
+  })
+})
+
+describe("platform tools catalog and conversational automations", () => {
+  it("exposes the JSON platform tool catalog via GET /api/platform/tools", async (t) => {
+    const { app, close } = await fixture()
+    t.after(close)
+    const interactive = await app.inject({ method: "GET", url: "/api/platform/tools" })
+    assert.equal(interactive.statusCode, 200)
+    const interactiveBody = interactive.json()
+    assert.equal(interactiveBody.catalog.version, "1.0")
+    assert.ok(interactiveBody.resolved.allowedTools.includes("create_automation"))
+
+    const bot = await app.inject({ method: "GET", url: "/api/platform/tools?role=bot" })
+    assert.equal(bot.statusCode, 200)
+    const botBody = bot.json()
+    assert.ok(!botBody.resolved.allowedTools.includes("create_automation"))
+    assert.ok(botBody.resolved.allowedTools.includes("list_automations"))
+  })
+
+  it("supports conversational automation CRUD with owner isolation and restricts background/bot callers to read-only", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const aliceSession = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    const bobSession = await orchestrator.createSession({ userId: "bob", title: "Bob chat" })
+    const bgSession = await orchestrator.createSession({ userId: "alice", title: "Background job" })
+    await activeRun(store, aliceSession.id, "run-alice")
+    await activeRun(store, bobSession.id, "run-bob")
+    await store.appendEvent(aliceSession.id, "run-alice", "user_message", { text: "create" })
+    await store.appendEvent(bobSession.id, "run-bob", "user_message", { text: "list" })
+    await activeRun(store, bgSession.id, "run-bg")
+    await store.appendEvent(bgSession.id, "run-bg", "user_message", { text: "background check", background: true })
+    const call = toolCaller(app, config)
+
+    const created = parseJson((await call("run-alice", undefined, "create_automation", {
+      name: "Weekday PR Digest",
+      prompt: "Summarize open PRs",
+      triggerType: "cron",
+      cronExpression: "0 9 * * 1-5",
+      timezone: "America/Los_Angeles",
+    })).result)
+    assert.equal(created.automation.name, "Weekday PR Digest")
+    assert.equal(created.automation.timezone, "America/Los_Angeles")
+    assert.ok(created.nextRun)
+
+    const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
+    assert.equal(listedAlice.automations.length, 1)
+    assert.equal(listedAlice.automations[0].id, created.automation.id)
+
+    const listedBob = parseJson((await call("run-bob", undefined, "list_automations")).result)
+    assert.equal(listedBob.automations.length, 0)
+    assert.equal((await call("run-bob", undefined, "delete_automation", { id: created.automation.id })).result?.isError, true)
+
+    const updated = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id,
+      enabled: false,
+      timezone: "UTC",
+    })).result)
+    assert.equal(updated.automation.enabled, false)
+    assert.equal(updated.automation.timezone, "UTC")
+
+    // Background caller can list, but mutation tools are not registered.
+    const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
+    assert.equal(listedBg.automations.length, 1)
+    assert.equal(listedBg.sessionWakes, undefined)
+    assert.equal(listedBg.automations[0].prompt, undefined)
+    const slack = { kind: "slack", senderId: "U2", linkId: "link-1" }
+    for (const [id, source] of [["participant", { ...slack, ownerId: "U1" }], ["steered", slack]] as const) {
+      await activeRun(store, aliceSession.id, id)
+      await store.appendEvent(aliceSession.id, id, "user_message", { text: "delete", source })
+      if (id === "steered") {
+        const owner = parseJson((await call(id, undefined, "list_automations")).result)
+        assert.deepEqual(owner.sessionWakes, [])
+        await store.updateGatewayGrant(`slack:turn:${id}:participant:1`, async () => "test-marker")
+      }
+      const shared = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(shared.sessionWakes, undefined)
+      assert.equal(shared.automations[0].prompt, undefined)
+      assert.equal(shared.automations[0].id, created.automation.id)
+      const result = await call(id, undefined, "delete_automation", { id: created.automation.id })
+      assert.ok(!result.result || result.result.isError)
+      assert.ok(await store.getAutomation(created.automation.id))
+    }
+    const child = await orchestrator.createSession({ userId: "alice", parentSessionId: aliceSession.id })
+    await activeRun(store, child.id, "run-child")
+    await store.appendEvent(child.id, "run-child", "user_message", { text: "delete" })
+    const denied = await call("run-child", undefined, "delete_automation", { id: created.automation.id })
+    assert.ok(!denied.result || denied.result.isError)
+    assert.ok(await store.getAutomation(created.automation.id))
+    const bgCreate = await app.inject({
+      method: "POST",
+      url: "/api/internal/orchestration/run-bg",
+      headers: {
+        authorization: `Bearer ${orchestrationAccess(config, "run-bg").token}`,
+        accept: "application/json, text/event-stream",
+      },
+      payload: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    })
+    const bgTools = (JSON.parse(bgCreate.body).result.tools as Array<{ name: string }>).map((tool) => tool.name)
+    assert.ok(bgTools.includes("list_automations"))
+    assert.ok(!bgTools.includes("create_automation"))
+    assert.ok(!bgTools.includes("delete_automation"))
+
+    const deleted = parseJson((await call("run-alice", undefined, "delete_automation", { id: created.automation.id })).result)
+    assert.equal(deleted.deleted, true)
+    assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
   })
 })

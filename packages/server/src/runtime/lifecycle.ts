@@ -29,6 +29,7 @@ import {
   type SessionEvent,
   type SessionEventKind,
   Mentions,
+  Upload,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
@@ -38,7 +39,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -54,8 +55,8 @@ import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -69,6 +70,8 @@ interface NewSession {
   blueprintId?: string
   modelId?: string
   folderId?: string | null
+  boardStage?: Session["boardStage"]
+  backlogDraft?: Session["backlogDraft"]
   parentSessionId?: string | null
   linkedFromSessionId?: string | null
   botId?: string | null
@@ -83,6 +86,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
+  uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
@@ -831,6 +835,15 @@ export class SessionOrchestrator {
     )
   }
 
+  private async checkUploadRetry(store: Store, run: Run, input: { prompt: string; uploads?: string[] }) {
+    if (!input.uploads) return
+    const message = await store.turnStart(run.sessionId, run.id)
+    const sent = Upload.array().parse(message?.uploads ?? [])
+    if (input.prompt !== run.prompt || sent.length !== input.uploads.length || sent.some((file, i) => file.id !== input.uploads?.[i])) {
+      throw taskError(409, "These files were already sent with a different message.")
+    }
+  }
+
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
     if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
@@ -850,6 +863,8 @@ export class SessionOrchestrator {
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
       folderId: params.folderId ?? null,
+      ...(params.boardStage !== undefined && { boardStage: params.boardStage }),
+      ...(params.backlogDraft && { backlogDraft: params.backlogDraft }),
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
       botId: params.botId ?? null,
@@ -911,6 +926,7 @@ export class SessionOrchestrator {
           // Concurrent activations share the prepared task key. startWebTurn
           // checks the client message key after this transaction releases its lock.
           if (!input.prepared && run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
+          if (!input.prepared) await this.checkUploadRetry(store, run, input)
           return { session: previous, run, deduplicated: true }
         }
         if (!input.child && previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
@@ -952,13 +968,17 @@ export class SessionOrchestrator {
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const interactive = !background && (await botContext(store, session))?.personal === true
       const { run, event, actor } = await this.enqueueTurn(store, session, {
-        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId,
+        sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
         interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
+      }).catch(async error => {
+        // A failed first send must release the new task key so the same upload can be retried.
+        if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
+        throw error
       })
       if (parentSessionId) {
         notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
@@ -979,7 +999,10 @@ export class SessionOrchestrator {
   ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
-    if (existing) return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    if (existing) {
+      await this.checkUploadRetry(store, existing, params)
+      return { run: existing, event: undefined, actor: undefined, deduplicated: true }
+    }
     if (!this.durable && session.status === "checkpointing") throw new SessionCheckpointing()
     // With Temporal disabled there is no workflow to serialize these runs.
     // Check under the same session row lock that commits the queued run.
@@ -1003,7 +1026,15 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
+    if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+      await store.updateSession(session.id, {
+        modelId,
+        ...(clearStage && { boardStage: null }),
+        ...(session.backlogDraft && { backlogDraft: null }),
+      })
+    }
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
@@ -1016,6 +1047,7 @@ export class SessionOrchestrator {
       ...((params.background || params.followup) && { background: true }),
       ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
       ...(params.mentions && { mentions: params.mentions }),
+      ...(uploads && { uploads }),
       ...((params.message || params.followup) && { contextRunId: run.id }),
     }, { userAuthored: params.userAuthored })
     await params.onQueued?.(store, run.id, event.seq)
@@ -1059,6 +1091,7 @@ export class SessionOrchestrator {
       }
       if (await firstTaskMessageKey(this.store, initial) === params.operationKey) {
         if (initial.prompt !== params.prompt) throw taskError(409, "Message key already used for a different request.")
+        await this.checkUploadRetry(this.store, initial, params)
         return { run: initial, deduplicated: true }
       }
     }
@@ -1617,13 +1650,16 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
+    const slackSource = source as { kind?: string; connectorId?: string } | undefined
+    const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
+      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
     // Workspace tools, gateway access, and handoff are mutually independent after
@@ -1639,7 +1675,7 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
           userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined, connectorId,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -1696,7 +1732,9 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
+    const delegationPayload = (session.isBotChat && (bot?.maxChildSessions || context?.personal)) || repositories.promptPrefix ? delegation : undefined
+    const fileToken = uploads && uploadToken(this.config, run.id)
+    if (fileToken) secrets.push(fileToken)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -1737,10 +1775,19 @@ export class SessionOrchestrator {
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [
+        repositories.promptPrefix, bot?.systemPrompt,
+        // Only on owner-authored turns: follow-up and wake turns don't get the tool.
+        session.isBotChat && context?.personal
+          && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
+          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
+          : undefined,
+        cloudAccessHint, connectorHint, handoff.prompt,
+      ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
+      slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
+      inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gitHubRefresh,
@@ -2356,7 +2403,8 @@ export class SessionOrchestrator {
       remaining -= content.length
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
-    return { history: history.reverse(), mentions, before, source: prompt?.source ?? undefined }
+    const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined }
   }
 
   async deleteSession(sessionId: string) {
@@ -2742,6 +2790,9 @@ export class SessionOrchestrator {
     ].filter(Boolean).join("\n\n")
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, prompt) : undefined
     if (wake.slack && !continuation) return
+    if (wake.connectorId && continuation) {
+      Object.assign(continuation.message.source, { connectorId: wake.connectorId })
+    }
     const queued = await this.enqueueTurn(tx, session, {
       sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),

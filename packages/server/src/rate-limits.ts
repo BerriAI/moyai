@@ -9,7 +9,7 @@ type Bucket = keyof typeof limits
 
 function bucketFor(request: FastifyRequest): Bucket {
   const path = request.routeOptions.url
-  if (request.method === "POST" && path === "/api/sessions/:id/messages") return "turn"
+  if (request.method === "POST" && (path === "/api/sessions/:id/messages" || path === "/api/uploads")) return "turn"
   if ((request.method === "GET" || request.method === "HEAD") && path === "/api/sessions/:id/events") return "stream"
   return "metadata"
 }

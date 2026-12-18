@@ -1,0 +1,212 @@
+import { randomUUID } from "node:crypto"
+import { Cron } from "croner"
+import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import type { AutomationScheduler } from "../routes/automations.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
+
+const EditableAutomationSchema = AutomationSchema.pick({
+  name: true,
+  botId: true,
+  triggerType: true,
+  cronExpression: true,
+  timezone: true,
+  webhookProvider: true,
+  prompt: true,
+  harnessId: true,
+  blueprintId: true,
+  maxConcurrency: true,
+  enabled: true,
+}).partial()
+
+export type CreateAutomationInput = {
+  name: string
+  prompt: string
+  botId?: string | null
+  triggerType?: "cron" | "webhook"
+  cronExpression?: string | null
+  timezone?: string
+  webhookProvider?: "slack" | "webhook" | null
+  harnessId?: string
+  blueprintId?: string
+  maxConcurrency?: number
+  enabled?: boolean
+}
+
+export type UpdateAutomationInput = Partial<CreateAutomationInput>
+
+function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
+  return Object.assign(new Error(message), { statusCode })
+}
+
+export function isValidTimezone(timezone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: timezone })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function validateAutomationSchedule(auto: Automation): string | null {
+  if (!auto.name.trim()) return "Give this automation a name."
+  if (!auto.prompt.trim()) return "Add instructions for each run."
+  if (auto.triggerType === "webhook") {
+    return auto.webhookProvider ? null : "Choose a trigger: Slack mention or webhook."
+  }
+  if (!auto.cronExpression?.trim()) return "Choose when this automation should run."
+  if (!isValidTimezone(auto.timezone)) return `Enter a valid IANA timezone, for example UTC or America/Los_Angeles.`
+  try {
+    const check = new Cron(auto.cronExpression, { timezone: auto.timezone, paused: true })
+    const next = check.nextRun()
+    check.stop()
+    return next ? null : "This schedule has no future runs."
+  } catch {
+    return "Enter a valid cron expression, for example 0 9 * * 1-5."
+  }
+}
+
+export class AutomationService {
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: Store,
+    private readonly scheduler: AutomationScheduler,
+  ) {}
+
+  private save(auto: Automation, previous?: Automation): Promise<Automation | null> {
+    const botId = auto.botId
+    if (!botId && !previous) return this.store.upsertAutomation(auto)
+    return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
+      // The legacy timezone repair preserves the revision for pending
+      // deliveries. Compare the original zone under the same lock as the edit.
+      if (previous && (await tx.getAutomation(auto.id))?.timezone !== previous.timezone) return null
+      if (botId) {
+        const bot = await tx.getBot(botId)
+        if (!bot || (auto.enabled && !bot.enabled)) {
+          throw serviceError(400, "Choose an available bot.")
+        }
+      }
+      return tx.upsertAutomation(auto, previous?.updatedAt)
+    })
+  }
+
+  nextRun(auto: Automation): string | null {
+    return this.scheduler.nextRun(auto.id, auto)
+  }
+
+  async listForUser(ownerId: string): Promise<{
+    automations: Automation[]
+    schedulerTimezone: string
+    nextRuns: Record<string, string | null>
+    sessionWakes: LiveSessionWake[]
+  }> {
+    const [all, wakes, sessions] = await Promise.all([
+      this.store.listAutomations(),
+      this.store.sessionWakes({ userId: ownerId }),
+      this.store.listSessions(ownerId),
+    ])
+    const automations = all.filter((auto) => auto.ownerId === ownerId)
+    const titles = new Map(sessions.map((s) => [s.id, s.title]))
+    const sessionWakes: LiveSessionWake[] = wakes
+      .filter((w) => titles.has(w.sessionId))
+      .map((w) => ({
+        id: w.id,
+        sessionId: w.sessionId,
+        sessionTitle: titles.get(w.sessionId) ?? "Session",
+        prompt: w.prompt,
+        dueAt: w.dueAt,
+        cron: w.cron,
+        timezone: w.timezone,
+        watch: w.watch,
+        destination: w.slack ? "slack" : "session",
+      }))
+    return {
+      automations,
+      schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      nextRuns: Object.fromEntries(automations.map((auto) => [auto.id, this.scheduler.nextRun(auto.id, auto)])),
+      sessionWakes,
+    }
+  }
+
+  async create(
+    ownerId: string,
+    body: Record<string, unknown>,
+    defaults?: { harnessId?: string; blueprintId?: string },
+  ): Promise<Automation> {
+    const now = new Date().toISOString()
+    const fallbackHarness = defaults?.harnessId ?? (await resolveSessionDefaults(this.store, this.config)).harnessId
+    const parsed = AutomationSchema.safeParse({
+      id: `auto-${randomUUID()}`,
+      name: body.name,
+      ownerId,
+      botId: body.botId ?? null,
+      triggerType: body.triggerType ?? "cron",
+      cronExpression: body.cronExpression ?? null,
+      timezone: body.timezone ?? "UTC",
+      webhookProvider: body.webhookProvider ?? null,
+      prompt: body.prompt,
+      harnessId: body.harnessId ?? fallbackHarness,
+      blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
+      maxConcurrency: body.maxConcurrency ?? 1,
+      enabled: body.enabled ?? true,
+      lastRunAt: null,
+      createdAt: now,
+      updatedAt: now,
+    })
+    if (!parsed.success) {
+      throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
+    }
+    const auto = parsed.data
+    const error = validateAutomationSchedule(auto)
+    if (error) throw serviceError(400, error)
+    await this.save(auto)
+    if (auto.triggerType === "cron") this.scheduler.schedule(auto)
+    return auto
+  }
+
+  async update(ownerId: string, id: string, body: Record<string, unknown>): Promise<Automation> {
+    const current = await this.store.getAutomation(id)
+    if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    const parsed = EditableAutomationSchema.safeParse(body)
+    if (!parsed.success) {
+      throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
+    }
+    const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
+    const auto: Automation = { ...current, ...parsed.data, updatedAt: revision }
+    const error = validateAutomationSchedule(auto)
+    if (error) throw serviceError(400, error)
+    const saved = await this.save(auto, current)
+    if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
+    this.scheduler.schedule(saved)
+    return saved
+  }
+
+  async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
+    const auto = await this.store.getAutomation(id)
+    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    if (auto.botId && !(await this.store.getBot(auto.botId))?.enabled) {
+      throw serviceError(400, "The selected bot is unavailable. Edit this automation to choose another bot.")
+    }
+    const sessionId = await this.scheduler.trigger(auto)
+    return { ok: Boolean(sessionId), sessionId }
+  }
+
+  async remove(ownerId: string, id: string): Promise<boolean> {
+    const current = await this.store.getAutomation(id)
+    if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    const ok = await this.store.deleteAutomation(id)
+    if (!this.config.temporalEnabled) await this.scheduler.syncAll()
+    return ok
+  }
+
+  async cancelWake(ownerId: string, wakeId: string): Promise<boolean> {
+    const wakes = await this.store.sessionWakes({ userId: ownerId })
+    const target = wakes.find((w) => w.id === wakeId)
+    if (!target) throw serviceError(404, "Scheduled task not found")
+    await this.store.withSession(target.sessionId, async (tx) => {
+      await tx.removeWake(target.sessionId, target.id)
+    })
+    return true
+  }
+}

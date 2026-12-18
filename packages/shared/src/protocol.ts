@@ -101,6 +101,7 @@ export const RunnerTurnRequestSchema = z.object({
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
   inputFiles: InputFiles.optional(),
+  uploadToken: z.string().min(1).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
