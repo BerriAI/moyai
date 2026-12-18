@@ -50,6 +50,7 @@ import {
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { proxyTeamId } from "../auth/auth.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
@@ -921,7 +922,7 @@ export class SessionOrchestrator {
     if (!account && input.teamId === undefined && bot && automation) {
       if (this.config.authMode === "proxy") teamId = proxyTeamId(this.config)
       else if (this.config.authMode === "dev") teamId = "team-default"
-      else teamId = (await this.store.getUser(userId))?.teamId ?? null
+      else teamId = (await findDirectoryUser(this.store, userId))?.teamId ?? null
     }
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
