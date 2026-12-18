@@ -1492,7 +1492,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
-      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [], localHandoffs: [] })
 
       const box = new SecretBox(config.sessionSecret)
       const bindings: Record<string, object> = {
