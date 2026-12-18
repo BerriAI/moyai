@@ -12,6 +12,7 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  LiveSessionWake,
   ManualBoardStage,
   Run,
   Session,
@@ -312,11 +313,18 @@ export const api = {
       body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
     }),
 
-  listAutomations: () => req<{ automations: Automation[]; schedulerTimezone?: string; nextRuns?: Record<string, string | null> }>("/api/automations"),
-  createAutomation: (body: Partial<Automation> & { name: string; prompt: string }) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+  listAutomations: () => req<{
+    automations: Automation[]
+    schedulerTimezone?: string
+    nextRuns?: Record<string, string | null>
+    sessionWakes?: LiveSessionWake[]
+  }>("/api/automations"),
   updateAutomation: (id: string, body: Partial<Automation>) =>
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteAutomation: (id: string) =>
+    req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
+  cancelSessionWake: (id: string) =>
+    req<{ ok: boolean }>(`/api/automations/wakes/${id}`, { method: "DELETE" }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 

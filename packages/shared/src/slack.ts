@@ -3,6 +3,10 @@ import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
+/** The redirect URL bot installs use, derived from the workspace app's admin redirect URL. */
+export function slackBotRedirectUrl(redirectUrl: string) {
+  return redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
+}
 export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history", "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write"]
@@ -21,7 +25,7 @@ const manifest = z.object({
   }).passthrough().default({}),
   oauth_config: z.object({
     redirect_urls: strings,
-    scopes: z.object({ bot: strings }).passthrough().default({}),
+    scopes: z.object({ bot: strings, user: strings }).passthrough().default({}),
   }).passthrough().default({}),
   settings: z.object({
     socket_mode_enabled: z.boolean().optional(),
@@ -48,7 +52,10 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
   const home = features.app_home
   const events = settings.event_subscriptions
   const scopes = oauth_config.scopes.bot
+  const userScopes = oauth_config.scopes.user
   const redirectUrls = oauth_config.redirect_urls
+  // Bot installs from chat authorize against the same app with their own callback.
+  const botRedirect = urls.redirectUrl && slackBotRedirectUrl(urls.redirectUrl)
   const checks = [
     { label: "Bot user", ok: Boolean(features.bot_user) },
     { label: "Direct messages", ok: home.messages_tab_enabled === true && home.messages_tab_read_only_enabled === false },
@@ -62,6 +69,8 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
       ? settings.interactivity.message_menu_options_url === urls.interactiveUrl
       : Boolean(settings.interactivity.message_menu_options_url) },
     { label: "OAuth redirect URL", ok: urls.redirectUrl ? redirectUrls.includes(urls.redirectUrl) : redirectUrls.length > 0 },
+    { label: "Bot redirect URL", ok: botRedirect ? redirectUrls.includes(botRedirect) : redirectUrls.length > 0 },
+    ...slackManagerScopes.map(scope => ({ label: `${scope} (user)`, ok: userScopes.includes(scope) })),
     { label: "HTTP Events API", ok: settings.socket_mode_enabled !== true },
   ]
   const replacesEventsUrl = Boolean(urls.eventsUrl && events.request_url && events.request_url !== urls.eventsUrl)
@@ -76,7 +85,9 @@ export function reviewSlackManifest(input: unknown, urls: SlackManifestUrls = {}
     settings.interactivity.message_menu_options_url = urls.interactiveUrl
   }
   if (urls.redirectUrl && !redirectUrls.includes(urls.redirectUrl)) redirectUrls.push(urls.redirectUrl)
+  if (botRedirect && !redirectUrls.includes(botRedirect)) redirectUrls.push(botRedirect)
   scopes.push(...slackInstallScopes.filter(scope => !scopes.includes(scope)))
+  userScopes.push(...slackManagerScopes.filter(scope => !userScopes.includes(scope)))
   events.bot_events.push(...slackBotEvents.filter(event => !events.bot_events.includes(event)))
   return { checks, replacesEventsUrl, updated }
 }
