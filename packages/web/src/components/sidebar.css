@@ -24,6 +24,7 @@
 .sidebar-pane {
   flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
   padding: 14px 11px; gap: 5px; background: var(--ui-subtle);
+  border-right: 1px solid var(--ui-border);
 }
 .sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; gap: 8px; }
 .sidebar-pane h2 { font-size: 15px; font-weight: 570; }
