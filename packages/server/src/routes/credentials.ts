@@ -18,7 +18,7 @@ const attach = z.union([
   z.object({ skip: id }).strict(),
   z.object({ id, ...answer }).strict(),
   z.object({ name: z.string().trim().min(1).max(100), value, target: CredentialTarget, temporary: z.boolean().default(true),
-    shared: z.boolean().default(false), ...answer }).strict(),
+    shared: z.enum(["team", "organization"]).nullable().default(null), ...answer }).strict(),
 ])
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, store: Store,
@@ -44,12 +44,13 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   }
 
   async function view(user: AuthUser, session?: Session): Promise<CredentialView> {
-    const { teams, targets, credentials: items } = await credentials.gateway.list(user.id, session?.id)
+    const { teams, organizations, targets, credentials: items } = await credentials.gateway.list(user.id, session?.id)
     const state = session && await pending(session)
     return {
       targets, items, request: state?.request,
       attached: state?.attached.map(item => item.id).filter(attached => items.some(item => item.id === attached)) ?? [],
       team: user.teamId && teams.includes(user.teamId) ? await teamAlias(store, user.teamId) ?? user.teamId : null,
+      organization: organizations.length > 0,
     }
   }
 
@@ -91,7 +92,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     }
     if (input.request && (await pending(session)).request?.id !== input.request) unavailable(409, "This request has ended.")
     const { target, answered } = await credentials.attach(session, "id" in input ? input
-      : { ...input, team: input.shared && user.teamId ? user.teamId : undefined })
+      : { ...input, team: input.shared === "team" && user.teamId ? user.teamId : undefined, organization: input.shared === "organization" })
     await store.appendEvent(session.id, answered?.run ?? null, "status", { message: `Credential attached for ${target}.` })
     if (answered) void resume(session, answered).catch(() => console.warn("Could not continue after the credential was attached"))
     return { ok: true }

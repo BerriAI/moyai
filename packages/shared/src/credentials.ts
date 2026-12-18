@@ -7,7 +7,8 @@ export interface Credential {
   id: string
   name: string
   target: string
-  shared: boolean
+  /** Who else may use it. Null when only its owner can. */
+  shared: "team" | "organization" | null
   /** Set for a credential kept for one session only. */
   expires: string | null
   manage: boolean
@@ -27,4 +28,6 @@ export interface CredentialView {
   request?: CredentialRequest
   /** The team an admin can share a saved credential with. */
   team: string | null
+  /** Whether this person can share a saved credential with everyone in their organization. */
+  organization: boolean
 }

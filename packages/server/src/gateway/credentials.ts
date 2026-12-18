@@ -15,10 +15,13 @@ const saved = z.object({ id })
 const listing = z.object({
   resolver: z.string().url().nullable(),
   teams: z.array(z.string()),
+  organizations: z.array(z.string()),
   targets: CredentialService.array(),
   credentials: z.array(z.object({
-    id, name: z.string(), target: z.string(), team_id: z.string().nullable(), expires: z.string().nullable(), manage: z.boolean(),
-  }).transform(({ team_id, ...item }): Credential => ({ ...item, shared: team_id !== null }))),
+    id, name: z.string(), target: z.string(), team_id: z.string().nullable(), organization_id: z.string().nullable(),
+    expires: z.string().nullable(), manage: z.boolean(),
+  }).transform(({ team_id, organization_id, ...item }): Credential =>
+    ({ ...item, shared: organization_id ? "organization" : team_id ? "team" : null }))),
 })
 const granted = z.object({
   resolver: z.string().url().nullable(),
@@ -52,7 +55,7 @@ export class ScopedCredentials {
     return this.call(listing, userId, session ? `?session_id=${encodeURIComponent(session)}` : "")
   }
 
-  create(userId: string, body: { name: string; target: string; value: string; team_id?: string; session_id?: string }) {
+  create(userId: string, body: { name: string; target: string; value: string; team_id?: string; organization_id?: string; session_id?: string }) {
     return this.call(saved, userId, "", "POST", body)
   }
 

@@ -1,5 +1,5 @@
 import React from "react"
-import { Clock3, KeyRound, Plus, Save, ShieldCheck, UserRound, UsersRound, X } from "lucide-react"
+import { Building2, Clock3, KeyRound, Plus, Save, ShieldCheck, UserRound, UsersRound, X } from "lucide-react"
 import type { Credential, CredentialRequest, CredentialService, CredentialView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -11,7 +11,7 @@ const route = (target: CredentialService, resource?: string) => `${target.method
 function Summary({ item, view }: { item: Credential; view: CredentialView }) {
   return <div className="credential-summary">
     <strong>{item.name}</strong>
-    <small>{item.shared ? view.team ?? "Team" : "Only me"}</small>
+    <small>{item.shared === "organization" ? "Organization" : item.shared ? view.team ?? "Team" : "Only me"}</small>
     <code>{item.target}</code>
     <small>{item.expires ? `Expires ${new Date(item.expires).toLocaleString()}` : "Saved permanently"}</small>
   </div>
@@ -27,7 +27,7 @@ function ResourceInput() {
 
 function CredentialForm({ view, busy, attach }: { view: CredentialView; busy: boolean; attach: (input: object) => void }) {
   const { request } = view
-  const [shared, setShared] = React.useState(false)
+  const [shared, setShared] = React.useState<Credential["shared"]>(null)
   const [temporary, setTemporary] = React.useState(true)
   const [selected, setSelected] = React.useState(request?.target ?? view.targets[0]?.id)
   const target = view.targets.find(item => item.id === selected)
@@ -37,7 +37,7 @@ function CredentialForm({ view, busy, attach }: { view: CredentialView; busy: bo
     const form = new FormData(event.currentTarget)
     const input = event.currentTarget.elements.namedItem("value") as HTMLInputElement
     input.value = ""
-    attach({ name: form.get("name"), value: form.get("value"), target: target!.id, temporary, shared: !temporary && shared,
+    attach({ name: form.get("name"), value: form.get("value"), target: target!.id, temporary, shared: temporary ? null : shared,
       resource: request ? undefined : form.get("resource") || undefined, request: request?.id })
   }
   return (
@@ -53,12 +53,14 @@ function CredentialForm({ view, busy, attach }: { view: CredentialView; busy: bo
         <button type="button" aria-pressed={temporary} onClick={() => setTemporary(true)}><Clock3 size={15} />This session only</button>
         <button type="button" aria-pressed={!temporary} onClick={() => setTemporary(false)}><Save size={15} />Save permanently</button>
       </div></fieldset>
-      {!temporary && view.team && <fieldset><legend>Who can use it?</legend><div className="credential-options">
-        <button type="button" aria-pressed={!shared} onClick={() => setShared(false)}><UserRound size={17} />Only me</button>
-        <button type="button" aria-pressed={shared} onClick={() => setShared(true)}><UsersRound size={17} />{view.team}</button>
+      {!temporary && (view.team || view.organization) && <fieldset><legend>Who can use it?</legend><div className="credential-options">
+        <button type="button" aria-pressed={!shared} onClick={() => setShared(null)}><UserRound size={17} />Only me</button>
+        {view.team && <button type="button" aria-pressed={shared === "team"} onClick={() => setShared("team")}><UsersRound size={17} />{view.team}</button>}
+        {view.organization && <button type="button" aria-pressed={shared === "organization"} onClick={() => setShared("organization")}><Building2 size={17} />Organization</button>}
       </div></fieldset>}
       <small>{temporary ? "Only you can use this. Deleted when you remove it or delete the session, or after 24 hours without use."
-        : shared ? `Moyai will reuse this for ${view.team} members when it’s the only match.`
+        : shared === "organization" ? "Moyai will reuse this for everyone in your organization when it’s the only match."
+          : shared ? `Moyai will reuse this for ${view.team} members when it’s the only match.`
           : "Moyai will reuse this in future sessions when it’s the only match."}</small>
       <small><ShieldCheck size={15} /> Any code in this workspace can use the approved operation while it is attached.</small>
       <Button type="submit" disabled={busy}>{temporary ? "Attach to session" : "Save and attach"}</Button>

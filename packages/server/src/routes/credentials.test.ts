@@ -68,6 +68,18 @@ test("the owner's answer is stored in LiteLLM for this session and continues the
   assert.deepEqual([view.attached.length, view.request, view.team, JSON.stringify(view).includes("entered-by-the-owner")], [1, undefined, null, false])
 })
 
+test("only someone LiteLLM lets save for the organization shares a credential with everyone in it", async t => {
+  const { app, litellm, path } = await fixture(t)
+  const everyone = { name: "Shared", value: "entered-by-the-owner", target: "models", temporary: false, shared: "organization" }
+  assert.equal((await app.inject({ method: "POST", url: path, payload: everyone })).statusCode, 403)
+  assert.equal((await app.inject({ url: path })).json().organization, false)
+  litellm.organizations.push("north")
+  assert.equal((await app.inject({ method: "POST", url: path, payload: everyone })).statusCode, 200)
+  assert.deepEqual([...litellm.rows.values()].map(row => [row.organization_id, row.team_id, row.session]), [["north", null, undefined]])
+  const view = (await app.inject({ url: path })).json()
+  assert.deepEqual([view.organization, view.items.map((item: { shared: string | null }) => item.shared)], [true, ["organization"]])
+})
+
 test("an answer does not continue a turn that failed", async t => {
   const { app, store, turns, run, ask, path } = await fixture(t)
   await ask()

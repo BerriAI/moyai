@@ -22,7 +22,7 @@ interface Attachments {
   withheld?: true
 }
 type Attach = { request?: string; resource?: string } &
-  ({ id: string } | { name: string; target: string; value: string; temporary: boolean; team?: string })
+  ({ id: string } | { name: string; target: string; value: string; temporary: boolean; team?: string; organization?: boolean })
 
 export function supportsCredentials(session: Session) {
   return !session.parentSessionId && !session.botId && !session.taskKey && !session.automationId && session.status !== "archived"
@@ -152,7 +152,7 @@ export class SessionCredentials {
     const pending = (await this.read(session.id)).request
     if (input.request && pending?.id !== input.request) unavailable(409, "This request has ended.")
     const answered = input.request ? pending : undefined
-    const { targets, credentials } = await this.gateway.list(session.userId, session.id)
+    const { targets, credentials, organizations } = await this.gateway.list(session.userId, session.id)
     const saved = "id" in input ? credentials.find(item => item.id === input.id && !item.expires) : undefined
     const target = "id" in input ? saved?.target : input.target
     if (!target) unavailable(404, "This credential is no longer available.")
@@ -161,7 +161,8 @@ export class SessionCredentials {
     checkResource(targets, target, resource)
     const temporary = "name" in input && input.temporary
     const id = "name" in input ? (await this.gateway.create(session.userId, {
-      name: input.name, target, value: input.value, ...(temporary ? { session_id: session.id } : input.team && { team_id: input.team }),
+      name: input.name, target, value: input.value, ...(temporary ? { session_id: session.id }
+        : input.organization ? { organization_id: organizations[0] ?? unavailable() } : input.team && { team_id: input.team }),
     })).id : input.id
     const replaced = await this.change(session, state => {
       const previous = state.attached.filter(item => item.target === target && item.id !== id)
