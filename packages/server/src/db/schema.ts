@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -48,7 +48,7 @@ export const runsTable = pgTable(
     sessionId: text("session_id").notNull(),
     operationKey: text("operation_key").notNull(),
     initiatorUserId: text("initiator_user_id"),
-    initiatorSource: text("initiator_source").$type<"web" | "slack" | "system">().notNull().default("system"),
+    initiatorSource: text("initiator_source").$type<Run["initiatorSource"]>().notNull().default("system"),
     status: text("status").notNull(),
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),

@@ -20,6 +20,8 @@ export interface TaskRequest {
   prepared?: Session
   modelId?: string
   background?: boolean
+  /** The owner delegated from a private web session. */
+  delegateMcp?: boolean
   mentions?: Mention[]
   loginRevision?: string
 }

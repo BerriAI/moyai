@@ -2,9 +2,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { canUseSessionGit, type OpenSessionPullRequest, type Run, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { usesDirectory } from "../auth/auth.js"
-import { isActiveDirectoryUser } from "../auth/accounts.js"
+import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { SignInRequired } from "../gateway/login.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { assertWorkspaceEncryptionSecret, SecretBox } from "../workspace/messages.js"
@@ -41,6 +42,21 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
   return { run, session }
 }
 
+export function humanRunPrincipal(run: Run) {
+  return run.initiatorSource === "automation" ? null : run.initiatorUserId ?? null
+}
+
+export async function automationMcpCreator(store: Store, run: Run, session: Session) {
+  if (run.initiatorSource !== "automation" || !run.initiatorUserId || !session.automationId ||
+      run.sessionId !== session.id || session.taskKey !== run.operationKey) return
+  const [automation, creator] = await Promise.all([
+    store.getAutomation(session.automationId), findDirectoryUser(store, run.initiatorUserId),
+  ])
+  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
+      !creator || creator.disabled || creator.teamId !== session.teamId) return
+  return creator
+}
+
 export class CredentialBroker {
   private readonly box: SecretBox
   private readonly gitBox: SecretBox
@@ -51,26 +67,42 @@ export class CredentialBroker {
     this.gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
   }
 
-  gatewayAccess(run: Run, traceparent: string, tools: boolean, revision?: string, skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5], connectorId?: string) {
-    return this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, revision, skills, connectorId)
+  async gatewayAccess(run: Run, session: Session, traceparent: string, tools: boolean, revision?: string,
+    skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5], mcp?: Parameters<LiteLLMGateway["runnerAccess"]>[6]) {
+    if (run.initiatorSource !== "automation") {
+      return this.gateway.runnerAccess(humanRunPrincipal(run), run.id, traceparent, tools, revision, skills, mcp)
+    }
+    const service = await this.gateway.runnerAccess(null, run.id, traceparent)
+    const creator = mcp === "task" && await automationMcpCreator(this.store, run, session)
+    if (!creator) return service
+    try {
+      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, false, undefined, undefined, "task")
+      return access.teamId === creator.teamId ? { ...service, gatewayMcpToken: access.gatewayMcpToken } : service
+    } catch (error) {
+      if (error instanceof SignInRequired) return service
+      throw error
+    }
   }
 
   async githubContext(run: Run): Promise<RepositoryWorkspaceContext> {
-    if (run.initiatorUserId) return this.github.workspaceContext(run.initiatorUserId)
+    const userId = humanRunPrincipal(run)
+    if (userId) return this.github.workspaceContext(userId)
     return { promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {} }
   }
 
   openPullRequest(run: Run, input: OpenSessionPullRequest, push: () => Promise<void>, assertActive: () => Promise<void>) {
-    if (!run.initiatorUserId) throw new Error("Pull requests require a linked user.")
-    return this.github.openSessionPullRequest(run.initiatorUserId, input, () => push(), assertActive)
+    const userId = humanRunPrincipal(run)
+    if (!userId) throw new Error("Pull requests require a linked user.")
+    return this.github.openSessionPullRequest(userId, input, () => push(), assertActive)
   }
 
   gitRelay(session: Session, run: Run, repositories: string[]) {
-    if (!run.initiatorUserId || !session.sandboxId) return
+    const userId = humanRunPrincipal(run)
+    if (!userId || !session.sandboxId) return
     const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
-      runId: run.id, sessionId: session.id, userId: run.initiatorUserId, sandboxId: session.sandboxId,
+      runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
       writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
     }
     return {
@@ -95,7 +127,7 @@ export class CredentialBroker {
   }
 
   gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run) {
-    if (run && !run.initiatorUserId) throw new Error("A Git write requires a human principal.")
+    if (run && !humanRunPrincipal(run)) throw new Error("A Git write requires a human principal.")
     const parsed = parseRepository(input.repository)
     if (!parsed) throw new Error("Invalid GitHub repository.")
     const grant: GitPushGrant = {
@@ -158,7 +190,7 @@ export class CredentialBroker {
   }
 
   async originalRequester(sessionId: string) {
-    return (await this.store.listRuns(sessionId)).reverse().find(run => run.initiatorUserId)
+    return (await this.store.listRuns(sessionId)).reverse().find(run => humanRunPrincipal(run))
   }
 
   async requestPullRequestHandoff(run: Run, original: Run, input: OpenSessionPullRequest) {
@@ -182,7 +214,7 @@ export class CredentialBroker {
   }
 
   async pendingPullRequests(run: Run) {
-    if (!run.initiatorUserId) return []
+    if (!humanRunPrincipal(run)) return []
     const id = await this.approvalId(this.store, run)
     if (!id) return []
     const key = `pr-handoff:${run.sessionId}:${id}`
@@ -194,6 +226,7 @@ export class CredentialBroker {
   }
 
   async consumePullRequest(run: Run, id: string, input: OpenSessionPullRequest) {
+    if (!humanRunPrincipal(run)) return
     const key = `pr-handoff:${run.sessionId}:${id}`
     let consumed: OpenSessionPullRequest | undefined
     await this.store.updateGatewayGrant(key, async (raw, tx) => {

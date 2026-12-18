@@ -174,7 +174,10 @@ export class LiteLLMGateway {
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
   }
 
-  async runnerAccess(userId: string | null, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[], connectorId?: string) {
+  async runnerAccess(
+    userId: string | null, runId: string, traceparent: string, interactive = false,
+    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | { connectorId: string },
+  ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
@@ -193,7 +196,15 @@ export class LiteLLMGateway {
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
-    const delegatedTools = allowMcp && !!user.subject
+    let gatewayMcpToken: string | undefined
+    if (mcp === "task") {
+      gatewayMcpToken = login.seal("run-mcp", { ...access, task: true, teamId: user.teamId })
+    } else if (interactive) {
+      gatewayMcpToken = login.seal("run-mcp", access)
+    } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
+      gatewayMcpToken = login.seal("run-mcp", { ...access, connectorId: mcp.connectorId })
+    }
+    const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
@@ -201,10 +212,8 @@ export class LiteLLMGateway {
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
-      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access)
-        : connectorId && user.subject && connection?.method !== "service-account"
-          ? login.seal("run-mcp", { ...access, connectorId }) : undefined,
-      skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
+      gatewayMcpToken,
+      skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
   }

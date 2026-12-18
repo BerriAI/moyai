@@ -51,8 +51,8 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
-import { proxyTeamId } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
+import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
@@ -97,7 +97,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean }
   followup?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
@@ -921,17 +921,18 @@ export class SessionOrchestrator {
   // A task and its parent notification are committed with the turn command.
   // No sandbox, model or Temporal RPC runs inside the admission transaction.
   async startTask(input: TaskRequest) {
-    const { bot, automation, userId } = input
-    const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
-    let teamId = account ? account.user.teamId : input.teamId ?? null
-    if (!account && input.teamId === undefined && bot && automation) {
-      if (this.config.authMode === "proxy") teamId = proxyTeamId(this.config)
-      else if (this.config.authMode === "dev") teamId = "team-default"
-      else teamId = (await findDirectoryUser(this.store, userId))?.teamId ?? null
-    }
-    const key = input.prepared?.taskKey ?? taskKey(input)
+    const { bot, automation: requestedAutomation } = input
+    const account = requestedAutomation ? undefined : await this.gateway.login?.account(input.userId, input.loginRevision, "task")
     let notification: SessionEvent | undefined
-    const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+    const task = await this.store.withTaskLock(bot?.id ?? null, requestedAutomation?.id ?? null, async store => {
+      const automation = requestedAutomation ? await store.getAutomation(requestedAutomation.id) : null
+      if (requestedAutomation && (!automation || automation.updatedAt !== requestedAutomation.updatedAt)) return null
+      const userId = automation?.ownerId ?? input.userId
+      const teamId = automation
+        ? this.config.authMode === "proxy" ? proxyTeamId(this.config)
+          : this.config.authMode === "dev" ? "team-default" : (await findDirectoryUser(store, userId))?.teamId ?? null
+        : account ? account.user.teamId : input.teamId ?? null
+      const key = input.prepared?.taskKey ?? taskKey({ ...input, userId })
       if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")
       const previous = await store.findTask(key)
       if (previous) {
@@ -952,7 +953,7 @@ export class SessionOrchestrator {
         previous.botId !== bot?.id || previous.parentSessionId !== input.parentSessionId || previous.automationId)) {
         throw taskError(409, "Child session changed.")
       }
-      const admission = await admitTask(store, { ...input, teamId })
+      const admission = await admitTask(store, { ...input, userId, teamId })
       if (admission !== "admitted") {
         if (admission === "concurrency" && automation) {
           await store.recordAutomationOutcome(automation.id, {
@@ -996,15 +997,19 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const interactive = !background && (await botContext(store, session))?.personal === true
+      const delegateMcp = input.delegateMcp === true && !background && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
-        interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
+        interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
+        ...(delegateMcp && { initiator: { source: "web", userId } }),
+        mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
+          ...(delegateMcp && { delegateMcp: true }),
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }).catch(async error => {
+      }, undefined, undefined, automation?.ownerId).catch(async error => {
         // A failed first send must release the new task key so the same upload can be retried.
         if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
         throw error
@@ -1035,6 +1040,7 @@ export class SessionOrchestrator {
 
   private async enqueueTurn(
     store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[], queuedLoginRevision?: string,
+    automationCreatorId?: string,
   ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
@@ -1054,7 +1060,8 @@ export class SessionOrchestrator {
       }
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
-    if (session.botId && params.mentions?.length && !(await botContext(store, session))?.personal) {
+    const connectorTask = params.taskOrigin?.delegateMcp && params.mentions?.every(item => item.kind === "connector")
+    if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
     await assertHarnessEnabled(store, session.harnessId)
@@ -1079,8 +1086,8 @@ export class SessionOrchestrator {
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
-      initiatorUserId: initiator ? initiator.userId : null,
-      initiatorSource: initiator ? initiator.source : "system",
+      initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
+      initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
@@ -1541,7 +1548,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
-    if (!run.initiatorUserId) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
+    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
@@ -1735,15 +1742,20 @@ export class SessionOrchestrator {
     attachMcp?: (grants: { slackToken?: string; gatewayBaseUrl: string; gatewayMcpToken?: string }) => void,
   ) {
     const { sessionId } = run
-    const userId = run.initiatorUserId ?? null
+    const automation = run.initiatorSource === "automation"
+    const userId = automation ? null : run.initiatorUserId ?? null
     const { teamId, interactive } = actor
-    const { history, mentions, before, source, uploads } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = !!userId && interactive && (!session.botId || context?.personal === true)
+    // Only the admitted task turn gets this grant. A result notification or
+    // later session wake must not inherit the automation's authority.
+    const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
+      && (!session.botId || bot?.ownerId === run.initiatorUserId)
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1755,14 +1767,15 @@ export class SessionOrchestrator {
     // authenticated actor and can always continue without an optional connector.
     const [workspace, access, handoff] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
-        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => this.workspaceTools?.(session, run, actor, source).catch(error => {
+        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => automation ? undefined : this.workspaceTools?.(session, run, actor, source).catch(error => {
           if (error instanceof WorkspaceAccessRevoked || (source && run.operationKey.startsWith(wakePrefix))) throw error
           return undefined
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gatewayAccess(
-          run, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : undefined, connectorId,
+          run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
+          allowTools && mentions ? selectedSkills(mentions) : undefined,
+          connectorId ? { connectorId } : taskMcp ? "task" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -1871,7 +1884,8 @@ export class SessionOrchestrator {
       cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
     }
     const body = JSON.stringify({
-      sessionId, runId: run.id, writerEpoch: session.writerEpoch, initiatorUserId: userId,
+      sessionId, runId: run.id, writerEpoch: session.writerEpoch,
+      initiatorUserId: automation ? `automation:${run.id}` : userId,
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
@@ -2011,7 +2025,7 @@ export class SessionOrchestrator {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
-      const secrets: string[] = recovery?.submitted && run.initiatorUserId
+      const secrets: string[] = recovery?.submitted && run.initiatorUserId && run.initiatorSource !== "automation"
         ? Object.values(await this.credentials.secrets(run.initiatorUserId)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
@@ -2521,7 +2535,8 @@ export class SessionOrchestrator {
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
     const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
-    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined }
+    const origin = prompt?.taskOrigin as TurnInput["taskOrigin"]
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true }
   }
 
   async deleteSession(sessionId: string) {

@@ -19,11 +19,12 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
-import { activeCredentialGrant } from "../credentials/broker.js"
+import { activeCredentialGrant, automationMcpCreator } from "../credentials/broker.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
   service?: boolean
+  task?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -186,13 +187,19 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return refuseInactive("run_not_active")
         }
         const principal = access.service ? null : access.userId
-        if ((run.initiatorUserId ?? null) !== principal) return refuseInactive("user_mismatch")
+        const automation = run.initiatorSource === "automation"
+        const grantPrincipal = automation && access.service ? run.initiatorUserId ?? null : principal
+        if ((run.initiatorUserId ?? null) !== grantPrincipal) return refuseInactive("user_mismatch")
         if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
         if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")
         if ((access.service && (script || mcp || path === skillsPath || path === imagesPath)) ||
           !await activeCredentialGrant(store, {
-            runId: run.id, sessionId: session.id, userId: principal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
+            runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           })) return refuseInactive("grant_inactive")
+        if (automation && (access.service ? hasInlineMcp(request.body)
+          : !mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
+          return refuseInactive("automation_access")
+        }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
@@ -213,7 +220,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             throw Object.assign(new Error("This run cannot call additional models."), { statusCode: 403 })
           }
         }
-        if (usesMcp && session.botId && !bot?.personal) return refuseInactive("bot_access")
+        // Only a run-scoped MCP credential can exercise a bot task's tools.
+        // Inline MCP declarations use the model credential and bypass tool filtering.
+        const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === principal
+        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -309,7 +319,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
             userId: principal ?? "moyai-system",
-            teamId: script || path === imagesPath ? access.teamId : session.teamId,
+            teamId: script || path === imagesPath || (automation && mcp) ? access.teamId : session.teamId,
             sessionId: session.id,
             runId: run.id,
             harnessId: run.harnessId,
@@ -358,7 +368,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const live = await store.getRun(run.id)
             const owner = await store.getSession(session.id)
             if (abort.signal.aborted || expires <= Date.now() || live?.status !== "running" ||
-                owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId ||
+                owner?.writerEpoch !== run.writerEpoch || owner.sandboxId !== run.sandboxId || owner.teamId !== session.teamId ||
                 live.initiatorUserId !== access.userId || !await initiatorTeamIsCurrent() ||
                 !(await login.hasActiveGrant(access.userId, access.revision))) {
               endSpan()
