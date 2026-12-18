@@ -74,14 +74,19 @@ export async function recordScheduledWakeOutcome(store: Store, run: Run, signInR
   return pausedForSignIn
 }
 
+async function resumeWake(store: Store, wake: SessionWake, dueAt: string) {
+  const resumed = { ...wake, dueAt, pausedForSignIn: false, consecutiveSignInFailures: 0 }
+  await store.saveWake(resumed)
+  return resumed
+}
+
 export async function resumeScheduledWake(store: Store, sessionId: string, id: string, ownerId: string, now = new Date()) {
   return store.withSession(sessionId, async (tx, session) => {
     if (session.userId !== ownerId || session.status === "archived") return null
     const wake = (await tx.sessionWakes({ sessionId })).find(row => row.id === id && row.userId === ownerId)
     if (!wake?.cron || !wake.pausedForSignIn || wake.teamId !== session.teamId) return null
-    const dueAt = nextTime(wake.cron, wake.timezone!, now)
-    await tx.saveWake({ ...wake, dueAt, pausedForSignIn: false, consecutiveSignInFailures: 0 })
-    return dueAt
+    const resumed = await resumeWake(tx, wake, nextTime(wake.cron, wake.timezone!, now))
+    return resumed.dueAt
   })
 }
 
@@ -185,7 +190,12 @@ export class SessionWakes {
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
           !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
             (trigger.delaySeconds && trigger.delaySeconds === w.delaySeconds && w.originRunId === run.id))))
-      if (existing) return summary(existing)
+      if (existing) {
+        const wake = existing.pausedForSignIn && trigger.cron && trigger.dueAt
+          ? await resumeWake(tx, existing, trigger.dueAt)
+          : existing
+        return summary(wake)
+      }
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
         originRunId: run.id, slack, prompt, ...trigger,

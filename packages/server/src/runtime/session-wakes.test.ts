@@ -90,6 +90,25 @@ it("pauses a recurring wake after consecutive re-sign-in failures and tells its 
   assert.notEqual((await store.sessionWakes({ sessionId: session.id }))[0].dueAt, null)
 })
 
+it("resumes a paused wake when scheduled again with the same prompt and cron", async () => {
+  const store = new MemoryStore()
+  const { sessions: { wakes }, session, run } = await setup(store)
+  const schedule = { cron: "0 9 * * *", timezone: "America/Los_Angeles" }
+  const prompt = "Check status"
+  const initial = await wakes.schedule(session, run, prompt, schedule, new Date("2027-03-12T15:00:00Z"))
+  const [wake] = await store.sessionWakes({ sessionId: session.id })
+  await store.saveWake({ ...wake, dueAt: null, pausedForSignIn: true, consecutiveSignInFailures: 3 })
+
+  const rescheduled = await wakes.schedule(session, run, prompt, schedule, new Date("2027-03-14T16:30:00Z"))
+  assert.equal(rescheduled.id, initial.id)
+  assert.equal(rescheduled.dueAt, "2027-03-15T16:00:00.000Z")
+  assert.equal(rescheduled.pausedForSignIn, undefined)
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [
+    { ...wake, dueAt: rescheduled.dueAt, pausedForSignIn: false, consecutiveSignInFailures: 0 },
+  ])
+  assert.deepEqual(await wakes.schedule(session, run, prompt, schedule, new Date("2027-03-16T16:30:00Z")), rescheduled)
+})
+
 it("coalesces missed heartbeats, handles daylight saving changes and rejects stale callers", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
