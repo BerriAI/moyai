@@ -117,6 +117,11 @@ export const SlackUpload = z.object({
   requestId: z.union([z.string(), z.number()]),
   text: z.string().trim().min(1).optional(),
 }).strict()
+export const SlackUploadDenial = z.enum([
+  "invalid_grant", "turn_inactive", "access_denied", "destination_mismatch",
+  "channel_access_denied", "thread_paused", "upload_url_rejected",
+])
+
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
 

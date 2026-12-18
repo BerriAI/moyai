@@ -4,15 +4,30 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
 const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically.", true)
 
+const uploadDenial = z.object({ reason: SlackUploadDenial })
+const uploadRecovery: Record<z.infer<typeof SlackUploadDenial>, string> = {
+  invalid_grant: "The Slack upload is not authorized for this request. Ask the user to start a new Slack turn.",
+  turn_inactive: "This turn no longer has an active Slack upload grant. Ask the user to start a new Slack turn.",
+  access_denied: "Slack access is unavailable for this turn. Ask the user to check their Slack link and permissions.",
+  destination_mismatch: "Send the file in the originating Slack thread. Omit channel and threadTs to reply there.",
+  channel_access_denied: "Check that Moyai and the requester have access to the Slack channel before trying again.",
+  thread_paused: "Replies are paused in this Slack thread. Wait for the user to resume replies.",
+  upload_url_rejected: "Slack did not return an acceptable upload URL. No file was shared.",
+}
+
 async function failure(response: Response, upload = false) {
-  await response.body?.cancel()
+  if (upload && response.status === 403) {
+    const { data } = uploadDenial.safeParse(await response.json().catch(() => undefined))
+    if (data) return result(`[${data.reason}] ${uploadRecovery[data.reason]}`, true)
+  }
+  if (!response.bodyUsed) await response.body?.cancel()
   if (upload) {
     const reason = response.headers.get("x-moyai-slack-upload-error")
     if (response.status === 504 && reason === "transfer_timeout") {

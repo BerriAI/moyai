@@ -9,6 +9,7 @@ import { z } from "zod"
 import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
 import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
+import { SlackAccessDenied } from "./denial.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
@@ -28,10 +29,13 @@ const downloadOrigins = new Set([
 
 // Accept the initial URL only from Slack's file API, never a tool caller.
 function slackUrl(value: string | undefined, prefix: "/files-pri/" | "/upload/") {
-  if (!value) throw denied()
+  const rejected = () => prefix === "/upload/"
+    ? new SlackAccessDenied("upload_url_rejected", "Slack returned an unusable upload URL.")
+    : denied()
+  if (!value) throw rejected()
   const url = new URL(value)
   if (url.origin !== fileOrigin || url.username || url.password ||
-      !url.pathname.startsWith(prefix)) throw denied()
+      !url.pathname.startsWith(prefix)) throw rejected()
   return url
 }
 
@@ -359,9 +363,16 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       const signal = cancellation(reply)
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
         return await upload(access, length, size, request.body, signal)
-      } catch (error) { return fail(reply, error) }
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.statusCode === 403) {
+          const reason = error instanceof SlackAccessDenied ? error.reason : "access_denied"
+          trace.getActiveSpan()?.setAttribute("moyai.slack.upload_denial", reason)
+          return reply.code(403).send({ reason })
+        }
+        return fail(reply, error)
+      }
     })
   })
 }
