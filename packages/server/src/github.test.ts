@@ -829,6 +829,8 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /session owner asks.*open or update a PR by default/)
     assert.match(promptPrefix, /teammate.*cannot authorize publishing/)
     assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
+    assert.doesNotMatch(promptPrefix, /push the task branch to origin/)
+    assert.match(promptPrefix, /bring any remote commits into your local branch without force-pushing/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
     assert.match(promptPrefix, /Do not use gh pr create.*credential helpers/)

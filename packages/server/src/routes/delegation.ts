@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { SpanStatusCode } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -9,6 +10,7 @@ import { GitHubAccessError } from "../github.js"
 import { validDelegation } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { withSpan } from "../telemetry.js"
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
@@ -35,18 +37,21 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },
-    }, async (input) => {
+    }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
         const result = await sessions.openPullRequestFromRun(run, parsed)
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
-        const message = error instanceof GitHubAccessError ? error.message
-          : error instanceof Error ? error.message
-          : "Could not open the pull request. Try again."
+        const accessError = error instanceof GitHubAccessError
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: accessError ? `HTTP ${error.statusCode}` : "Unexpected pull request error",
+        })
+        const message = accessError ? error.message : "Could not open the pull request. Try again."
         return { isError: true, content: [{ type: "text", text: message }] }
       }
-    })
+    }))
 
     // Available only to bot chats with sub-task delegation configured.
     if (parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {

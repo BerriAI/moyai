@@ -4,11 +4,16 @@ import { once } from "node:events"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { it, after } from "node:test"
 import type { AddressInfo } from "node:net"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import Fastify from "fastify"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GitHubAccess, MOYAI_PR_ATTRIBUTION } from "../github.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { registerDelegation } from "../routes/delegation.js"
+import { delegationAccess } from "./delegation-access.js"
 import type { Run, Session } from "@moyai/shared"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -44,7 +49,7 @@ const installation = {
   permissions: { contents: "write", pull_requests: "write" },
 }
 
-async function makeRunnerServer(options: { pushStatus?: number } = {}) {
+async function makeRunnerServer(pushError?: string) {
   const pushBodies: unknown[] = []
   const server = createServer((req, res) => {
     if (req.url?.startsWith("/git?") && req.method === "GET") {
@@ -61,8 +66,9 @@ async function makeRunnerServer(options: { pushStatus?: number } = {}) {
       req.on("data", chunk => { body += chunk })
       req.on("end", () => {
         pushBodies.push(JSON.parse(body))
-        res.writeHead(options.pushStatus ?? 200, { "content-type": "application/json" })
-        res.end(JSON.stringify({ ok: true }))
+        const conflict = pushBodies.length === 1 && pushError
+        res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
+        res.end(JSON.stringify(conflict ? { error: pushError } : { ok: true }))
       })
       return
     }
@@ -85,6 +91,7 @@ async function setup(options: {
   matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
+  pushError?: string
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
@@ -92,7 +99,7 @@ async function setup(options: {
   const githubCalls: string[] = []
   const patchBodies: Array<{ number: number; body: unknown }> = []
 
-  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer()
+  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
 
   const store = new MemoryStore()
 
@@ -211,8 +218,54 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { config, sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
 }
+
+it("traces MCP pull request failures before push and on push conflict without changing HTTP 200", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const pushError = "The remote branch has newer commits. Update your branch before opening a pull request."
+  const { config, sessions, run, store, githubCalls, pushBodies, runnerServer } = await setup({ pushError })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = delegationAccess(config, run.id)
+  const call = async (args = prInput) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: args } },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+
+  const invalidBranch = await call({ ...prInput, branch: "main" })
+  assert.equal(invalidBranch.isError, true)
+  assert.match(invalidBranch.content[0].text, /Create a feature branch/)
+  assert.equal(pushBodies.length, 0)
+
+  const conflict = await call()
+  assert.equal(conflict.isError, true)
+  assert.equal(conflict.content[0].text, pushError)
+  assert.ok(!githubCalls.includes("pr-create"))
+
+  const success = await call({ ...prInput, commit: "b".repeat(40) })
+  assert.notEqual(success.isError, true)
+  assert.equal(success.content[0].text, "https://github.com/Example/project/pull/42")
+  assert.equal(pushBodies.length, 2)
+
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
+  assert.deepEqual(spans.map(span => span.status), [
+    { code: SpanStatusCode.ERROR, message: "HTTP 422" },
+    { code: SpanStatusCode.ERROR, message: "HTTP 409" },
+    { code: SpanStatusCode.OK },
+  ])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "push", "publish"])
+})
 
 it("opens a browser PR during a running turn only for the selected commit", async t => {
   const { sessions, session, pushBodies, runnerServer } = await setup()

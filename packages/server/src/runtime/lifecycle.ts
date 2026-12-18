@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
-import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
+import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import {
@@ -1445,6 +1445,8 @@ export class SessionOrchestrator {
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
   async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string }> {
+    const span = trace.getActiveSpan()
+    span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
       throw new GitHubAccessError("Session workspace is not active.", 409)
@@ -1453,6 +1455,7 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
     const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+      span?.setAttribute("moyai.pull_request.stage", "push")
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1465,6 +1468,7 @@ export class SessionOrchestrator {
           runId: run.id,
         }),
       })
+      span?.setAttribute("moyai.pull_request.stage", "publish")
     })
     await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
