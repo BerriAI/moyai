@@ -23,7 +23,7 @@ export function workspaceReply(source: unknown) {
       ...(kind === "slack" ? [
         ...(delivery === "thread" ? [
           `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,
-          "Answer direct follow-up questions before resuming unrelated work. If asked why you did or missed something, check what happened and explain it directly, even if you can fix it. A question alone doesn't authorize repeating an action.",
+          "Answer direct follow-up questions.",
           "If a follow-up adds an issue or changes the task, briefly say what you'll change before your next tool call. Cover it in the final answer. Ignore reactions, thanks and side conversations silently.",
           "A bare @Moyai or a lone mention of your Slack ID is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
         ] : []),
