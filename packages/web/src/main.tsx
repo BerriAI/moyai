@@ -500,7 +500,6 @@ function App({ account, onAccountChange }: {
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
-      if (uploads) throw new Error("Remove attachments before sending /flag.")
       if (!activeSessionId) throw new Error("Open the session that went wrong, then send /flag there.")
       if (!expectations) throw new Error("Tell us what you expected after /flag.")
       if (expectations.length > FEEDBACK_EXPECTATIONS_MAX) {

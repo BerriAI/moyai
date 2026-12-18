@@ -124,7 +124,7 @@ export function SessionView({
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
   const uploads = useComposerUploads(submitting)
-  const message = !prompt.trim() && uploads.batch ? ATTACHMENT_PROMPT : prompt
+  const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing", queuesFollowUps }
   const blocked = composerBlocked(flags)
   const controls = composerControls(message, flags)
@@ -183,10 +183,14 @@ export function SessionView({
     try {
       const leading = prompt.length - prompt.trimStart().length
       const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
-        await delegate(session.botId, trimmed, session.id, mentions, uploads.batch)
+      const isFeedback = feedbackCommand(trimmed, mentions) !== undefined
+      if (isFeedback && uploads.hasFiles) throw new Error("Remove attachments before sending /flag.")
+      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
+      if (uploads.hasFiles && !batch) return
+      if (background && session?.isBotChat && session.botId && !isFeedback) {
+        await delegate(session.botId, trimmed, session.id, mentions, batch)
       } else {
-        await onSubmitPrompt(trimmed, mentions, uploads.batch)
+        await onSubmitPrompt(trimmed, mentions, batch)
       }
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
