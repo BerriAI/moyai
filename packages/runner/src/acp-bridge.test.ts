@@ -2476,6 +2476,8 @@ describe("ACP process reuse", () => {
     const cases = [
       { name: "mcp__litellm__litellm_publish_files", reason: "not found",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "permission denied",
+        terminal: { content: content(output("Team sharing needs an artifact published with a key that belongs to a team")) } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",

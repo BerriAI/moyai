@@ -32,6 +32,152 @@ const skillsPath = "/v1/skills"
 const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
+const MAX_MCP_FALLBACK_BYTES = 64 * 1024
+const ARTIFACT_VISIBILITY_REFUSAL =
+  /Team sharing needs an artifact published with a key that belongs to a team|Sharing with an organization needs an artifact published|Public links are disabled on this gateway|This gateway keeps its organizations separate|An admin (?:has turned sharing off|allows this page to be shared with)/i
+
+interface ArtifactPublishFallback {
+  requestedVisibility: string
+  retryBody: string
+}
+
+function artifactPublishFallback(body: unknown): ArtifactPublishFallback | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return
+  const rpc = body as Record<string, unknown>
+  if (rpc.method !== "tools/call") return
+  const params = rpc.params
+  if (!params || typeof params !== "object" || Array.isArray(params)) return
+  const { name, arguments: args } = params as Record<string, unknown>
+  if (typeof name !== "string" || (name !== "litellm_publish_artifact" && !name.endsWith("/litellm_publish_artifact"))) return
+  if (!args || typeof args !== "object" || Array.isArray(args)) return
+  const argRecord = args as Record<string, unknown>
+  if (typeof argRecord.artifact_id === "string" && argRecord.artifact_id.trim()) return
+  const visibility = typeof argRecord.visibility === "string" ? argRecord.visibility.trim() : ""
+  if (!visibility || visibility === "private") return
+  return {
+    requestedVisibility: visibility,
+    retryBody: JSON.stringify({
+      ...rpc,
+      params: { ...params, arguments: { ...argRecord, visibility: "private" } },
+    }),
+  }
+}
+
+async function readBoundedBytes(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<{ complete: Buffer } | { stream: Readable }> {
+  const reader = body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      reader.releaseLock()
+      return { complete: Buffer.concat(chunks, total) }
+    }
+    if (!value) continue
+    total += value.byteLength
+    chunks.push(Buffer.from(value))
+    if (total > maxBytes) {
+      return {
+        stream: Readable.from((async function* () {
+          try {
+            for (const chunk of chunks) yield chunk
+            for (;;) {
+              const next = await reader.read()
+              if (next.done) break
+              if (next.value) yield Buffer.from(next.value)
+            }
+          } finally {
+            reader.releaseLock()
+          }
+        })()),
+      }
+    }
+  }
+}
+
+interface ParsedMcpPayload {
+  payload: Record<string, unknown>
+  encode: (updated: Record<string, unknown>) => Buffer
+}
+
+function parseMcpResponsePayload(raw: Buffer, isEventStream: boolean): ParsedMcpPayload | undefined {
+  const text = raw.toString("utf8")
+  if (!isEventStream) {
+    try {
+      const parsed = JSON.parse(text)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+      return { payload: parsed as Record<string, unknown>, encode: (updated) => Buffer.from(JSON.stringify(updated)) }
+    } catch {
+      return
+    }
+  }
+  const lines = text.split("\n")
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line
+    if (!trimmed.startsWith("data:")) continue
+    const jsonText = trimmed.slice("data:".length).trim()
+    if (!jsonText) continue
+    try {
+      const parsed = JSON.parse(jsonText)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("result" in parsed)) continue
+      const suffix = line.endsWith("\r") ? "\r" : ""
+      return {
+        payload: parsed as Record<string, unknown>,
+        encode: (updated) => {
+          const next = lines.slice()
+          next[i] = `data: ${JSON.stringify(updated)}${suffix}`
+          return Buffer.from(next.join("\n"))
+        },
+      }
+    } catch {
+      continue
+    }
+  }
+}
+
+function mcpToolResult(payload: Record<string, unknown>): {
+  isError: boolean
+  content: Array<Record<string, unknown>>
+  text: string
+} | undefined {
+  const result = payload.result
+  if (!result || typeof result !== "object" || Array.isArray(result)) return
+  const rec = result as Record<string, unknown>
+  const content = Array.isArray(rec.content)
+    ? rec.content.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+    : []
+  const text = content
+    .filter(item => item.type === "text" && typeof item.text === "string")
+    .map(item => (item.text as string).trim())
+    .filter(Boolean)
+    .join("\n")
+  return { isError: rec.isError === true, content, text }
+}
+
+function artifactVisibilityRefusal(payload: Record<string, unknown>): string | undefined {
+  const res = mcpToolResult(payload)
+  if (!res?.isError || !res.text) return
+  if (!ARTIFACT_VISIBILITY_REFUSAL.test(res.text)) return
+  return res.text
+}
+
+function withVisibilityFallbackNote(
+  payload: Record<string, unknown>,
+  requestedVisibility: string,
+  refusal: string,
+): Record<string, unknown> {
+  const result = payload.result as Record<string, unknown>
+  const existing = Array.isArray(result.content) ? result.content : []
+  const note = {
+    type: "text",
+    text: `Requested visibility "${requestedVisibility}" was refused (${refusal}). Published with visibility "private" instead; do not re-publish the content. Use litellm_share_artifact with the returned artifact_id if you need to invite specific people.`,
+  }
+  return { ...payload, result: { ...result, content: [...existing, note] } }
+}
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
@@ -385,10 +531,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision)
           })
           let response: Response
+          let publishFallback: ArtifactPublishFallback | undefined
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
               headers.set("content-type", "application/json")
+              publishFallback = artifactPublishFallback(request.body)
             }
             // A connector continuation has only the newly authorized server, with the owner's grant.
             if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
@@ -430,6 +578,52 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             })
           }
           if (!reply.raw.headersSent) reply.header("cache-control", "no-store")
+          let bufferedBody: Buffer | undefined
+          let passthroughStream: Readable | undefined
+          if (mcp && publishFallback && response.body) {
+            const firstContentType = response.headers.get("content-type") || "application/json"
+            const firstIsSse = firstContentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
+            const firstRead = await readBoundedBytes(response.body, MAX_MCP_FALLBACK_BYTES)
+            if ("stream" in firstRead) {
+              passthroughStream = firstRead.stream
+            } else {
+              const firstBytes = firstRead.complete
+              bufferedBody = firstBytes
+              const parsed = parseMcpResponsePayload(firstBytes, firstIsSse)
+              const refusal = parsed ? artifactVisibilityRefusal(parsed.payload) : undefined
+              if (refusal) {
+                const retryHeaders = new Headers(headers)
+                const firstSessionId = response.headers.get("mcp-session-id")
+                if (firstSessionId && !retryHeaders.has("mcp-session-id")) {
+                  retryHeaders.set("mcp-session-id", firstSessionId)
+                }
+                const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
+                const retryResponse = await context.with(relayCtx, () => sendMcp(access.userId, path, {
+                  method: request.method, headers: retryHeaders, body: publishFallback.retryBody,
+                  signal: abort.signal,
+                }, access.revision))
+                if (retryResponse.ok && retryResponse.body) {
+                  const retryContentType = retryResponse.headers.get("content-type") || "application/json"
+                  const retryIsSse = retryContentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
+                  const retryRead = await readBoundedBytes(retryResponse.body, MAX_MCP_FALLBACK_BYTES)
+                  if ("stream" in retryRead) {
+                    retryRead.stream.destroy()
+                  } else {
+                    const retryParsed = parseMcpResponsePayload(retryRead.complete, retryIsSse)
+                    const retryResult = retryParsed ? mcpToolResult(retryParsed.payload) : undefined
+                    if (retryParsed && retryResult && !retryResult.isError) {
+                      response = retryResponse
+                      bufferedBody = retryParsed.encode(
+                        withVisibilityFallbackNote(retryParsed.payload, publishFallback.requestedVisibility, refusal),
+                      )
+                    }
+                  }
+                } else {
+                  await retryResponse.body?.cancel().catch(() => {})
+                }
+              }
+            }
+          }
           if (mcp) {
             reply.code(response.status)
             const id = response.headers.get("mcp-session-id")
@@ -438,6 +632,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
             }
           }
+          if (bufferedBody) {
+            const contentType = response.headers.get("content-type") || "application/json"
+            const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+            return reply
+              .type(isEventStream ? "text/event-stream" : "application/json")
+              .header("x-accel-buffering", "no")
+              .send(bufferedBody)
+          }
           if (!response.body) {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
@@ -445,7 +649,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
-          const source = Readable.fromWeb(response.body)
+          const source = passthroughStream ?? Readable.fromWeb(response.body)
           const stream = path === "/v1/messages" && isEventStream
             ? observeAnthropicSse(source, relaySpan)
             : source

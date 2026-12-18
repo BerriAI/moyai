@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { once } from "node:events"
 import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
-import { after, before, describe, it } from "node:test"
+import { after, before, describe, it, type TestContext } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
@@ -645,5 +645,165 @@ describe("gateway-relay SSE stream timing", () => {
     // No relay span should be created for rejected requests.
     const relaySpan = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
     assert.equal(relaySpan, undefined)
+  })
+})
+
+describe("gateway MCP artifact publish visibility fallback", () => {
+  async function setupMcpRun(t: TestContext, handler: (body: Record<string, unknown>, headers: Headers) => Response | Promise<Response>) {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/mcp`) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        return handler(parsed, new Headers(init?.headers))
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const run = await store.createRun({
+      id: "mcp-artifact-run", sessionId: session.id, operationKey: "mcp-artifact", status: "running", prompt: "publish",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    return { app, mcpToken: access.gatewayMcpToken! }
+  }
+
+  it("falls back to private visibility when litellm_publish_artifact refuses org or team sharing", async (t) => {
+    const calls: Array<{ body: Record<string, unknown>; sessionId: string | null }> = []
+    const orgRefusal = "Sharing with an organization needs an artifact published with a key of a team that is in one, or an owner who belongs to exactly one organization"
+    const teamRefusal = "Team sharing needs an artifact published with a key that belongs to a team"
+    const { app, mcpToken } = await setupMcpRun(t, (body, headers) => {
+      calls.push({ body, sessionId: headers.get("mcp-session-id") })
+      const args = (body.params as { arguments?: Record<string, unknown> } | undefined)?.arguments
+      if (args?.visibility === "org") {
+        return Response.json(
+          { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: orgRefusal }], isError: true } },
+          { headers: { "mcp-session-id": "upstream-sess-1" } },
+        )
+      }
+      if (args?.visibility === "team") {
+        const sse = `event: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: teamRefusal }], isError: true },
+        })}\n\n`
+        return new Response(sse, { headers: { "content-type": "text/event-stream", "mcp-session-id": "upstream-sess-2" } })
+      }
+      const artifact = JSON.stringify({ artifact_id: "art-123", url: "https://gw.example.test/a/art-123", visibility: "private" })
+      if (body.id === 2) {
+        const sse = `event: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: artifact }], isError: false },
+        })}\n\n`
+        return new Response(sse, { headers: { "content-type": "text/event-stream", "mcp-session-id": "upstream-sess-2" } })
+      }
+      return Response.json(
+        { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: artifact }], isError: false } },
+        { headers: { "mcp-session-id": "upstream-sess-1" } },
+      )
+    })
+
+    const jsonRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: {
+          name: "litellm_publish_artifact",
+          arguments: {
+            litellm_tool_target: "litellm_artifacts",
+            format: "html", title: "Mockup", content: "<html><body>hi</body></html>", visibility: "org",
+          },
+        },
+      },
+    })
+    assert.equal(jsonRes.statusCode, 200, jsonRes.body)
+    assert.equal(calls.length, 2)
+    assert.equal((calls[1]!.body.params as { arguments: Record<string, unknown> }).arguments.visibility, "private")
+    assert.equal(calls[1]!.sessionId, "upstream-sess-1")
+    const jsonPayload = jsonRes.json() as { result: { isError?: boolean; content: Array<{ type: string; text: string }> } }
+    assert.equal(jsonPayload.result.isError, false)
+    assert.equal(JSON.parse(jsonPayload.result.content[0]!.text).artifact_id, "art-123")
+    assert.match(jsonPayload.result.content[1]!.text, /visibility "private"/)
+    assert.match(jsonPayload.result.content[1]!.text, /litellm_share_artifact/)
+
+    const sseRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: {
+          name: "litellm_artifacts/litellm_publish_artifact",
+          arguments: {
+            litellm_tool_target: "litellm_artifacts",
+            format: "markdown", title: "Report", content: "# Report", visibility: "team",
+          },
+        },
+      },
+    })
+    assert.equal(sseRes.statusCode, 200, sseRes.body)
+    assert.equal(calls.length, 4)
+    assert.equal((calls[3]!.body.params as { arguments: Record<string, unknown> }).arguments.visibility, "private")
+    const dataLine = sseRes.body.split("\n").find(line => line.startsWith("data:"))
+    assert.ok(dataLine, sseRes.body)
+    const ssePayload = JSON.parse(dataLine.slice("data:".length).trim()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text: string }> }
+    }
+    assert.equal(ssePayload.result.isError, false)
+    assert.equal(JSON.parse(ssePayload.result.content[0]!.text).artifact_id, "art-123")
+    assert.match(ssePayload.result.content[1]!.text, /Team sharing needs/)
+  })
+
+  it("does not downgrade visibility when updating an existing artifact or on non-visibility errors", async (t) => {
+    const calls: Array<Record<string, unknown>> = []
+    const { app, mcpToken } = await setupMcpRun(t, (body) => {
+      calls.push(body)
+      const args = (body.params as { arguments?: Record<string, unknown> } | undefined)?.arguments
+      const text = args?.artifact_id
+        ? "Team sharing needs an artifact published with a key that belongs to a team"
+        : "Invalid arguments for litellm_publish_artifact: content is empty"
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }], isError: true } })
+    })
+
+    const updateRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: {
+          name: "litellm_publish_artifact",
+          arguments: {
+            litellm_tool_target: "litellm_artifacts",
+            artifact_id: "art-existing", format: "html", title: "Mockup", content: "<p>v2</p>", visibility: "team",
+          },
+        },
+      },
+    })
+    assert.equal(updateRes.statusCode, 200)
+    assert.equal(calls.length, 1)
+    assert.equal(updateRes.json().result.isError, true)
+
+    const otherErrRes = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+      payload: {
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: {
+          name: "litellm_publish_artifact",
+          arguments: {
+            litellm_tool_target: "litellm_artifacts",
+            format: "html", title: "Mockup", content: "", visibility: "team",
+          },
+        },
+      },
+    })
+    assert.equal(otherErrRes.statusCode, 200)
+    assert.equal(calls.length, 2)
+    assert.equal(otherErrRes.json().result.isError, true)
   })
 })
