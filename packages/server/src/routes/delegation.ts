@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { SpanStatusCode } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -10,6 +11,16 @@ import { activeCredentialGrant } from "../credentials/broker.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { withSpan } from "../telemetry.js"
+
+const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
+const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+
+function pushRequestErrorCode(error: unknown) {
+  if (error instanceof Error && "code" in error && typeof error.code === "string" && prErrorCodes.has(error.code)) {
+    return error.code
+  }
+}
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
@@ -38,7 +49,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },
-    }, async (input) => {
+    }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
         const result = await sessions.openPullRequestFromRun(run, parsed)
@@ -46,10 +57,19 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
-        const message = error instanceof GitHubAccessError ? error.message : "Could not open the pull request. Try again."
-        return { isError: true, content: [{ type: "text", text: message }] }
+        if (error instanceof GitHubAccessError) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
+          return { isError: true, content: [{ type: "text", text: error.message }] }
+        }
+        const className = error instanceof Error ? error.constructor?.name : "NonError"
+        const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
+        const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
+        const message = `Unexpected pull request error (${name})`
+        span.setStatus({ code: SpanStatusCode.ERROR, message })
+        span.recordException({ name, message: code ? `${message}: ${code}` : message })
+        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
       }
-    })
+    }))
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {

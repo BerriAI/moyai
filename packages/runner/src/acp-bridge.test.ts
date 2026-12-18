@@ -52,6 +52,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     managedDir: process.env.HERMES_MANAGED_DIR,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
+    claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE),
@@ -300,6 +301,20 @@ createInterface({ input: process.stdin }).on("line", async line => {
         content: [{ type: "content", content: { type: "text", text: "Permission denied: opening file" } }],
         _meta: { claudeCode: { toolResponse: { exitCode: 1 } } },
       })
+    }
+    if (text === "pull-request-results") {
+      const name = "mcp__moyai__open_pull_request"
+      for (const [callId, status, text] of [
+        ["prepare-rejection", "failed", "Create a feature branch and commit your changes before opening a pull request."],
+        ["push-conflict", "failed", "The checkout changed. Refresh the Git status and try again. " + process.env.ACP_TEST_SECRET],
+        ["published", "completed", "https://github.com/example/project/pull/42"],
+      ]) {
+        const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId: callId, ...value } } })
+        const fence = String.fromCharCode(96).repeat(3)
+        update({ sessionUpdate: "tool_call", title: "moyai: open_pull_request", kind: "other", status: "pending" })
+        update({ sessionUpdate: "tool_call_update", status, _meta: { claudeCode: { toolName: name } },
+          content: [{ type: "content", content: { type: "text", text: status === "failed" ? [fence, text, fence].join("\\n") : text } }] })
+      }
     }
     if (text === "tool-span-outcomes") {
       for (const [i, { name, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
@@ -553,7 +568,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
   }
 
   function request() {
@@ -1714,6 +1729,40 @@ describe("ACP process reuse", () => {
     assert.ok(active.every(line => line.pid === prepared.pid))
   })
 
+  it("defaults Claude effort on prewarm and claim without overriding caller or runner settings", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL
+    process.env.ACP_TEST_LOG = log
+    delete process.env.CLAUDE_CODE_EFFORT_LEVEL
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldEffort === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL
+      else process.env.CLAUDE_CODE_EFFORT_LEVEL = oldEffort
+    })
+
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.equal(prepared.claudeEffort, "medium")
+    assert.equal(idle.find(line => line.command === codex.command && line.method === "session/new")?.claudeEffort, undefined)
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    const claimed = (await messages()).at(-1)!
+    assert.equal(claimed.pid, prepared.pid)
+    assert.equal(claimed.claudeEffort, "medium")
+
+    process.env.CLAUDE_CODE_EFFORT_LEVEL = "low"
+    await turn(bridge, request())
+    assert.equal((await messages()).at(-1)?.claudeEffort, "low")
+    const explicit = request()
+    await turn(bridge, { ...explicit, env: { ...explicit.env, CLAUDE_CODE_EFFORT_LEVEL: "high" } })
+    assert.equal((await messages()).at(-1)?.claudeEffort, "high")
+  })
+
   it("adopts prepared adapter for a no-grant turn under the uniform 900 s Claude default", async t => {
     // Before fix: prewarm(computer=true) → prepared env has MCP_TOOL_TIMEOUT="900000".
     // A no-grant turn spawned with computer=false → no MCP_TOOL_TIMEOUT in expected env.
@@ -2456,6 +2505,26 @@ describe("ACP process reuse", () => {
     assert.ok(command?.type === "tool_result" && command.isError)
     assert.equal(command.details?.output, "Earlier command output")
     assert.ok(!events.some(e => e.type === "approval_request"))
+  })
+
+  it("preserves failed pull request MCP results from Claude Code without changing successful results", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const secret = randomUUID()
+    const req = request()
+    const events: RunnerStreamEvent[] = []
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "pull-request-results", env: { ...req.env, ACP_TEST_SECRET: secret } },
+      root, new AbortController().signal, event => events.push(RunnerStreamEventSchema.parse(event)),
+    ))
+    const results = events.flatMap(event => event.type === "tool_result"
+      ? [[event.callId, event.isError, event.details?.output]] : [])
+    assert.deepEqual(results, [
+      ["prepare-rejection", true, "Create a feature branch and commit your changes before opening a pull request."],
+      ["push-conflict", true, "The checkout changed. Refresh the Git status and try again. [REDACTED]"],
+      ["published", false, undefined],
+    ])
+    assert.ok(!JSON.stringify(events).includes(secret))
   })
 
   it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {

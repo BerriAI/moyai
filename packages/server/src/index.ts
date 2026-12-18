@@ -278,10 +278,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator, automationService)
+  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
-  registerPlatformToolCatalogRoutes(app, config)
+  registerPlatformToolCatalogRoutes(app, config, github.connections)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
   registerSlackRoutes(app, config, slack, store)
@@ -294,7 +294,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {

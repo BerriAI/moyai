@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { randomBytes } from "node:crypto"
+import { createHmac, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -49,6 +49,8 @@ async function activeRun(store: Store, sessionId: string, id: string) {
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
+
+const webhookSettings = "/api/admin/integrations/github/webhook"
 
 function toolCaller(
   app: { inject: (opts: object) => Promise<{ statusCode: number; body: string }> },
@@ -117,6 +119,47 @@ describe("control plane orchestration MCP", () => {
     })
   }
 
+  for (const configured of [false, true]) {
+    it(`lists watch only with a configured GitHub webhook secret (configured: ${configured})`, async t => {
+      const secret = configured ? randomBytes(32).toString("hex") : undefined
+      const { app, config, store, orchestrator, close } = await fixture("proxy")
+      t.after(close)
+      if (secret) {
+        const headers = { "x-moyai-auth-secret": config.authProxySecret!, "x-moyai-user-email": "admin@example.com" }
+        assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers })).statusCode, 200)
+        assert.equal((await app.inject({ method: "PUT", url: webhookSettings, headers, payload: { secret } })).statusCode, 200)
+      }
+      const session = await orchestrator.createSession({ userId: "alex" })
+      const runId = "run-tool-list"
+      await activeRun(store, session.id, runId)
+      const run = (await store.getRun(runId))!
+      const { token } = internalMcpAccess(config, "orchestration", {
+        runId, sessionId: session.id, userId: session.userId, sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+      })
+      const request = (method: string, params: object) => app.inject({
+        method: "POST",
+        url: `/api/internal/orchestration/${runId}`,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json, text/event-stream",
+        },
+        payload: { jsonrpc: "2.0", id: 1, method, params },
+      })
+
+      const listed = await request("tools/list", {})
+      assert.equal(listed.statusCode, 200)
+      const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
+      assert.equal(names.includes("watch"), configured)
+      assert.ok(names.includes("schedule_task"))
+
+      const initialized = await request("initialize", {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
+      })
+      assert.equal(initialized.statusCode, 200)
+      assert.equal(initialized.json<{ result: { instructions: string } }>().result.instructions.includes("watch for GitHub events"), configured)
+    })
+  }
+
   it("enforces run-scoped bearer auth without browser cookies in proxy mode", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture("proxy")
     t.after(close)
@@ -128,6 +171,102 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "list_sessions")).statusCode, 403)
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
+  })
+
+  it("uses saved GitHub webhook settings for discovery and delivery without restarting", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("proxy")
+    t.after(close)
+    const headers = (email: string) => ({ "x-moyai-auth-secret": config.authProxySecret!, "x-moyai-user-email": email })
+    const admin = headers("admin@example.com")
+    const member = headers("member@example.com")
+    assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers: admin })).statusCode, 200)
+    const settings = webhookSettings
+    const save = (secret: string | null) => app.inject({ method: "PUT", url: settings, headers: admin, payload: { secret } })
+    const secret = randomBytes(32).toString("hex")
+    const session = await orchestrator.createSession({ userId: "alex" })
+    const runId = "run-dynamic-watch"
+    await activeRun(store, session.id, runId)
+    const run = (await store.getRun(runId))!
+    const { token } = internalMcpAccess(config, "orchestration", {
+      runId, sessionId: session.id, userId: session.userId, sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+    })
+    async function hasWatch() {
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/internal/orchestration/${runId}`,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json, text/event-stream",
+        },
+        payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      })
+      assert.equal(response.statusCode, 200)
+      return response.json<{ result: { tools: { name: string }[] } }>().result.tools.some(tool => tool.name === "watch")
+    }
+    async function assertCatalogWatch(configured: boolean) {
+      const response = await app.inject({ url: "/api/platform/tools", headers: admin })
+      assert.equal(response.statusCode, 200)
+      const { catalog, resolved } = response.json()
+      assert.equal(catalog.features.schedules.tools.some((tool: { name: string }) => tool.name === "watch"), configured)
+      assert.equal(resolved.features.schedules.tools.some((tool: { name: string }) => tool.name === "watch"), configured)
+      assert.equal(resolved.allowedTools.includes("watch"), configured)
+      assert.ok(resolved.allowedTools.includes("schedule_task"))
+    }
+    function deliver(signingSecret: string) {
+      const payload = "{}"
+      return app.inject({
+        method: "POST",
+        url: "/hooks/github",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "ping",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", signingSecret).update(payload).digest("hex")}`,
+        },
+        payload,
+      })
+    }
+    assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
+    assert.equal((await deliver(secret)).statusCode, 503)
+    assert.equal((await app.inject({ url: settings })).statusCode, 401)
+    assert.equal((await app.inject({ method: "PUT", url: settings, payload: { secret } })).statusCode, 401)
+    assert.equal((await save(" ")).statusCode, 400)
+    const updated = await save(secret)
+    assert.equal(updated.statusCode, 200)
+    assert.deepEqual(updated.json(), { configured: true, url: "https://moyai.example.test/hooks/github" })
+    const saved = await app.inject({ url: settings, headers: admin })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), updated.json())
+    const encrypted = await store.getGatewayGrant("workspace:github:webhook")
+    assert.ok(encrypted)
+    assert.equal(encrypted.includes(secret), false)
+    assert.equal((await app.inject({ url: settings, headers: member })).statusCode, 403)
+    assert.equal((await app.inject({ method: "PUT", url: settings, headers: member, payload: { secret: null } })).statusCode, 403)
+    assert.equal(await hasWatch(), true)
+    await assertCatalogWatch(true)
+    assert.equal((await deliver(secret)).statusCode, 200)
+
+    await store.updateGatewayGrant("workspace:github:webhook", async () => "unreadable")
+    assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
+    const listed = await toolCaller(app, config, store)(runId, undefined, "list_sessions")
+    assert.equal(listed.statusCode, 200)
+    assert.equal(listed.result?.isError, undefined)
+    assert.equal((await deliver(secret)).statusCode, 503)
+    assert.deepEqual((await app.inject({ url: settings, headers: admin })).json(), {
+      configured: false, url: "https://moyai.example.test/hooks/github",
+    })
+
+    const rotated = randomBytes(32).toString("hex")
+    assert.equal((await save(rotated)).statusCode, 200)
+    await assertCatalogWatch(true)
+    assert.equal((await deliver(secret)).statusCode, 401)
+    assert.equal((await deliver(rotated)).statusCode, 200)
+    assert.deepEqual((await save(null)).json(), { configured: false, url: "https://moyai.example.test/hooks/github" })
+    assert.equal(await store.getGatewayGrant("workspace:github:webhook"), null)
+    assert.equal(await hasWatch(), false)
+    await assertCatalogWatch(false)
+    assert.equal((await deliver(rotated)).statusCode, 503)
   })
 
   it("supports session CRUD, ACP endpoint discovery, ownership scoping, and bot delegation", async (t) => {
@@ -611,8 +750,10 @@ describe("session scheduling tools", () => {
   }
 
   it("filters PR events, deduplicates webhook deliveries, and retires watches at close", async t => {
+    const secret = randomBytes(32).toString("hex")
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
+    assert.equal((await app.inject({ method: "PUT", url: webhookSettings, payload: { secret } })).statusCode, 200)
     const session = await orchestrator.createSession({ userId: "user-dev" })
     await activeRun(store, session.id, "watching")
     const call = toolCaller(app, config, store)
@@ -630,10 +771,17 @@ describe("session scheduling tools", () => {
     const comments = parseJson((await watch("pr_comment")).result)
     const ci = parseJson((await watch("ci_completed", { once: true })).result)
     const check = parseJson((await watch("ci_completed", { checkName: "lint" })).result)
-    const send = (event: string, payload: object, id = randomBytes(10).toString("hex")) => app.inject({
-      method: "POST", url: "/hooks/github", headers: { "x-github-event": event, "x-github-delivery": id },
-      payload: { repository: { full_name: repository }, ...payload },
-    })
+    const send = (event: string, payload: object, id = randomBytes(10).toString("hex")) => {
+      const body = JSON.stringify({ repository: { full_name: repository }, ...payload })
+      const signature = createHmac("sha256", secret).update(body).digest("hex")
+      return app.inject({
+        method: "POST", url: "/hooks/github",
+        headers: {
+          "content-type": "application/json", "x-github-event": event, "x-github-delivery": id, "x-hub-signature-256": `sha256=${signature}`,
+        },
+        payload: body,
+      })
+    }
     const rows = () => store.sessionWakes({ sessionId: session.id })
     const comment = (association: string) => ({
       action: "created", issue: { number: prNumber, pull_request: {} },

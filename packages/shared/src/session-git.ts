@@ -66,6 +66,12 @@ export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
   runId: z.string().optional(),
 })
 
+export const RunnerGitPushConflictReason = z.enum([
+  "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
+  "checkout_changed", "non_fast_forward",
+])
+export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
+
 /** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
 export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }
 export const SessionGitFilePatch = z.object({

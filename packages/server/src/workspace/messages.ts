@@ -27,6 +27,16 @@ export class WorkspaceAccessRevoked extends Error {
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
 export const signInBlock = "moyai_sign_in"
 
+// Slack supplies a response URL for a private prompt only when its own button is pressed.
+export function signInBlocks(nonce: string, url: string, text: string, label: string): KnownBlock[] {
+  return [
+    { type: "section", text: { type: "mrkdwn", text } },
+    { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
+      type: "button", action_id: "sign_in", style: "primary", url, text: { type: "plain_text", text: label },
+    }] },
+  ]
+}
+
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
 }
@@ -372,16 +382,7 @@ export class WorkspaceMessages {
     })
     const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
     const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
-    // Slack rewrites a private message only in answer to a press on its own button, so the link is one.
-    return {
-      text: notice(),
-      blocks: [
-        { type: "section", text: { type: "mrkdwn", text: notice(true) } },
-        { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
-          type: "button", action_id: "sign_in", style: "primary", url: link, text: { type: "plain_text", text: "Sign in to Moyai" },
-        }] },
-      ],
-    }
+    return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -566,8 +567,7 @@ export class WorkspaceMessages {
       if (current?.linkId !== linkId) throw invalidProfileLink()
       first = !await tx.hasWebhookDelivery(receipt)
       if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
-      if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
-      if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
+      if (first) await this.recordSignIn(tx, receipt, !!dispatch)
       resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
       if (current.signInPrompt?.nonce !== pending.nonce) return raw
       responseUrl = current.signInPrompt.responseUrl
@@ -576,6 +576,12 @@ export class WorkspaceMessages {
     for (const callback of afterCommit) callback()
     dispatch?.()
     return { senderId, first, resuming, responseUrl }
+  }
+
+  // A button press can arrive on another replica after the browser has already confirmed.
+  private async recordSignIn(tx: Store, receipt: string, resumed: boolean) {
+    await tx.recordWebhookDelivery(receipt, this.channel.id)
+    if (resumed) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
   }
 
   /**
@@ -653,10 +659,13 @@ export class WorkspaceMessages {
     const account = await this.resolveAccount(user)
     const linkId = randomUUID()
     let dispatch: (() => void) | undefined
+    let responseUrl: string | undefined
     const afterCommit: (() => void)[] = []
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const { previous, messageId } = check(raw)
       if (messageId) dispatch = await resume?.(tx, messageId, linkId, afterCommit)
+      if (previous.signInPrompt?.nonce === nonce) responseUrl = previous.signInPrompt.responseUrl
+      await this.recordSignIn(tx, `${this.channel.id}:sign-in:${nonce}`, !!dispatch)
       const enabled = Boolean(this.login && allowTools)
       return this.box.seal(key, {
         account, linkId, allowTools: enabled, allowChannelTools: enabled,
@@ -666,7 +675,7 @@ export class WorkspaceMessages {
     for (const callback of afterCommit) callback()
     // The link and the recoverable ticket must be visible before dispatch reads either.
     dispatch?.()
-    return Boolean(dispatch)
+    return { resuming: Boolean(dispatch), responseUrl }
   }
 
   private seenKey(installation: string) {

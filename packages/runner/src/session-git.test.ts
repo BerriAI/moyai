@@ -84,6 +84,37 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
 })
 
+it("reports a non-fast-forward git push as a distinct conflict", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-conflict-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  await mkdir(cwd)
+  git("init", "-b", "feature/docs")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" push --porcelain "*) printf '%s\\n' '! [rejected] (fetch first)' >&2; exit 1 ;;
+esac
+exec "$(dirname "$0")/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { pushWorkspaceBranch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    try {
+      await pushWorkspaceBranch(process.argv[1], {
+        sessionId: "session", writerEpoch: 1, path: "checkout", repository: "example/project",
+        branch: "feature/docs", commit: process.argv[2],
+        relay: { url: "https://moyai.example.test/api/internal/git/example/project.git", capability: "<TEST_CAPABILITY>" },
+      })
+    } catch (error) {
+      console.log(JSON.stringify({ statusCode: error.statusCode, reason: error.reason }))
+    }
+  `, root, git("rev-parse", "HEAD")], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { statusCode: 409, reason: "non_fast_forward" })
+})
+
 it("labels checkouts with default branches from the workspace repository catalog", async t => {
   const root = await mkdtemp(join(tmpdir(), "moyai-git-catalog-"))
   t.after(() => rm(root, { recursive: true, force: true }))

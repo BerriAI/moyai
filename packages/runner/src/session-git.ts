@@ -4,7 +4,7 @@ import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, writeFile } from "n
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 
@@ -365,7 +365,9 @@ export async function workspaceFilePatch(root: string, path: string, file: strin
 }
 
 export class GitPushError extends Error {
-  constructor(message: string, readonly statusCode: number) { super(message) }
+  constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason)
+  constructor(message: string, statusCode: 403 | 404 | 502)
+  constructor(message: string, readonly statusCode: number, readonly reason?: RunnerGitPushConflictReason) { super(message) }
 }
 
 export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal, operation: "push" | "diff" = "push") {
@@ -414,7 +416,7 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(cwd, input))
-  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
+  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
 }
 
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
@@ -427,7 +429,7 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
     ]).catch(() => [])
     : []
   if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
-    throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409)
+    throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
   }
   const url = new URL(input.relay.url)
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
@@ -442,7 +444,7 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
     ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: { stderr?: string; stdout?: string }) => {
       const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
       if (/non-fast-forward|fetch first/i.test(output)) {
-        throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409)
+        throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409, "non_fast_forward")
       }
       if (/authentication failed|requested URL returned error: 401/i.test(output)) {
         throw new GitPushError("GitHub rejected the push credentials. Reconnect your GitHub account and try again.", 403)
