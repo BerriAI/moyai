@@ -14,7 +14,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
-import { SessionArtifacts } from "./SessionArtifacts"
+import { ArtifactsButton, ArtifactsPanel } from "./SessionArtifacts"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
@@ -130,6 +130,8 @@ export function SessionView({
     Boolean(harness?.capabilities.supportsComputerUse))
   const [filesOpen, setFilesOpen] = React.useState(false)
   const [filesExpanded, setFilesExpanded] = React.useState(false)
+  const [artifactsOpen, setArtifactsOpen] = React.useState(false)
+  const [artifactsExpanded, setArtifactsExpanded] = React.useState(false)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -192,13 +194,17 @@ export function SessionView({
   React.useEffect(() => {
     setFilesOpen(false)
     setFilesExpanded(false)
+    setArtifactsOpen(false)
+    setArtifactsExpanded(false)
   }, [session?.id])
 
-  // The desktop and workspace share the side panel; the desktop takes precedence when it opens.
+  // The desktop, workspace and artifacts share the side panel; the desktop takes precedence when it opens.
   React.useEffect(() => {
     if (computer.open) {
       setFilesOpen(false)
       setFilesExpanded(false)
+      setArtifactsOpen(false)
+      setArtifactsExpanded(false)
     }
   }, [computer.open])
 
@@ -387,10 +393,12 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || computer.open}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || artifactsOpen || computer.open}
             onSelect={view => {
               setFilesOpen(false)
               setFilesExpanded(false)
+              setArtifactsOpen(false)
+              setArtifactsExpanded(false)
               if (computer.open) computer.show(false)
               botChat.select(view)
             }} />}
@@ -408,8 +416,6 @@ export function SessionView({
               </li>)}
             </ul>
           </details>}
-          {!!computer.state?.media?.length &&
-            <SessionArtifacts key={`artifacts-${session.id}`} media={computer.state.media} sessionId={session.id} />}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
             <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
             <ul aria-label="Changed files">
@@ -420,9 +426,19 @@ export function SessionView({
           {(!session.isBotChat || session.botPersonalTools) && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
             busy={busy || Boolean(desktopBusy)} />}
+          <ArtifactsButton media={computer.state?.media ?? []} open={artifactsOpen}
+            onToggle={() => {
+              if (!artifactsOpen && computer.open) computer.show(false)
+              setFilesOpen(false)
+              setFilesExpanded(false)
+              setArtifactsExpanded(false)
+              setArtifactsOpen(!artifactsOpen)
+            }} />
           {(!session.isBotChat || session.botPersonalTools) && <WorkspaceButton session={session} open={filesOpen}
             onToggle={() => {
               if (!filesOpen && computer.open) computer.show(false)
+              setArtifactsOpen(false)
+              setArtifactsExpanded(false)
               setFilesExpanded(false)
               setFilesOpen(!filesOpen)
             }} />}
@@ -435,7 +451,7 @@ export function SessionView({
             </Button>}
         </div>
       </header>
-      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
+      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen && filesExpanded || artifactsOpen && artifactsExpanded) && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat" {...uploads.dropZone}>
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
@@ -464,12 +480,16 @@ export function SessionView({
             {composer}
           </div>
         </div>
-        {session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
+        {session.isBotChat && session.botId && (!filesOpen && !artifactsOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
           onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
           onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
+        {artifactsOpen && !computer.open && !filesOpen && <ArtifactsPanel key={`artifacts-${session.id}`}
+          media={computer.state?.media ?? []} sessionId={session.id}
+          expanded={artifactsExpanded} onExpand={setArtifactsExpanded}
+          onClose={() => { setArtifactsOpen(false); setArtifactsExpanded(false) }} />}
       </div>
     </div>
   )
