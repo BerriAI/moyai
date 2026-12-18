@@ -97,19 +97,19 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
               Use my tools and skills in channel sessions
             </label>}
             {error && !open && <ErrorNotice>{error}</ErrorNotice>}
+            {linked && organization !== undefined && <div className="integration-subsetting">
+              <div>
+                <h3>Who can steer my Slack threads</h3>
+                <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
+                  : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
+              </div>
+              <SearchSelect compact label="Slack steering" disabled={busy}
+                options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
+                value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
+            </div>}
           </div>
           <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
         </section>}
-    {!compact && linked && organization !== undefined && <div className="management-row">
-      <div className="management-row-copy">
-        <h2>Who can steer my Slack threads</h2>
-        <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
-          : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
-      </div>
-      <SearchSelect compact label="Slack steering" disabled={busy}
-        options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
-        value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
-    </div>}
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Link Slack"
       description={`Send “link” in a direct message to @${bot} in ${workspace}. Enter the code from your own DM to start sessions as you.`}
       footer={<Button form={formId} type="submit" disabled={busy}>{busy ? "Linking…" : "Link account"}</Button>}>
