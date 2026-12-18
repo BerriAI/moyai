@@ -31,7 +31,7 @@ export class ScopedCredentials {
   constructor(private readonly request: UserRequest) {}
 
   private async call<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, userId: string, path = "", method = "GET", body?: object): Promise<T> {
-    const response = await this.request(userId, `/scoped-credentials${path}`, {
+    const response = await this.request(userId, `/credentials/scoped${path}`, {
       method, signal: AbortSignal.timeout(8000),
       ...(body && { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
     }).catch(error => {
