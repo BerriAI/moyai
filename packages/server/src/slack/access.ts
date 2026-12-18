@@ -47,11 +47,22 @@ type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
 // A Slack Connect channel can have a local context_team_id. Require affirmative
 // evidence that both rooms are local before crossing a conversation boundary.
-function localRoom(room: Room, workspace: string) {
+export function localRoom(room: Room, workspace: string) {
   return room.context_team_id === workspace && room.is_archived === false && typeof room.is_private === "boolean"
     && room.is_shared === false && room.is_ext_shared === false && !room.is_org_shared && !room.is_global_shared
     && !room.is_pending_ext_shared && !room.pending_shared?.length && !room.pending_connected_team_ids?.length
     && !room.shared_team_ids?.some(team => team !== workspace) && !room.connected_team_ids?.length
+}
+
+export async function memberRoom(bot: WebClient, channel: string, senders: [string, ...string[]], publicWorkspace?: string) {
+  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
+  const info = await bot.conversations.info({ channel })
+  const room = info.channel
+  if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
+    || !(room.is_channel || room.is_group)) throw denied()
+  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw denied()
+  await checkMembership(bot, channel, ...senders)
+  return room
 }
 
 async function personalChat(store: Store, session: Session) {
@@ -192,15 +203,8 @@ export class SlackToolAccess {
     return { bot: await this.workspace.botClient(this.binding.installation) }
   }
 
-  private async memberRoom(bot: WebClient, channel: string, publicOnly = false) {
-    if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
-    const info = await bot.conversations.info({ channel })
-    const room = info.channel
-    if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
-      || !(room.is_channel || room.is_group)) throw denied()
-    if (publicOnly && (!localRoom(room, this.binding.workspaceId) || !room.is_channel || room.is_group || room.is_private)) throw denied()
-    await checkMembership(bot, channel, ...this.requesterIds)
-    return room
+  private memberRoom(bot: WebClient, channel: string, publicOnly = false) {
+    return memberRoom(bot, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
   }
 
   private async sourceRoom(bot: WebClient, target?: string) {

@@ -167,6 +167,11 @@ export function registerOrchestration(
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
           webhookProvider: z.enum(["slack", "webhook"]).optional().describe("Required when triggerType is 'webhook'."),
+          triggerFilter: z.object({
+            channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
+            eventType: z.string().trim().min(1).optional().describe("Optional webhook event type filter."),
+            textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
+          }).nullable().optional().describe("Optional filter to scope Slack or webhook events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
@@ -176,7 +181,11 @@ export function registerOrchestration(
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
         })
-        return { automation, nextRun: automations.nextRun(automation) }
+        return {
+          automation,
+          nextRun: automations.nextRun(automation),
+          webhookUrl: automations.webhookUrl(automation),
+        }
       }))
 
       registerTool("update_automation", {
@@ -190,6 +199,11 @@ export function registerOrchestration(
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
           webhookProvider: z.enum(["slack", "webhook"]).nullable().optional(),
+          triggerFilter: z.object({
+            channelId: z.string().trim().min(1).optional(),
+            eventType: z.string().trim().min(1).optional(),
+            textContains: z.string().trim().min(1).optional(),
+          }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
@@ -213,7 +227,7 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id)))
+      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
     }
 
     registerTool("schedule_task", {
@@ -274,7 +288,7 @@ export function registerOrchestration(
       try {
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
-          if (!bot?.enabled || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
+          if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
             return textResult({ error: "This turn cannot start background tasks." }, true)
           }
           if (!prompt) {
@@ -563,7 +577,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled)
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -585,7 +599,7 @@ export function registerOrchestration(
       },
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
-      if (!bot || !bot.enabled) {
+      if (!bot?.enabled || bot.ownerId !== caller.userId) {
         return textResult({ error: "Bot not found or disabled." }, true)
       }
       try {

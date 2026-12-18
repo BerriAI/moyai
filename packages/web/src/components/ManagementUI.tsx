@@ -61,6 +61,16 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
 
+export function useLoad<T>(load: () => Promise<T>) {
+  const [data, setData] = React.useState<T>()
+  const [error, setError] = React.useState("")
+  const refresh = React.useCallback(async () => {
+    try { setData(await load()); setError("") } catch (err) { setError(errorMessage(err)) }
+  }, [load])
+  React.useEffect(() => { void refresh() }, [refresh])
+  return { data, setData, error, refresh }
+}
+
 export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
   const [copied, setCopied] = React.useState(false)
   const [error, setError] = React.useState("")

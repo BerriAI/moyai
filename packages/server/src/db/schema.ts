@@ -1,4 +1,4 @@
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
+import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
@@ -109,6 +109,7 @@ export const botsTable = pgTable("bots", {
   avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("moyai"),
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
@@ -128,12 +129,19 @@ export const automationsTable = pgTable("automations", {
   cronExpression: text("cron_expression"),
   timezone: text("timezone").notNull().default("UTC"),
   webhookProvider: text("webhook_provider"),
+  triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
+  webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
   lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastRunSessionId: text("last_run_session_id"),
+  lastRunStatus: text("last_run_status"),
+  lastRunError: text("last_run_error"),
+  lastAttempt: bigint("last_attempt", { mode: "number" }).notNull().default(0),
+  lastStartError: text("last_start_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
@@ -466,6 +474,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
@@ -478,12 +487,17 @@ CREATE TABLE IF NOT EXISTS session_commands (
   cron_expression TEXT,
   timezone TEXT NOT NULL DEFAULT 'UTC',
   webhook_provider TEXT,
+  trigger_filter JSONB,
+  webhook_token TEXT,
   prompt TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
   blueprint_id TEXT NOT NULL DEFAULT 'portable-default',
   max_concurrency INTEGER NOT NULL DEFAULT 1,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   last_run_at TIMESTAMPTZ,
+  last_run_session_id TEXT,
+  last_run_status TEXT,
+  last_run_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
@@ -493,6 +507,14 @@ CREATE TABLE IF NOT EXISTS session_commands (
   ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT '${serverTimezone()}';
   ALTER TABLE automations ALTER COLUMN timezone SET DEFAULT 'UTC';
 END $tz$`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_session_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_status TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_error TEXT`,
+`CREATE SEQUENCE IF NOT EXISTS automation_attempt_seq`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_attempt BIGINT NOT NULL DEFAULT 0`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
