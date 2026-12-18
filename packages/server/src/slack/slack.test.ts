@@ -16,8 +16,9 @@ import { preferredModel, rememberModel } from "../session-defaults.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
+import { SlackInbox } from "./inbox.js"
 import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { deliverSlackReply, formatSlackReply, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -139,7 +140,7 @@ async function setup(
     })
   })
   const delivered: Array<{ botToken: string; target: SlackTarget; text: string; blocks?: unknown[] }> = []
-  const responses: Array<{ url: string; text: string }> = []
+  const responses: Array<{ url: string; text: string; replace?: boolean }> = []
   const makeWorkspace = () => new SlackWorkspace(
     store,
     workspaceConfig,
@@ -161,8 +162,8 @@ async function setup(
     setStatus,
     undefined,
     listModels,
-    async (url, text) => {
-      responses.push({ url, text })
+    async (url, text, replace) => {
+      responses.push({ url, text, replace })
     },
   )
   const workspace = makeWorkspace()
@@ -1397,6 +1398,7 @@ test("only the original linked Slack sender gets a DM after signing back in", as
     const text = await send(slackEvent("yo", "channel"))
     const href = formatSlackReply(text!).match(/<([^|]+)\|Sign in to Moyai>/)?.[1]
     assert.ok(href)
+    assert.match(text!, /then send your message again/)
     const url = new URL(href)
     assert.equal(url.origin, config.publicUrl)
     assert.equal(url.search, "")
@@ -1424,7 +1426,7 @@ test("only the original linked Slack sender gets a DM after signing back in", as
   assert.deepEqual(results.map(result => result.statusCode), [200, 200])
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(dms().length, 1)
-  assert.match(dms()[0].text, /signed back in.*resend/i)
+  assert.match(dms()[0].text, /successfully signed in.*resend/i)
   assert.equal(dms()[0].target.threadTs, undefined)
   await connect()
   assert.equal((await confirm(stale)).statusCode, 403)
@@ -1433,6 +1435,96 @@ test("only the original linked Slack sender gets a DM after signing back in", as
   assert.equal((await confirm(token)).statusCode, 400)
   assert.equal(dms().length, 1)
   assert.equal(starts.length, 0)
+})
+
+test("signing back in rewrites the private prompt in place and starts the held message", async t => {
+  t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true, messages: [] }))
+  const { workspace, send, link, signIn, login, store, delivered, responses, starts } = await setup()
+  const app = Fastify()
+  registerSlackRoutes(app, { ...config, authMode: "dev" }, workspace)
+  t.after(async () => { await app.close(); await workspace.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], true)
+  const mention = async (text: string, ts: string) => {
+    await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+      user, revision: "first", expires: 0, awaitingSignIn: true,
+    }))
+    await signedEvent(app, slackEvent(text, "channel", "U2", { ts }))
+    const prompt = delivered.at(-1)!
+    const [section, actions] = prompt.blocks as [{ text: { text: string } }, { block_id: string; elements: { url: string }[] }]
+    assert.deepEqual(prompt.target, { channel: "C1", threadTs: ts, senderId: "U2" })
+    assert.match(section.text.text, /Sign in to Moyai with the same account, and I’ll pick up your message/)
+    const responseUrl = `https://hooks.slack.com/actions/T1/${ts}/prompt`
+    return {
+      responseUrl,
+      press: () => postInteraction(app, {
+        type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, response_url: responseUrl,
+        actions: [{ type: "button", block_id: actions.block_id, action_id: "sign_in" }],
+      }),
+      confirm: async () => {
+        const result = await app.inject({
+          method: "POST", url: "/api/integrations/slack/sign-in",
+          payload: { token: new URLSearchParams(new URL(actions.elements[0].url).hash.slice(1)).get("slack_sign_in") },
+          headers: { authorization: `Bearer ${signSessionToken({ ...user, email: "member@example.test", name: "Member", role: "member" }, config.sessionSecret)}` },
+        })
+        await new Promise(resolve => setImmediate(resolve))
+        return result
+      },
+    }
+  }
+  const dms = () => delivered.filter(reply => reply.target.channel === "U2")
+
+  const first = await mention("u up", "1700.555")
+  assert.equal((await first.press()).statusCode, 200)
+  await signIn("second")
+  t.mock.method(SlackInbox.prototype, "resume", async () => { throw new Error("database unavailable") }, { times: 1 })
+  assert.equal((await first.confirm()).statusCode, 500)
+  assert.equal(starts.length + responses.length, 0)
+  assert.deepEqual((await first.confirm()).json(), { ok: true, resuming: true })
+  const rewritten = { url: first.responseUrl, text: "✅ You’ve successfully signed in to Moyai. Picking up your message now.", replace: true }
+  assert.deepEqual(responses, [rewritten])
+  assert.match(starts[0].prompt, /u up/)
+  assert.deepEqual((await first.confirm()).json(), { ok: true, resuming: true })
+  assert.equal(starts.length, 1)
+  assert.deepEqual(responses, [rewritten])
+  assert.equal(dms().length, 0)
+
+  // The press can reach Moyai after the browser has confirmed. Another prompt's press is never used for it.
+  await (await mention("another message", "1700.666")).press()
+  const late = await mention("check status", "1700.777")
+  await signIn("third")
+  assert.deepEqual((await late.confirm()).json(), { ok: true, resuming: true })
+  assert.deepEqual(dms().map(reply => reply.text), [rewritten.text])
+  assert.equal(starts.length, 2)
+  await late.press()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(responses, [rewritten, { ...rewritten, url: late.responseUrl }])
+
+  // The profile is linked again just after the confirmation checked it: the held message stays put.
+  const relinked = await mention("relinked meanwhile", "1700.999")
+  await signIn("fourth")
+  const write = store.updateGatewayGrant.bind(store)
+  const writes = t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof write>) => {
+    if (args[0].includes(":sender:")) {
+      writes.mock.restore()
+      await link((await send(slackEvent("link")))!.split("`")[1], true)
+    }
+    return write(...args)
+  })
+  assert.equal((await relinked.confirm()).statusCode, 400)
+  assert.equal(starts.length, 2)
+})
+
+test("a rewritten prompt is posted to Slack only and replaces the button with the text", async t => {
+  const fetched = t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+  await respondToInteraction("https://elsewhere.example/actions/T1/9/abc?next=1", "Signed in", true)
+  const [url, request] = fetched.mock.calls[0].arguments
+  assert.equal(url, "https://hooks.slack.com/actions/T1/9/abc")
+  assert.deepEqual(JSON.parse(String(request?.body)), {
+    replace_original: true, text: "Signed in", blocks: [{ type: "section", text: { type: "mrkdwn", text: "Signed in" } }],
+  })
+  fetched.mock.mockImplementation(async () => new Response("expired_url", { status: 404 }))
+  await assert.rejects(respondToInteraction("https://hooks.slack.com/actions/T1/9/abc", "Signed in"), /404/)
 })
 
 test("a mention explains a lapsed sign-in and heals the link after a team switch", async t => {
@@ -1529,7 +1621,7 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
     await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
     return row
   })
-  assert.equal(await workspace.messages.confirmSignIn(installation, token, third), "U2")
+  assert.equal((await workspace.messages.confirmSignIn(installation, token, third)).senderId, "U2")
   await mention("after confirming")
   assert.equal(starts.length, 4)
   assert.equal(starts.at(-1)?.teamId, "team-one")
@@ -1552,7 +1644,7 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   const writes = t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof writeGrant>) => {
     if (args[0].includes(":sender:")) {
       writes.mock.restore()
-      assert.equal(await workspace.messages.confirmSignIn(installation, latest, other), "U2")
+      assert.equal((await workspace.messages.confirmSignIn(installation, latest, other)).senderId, "U2")
     }
     return writeGrant(...args)
   })
