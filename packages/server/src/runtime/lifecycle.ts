@@ -294,7 +294,7 @@ class SessionHasUnfinishedRun extends SessionBusy {}
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; instructions: string } | undefined>
+) => Promise<{ slackToken?: string; slackScope?: "wake"; instructions: string } | undefined>
 
 const WATCH_EVENTS_PAGE_SIZE = 100
 
@@ -1862,7 +1862,7 @@ export class SessionOrchestrator {
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
+      slackToken: workspace?.slackToken, slackScope: workspace?.slackScope, steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
