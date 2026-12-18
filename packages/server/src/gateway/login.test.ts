@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
@@ -515,22 +515,22 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
-  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+  async function taskMcpFixture(t: TestContext) {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, close } = await createServer({ config, sandboxes })
-    t.after(close)
     const login = new GatewayLogin(config, store)
-    const turns = new Map<string, RunnerTurnRequest>()
-    let release!: () => void
-    const hold = new Promise<void>(resolve => { release = resolve })
-    t.after(() => release())
+    const turns = new Map<string, RunnerTurnRequest & { finish: () => void }>()
+    t.after(async () => {
+      for (const turn of turns.values()) turn.finish()
+      await close()
+    })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn: RunnerTurnRequest = JSON.parse(String(init.body))
-      turns.set(turn.sessionId, turn)
-      await hold
+      await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
+      turns.delete(turn.sessionId)
       return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
     })
     const flow = await login.begin()
@@ -558,19 +558,24 @@ describe("delegated LiteLLM sign-in", () => {
       const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
       return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
     }
-    assert.ok((await automate()).gatewayMcpToken)
+    const call = (turn: RunnerTurnRequest, name: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${turn.gatewayMcpToken}` },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name } },
+    })
     const { bot } = await post("/api/bots", { name: "Reader", mcpAccess: [{ serverId: "files", tools: ["files-read"] }] })
+    return { store, orchestrator, userId, post, task, automate, call, bot }
+  }
+
+  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+    const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
+    assert.ok((await automate()).gatewayMcpToken)
     const scheduled = await automate(bot.id)
     const parent = await orchestrator.createSession({ userId })
     const { session } = await post(`/api/bots/${bot.id}/delegate`, {
       parentSessionId: parent.id, prompt: "@Files Read", mentions: [{ kind: "connector", name: "Files", start: 0 }],
     })
     const delegated = await task(session.id)
-    const call = (turn: RunnerTurnRequest, name: string) => app.inject({
-      method: "POST", url: "/api/internal/gateway/mcp",
-      headers: { authorization: `Bearer ${turn.gatewayMcpToken}` },
-      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name } },
-    })
     for (const turn of [scheduled, delegated]) {
       assert.ok(turn.gatewayMcpScope)
       assert.equal((await call(turn, "files-read")).statusCode, 200)
@@ -579,7 +584,31 @@ describe("delegated LiteLLM sign-in", () => {
     await store.upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await call(scheduled, "files-read")).statusCode, 403)
     assert.equal((await automate(bot.id)).gatewayMcpToken, undefined)
-    release()
+  })
+
+  it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
+    const { store, orchestrator, task, automate, call, bot } = await taskMcpFixture(t)
+    const initial = await automate(bot.id)
+    assert.ok(initial.gatewayMcpToken)
+    assert.equal((await call(initial, "files-read")).statusCode, 200)
+    const session = await store.getSession(initial.sessionId)
+    const run = await store.getRun(initial.runId)
+    assert.ok(session && run)
+    const wake = await orchestrator.wakes.schedule(session, run, "Check again", { delaySeconds: 60 })
+    assert.ok(wake.dueAt)
+    initial.finish()
+    for (let i = 0; i < 200 && !(await store.getRun(run.id))?.finishedAt; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+
+    await orchestrator.wakes.tick(new Date(wake.dueAt))
+    const resumed = await task(session.id)
+    assert.notEqual(resumed.runId, initial.runId)
+    assert.equal((await store.getRun(resumed.runId))?.status, "running")
+    assert.equal(resumed.gatewayMcpToken, undefined)
+    assert.equal(resumed.gatewayMcpScope, undefined)
+    assert.equal((await call(initial, "files-read")).statusCode, 403)
   })
 
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
