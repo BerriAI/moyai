@@ -74,6 +74,11 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses the resolved server image.
   sandboxImage: ""
+  # Per-blueprint sandbox image overrides by blueprint ID. An entry wins over
+  # sandboxImage for its blueprint; other blueprints keep the shared image.
+  blueprintImages: {}
+  #   portable-default: ghcr.io/berriai/moyai:2.0.0
+  #   fast-sandbox-kvm: registry.example.com/moyai-kvm:2.0.0
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
   # Enable only after all server replicas and the rollback target send sandbox IDs.
@@ -135,6 +140,26 @@ sandboxImagePrepull:
   # Additional image references to keep cached alongside the runner image, e.g. the
   # outgoing release while a rollover's rollback window is open.
   extraImages: []
+  # Cache images on several sandbox node groups, each with its own placement and
+  # image list. Each entry renders its own DaemonSet. When pools is set it
+  # replaces the single-pool nodeSelector, affinity, tolerations, and extraImages
+  # fields above, which must stay empty. Entries inherit imagePullSecrets,
+  # resources, priorityClassName, and startupTaintKey from this block; a field
+  # set on the entry overrides it (an explicit empty startupTaintKey opts the
+  # pool out). A pool with no nodeSelector, affinity, or tolerations defaults to
+  # the reference sandbox NodePool placement described above.
+  pools: []
+  #   - name: amd64
+  #     nodeSelector:
+  #       karpenter.sh/nodepool: sandboxes-amd64
+  #     tolerations:
+  #       - key: workload.litellm.ai/opensandbox
+  #         operator: Exists
+  #         effect: NoSchedule
+  #     # Image references cached in order; empty uses the chart sandbox image.
+  #     # With a startup taint key, the final init step runs on the last image,
+  #     # which must provide `node`.
+  #     images: []
   resources:
     requests:
       cpu: 5m

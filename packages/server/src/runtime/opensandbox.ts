@@ -255,7 +255,7 @@ function buildPluginExtensions(blueprint: Blueprint): Record<string, string> | u
 
 function resolveBlueprintImage(config: AppConfig, blueprint: Blueprint): string {
   if (blueprint.pluginSource) return blueprint.imageRef
-  return config.sandboxImage || blueprint.imageRef
+  return config.blueprintImages?.[blueprint.id] || config.sandboxImage || blueprint.imageRef
 }
 
 export interface RunnerEndpoint {
