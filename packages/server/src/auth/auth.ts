@@ -135,6 +135,10 @@ export function validateDeploymentAuth(config: AppConfig): void {
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
+export function proxyTeamId(config: AppConfig): string {
+  return config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default"
+}
+
 function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   const supplied = request.headers["x-moyai-auth-secret"]
   const expected = config.authProxySecret
@@ -152,7 +156,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     emailVerified: true,
     name: email.split("@")[0],
     role: "member",
-    teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
+    teamId: proxyTeamId(config),
   }
 }
 
