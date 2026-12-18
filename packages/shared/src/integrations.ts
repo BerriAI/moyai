@@ -100,6 +100,15 @@ export const BotSchema = z.object({
 })
 export type Bot = z.infer<typeof BotSchema>
 
+export const AutomationRunStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "auth_required",
+  "skipped_concurrency",
+])
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -115,6 +124,10 @@ export const AutomationSchema = z.object({
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().nullable().default(null),
+  lastRunSessionId: z.string().nullable().default(null),
+  lastRunStatus: AutomationRunStatusSchema.nullable().default(null),
+  lastRunError: z.string().nullable().default(null),
+  lastStartError: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 })

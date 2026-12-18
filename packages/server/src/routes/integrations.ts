@@ -271,8 +271,12 @@ export function registerIntegrationRoutes(
           auto.triggerType === "webhook" &&
           auto.webhookProvider === parsedProvider.data
         ) {
-          const sessionId = await scheduler.trigger(auto, JSON.stringify(body))
-          if (sessionId) triggered.push(sessionId)
+          try {
+            const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+            if (sessionId) triggered.push(sessionId)
+          } catch (error) {
+            app.log.error({ err: error, automationId: auto.id }, "Webhook automation trigger failed")
+          }
         }
       }
       activeSpan?.setAttribute("moyai.hook.triggered_count", triggered.length)
