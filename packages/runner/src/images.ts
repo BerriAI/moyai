@@ -1,9 +1,8 @@
-import { randomBytes } from "node:crypto"
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { openAttachment } from "./attachments.js"
@@ -81,36 +80,13 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
 
 export function registerImages(app: FastifyInstance, workspace: string, serverUrl?: string) {
   const relay = configuredRelay(serverUrl)
-  let current: { token: string; done: AbortController; signal: AbortSignal; server: () => McpServer } | undefined
-  app.post("/images/mcp", async (request, reply) => {
-    if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
-      return reply.code(403).send()
-    }
-    const server = current.server()
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
-  })
-
+  const mcp = registerTurnMcp(app, "/images/mcp")
   return {
     begin(req: RunnerTurnRequest, abort: AbortSignal, emit: Emit) {
-      const address = app.server.address()
       const credential = req.gatewayImageToken
-      if (!credential || !relay || relay !== configuredServer(req.gatewayBaseUrl) || !address || typeof address === "string") return
-      const done = new AbortController()
-      const signal = AbortSignal.any([abort, done.signal])
-      const token = randomBytes(32).toString("hex")
-      current = {
-        token, done, signal,
-        server: () => imageMcp(relay + "/images/generations", credential, workspace, signal, emit),
-      }
-      return { url: `http://localhost:${address.port}/images/mcp`, token }
+      if (!credential || !relay || relay !== configuredServer(req.gatewayBaseUrl)) return
+      return mcp.begin(abort, signal => imageMcp(relay + "/images/generations", credential, workspace, signal, emit))
     },
-    end() {
-      current?.done.abort()
-      current = undefined
-    },
+    end: mcp.end,
   }
 }

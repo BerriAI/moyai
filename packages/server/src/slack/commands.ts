@@ -52,7 +52,7 @@ const modelIdMax = 512
  * agent still becomes a turn; a malformed known command replies with usage
  * instead of starting one.
  */
-export function parseSlackCommand(rawText: string, botUserId: string): SlackCommand | undefined {
+export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
@@ -218,6 +218,16 @@ export class SlackSessionCommands {
       || (chat.model === undefined && claudeTier.test(chat.target.toLowerCase()))))
   }
 
+  canResume({ command, message }: SlackRequest) {
+    const text = message.text.trim()
+    // Top-level /flag is routed as text, but is still a Slack control. Unknown
+    // slash prompts such as /review belong to the agent.
+    if (!text || command || parseSlackCommand(text) || this.isChatCommand(text)) return false
+    // A single name like "use gpt-5" can resolve to a model only after sign-in.
+    const chat = chatSwitch(text)
+    return !chat || !!chat.model || /\s/.test(chat.target)
+  }
+
   prepare(request: SlackRequest, sender: SenderProfile, isCurrent?: Admission["current"]) {
     const chat = !request.command ? chatSwitch(request.message.text) : undefined
     if (!request.command && !chat) return
@@ -281,7 +291,7 @@ export class SlackSessionCommands {
     const hint = "Reply in this thread to give it a task."
     const task = `${started} ${hint}`
     // Slack shows blocks instead of the fallback text when a picker is available.
-    const ready = (reply: string | WorkspaceReply) => {
+    const ready = (reply: string | WorkspaceReply): string | WorkspaceReply => {
       if (typeof reply === "string" || !reply.blocks) return reply
       const text = `Session started${link}. ${hint}`
       return { ...reply, blocks: [...reply.blocks, { type: "section", text: { type: "mrkdwn", text } }] }

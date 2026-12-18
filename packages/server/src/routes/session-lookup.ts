@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { Session } from "@moyai/shared"
@@ -104,13 +104,6 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       }
     })
 
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try {
-      await transport.handleRequest(request.raw, reply.raw, request.body)
-    } finally {
-      await server.close()
-    }
+    return serveMcp(server, request, reply)
   })
 }

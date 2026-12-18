@@ -144,9 +144,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer").clearCookie(cookie, ssoOptions)
       const { code, state, error } = request.query as Record<string, unknown>
       if (error) return reply.redirect("/?signin=cancelled", 303)
+      const previousSession = request.cookies[login.sessionCookie]
       let session: string
       try {
-        session = await login.finish(request.cookies[cookie], state, code)
+        session = await login.finish(request.cookies[cookie], state, code, previousSession)
       } catch {
         return reply.redirect("/?signin=failed", 303)
       }
@@ -156,7 +157,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         await login.revokeGrant(session)
         return reply.redirect(error instanceof AccountError && error.statusCode === 403 ? "/?signin=disabled" : "/?signin=failed", 303)
       }
-      await login.logout(request.cookies[login.sessionCookie])
+      await login.logout(previousSession, session)
       if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: ssoOptions.secure })
       reply.setCookie(login.sessionCookie, session, { ...ssoOptions, maxAge: SESSION_SECONDS })
       return reply.redirect("/", 303)

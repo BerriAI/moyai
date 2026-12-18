@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
@@ -31,7 +31,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
         commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
-        body: z.string().max(65_536).describe("Pull request description in Markdown"),
+        body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },
@@ -70,13 +70,6 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }
 
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try {
-      await transport.handleRequest(request.raw, reply.raw, request.body)
-    } finally {
-      await server.close()
-    }
+    return serveMcp(server, request, reply)
   })
 }
