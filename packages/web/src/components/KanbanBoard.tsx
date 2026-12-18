@@ -29,7 +29,7 @@ import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import type { OrganizationAction } from "./SessionHistory"
+import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
   boardTasks,
@@ -345,6 +345,7 @@ function KanbanCard({
                 <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}>
                   <FolderInput size={15} />Move to project
                 </DropdownMenu.Item>
+                <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
                 <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
                   <Trash2 size={15} />Delete task
                 </DropdownMenu.Item>

@@ -14,6 +14,15 @@ function timeLabel(hour: string, minute: string) {
   return `${h % 12 || 12}:${minute.padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`
 }
 
+function runStatusLabel(status: Automation["lastRunStatus"]): { text: string; tone: "ok" | "warn" | "error" | "running" } | null {
+  if (status === "running") return { text: "Running", tone: "running" }
+  if (status === "succeeded") return { text: "Succeeded", tone: "ok" }
+  if (status === "failed") return { text: "Failed", tone: "error" }
+  if (status === "auth_required") return { text: "Sign-in required", tone: "error" }
+  if (status === "skipped_concurrency") return { text: "Skipped (busy)", tone: "warn" }
+  return null
+}
+
 export function automationScheduleLabel(auto: Automation) {
   if (auto.triggerType === "webhook") return auto.webhookProvider === "slack" ? "When mentioned in Slack" : "When a webhook arrives"
   const parts = auto.cronExpression?.trim().split(/\s+/) ?? []
@@ -94,7 +103,7 @@ export function AutomationsPanel({
     }
   }, [load])
   React.useEffect(() => {
-    void api.listBots().then(({ bots }) => setBots(bots)).catch(() => {})
+    void api.listBots("mine").then(({ bots }) => setBots(bots)).catch(() => {})
   }, [])
 
   const term = search.toLowerCase().trim()
@@ -167,7 +176,7 @@ export function AutomationsPanel({
           {(["all", "active", "paused"] as const).map((value) =>
             <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
-              <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
+              <span>{value === "all" ? items.length + wakes.length : value === "active" ? activeCount + wakes.length : items.length - activeCount}</span>
             </button>)}
         </div>
       </div>}
@@ -186,12 +195,16 @@ export function AutomationsPanel({
             const action = busy?.id === item.id ? busy.action : undefined
             const toggleLabel = item.enabled ? "Pause" : "Resume"
             const tz = item.timezone || timezone
+            const status = runStatusLabel(item.lastRunStatus)
             return <article className="management-row automation-row" key={item.id}>
               <Icon size={20} aria-hidden />
               <div className="management-row-copy">
                 <strong className="automation-name">{item.name}</strong>
                 {!item.enabled && <span className="management-status">Paused</span>}
+                {status && <span className={`management-status automation-status-${status.tone}`}>{status.text}</span>}
                 <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name].filter(Boolean).join(" · ")}</p>
+                {item.lastStartError && <p className="automation-error-note">Later start failed. {item.lastStartError}</p>}
+                {item.lastRunError && <p className="automation-error-note">{item.lastRunError}</p>}
                 <details>
                   <summary>{item.enabled && nextRuns[item.id] ? `Next ${dateLabel(nextRuns[item.id]!)}`
                     : item.lastRunAt ? `Last run ${dateLabel(item.lastRunAt)}` : "No runs yet"}</summary>
@@ -200,6 +213,9 @@ export function AutomationsPanel({
                 </details>
               </div>
               <div className="management-actions">
+                {item.lastRunSessionId && <Button variant="ghost" size="sm" onClick={() => onOpenSession(item.lastRunSessionId!)}>
+                  <ExternalLink />Last run
+                </Button>}
                 <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run(item)}>
                   {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
                 </Button>

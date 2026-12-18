@@ -108,8 +108,17 @@ export function registerOrchestration(
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
-    const background = (await store.turnStart(caller.id, run.id))?.background === true
-    const restricted = background || !!caller.botId
+    const turn = await store.turnStart(caller.id, run.id)
+    const background = turn?.background === true
+    // A live Slack steer leaves the opening event unchanged. Recheck the
+    // participant grants on each MCP request, including calls after tools/list.
+    const source = turn?.source as Record<string, string> | undefined
+    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+      || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+    // Keep delegated turns inside their own subtree so they cannot steer a
+    // root session into exercising the owner's account permissions.
+    const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
+    const restricted = background || !!caller.botId || delegated
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole)
     const server = new McpServer(
@@ -125,7 +134,7 @@ export function registerOrchestration(
       catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
     }
 
-    if (automations) {
+    if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
@@ -134,13 +143,20 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...auto,
+            ...(restricted ? {
+              id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
+              timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
+            } : auto),
             nextRunAt: result.nextRuns[auto.id] ?? null,
           })),
-          sessionWakes: result.sessionWakes,
+          // Owner-wide wake prompts reveal other sessions' titles and saved
+          // instructions, so restricted or teammate-steered turns don't get them.
+          ...(restricted ? {} : { sessionWakes: result.sessionWakes }),
         }
       }))
+    }
 
+    if (automations && turn && !restricted) {
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
@@ -151,6 +167,11 @@ export function registerOrchestration(
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
           webhookProvider: z.enum(["slack", "webhook"]).optional().describe("Required when triggerType is 'webhook'."),
+          triggerFilter: z.object({
+            channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
+            eventType: z.string().trim().min(1).optional().describe("Optional webhook event type filter."),
+            textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
+          }).nullable().optional().describe("Optional filter to scope Slack or webhook events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
@@ -160,7 +181,11 @@ export function registerOrchestration(
           harnessId: caller.harnessId,
           blueprintId: caller.blueprintId,
         })
-        return { automation, nextRun: automations.nextRun(automation) }
+        return {
+          automation,
+          nextRun: automations.nextRun(automation),
+          webhookUrl: automations.webhookUrl(automation),
+        }
       }))
 
       registerTool("update_automation", {
@@ -174,6 +199,11 @@ export function registerOrchestration(
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
           webhookProvider: z.enum(["slack", "webhook"]).nullable().optional(),
+          triggerFilter: z.object({
+            channelId: z.string().trim().min(1).optional(),
+            eventType: z.string().trim().min(1).optional(),
+            textContains: z.string().trim().min(1).optional(),
+          }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
@@ -197,7 +227,7 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id)))
+      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
     }
 
     registerTool("schedule_task", {
@@ -288,7 +318,7 @@ export function registerOrchestration(
       try {
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
-          if (!bot?.enabled || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
+          if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
             return textResult({ error: "This turn cannot start background tasks." }, true)
           }
           if (!prompt) {
@@ -577,7 +607,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled)
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -599,7 +629,7 @@ export function registerOrchestration(
       },
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
-      if (!bot || !bot.enabled) {
+      if (!bot?.enabled || bot.ownerId !== caller.userId) {
         return textResult({ error: "Bot not found or disabled." }, true)
       }
       try {

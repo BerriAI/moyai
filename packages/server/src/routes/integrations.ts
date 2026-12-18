@@ -1,7 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, type Automation, type IntegrationProvider } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
@@ -66,6 +66,52 @@ a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-deco
 <a href="${esc(backUrl)}">Back to Commit</a></main></body></html>`
 }
 
+function collectStringValues(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") {
+    out.push(value)
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStringValues(item, out)
+  } else if (isRecord(value)) {
+    for (const entry of Object.values(value)) collectStringValues(entry, out)
+  }
+  return out
+}
+
+export function matchesAutomationTrigger(
+  auto: Automation,
+  provider: IntegrationProvider,
+  body: Record<string, unknown>,
+): boolean {
+  if (!auto.enabled || auto.triggerType !== "webhook" || auto.webhookProvider !== provider) return false
+  const filter = auto.triggerFilter
+  if (!filter) return true
+  const eventObj = isRecord(body.event) ? body.event : null
+  if (filter.channelId) {
+    const channel = typeof eventObj?.channel === "string"
+      ? eventObj.channel
+      : typeof body.channelId === "string"
+        ? body.channelId
+        : null
+    if (channel !== filter.channelId) return false
+  }
+  if (filter.eventType) {
+    const eventType = typeof eventObj?.type === "string"
+      ? eventObj.type
+      : typeof body.event === "string"
+        ? body.event
+        : typeof body.type === "string"
+          ? body.type
+          : null
+    if (eventType !== filter.eventType) return false
+  }
+  if (filter.textContains) {
+    const haystack = typeof eventObj?.text === "string"
+      ? eventObj.text
+      : collectStringValues(body).join("\n")
+    if (!haystack.toLowerCase().includes(filter.textContains.toLowerCase())) return false
+  }
+  return true
+}
 export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -266,17 +312,67 @@ export function registerIntegrationRoutes(
       const automations = await store.listAutomations()
       const triggered: string[] = []
       for (const auto of automations) {
-        if (
-          auto.enabled &&
-          auto.triggerType === "webhook" &&
-          auto.webhookProvider === parsedProvider.data
-        ) {
-          const sessionId = await scheduler.trigger(auto, JSON.stringify(body))
-          if (sessionId) triggered.push(sessionId)
+        // Automations with a dedicated per-automation webhook token are triggered via POST /hooks/automations/:id.
+        if (parsedProvider.data === "webhook" && auto.webhookToken) continue
+        if (matchesAutomationTrigger(auto, parsedProvider.data, body)) {
+          try {
+            const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+            if (sessionId) triggered.push(sessionId)
+          } catch (error) {
+            app.log.error({ err: error, automationId: auto.id }, "Webhook automation trigger failed")
+          }
         }
       }
       activeSpan?.setAttribute("moyai.hook.triggered_count", triggered.length)
       return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
+    })
+
+    // Per-automation scoped webhook endpoint: authenticates with the automation's own bearer token
+    // and triggers only that automation (eliminating cross-user webhook fan-out).
+    hooks.post("/hooks/automations/:id", async (request, reply) => {
+      const { id } = request.params as { id: string }
+      const auto = await store.getAutomation(id)
+      if (!auto || !auto.enabled || auto.triggerType !== "webhook" || auto.webhookProvider !== "webhook" || !auto.webhookToken) {
+        return reply.status(404).send({ error: "Automation webhook not found." })
+      }
+      const auth = request.headers.authorization
+      if (typeof auth !== "string" || !equalSecret(auth, `Bearer ${auto.webhookToken}`)) {
+        return reply.status(401).send({ error: "Invalid automation webhook token." })
+      }
+      if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
+      const body = request.body
+      const rawDelivery = String(request.headers["x-webhook-id"] ?? request.headers["x-delivery-id"] ?? randomUUID())
+      // A newline cannot appear in an HTTP delivery header, so a shared
+      // webhook ID can never occupy a scoped delivery's receipt.
+      const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
+      const isNew = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+      if (!isNew) {
+        return reply.status(200).send({ ok: true, deduplicated: true, deliveryId: rawDelivery })
+      }
+      if (!matchesAutomationTrigger(auto, "webhook", body)) {
+        return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+      }
+      try {
+        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+        if (!sessionId) {
+          await store.deleteWebhookDelivery(deliveryKey)
+          return reply.status(503).send({
+            ok: false,
+            deduplicated: false,
+            deliveryId: rawDelivery,
+            triggeredSessions: [],
+          })
+        }
+        return {
+          ok: true,
+          deduplicated: false,
+          deliveryId: rawDelivery,
+          triggeredSessions: [sessionId],
+        }
+      } catch (error) {
+        await store.deleteWebhookDelivery(deliveryKey)
+        throw error
+      }
     })
   })
 }

@@ -263,7 +263,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerUploads(app, config, store)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
@@ -277,9 +277,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config)
-  registerA2ARoutes(app, config, store, orchestrator)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
-  registerSlackRoutes(app, config, slack)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
       registerSlackTools(app, tools, connectorFlow)

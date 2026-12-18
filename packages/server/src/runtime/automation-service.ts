@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
 import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
@@ -13,6 +13,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   cronExpression: true,
   timezone: true,
   webhookProvider: true,
+  triggerFilter: true,
   prompt: true,
   harnessId: true,
   blueprintId: true,
@@ -74,20 +75,31 @@ export class AutomationService {
     private readonly scheduler: AutomationScheduler,
   ) {}
 
-  private save(auto: Automation, revision?: string): Promise<Automation | null> {
+  private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
-    if (!botId) return this.store.upsertAutomation(auto, revision)
-    return this.store.withTaskLock(botId, revision ? auto.id : null, async (tx) => {
-      const bot = await tx.getBot(botId)
-      if (!bot || (auto.enabled && !bot.enabled)) {
-        throw serviceError(400, "Choose an available bot.")
+    if (!botId && !previous) return this.store.upsertAutomation(auto)
+    return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
+      // The legacy timezone repair preserves the revision for pending
+      // deliveries. Compare the original zone under the same lock as the edit.
+      if (previous && (await tx.getAutomation(auto.id))?.timezone !== previous.timezone) return null
+      if (botId && !pauseOnly) {
+        const bot = await tx.getBot(botId)
+        if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
+        if (auto.enabled && !bot.enabled) {
+          throw serviceError(400, "Choose an available bot.")
+        }
       }
-      return tx.upsertAutomation(auto, revision)
+      return tx.upsertAutomation(auto, previous?.updatedAt)
     })
   }
 
   nextRun(auto: Automation): string | null {
     return this.scheduler.nextRun(auto.id, auto)
+  }
+
+  webhookUrl(auto: Automation): string | null {
+    if (auto.triggerType !== "webhook" || auto.webhookProvider !== "webhook") return null
+    return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
   async listForUser(ownerId: string): Promise<{
@@ -101,7 +113,9 @@ export class AutomationService {
       this.store.sessionWakes({ userId: ownerId }),
       this.store.listSessions(ownerId),
     ])
-    const automations = all.filter((auto) => auto.ownerId === ownerId)
+    const automations = all
+      .filter((auto) => auto.ownerId === ownerId)
+      .map((auto) => ({ ...auto, webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
       .filter((w) => titles.has(w.sessionId))
@@ -131,15 +145,19 @@ export class AutomationService {
   ): Promise<Automation> {
     const now = new Date().toISOString()
     const fallbackHarness = defaults?.harnessId ?? (await resolveSessionDefaults(this.store, this.config)).harnessId
+    const triggerType = body.triggerType ?? "cron"
+    const webhookProvider = body.webhookProvider ?? null
     const parsed = AutomationSchema.safeParse({
       id: `auto-${randomUUID()}`,
       name: body.name,
       ownerId,
       botId: body.botId ?? null,
-      triggerType: body.triggerType ?? "cron",
+      triggerType,
       cronExpression: body.cronExpression ?? null,
       timezone: body.timezone ?? "UTC",
-      webhookProvider: body.webhookProvider ?? null,
+      webhookProvider,
+      triggerFilter: body.triggerFilter ?? null,
+      webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
@@ -168,22 +186,33 @@ export class AutomationService {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
-    const auto: Automation = { ...current, ...parsed.data, updatedAt: revision }
-    const error = validateAutomationSchedule(auto)
+    const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
+    const triggerFilter = parsed.data.triggerFilter === undefined
+      ? current.triggerFilter
+      : parsed.data.triggerFilter === null
+        ? null
+        : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
+    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
+    const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
+    const auto: Automation = pauseOnly ? merged : {
+      ...merged,
+      webhookToken: needsToken
+        ? (wasWebhook ? current.webhookToken : randomBytes(24).toString("hex"))
+        : null,
+    }
+    const error = pauseOnly ? null : validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
-    const saved = await this.save(auto, current.updatedAt)
+    const saved = await this.save(auto, current, pauseOnly)
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     return saved
   }
 
-  async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
+  async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
     const auto = await this.store.getAutomation(id)
     if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    if (auto.botId && !(await this.store.getBot(auto.botId))?.enabled) {
-      throw serviceError(400, "The selected bot is unavailable. Edit this automation to choose another bot.")
-    }
-    const sessionId = await this.scheduler.trigger(auto)
+    const sessionId = await this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
     return { ok: Boolean(sessionId), sessionId }
   }
 

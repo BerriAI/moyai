@@ -1,5 +1,12 @@
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
+import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
+
+// IANA zone names are plain identifiers, so they can be inlined into the
+// bootstrap SQL below; anything unexpected falls back to UTC.
+function serverTimezone(): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  return /^[A-Za-z0-9_+/-]+$/.test(zone) ? zone : "UTC"
+}
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -102,6 +109,7 @@ export const botsTable = pgTable("bots", {
   avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("moyai"),
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
@@ -121,12 +129,19 @@ export const automationsTable = pgTable("automations", {
   cronExpression: text("cron_expression"),
   timezone: text("timezone").notNull().default("UTC"),
   webhookProvider: text("webhook_provider"),
+  triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
+  webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
   lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastRunSessionId: text("last_run_session_id"),
+  lastRunStatus: text("last_run_status"),
+  lastRunError: text("last_run_error"),
+  lastAttempt: bigint("last_attempt", { mode: "number" }).notNull().default(0),
+  lastStartError: text("last_start_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
@@ -465,6 +480,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
@@ -477,21 +493,50 @@ CREATE TABLE IF NOT EXISTS session_commands (
   cron_expression TEXT,
   timezone TEXT NOT NULL DEFAULT 'UTC',
   webhook_provider TEXT,
+  trigger_filter JSONB,
+  webhook_token TEXT,
   prompt TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
   blueprint_id TEXT NOT NULL DEFAULT 'portable-default',
   max_concurrency INTEGER NOT NULL DEFAULT 1,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   last_run_at TIMESTAMPTZ,
+  last_run_session_id TEXT,
+  last_run_status TEXT,
+  last_run_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
-`ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`,
+// Preserve server-local cron schedules when upgrading directly. Reset the
+// default for new rows in the same transaction.
+`DO $tz$ BEGIN
+  ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT '${serverTimezone()}';
+  ALTER TABLE automations ALTER COLUMN timezone SET DEFAULT 'UTC';
+END $tz$`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_session_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_status TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_error TEXT`,
+`CREATE SEQUENCE IF NOT EXISTS automation_attempt_seq`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_attempt BIGINT NOT NULL DEFAULT 0`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
   changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+// #1334 (3dc0cc28) initially added the column with a UTC default. Only
+// untouched schedules predating that merge can be repaired unambiguously.
+// Preserve the revision so in-flight one-time deliveries remain valid.
+`WITH repaired AS (
+  UPDATE automations SET timezone = '${serverTimezone()}'
+  WHERE trigger_type = 'cron' AND timezone = 'UTC' AND '${serverTimezone()}' <> 'UTC'
+    AND updated_at < TIMESTAMPTZ '2026-12-18 07:02:50+00'
+  RETURNING id
+)
+INSERT INTO schedule_changes (automation_id) SELECT id FROM repaired
+ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `CREATE TABLE IF NOT EXISTS connections (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
