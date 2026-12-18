@@ -143,6 +143,13 @@ async function fixture(
       case "users.conversations": return { ok: true, channels: [
         { id: "C1", name: "dev" }, { id: "C2", name: "private" }, ...controls.channels.values(),
       ] }
+      case "users.list": return { ok: true, members: [
+        { id: "U1", team_id: "T1", name: "moe", real_name: "Moe Berri", profile: { display_name: "moe" } },
+        { id: "U9", team_id: "T1", name: "yassin.h", real_name: "Yassin Hamid", profile: { display_name: "yaz" } },
+        { id: "U8", team_id: "T1", name: "gone", real_name: "Yassin Former", deleted: true },
+        { id: "UB", team_id: "T1", name: "helper", real_name: "Helper", is_bot: true, profile: { display_name: "Yassin Helper" } },
+        { id: "US", team_id: "T2", name: "guest", real_name: "Yassin Guest" },
+      ] }
       case "users.info":
         await controls.lookup()
         return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
@@ -1864,6 +1871,22 @@ test("web turns require explicit, shared channels even with a Slack-like session
   assert.equal(sends[0].thread_ts, undefined)
   controls.unavailable = true
   const failed = await call(5, "list_channels", {})
+  assert.ok(failed.isError)
+  assert.doesNotMatch(JSON.stringify(failed), /private Slack diagnostic/)
+  await complete()
+})
+
+test("find_user resolves local active members by any name without deleted or external accounts", async t => {
+  const { start, call, complete, controls } = await fixture(t)
+  await start()
+  const yassin = JSON.parse((await call(1, "find_user", { query: "Yassin" })).content[0].text)
+  assert.deepEqual(yassin.members, [{ id: "U9", name: "yaz" }, { id: "UB", name: "Yassin Helper", bot: true }])
+  const byHandle = JSON.parse((await call(2, "find_user", { query: "yassin.h" })).content[0].text)
+  assert.deepEqual(byHandle.members, [{ id: "U9", name: "yaz" }])
+  const nobody = JSON.parse((await call(3, "find_user", { query: "zelda" })).content[0].text)
+  assert.deepEqual(nobody.members, [])
+  controls.unavailable = true
+  const failed = await call(4, "find_user", { query: "moe" })
   assert.ok(failed.isError)
   assert.doesNotMatch(JSON.stringify(failed), /private Slack diagnostic/)
   await complete()
