@@ -58,7 +58,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   ))
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", search: "", onSearchChange: noop, onOpenSession: noop }))))
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
   return { window, container, form, render, renderCatalog, submit, startBacklog }
 }
 
@@ -433,21 +433,26 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
 })
 
-test("a failed MCP lookup preserves saved tools until the owner clears Manual", async t => {
-  const { bot, chat } = botChat()
-  const mcpAccess = [{ serverId: "files", tools: ["Files-read"] }, { serverId: "mail", tools: ["Mail-search"] }]
+test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
+  let connected = true
   t.mock.method(globalThis, "fetch", async (path: string) => {
-    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, mcpAccess }] })
-    if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }, { id: "mail", name: "Mail" }] })
-    if (path.endsWith("/tools")) return Response.json({ error: "Connection failed" }, { status: 502 })
-    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    if (path === "/api/bots") return Response.json({ bots: [] })
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }] })
+    return connected ? Response.json({ tools: [{ name: "Files-read" }, { name: "Files-list" }] })
+      : Response.json({ error: "Connection failed" }, { status: 502 })
   })
-  const { container, render } = await sessionView(t)
-  await render(false, chat(bot.ownerId), [], undefined, [], { mentionsEnabled: true })
-  await clickButton(container, "Settings")
-  await clickButton(document, "Tools")
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  await clickButton(document, "Start from scratch")
+  await clickButton(document, "Manual")
   const dialog = document.querySelector('[role="dialog"]')!
-  await act(async () => dialog.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click())
+  const toggle = () => act(async () => dialog.querySelector<HTMLButtonElement>(".bot-connector-heading")!.click())
+  await toggle()
+  await clickButton(dialog, "Select all")
+  await toggle()
+  connected = false
+  await toggle()
   assert.match(dialog.textContent, /Connection failed/)
   assert.doesNotMatch(dialog.textContent, /Unavailable/)
   assert.match(dialog.textContent, /2 tools selected/)

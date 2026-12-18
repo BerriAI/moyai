@@ -1748,8 +1748,14 @@ export class SessionOrchestrator {
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
       : undefined
+    // A resumed harness may only announce removed tools, omitting the ones still selected.
+    const tools = gatewayMcpToken && manual ? JSON.stringify(manual.flatMap(entry => entry.tools)) : undefined
+    const discovery = tools
+      ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
+        + "For connector requests, look up the selected tool with ToolSearch when available."
+      : undefined
     const reply = workspaceReply(source)
-    const connectorHint = [selection, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
+    const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
     let workspacePreparation
