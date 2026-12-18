@@ -429,7 +429,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             if (reply.raw.headersSent) return streamError(safeMessage)
             if (mcp) {
-              return status === 401 ? mcpAuthExpired() : reply.code(status).send({ error: fallback })
+              return reply.code(status).send({ error: fallback })
             }
             if (path.startsWith("/v1/messages")) {
               return reply.code(status).send({
@@ -490,10 +490,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.header("x-accel-buffering", "no").send(stream)
         } catch (err) {
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
-          if (mcp && (err instanceof SignInRequired || err instanceof RenewalUnavailable)) {
+          if (mcp && err instanceof SignInRequired) {
             relaySpan.setAttribute("http.response.status_code", 401)
             endSpan(err)
             return mcpAuthExpired()
+          }
+          if (mcp && err instanceof RenewalUnavailable) {
+            relaySpan.setAttribute("http.response.status_code", err.statusCode)
+            endSpan(err)
+            return reply.code(err.statusCode).header("cache-control", "no-store")
+              .send({ error: err.message, retryable: true })
           }
           endSpan(err)
           if (reply.raw.headersSent && !reply.raw.destroyed) return streamError("The task could not continue after sign-in.")

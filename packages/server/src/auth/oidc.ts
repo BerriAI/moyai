@@ -26,6 +26,18 @@ const JWKS_MIN_REFRESH_MS = 10_000
 const modelRequestPaths = new Set(["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"])
 const geminiModelRequestPath = /^\/v1beta\/models\/[^/:?#]+:streamGenerateContent$/
 
+async function gatewayMcpBearerExpired(response: Response): Promise<boolean> {
+  if (response.status !== 401 || response.headers.has("www-authenticate")) return false
+  const body = await readGatewayErrorText(response.clone().body)
+  try {
+    const error = JSON.parse(body) as { detail?: unknown; error?: { type?: unknown; message?: unknown } } | null
+    return error?.detail === "Token Expired" ||
+      (error?.error?.type === "expired_key" && error.error.message === "Token Expired")
+  } catch {
+    return false
+  }
+}
+
 const random = () => randomBytes(32).toString("base64url")
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
 
@@ -846,20 +858,28 @@ export class OidcLogin implements DelegatedGatewayLogin {
       return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
     }
     const response = await send(grant.tokens.bearerToken)
-    if (response.status !== 401 || !grant.tokens.refreshToken ||
-        init.method !== "POST" || typeof init.body !== "string") return response
+    if (response.status !== 401 || init.method !== "POST" || typeof init.body !== "string") return response
 
-    if (path !== "/mcp") {
-      if (!(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
+    const mcp = path === "/mcp"
+    if (mcp) {
+      if (!(await gatewayMcpBearerExpired(response))) return response
+    } else {
+      if (!grant.tokens.refreshToken || !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
       const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
       if (error.message !== "Token Expired") return response
     }
 
     void response.body?.cancel().catch(() => {})
+    if (!grant.tokens.refreshToken) throw new SignInRequired()
     signal?.throwIfAborted()
     const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
     if (!renewed.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
-    return send(renewed.tokens.bearerToken)
+    const retried = await send(renewed.tokens.bearerToken)
+    if (mcp && await gatewayMcpBearerExpired(retried)) {
+      void retried.body?.cancel().catch(() => {})
+      throw new SignInRequired()
+    }
+    return retried
   }
 
   private async revoke(grant: OidcGrant) {
