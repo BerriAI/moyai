@@ -55,7 +55,7 @@ import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1763,8 +1763,10 @@ export class SessionOrchestrator {
       workspaceInstructions,
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt,
+        // Only on owner-authored turns: follow-up and wake turns don't get the tool.
         session.isBotChat && context?.personal
-          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions so every future chat and task remembers them."
+          && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
+          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
         cloudAccessHint, connectorHint, handoff.prompt,
       ].filter(Boolean).join("\n\n"),

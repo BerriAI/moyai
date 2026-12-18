@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import { delegationAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 
 function fixture() {
   return createServer({
@@ -245,6 +245,7 @@ describe("bot customization and delegation", () => {
       await new Promise(resolve => setTimeout(resolve, 2))
     }
     assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
+    assert.doesNotMatch(payloadSent.prompt, /update_bot_instructions/)
     assert.equal(listed?.statusCode, 200)
     assert.match(listed.body, /"name":"open_pull_request"/)
     assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
@@ -257,7 +258,7 @@ describe("bot customization and delegation", () => {
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0 } })).json().bot
     const prompts: string[] = []
     const listings: string[] = []
-    let saved = ""
+    const saves: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://runner.example.test/turns")
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
@@ -268,18 +269,24 @@ describe("bot customization and delegation", () => {
           headers: { authorization: "Bearer " + turn.delegation!.token, accept: "application/json, text/event-stream" },
           payload,
         })
-        listings.push((await mcp({ id: 1, jsonrpc: "2.0", method: "tools/list", params: {} })).body)
-        saved = (await mcp({ id: 2, jsonrpc: "2.0", method: "tools/call", params: {
-          name: "update_bot_instructions",
-          arguments: { instructions: "Review release notes weekly.", description: "Writes release notes." },
-        } })).body
+        const listing = (await mcp({ id: 1, jsonrpc: "2.0", method: "tools/list", params: {} })).body
+        listings.push(listing)
+        if (listing.includes('"name":"update_bot_instructions"')) {
+          const save = (id: number, args: Record<string, string>) => mcp({ id, jsonrpc: "2.0", method: "tools/call", params: {
+            name: "update_bot_instructions", arguments: args,
+          } })
+          saves.push((await save(2, { instructions: "Review release notes weekly.", replaces: "", description: "Writes release notes." })).body)
+          // A stale replacement must not erase the newer save; retrying with the current text works.
+          saves.push((await save(3, { instructions: "Review changelogs.", replaces: "" })).body)
+          saves.push((await save(4, { instructions: "Review release notes weekly. Lead with breaking changes.", replaces: "Review release notes weekly." })).body)
+        }
       }
       return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
     })
-    const turn = async (userId: string) => {
+    const turn = async (userId: string, operationKey?: string) => {
       const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes" })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey })
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
       }
@@ -288,16 +295,23 @@ describe("bot customization and delegation", () => {
     assert.match(prompts[0], /update_bot_instructions/)
     assert.match(listings[0], /"name":"update_bot_instructions"/)
     assert.doesNotMatch(listings[0], /"name":"delegate_task"/)
-    assert.match(saved, /Saved\./)
+    assert.match(saves[0], /Saved\./)
+    assert.match(saves[1], /changed while you were chatting[\s\S]*Review release notes weekly\./)
+    assert.match(saves[2], /Saved\./)
     const taught = await store.getBot(bot.id)
-    assert.equal(taught?.systemPrompt, "Review release notes weekly.")
+    assert.equal(taught?.systemPrompt, "Review release notes weekly. Lead with breaking changes.")
     assert.equal(taught?.description, "Writes release notes.")
 
-    await turn("sam")
+    // A wake turn carries untrusted event text: no tool and no hint for it.
+    await turn(bot.ownerId, wakePrefix + "scheduled-check")
     assert.doesNotMatch(prompts[1], /update_bot_instructions/)
-    assert.match(prompts[1], /Review release notes weekly\./)
+    assert.doesNotMatch(listings[1], /"name":"update_bot_instructions"/)
+
+    await turn("sam")
+    assert.doesNotMatch(prompts[2], /update_bot_instructions/)
+    assert.match(prompts[2], /Review release notes weekly\. Lead with breaking changes\./)
     // Another user's chat on a chat-only bot gets no delegation server at all.
-    assert.equal(listings.length, 1)
+    assert.equal(listings.length, 2)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

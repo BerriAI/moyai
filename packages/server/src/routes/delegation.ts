@@ -8,7 +8,7 @@ import type { Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
 import { validDelegation } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
@@ -51,25 +51,35 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     // Available only to bot chats with sub-task delegation configured.
     if (parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
       const bot = await store.getBot(parent.botId)
-      // Only the bot's owner may change what the bot remembers.
-      if (bot?.enabled && bot.ownerId === parent.userId) {
+      // Only the bot's owner may change what the bot remembers, and only on turns
+      // the owner authored: wake turns carry untrusted event text.
+      if (bot?.enabled && bot.ownerId === parent.userId && !run.operationKey.startsWith(wakePrefix)) {
         server.registerTool("update_bot_instructions", {
           description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
           inputSchema: {
             instructions: z.string().trim().min(1).max(24_000).describe("The bot's complete standing instructions."),
+            replaces: z.string().max(24_000).describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
             description: z.string().trim().max(240).optional().describe("One-line summary shown in the bot list."),
           },
-        }, async ({ instructions, description }) => {
+        }, async ({ instructions, replaces, description }) => {
           try {
-            const updated = await store.withTaskLock(bot.id, null, async tx => {
+            // Compare-and-swap on the saved text: a concurrent save from Edit bot
+            // or bot setup must not be silently overwritten by an older merge.
+            const result = await store.withTaskLock(bot.id, null, async tx => {
               const existing = await tx.getBot(bot.id)
               if (!existing?.enabled || existing.ownerId !== parent.userId) return null
+              if (existing.systemPrompt !== replaces) return { conflict: existing.systemPrompt }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
               return tx.upsertBot(BotSchema.parse({
                 ...existing, systemPrompt: instructions, ...(description === undefined ? {} : { description }), updatedAt,
               }))
             })
-            if (!updated) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
+            if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
+            if ("conflict" in result) {
+              return { isError: true, content: [{ type: "text", text:
+                "The saved instructions changed while you were chatting. Merge your update into the current instructions below and retry with them as replaces:\n\n" + result.conflict,
+              }] }
+            }
             return { content: [{ type: "text", text: "Saved. Every future chat and task will use these instructions." }] }
           } catch {
             return { isError: true, content: [{ type: "text", text: "Could not save the instructions. Try again." }] }
