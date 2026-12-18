@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation } from "react-router"
 import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -11,18 +12,19 @@ import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
 const settingsTabs = ["General", "Slack", "Automations"] as const
-function returningFromSlack() {
-  const query = new URLSearchParams(window.location.search)
+function returningFromSlack(search: string) {
+  const query = new URLSearchParams(search)
   return query.has("bot_slack") || query.has("bot_slack_error")
 }
 
 export function useBotChatView(botId: string | undefined, revision: string) {
+  const { search } = useLocation()
   const [bot, setBot] = React.useState<Bot>()
   const [activity, setActivity] = React.useState<BotActivity>()
   const [error, setError] = React.useState("")
   const [botError, setBotError] = React.useState("")
   const [loadingMore, setLoadingMore] = React.useState(false)
-  const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack() ? "settings" : null)
+  const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack(search) ? "settings" : null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
   const workPages = React.useRef(1)
@@ -137,7 +139,8 @@ export function BotChatSurface({ model, session, sessions, onOpenSession, onRevi
 function BotSettings({ model, session, sessions, onOpenSession }: {
   model: BotChatView; session: Session; sessions: Session[]; onOpenSession: (id: string) => void
 }) {
-  const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack() ? "Slack" : "General")
+  const { search } = useLocation()
+  const [tab, setTab] = React.useState<typeof settingsTabs[number]>(() => returningFromSlack(search) ? "Slack" : "General")
   const [edit, setEdit] = React.useState(false)
   const [confirm, setConfirm] = React.useState(false)
   const [busy, setBusy] = React.useState(false)

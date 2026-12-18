@@ -10,7 +10,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-async function sessionView(t: TestContext) {
+async function sessionView(t: TestContext, initialPath = "/") {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -39,7 +39,7 @@ async function sessionView(t: TestContext) {
   const noop = () => {}
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(
-    React.createElement(MemoryRouter, null, React.createElement(SessionView, {
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
       key: session?.id,
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
@@ -314,6 +314,34 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   assert.match(container.textContent, /This approval was already handled/)
   await clickButton(container, "Dismiss")
   assert.doesNotMatch(container.textContent, /This approval was already handled/)
+})
+
+test("Slack return opens Settings without focusing the bot composer", async t => {
+  const { bot, chat } = botChat()
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/slack")) return Response.json({ available: true, owner: true, name: "Scout" })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { container, render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
+  await render(false, chat(bot.ownerId))
+  const dialog = document.querySelector('[role="dialog"]')
+  assert.ok(dialog)
+  assert.match(dialog.textContent, /Scout/)
+  assert.notEqual(document.activeElement, container.querySelector("textarea"))
+})
+
+test("a regular parent session still opens its child from the header", async t => {
+  const { bot, chat } = botChat()
+  const parent = { ...chat(bot.ownerId), botId: null, isBotChat: false }
+  const child = { ...parent, id: "child", title: "Child task", parentSessionId: parent.id }
+  const open = t.mock.fn()
+  const { container, render } = await sessionView(t)
+  await render(false, parent, [], undefined, [parent, child], { onSelectSession: open })
+  const children = container.querySelector('[aria-label="Child sessions"]')!
+  assert.ok(children)
+  await clickButton(children, "Child taskReady")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id]])
 })
 
 test("the visible Weekly account brief starter fills a new bot schedule", async t => {

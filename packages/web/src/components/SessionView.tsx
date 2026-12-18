@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
@@ -12,7 +12,7 @@ import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
-import { SessionStatus } from "./SessionStatus"
+import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
@@ -132,9 +132,20 @@ export function SessionView({
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
-  React.useEffect(() => {
-    if (session?.isBotChat && !approvalTarget.active) (editor.current ?? promptRef.current)?.focus()
-  }, [session?.id])
+  const focusOnMount = React.useRef(Boolean(session?.isBotChat && !approvalTarget.active && botChat.view !== "settings"))
+  const focusComposer = React.useCallback((input: Pick<PromptEditor, "focus"> | null) => {
+    if (!input || !focusOnMount.current) return
+    focusOnMount.current = false
+    input.focus()
+  }, [])
+  const setEditor = React.useCallback((input: PromptEditor | null) => {
+    editor.current = input
+    if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
+  }, [approvalTarget.active, botChat.view, focusComposer])
+  const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
+    promptRef.current = input
+    if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
+  }, [approvalTarget.active, botChat.view, focusComposer])
   // The transcript echoes sent messages with a delay, so remember the newest one locally too.
   const sent = React.useRef<{ sessionId?: string; text: string }>(null)
   const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
@@ -247,11 +258,11 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={editor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
+      <PromptInput ref={setEditor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
-    <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
+    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => setDraft({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
@@ -334,6 +345,9 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
+  const childSessions = session.isBotChat ? [] : sessions
+    .filter(item => item.parentSessionId === session.id)
+    .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const isSlack = slack.has(session.id)
   return (
     <div className="conversation">
@@ -375,6 +389,18 @@ export function SessionView({
             }} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
+          {childSessions.length > 0 && <details key={`children-${session.id}`} className="changed-files child-sessions session-activity">
+            <summary><GitBranch size={15} aria-hidden />{childSessions.length} child session{childSessions.length === 1 ? "" : "s"}</summary>
+            <ul aria-label="Child sessions">
+              {childSessions.map(child => <li key={child.id}>
+                <button type="button" onClick={() => onSelectSession(child.id)}>
+                  <span className="session-state" data-status={child.status} aria-hidden />
+                  <span className="session-title">{child.title}</span>
+                  <small>{sessionStatus[child.status]}</small>
+                </button>
+              </li>)}
+            </ul>
+          </details>}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
             <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
             <ul aria-label="Changed files">
