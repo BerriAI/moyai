@@ -54,7 +54,7 @@ export function startScheduleRelay(client: Client, taskQueue: string, store: Pos
       const desired = {
         spec: {
           cronExpressions: scheduleExpressions(auto.cronExpression),
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          timezone: auto.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
         },
         action: {
           type: "startWorkflow" as const, workflowType: scheduledAutomation, taskQueue,

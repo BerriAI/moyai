@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
-import { AutomationSchema, BotSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -187,6 +187,77 @@ describe("automation management", () => {
       remove = true
       await context.scheduler.trigger(auto)
       assert.equal(await context.store.getAutomation(auto.id), null)
+    } finally { await context.close() }
+  })
+
+  it("validates per-automation IANA timezones and schedules using each automation's timezone", async () => {
+    const context = setup()
+    try {
+      const invalid = await context.app.inject({
+        method: "POST",
+        url: "/api/automations",
+        payload: { name: "Bad TZ", prompt: "Check", triggerType: "cron", cronExpression: "0 9 * * *", timezone: "Mars/Olympus" },
+      })
+      assert.equal(invalid.statusCode, 400)
+      assert.match(invalid.json().error, /timezone/i)
+
+      const ny = await context.app.inject({
+        method: "POST",
+        url: "/api/automations",
+        payload: { name: "NY 9am", prompt: "Check NY", triggerType: "cron", cronExpression: "0 9 * * *", timezone: "America/New_York" },
+      })
+      const tokyo = await context.app.inject({
+        method: "POST",
+        url: "/api/automations",
+        payload: { name: "Tokyo 9am", prompt: "Check Tokyo", triggerType: "cron", cronExpression: "0 9 * * *", timezone: "Asia/Tokyo" },
+      })
+      assert.equal(ny.statusCode, 201)
+      assert.equal(tokyo.statusCode, 201)
+      const list = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
+      const nyId = ny.json().automation.id
+      const tokyoId = tokyo.json().automation.id
+      assert.equal(ny.json().automation.timezone, "America/New_York")
+      assert.equal(tokyo.json().automation.timezone, "Asia/Tokyo")
+      assert.ok(list.nextRuns[nyId])
+      assert.ok(list.nextRuns[tokyoId])
+      assert.notEqual(list.nextRuns[nyId], list.nextRuns[tokyoId])
+    } finally { await context.close() }
+  })
+
+  it("lists and cancels owner-scoped live session wakes", async () => {
+    const context = setup()
+    try {
+      await context.store.createSession(SessionSchema.parse({
+        id: "sess-1",
+        userId: "user-dev",
+        title: "Deploy check",
+        harnessId: "claude-code",
+        blueprintId: "portable-default",
+        modelId: "claude-sonnet-4-6",
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        lastActiveAt: timestamp,
+      }))
+      await context.store.saveWake({
+        id: "wake-1",
+        sessionId: "sess-1",
+        userId: "user-dev",
+        teamId: null,
+        originRunId: "run-1",
+        slack: false,
+        prompt: "Follow up on deploy",
+        dueAt: new Date(Date.now() + 300_000).toISOString(),
+        timezone: "UTC",
+      })
+      const listed = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
+      assert.equal(listed.sessionWakes.length, 1)
+      assert.equal(listed.sessionWakes[0].id, "wake-1")
+
+      const cancelled = await context.app.inject({ method: "DELETE", url: "/api/automations/wakes/wake-1" })
+      assert.equal(cancelled.statusCode, 200)
+      assert.equal(cancelled.json().ok, true)
+      const after = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
+      assert.equal(after.sessionWakes.length, 0)
     } finally { await context.close() }
   })
 })

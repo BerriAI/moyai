@@ -14,6 +14,11 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+// The script relay exposes only inference, never the gateway's administration API.
+export const SCRIPT_GATEWAY_PATHS = [
+  "models", "chat/completions", "responses", "messages", "embeddings",
+  "images/generations", "images/edits", "audio/transcriptions",
+]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -31,6 +36,7 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-session-id": z.string().optional(),
   "x-litellm-tags": z.string().optional(),
   "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
@@ -62,12 +68,15 @@ export const imageFailureReasons = {
   transport: "Moyai could not complete the image request to LiteLLM.",
 } as const
 
+export const MAX_IMAGE_REFERENCES = 16
+const encodedImage = z.string().min(1).max(GATEWAY_REQUEST_BYTES)
+
 export const ImageRequestSchema = z.object({
   prompt: z.string().trim().min(1),
   image_model: z.string().trim().min(1).optional(),
   quality: z.enum(["low", "medium", "high"]).optional(),
   // Only the runner reads workspace paths. The relay never fetches a URL.
-  referenceBase64: z.string().min(1).max(GATEWAY_REQUEST_BYTES).optional(),
+  referenceBase64: z.union([encodedImage, z.array(encodedImage).min(1).max(MAX_IMAGE_REFERENCES)]).optional(),
 }).strict()
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
@@ -92,6 +101,7 @@ export const RunnerTurnRequestSchema = z.object({
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
   inputFiles: InputFiles.optional(),
+  uploadToken: z.string().min(1).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
@@ -102,9 +112,12 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
+  workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
+  gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   slackToken: z.string().min(1).optional(),
   // Also emit each completed assistant message, independently of the transcript.
@@ -232,6 +245,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
+  z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),

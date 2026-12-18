@@ -28,6 +28,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly callbackPath: string
   readonly skillsHubUrl?: string
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  readonly gatewayUiRoot?: string
   private readonly key: Buffer
   private readonly gatewayRoot?: string
 
@@ -46,6 +48,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
+      this.mcpConnectUrl = `${this.gatewayRoot}/ui/connect`
+      this.gatewayUiRoot = this.gatewayRoot
     }
   }
 
@@ -56,11 +60,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async begin() { return (await this.login()).begin() }
-  async finish(cookie: string | undefined, state: unknown, code: unknown) { return (await this.login()).finish(cookie, state, code) }
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string) {
+    return (await this.login()).finish(cookie, state, code, previousSession)
+  }
   async identify(cookie?: string) { return (await this.login()).identify(cookie) }
 
-  async logout(cookie?: string) {
-    await (await this.provider.current())?.logout(cookie)
+  async logout(cookie?: string, exceptSession?: string) {
+    await (await this.provider.current())?.logout(cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {
@@ -88,9 +94,15 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
   }
 
-  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
+  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant" | "grantStatus" | "accountForSubject"> = {
     account: (userId, revision, scope) => this.account(userId, revision, scope, "sender"),
     hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, scope, "sender"),
+    grantStatus: async (userId) => (await this.provider.current())?.grantStatus?.(userId),
+    accountForSubject: async (subject) => {
+      const account = await (await this.provider.current())?.accountForSubject?.(subject)
+      if (account) await this.assertActive(account.user)
+      return account
+    },
   }
 
   async account(userId: string, expectedRevision?: string, providerScope?: AccountScope, scope: "account" | "sender" = "account") {
@@ -155,14 +167,19 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
   }
 
+  async connectorRequest(userId: string, path: string, init: RequestInit) {
+    if (this.gateway && (await this.gateway.current())?.method !== "token-exchange") throw new SignInRequired()
+    return this.exchange(userId, path, init)
+  }
+
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
     const login = await this.login()
-    await this.assertActive((await login.account(userId)).user)
-    return login.request(userId, path, init)
+    await this.assertActive((await login.account(userId, revision)).user)
+    return login.request(userId, path, init, revision)
   }
 
   private async assertActive(identity: AuthUser) {

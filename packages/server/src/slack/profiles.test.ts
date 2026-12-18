@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
+import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, parseSlackSignInClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
@@ -207,4 +207,17 @@ test("messages posted before Save still apply their one-tap controls", () => {
   assert.equal(click("moyai_pick_model", pick), undefined)
   assert.equal(click("moyai_pick", { action_id: "pick_agent_2", value: "bad id" }), undefined)
   assert.equal(click("moyai_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
+})
+
+test("a sign-in button press is read only with its prompt and a Slack response URL", () => {
+  const responseUrl = "https://hooks.slack.com/actions/T1/99/abc"
+  const press = (changes: object) => parseSlackSignInClick({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, response_url: responseUrl,
+    actions: [{ type: "button", block_id: "moyai_sign_in:prompt-1", action_id: "sign_in" }], ...changes,
+  })
+  assert.deepEqual(press({}), { teamId: "T1", userId: "U2", nonce: "prompt-1", responseUrl })
+  assert.equal(press({ actions: [{ block_id: "moyai_profile:prompt-1" }] }), undefined)
+  assert.equal(press({ actions: [{ block_id: "moyai_sign_in" }] }), undefined)
+  assert.equal(press({ response_url: "https://evil.example/actions/T1/99/abc" }), undefined)
+  assert.equal(press({ user: undefined }), undefined)
 })

@@ -1,0 +1,142 @@
+{
+  "version": "1.0",
+  "features": {
+    "automations": {
+      "label": "Automations",
+      "description": "Manage standalone scheduled and event-driven automations that spawn a fresh session on each run.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["interactive_user"],
+      "tools": [
+        {
+          "name": "list_automations",
+          "access": "read",
+          "description": "List the owner's standalone automations with schedule, timezone, next run, and last run status."
+        },
+        {
+          "name": "create_automation",
+          "access": "write",
+          "description": "Create a standalone scheduled (five-field cron + IANA timezone) or webhook/Slack automation."
+        },
+        {
+          "name": "update_automation",
+          "access": "write",
+          "description": "Update an automation's name, instructions, schedule, timezone, bot, or pause/resume it."
+        },
+        {
+          "name": "delete_automation",
+          "access": "write",
+          "description": "Delete a standalone automation."
+        },
+        {
+          "name": "run_automation",
+          "access": "write",
+          "description": "Trigger an automation immediately and return the started session ID to verify it works."
+        }
+      ]
+    },
+    "schedules": {
+      "label": "Session Wakes & Watches",
+      "description": "Schedule short-lived follow-ups or GitHub PR watches that resume the current session.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["interactive_user", "bot", "background"],
+      "tools": [
+        {
+          "name": "schedule_task",
+          "access": "write",
+          "description": "Resume this session once (delaySeconds or at) or periodically (cron + timezone)."
+        },
+        {
+          "name": "watch",
+          "access": "write",
+          "description": "Wake this session on trusted collaborator comments or completed CI suites on an open GitHub PR."
+        },
+        {
+          "name": "list_scheduled_tasks",
+          "access": "read",
+          "description": "List pending timers, recurring tasks, and GitHub watches for this session."
+        },
+        {
+          "name": "cancel_scheduled_task",
+          "access": "write",
+          "description": "Cancel a pending timer, recurring task, or watch in this session."
+        },
+        {
+          "name": "goal_create",
+          "access": "write",
+          "description": "Create this session's persistent goal with externally checkable acceptance criteria."
+        },
+        {
+          "name": "goal_update",
+          "access": "write",
+          "description": "Report this session's goal progress, blocker, or completion evidence and schedule the next check."
+        },
+        {
+          "name": "goal_status",
+          "access": "read",
+          "description": "Read this session's persistent goal, if any."
+        }
+      ]
+    },
+    "sessions": {
+      "label": "Session Orchestration",
+      "description": "Create, inspect, read, steer, interrupt, and delete child or owned sessions.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["interactive_user", "bot", "background"],
+      "tools": [
+        {
+          "name": "create_session",
+          "access": "write",
+          "description": "Create an isolated child session with its own sandbox."
+        },
+        {
+          "name": "list_sessions",
+          "access": "read",
+          "description": "List sessions in scope (children, descendants, or all owned)."
+        },
+        {
+          "name": "get_session",
+          "access": "read",
+          "description": "Inspect a session's status, active run, children, and peer ACP endpoint."
+        },
+        {
+          "name": "send_message",
+          "access": "write",
+          "description": "Send instructions to another session or steer an active turn mid-flight."
+        },
+        {
+          "name": "read_session",
+          "access": "read",
+          "description": "Read bounded conversation messages from a session in scope."
+        },
+        {
+          "name": "interrupt_session",
+          "access": "write",
+          "description": "Interrupt an active turn in another session."
+        },
+        {
+          "name": "delete_session",
+          "access": "write",
+          "description": "Delete an idle session in scope."
+        }
+      ]
+    },
+    "bots": {
+      "label": "Bots",
+      "description": "Discover enabled workspace bots and delegate background tasks to them.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["interactive_user", "bot", "background"],
+      "tools": [
+        {
+          "name": "list_bots",
+          "access": "read",
+          "description": "List enabled bots that can accept delegated background tasks."
+        },
+        {
+          "name": "delegate_to_bot",
+          "access": "write",
+          "description": "Start a background child task on an enabled bot whose result reports back."
+        }
+      ]
+    }
+  }
+}

@@ -1,6 +1,6 @@
 import React from "react"
 import { Popover } from "radix-ui"
-import { BookOpen, CornerDownLeft } from "lucide-react"
+import { BookOpen, CornerDownLeft, Target } from "lucide-react"
 import {
   $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode,
   CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, HISTORY_PUSH_TAG, KEY_DOWN_COMMAND,
@@ -26,6 +26,23 @@ function $trigger() {
   const value = node.getTextContent()
   const match = /(?:^|\s)([/@])([\w.-]*)$/.exec(value.slice(0, end))
   if (match) return { symbol: match[1], query: match[2], start: end - match[2].length - 1, end, node }
+}
+
+const SLASH_COMMANDS = [
+  {
+    id: "command:goal",
+    command: "/goal",
+    name: "/goal",
+    description: "Set a goal this session works toward until it's done",
+  },
+] as const
+
+function $insertCommand(command: string, trigger?: ReturnType<typeof $trigger>) {
+  if (trigger) trigger.node.select(trigger.start, trigger.end)
+  const selection = $getSelection()
+  const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd()
+  const prefix = !trigger && /\S$/.test(range.anchor.getNode().getTextContent().slice(0, range.anchor.offset))
+  range.insertText(`${prefix ? " " : ""}${command} `)
 }
 
 function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
@@ -56,6 +73,7 @@ function useConnectors(open: boolean) {
 }
 
 export interface PromptEditor {
+  focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
 }
 
@@ -86,6 +104,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
+    focus: () => editor.focus(),
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)
@@ -103,10 +122,12 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
   const connectors = useConnectors(open && !slash)
   const query = match?.query.toLowerCase() ?? ""
-  const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
+  const commands = slash ? SLASH_COMMANDS.filter(c => c.command.slice(1).includes(query) || c.command.includes(query)) : []
+  const skillItems = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query)) : undefined
+  const items = slash ? [...commands, ...(skillItems ?? [])]
     : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
-  const title = slash ? "Skills" : "Connectors"
+  const title = slash ? "Commands & skills" : "Connectors"
   const more = slash ? page?.more : undefined
   const count = (items?.length ?? 0) + Number(Boolean(more))
   const index = Math.min(active, count - 1)
@@ -144,6 +165,12 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   function choose(position: number) {
     const item = items?.[position]
     if (!item) return more?.()
+    if ("command" in item) {
+      editor.update(() => $insertCommand(item.command, match), { tag: HISTORY_PUSH_TAG })
+      closeMenu()
+      editor.focus()
+      return
+    }
     const ref: MentionRef = "portable" in item
       ? { kind: "skill", skill: SkillRefSchema.parse(item) }
       : { kind: "connector", name: item.name }
@@ -212,7 +239,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
           {items?.map((item, i) => (
             <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}
               key={item.id} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
-              {slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
+              {"command" in item ? <Target size={16} aria-hidden /> : slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
               <span><strong>{item.name}</strong>{item.description && <small>{item.description}</small>}</span>
               {i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>
@@ -220,8 +247,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
           {more && <button type="button" role="option" tabIndex={-1} aria-selected={index === count - 1}
             id={`${id}-${count - 1}`} onMouseMove={() => setActive(count - 1)} onClick={more}>Load more</button>}
         </div>
-        {error ? <p role="alert">Couldn’t load {title.toLowerCase()}. Press Esc to dismiss.</p>
-          : !items || (slash && page?.loading) ? <p role="status">Loading…</p>
+        {error && !commands.length ? <p role="alert">Couldn’t load {title.toLowerCase()}. Press Esc to dismiss.</p>
+          : (!items || (slash && page?.loading)) && !commands.length ? <p role="status">Loading…</p>
           : !count && <p role="status">No matching {title.toLowerCase()}.</p>}
       </Popover.Content>
     </Popover.Portal>

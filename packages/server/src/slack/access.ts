@@ -19,6 +19,7 @@ export interface SlackBinding {
   userId: string
   teamId: string | null
   loginRevision?: string
+  senderRevision?: string
   linkId: string
 }
 
@@ -118,9 +119,10 @@ export class SlackTools {
         : "Use list_channels to find shared channels.",
       !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
       grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. No tag or extra confirmation needed.",
-      grant.nativeReply && "For other destinations use send_message with a channel the owner tagged, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
+      grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
+      "When you have a screenshot, recording, or artifact that proves a UI change or PR, upload it with send_file instead of only describing it.",
     ].filter(Boolean).join(" ")
     return { slackToken: this.box.seal(purpose, grant), instructions }
   }
@@ -155,7 +157,7 @@ export class SlackToolAccess {
 
   async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
-    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
+    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision, senderRevision } = this.binding
     const [run, session, current] = await Promise.all([
       this.store.getRun(this.runId), this.store.getSession(sessionId), this.workspace.current(),
     ])
@@ -166,7 +168,9 @@ export class SlackToolAccess {
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
-    if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
+    if (!profile || profile.linkId !== linkId || (senderRevision === undefined
+      ? profile.loginRevision !== loginRevision
+      : profile.senderRevision !== senderRevision)) throw denied()
     if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
       const speakers = await this.workspace.steering.participants(this.runId)
       if (this.grant.participant) speakers.push(this.grant.participant)
@@ -245,6 +249,30 @@ export class SlackToolAccess {
     return bot
   }
 
+  /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
+  async findUsers(query: string, cursor?: string) {
+    const { bot } = await this.clients()
+    const needle = query.toLowerCase()
+    const members = []
+    let next = cursor
+    // Scan ahead through non-matching directory pages, and return every match
+    // on a scanned page: a capped result would hide people the cursor skips.
+    for (let scanned = 0; scanned < 10; scanned++) {
+      const page = await bot.users.list({ limit: 200, cursor: next })
+      if (!page.ok) throw new WorkspaceError("Couldn’t read the Slack directory.")
+      for (const user of page.members ?? []) {
+        if (!user.id || user.deleted || (user.team_id && user.team_id !== this.binding.workspaceId)) continue
+        const names = [user.profile?.display_name, user.real_name, user.name].filter((name): name is string => Boolean(name))
+        if (!names.some(name => name.toLowerCase().includes(needle))) continue
+        members.push({ id: user.id, name: names[0], ...(user.is_bot ? { bot: true } : {}) })
+      }
+      next = page.response_metadata?.next_cursor || undefined
+      if (!next || members.length) break
+    }
+    await this.validate()
+    return { members, nextCursor: next }
+  }
+
   // A live correction reuses the turn grant but moves the history boundary.
   async historyTarget() {
     const latest = await this.store.latestUserMessage(this.sessionId, this.runId)
@@ -274,13 +302,15 @@ export class SlackToolAccess {
       if (!mentions.length || tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
       throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
-    if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
     if (/^[UW]/.test(channel)) {
+      // DMs stay owner-selected. Channel cross-posts only need an authorized
+      // requester's tag: membership in the target is still required for all.
+      if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
       const users = latest.text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
       if (channel === this.binding.senderId || [...users].some(match => match[1] === channel)) return
       throw new WorkspaceError("Choose the owner or a teammate tagged in their request.", 403)
     }
-    if (!tagged) throw new WorkspaceError("Choose this channel or a channel tagged by the owner.", 403)
+    if (!tagged) throw new WorkspaceError("Choose this channel or a channel tagged in the request.", 403)
   }
 
   async postTarget(target: Partial<Target>) {

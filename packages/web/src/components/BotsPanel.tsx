@@ -1,24 +1,17 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
+import type { MessageFiles } from "../v2-api"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
 import type { Bot, Mention, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
-type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor">
-const TEMPLATES: Array<BotDraft & { id: string }> = [
-  { id: "custom", name: "", description: "", avatarIcon: "moyai", avatarColor: "original", systemPrompt: "" },
-  { id: "engineer", name: "Product Engineer", description: "Build and test a change.", avatarIcon: "fox", avatarColor: "original", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
-  { id: "reviewer", name: "Code Reviewer", description: "Review a pull request for regressions.", avatarIcon: "owl", avatarColor: "original", systemPrompt: "Review changes for correctness, security, and regressions. Read the surrounding code and relevant tests. Prioritize actionable findings with file locations and concrete scenarios. Explain the impact and a practical fix. Avoid style-only feedback unless it prevents a real problem." },
-  { id: "ci", name: "CI Doctor", description: "Diagnose failing checks.", avatarIcon: "frog", avatarColor: "original", systemPrompt: "Investigate failing tests and builds. Reproduce the failure when possible, distinguish flaky tests from regressions, and fix the underlying cause. Keep the change focused, rerun the relevant checks, and report the result with evidence." },
-  { id: "migration", name: "Migration Engineer", description: "Plan and carry out upgrades in small, verifiable steps.", avatarIcon: "penguin", avatarColor: "original", systemPrompt: "Carry out requested code migrations and upgrades. Inventory affected code, identify compatibility risks, and implement changes in small steps. Preserve behavior, update relevant tests and documentation, and verify each step before proceeding." },
-  { id: "docs", name: "Documentation Writer", description: "Keep guides and examples aligned with the code.", avatarIcon: "rabbit", avatarColor: "original", systemPrompt: "Write clear, accurate documentation grounded in the current code. Start with the reader's task, provide runnable examples, and make prerequisites explicit. Check existing conventions and links. Do not invent functionality or claim unverified behavior." },
-]
-
 function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
-  const [draft, setDraft] = React.useState<BotDraft>(bot ?? TEMPLATES[0])
+  const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
   const [busy, setBusy] = React.useState(false)
   const [limit, setLimit] = React.useState(String(bot?.maxChildSessions ?? 5))
   const [enabled, setEnabled] = React.useState(bot?.enabled ?? true)
@@ -29,12 +22,13 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, enabled, maxChildSessions: Number(limit) }
-      const res = bot ? await api.updateBot(bot.id, body) : await api.createBot(body)
+      const res = bot ? await api.updateBot(bot, body) : await api.createBot(body)
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : "New bot"}
+    description={bot ? undefined : "Pick a name and an icon, then tell the bot its job in chat. It remembers."}
     footer={<Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
       {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
     </Button>}>
@@ -45,22 +39,14 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
-      <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
+      {bot && <details className="management-details" open onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
-        {!bot && <Field label="Template">
-          <select defaultValue="custom" onChange={event => {
-            const template = TEMPLATES.find(item => item.id === event.target.value)
-            if (template) setDraft(current => ({ ...template, name: current.name || template.name }))
-          }}>
-            {TEMPLATES.map(item => <option key={item.id} value={item.id}>{item.name || "Custom"}</option>)}
-          </select>
-        </Field>}
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
         <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
           <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
         </Field>
-      </details>
+      </details>}
       {bot && <label className="management-check"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />Enabled</label>}
     </form>
   </ManagementDialog>
@@ -69,9 +55,9 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
 // A lost response can be retried from either composer without starting a second task.
 export function useDelegateTask() {
   const pending = React.useRef<{ prompt: string; key: string } | null>(null)
-  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[]) => {
+  return async (botId: string, prompt: string, parentSessionId?: string, mentions?: Mention[], uploads?: MessageFiles) => {
     if (pending.current?.prompt !== prompt) pending.current = { prompt, key: crypto.randomUUID() }
-    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions)
+    const task = await api.delegateBot(botId, prompt, pending.current.key, parentSessionId, mentions, uploads)
     pending.current = null
     return task.session
   }
@@ -125,10 +111,14 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening }
 }
 
-export function BotsPanel({ accountId, onOpenSession }: { accountId: string | undefined; onOpenSession: (id: string) => void }) {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: {
+  accountId: string | undefined
+  search: string
+  onSearchChange: (search: string) => void
+  onOpenSession: (id: string) => void
+}) {
   const chat = useBotChat(onOpenSession)
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [search, setSearch] = React.useState("")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [editing, setEditing] = React.useState<Bot | "new" | null>(null)
@@ -161,7 +151,7 @@ export function BotsPanel({ accountId, onOpenSession }: { accountId: string | un
       : bots.length === 0 ? <EmptyState icon={BotIcon} title="No bots yet" description="Choose a name and an icon to start chatting." />
       : <>
         <div className="management-toolbar">
-          <SearchField value={search} onChange={setSearch} placeholder="Search bots" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
           <span className="management-count">{filtered.length} {filtered.length === 1 ? "bot" : "bots"}</span>
         </div>
         <div>{filtered.map(bot => <article key={bot.id} className="management-row bot-row">
@@ -287,26 +277,45 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
 }
 
 export function BotSlack({ botId, sessionId }: { botId: string; sessionId: string }) {
+  const routerLocation = useLocation()
+  const routerNavigate = useNavigate()
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(window.location.search).get("bot_slack_error") || "")
+  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
   React.useEffect(() => {
     let active = true
-    const url = new URL(window.location.href)
-    if (url.searchParams.has("bot_slack_error")) {
-      url.searchParams.delete("bot_slack_error")
-      window.history.replaceState(window.history.state, "", url)
+    const params = new URLSearchParams(routerLocation.search)
+    if (params.has("bot_slack_error")) {
+      params.delete("bot_slack_error")
+      const next = params.toString()
+      routerNavigate(
+        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
+        { replace: true },
+      )
     }
     void api.botSlack(botId).then(result => { if (active) setStatus(result) })
       .catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
-  }, [botId])
+  }, [botId, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
+  React.useEffect(() => {
+    // Authorization happens in another tab; pick up the result when the user comes back.
+    if (!status?.available || status.name) return
+    let active = true
+    const refresh = () => void api.botSlack(botId).then(result => { if (active) setStatus(result) }).catch(() => {})
+    window.addEventListener("focus", refresh)
+    return () => { active = false; window.removeEventListener("focus", refresh) }
+  }, [botId, status])
   async function add() {
     setBusy(true)
     try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Moyai first.")
+      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
       const result = await api.addBotToSlack(botId, sessionId)
-      if ("url" in result) window.location.assign(result.url)
+      if ("url" in result) {
+        // Keep this chat (and any draft message) in place while Slack authorizes in a new tab.
+        const popup = window.open(result.url, "_blank")
+        if (popup) popup.opener = null
+        else window.location.assign(result.url)
+      }
       else setStatus({ ...status, name: result.name })
     } catch (e) { setError(errorMessage(e)) }
     finally { setBusy(false) }

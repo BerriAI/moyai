@@ -24,6 +24,7 @@ export type SessionWake = {
   userId: string
   teamId: string | null
   originRunId: string
+  connectorId?: string
   slack: false | { linkId: string; senderId: string }
   prompt: string
   dueAt: string | null
@@ -35,7 +36,7 @@ export type SessionWake = {
   /** Set on ticks the GoalManager owns; schedule_task never writes it. */
   goalId?: string
 }
-export type WakeQuery = { sessionId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
+export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
 function nextTime(expression: string, timezone: string, now: Date) {
   if (expression.split(/\s+/).length !== 5) throw new Error("Use a five-field cron expression.")
