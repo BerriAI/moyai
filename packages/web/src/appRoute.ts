@@ -81,7 +81,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
   return defaultRoute("sessions")
 }
 
-const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack_error", "local", "signin"] as const
+const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
 type ReturnParam = typeof returnParams[number]
 
 export function appRouteUrl(

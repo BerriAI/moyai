@@ -71,7 +71,7 @@ async function postRefusal(
     if (!current || current.status === "archived" || current.botId !== session.botId) return "session_changed"
     const grant = await workspace.managed.authorize(current, source)
     if (!grant || grant.installation !== installation) return "conversation_unlinked"
-    await checkMembership(grant.client, target.channel, target.senderId)
+    if (source.delivery !== "dm") await checkMembership(grant.client, target.channel, target.senderId)
     return
   }
   const thread = await workspace.threadFor(session)

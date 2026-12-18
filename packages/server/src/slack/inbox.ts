@@ -98,11 +98,13 @@ export class SlackInbox {
     if (!waitingForMention) this.process(key, ticket, "received")
   }
 
-  async starting(installation: string, channel: string, threadTs: string) {
-    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${channel}:`)
+  async starting(installation: string, channel: string, threadTs: string, managed?: { botId: string; userId: string }) {
+    const room = managed ? `${managed.botId}:${channel}` : channel
+    const pending = await this.store.listGatewayGrants(`${prefix}${installation}:${room}:`)
     return pending.some(row => {
       const ticket = this.box.open<Ticket>(row.key, row.encrypted)
       return !ticket?.waitingForLink && ticket?.request.isMention && ticket.request.threadTs === threadTs
+        && (!managed || ticket.request.userId === managed.userId)
     })
   }
 

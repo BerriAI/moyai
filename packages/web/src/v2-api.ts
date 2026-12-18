@@ -4,6 +4,9 @@ import type {
   Blueprint,
   Bot,
   BotActivity,
+  BotSlackAccess,
+  BotSlackOption,
+  BotSlackStatus,
   Connection,
   ComputerAction,
   ComputerState,
@@ -296,9 +299,15 @@ export const api = {
       body: JSON.stringify({ approved }),
     }),
 
-  botSlack: (id: string) => req<{ available: boolean; owner?: boolean; name?: string | null }>(`/api/bots/${encodeURIComponent(id)}/slack`),
-  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string }>(
-    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
+  botSlack: (id: string) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack`),
+  addBotToSlack: (id: string, sessionId: string, action: "authorize" | "install", name?: string) => req<{ url: string } | { name: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId, action, name }) }),
+  botSlackChoices: (id: string, kind: "channels" | "members") =>
+    req<BotSlackOption[]>(`/api/bots/${encodeURIComponent(id)}/slack/choices?kind=${kind}`),
+  saveBotSlackAccess: (id: string, access: BotSlackAccess) => req<BotSlackAccess>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
+  joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
+    `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   botActivity: (id: string, offset: number, limit: number) =>
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),

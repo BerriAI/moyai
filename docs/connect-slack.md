@@ -7,3 +7,14 @@ Install the Moyai bot in your Slack workspace. You need a Moyai admin who can in
 3. For an existing Slack app, open **Interactivity & Shortcuts** and enable **Interactivity**. Set both **Request URL** and **Options Load URL** to Moyai’s public HTTPS address followed by `/hooks/slack/interactive`. Save your changes. New apps created through Moyai already have both URLs.
 4. Invite the bot to a channel and @mention it with a task. Follow the account-link prompt if needed, then check the thread for a reply. Agent prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking.
 5. In that thread, send `@Moyai !model` and type a provider or model name in the menu. Choose a result and tap **Save** to use it on the next turn. Use `@Moyai !agent` to search agents. To try profile search, save your current settings with `@Moyai !profile save fast`, then send `@Moyai !profile` and search for `fast`. If menus stay empty, check **Options Load URL**. If **Save** fails, check **Request URL**.
+
+## Install an individual bot
+
+In the workspace app’s **OAuth & Permissions**, check both redirect URLs in step 2 and the `app_configurations:write` and `managed_apps:install` user token scopes. If Slack prompts for a reinstall after a scope change, have an admin complete it.
+
+1. Open a bot you own and go to **Settings → Slack**. Link your Slack profile and choose **Authorize**. You can reuse that authorization for your other bots in this workspace.
+2. Choose **Add to Slack**. For an older mention-only install, choose **Update app** to enable DMs, thread replies and channel selection on the existing app.
+3. Use **Select channels** to approve and join public channels in this workspace. Use `/invite` in Slack for private channels. **Allowed channels** controls future joins.
+4. Choose the Slack members who can use this bot. Each person links their own Moyai account. This grants access in Slack only. Set **Who can message** to **Only me** to pause sharing.
+
+An authorized member can DM the bot or @mention it in a channel. Replies in the same channel thread continue that member’s conversation. Other channel members can see answers posted in the thread.

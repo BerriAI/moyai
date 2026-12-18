@@ -1,18 +1,20 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
+import { CalendarClock, CheckCircle2, ClipboardList, Plus, Settings, Slack, Wrench } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
-import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
+import { BotEditor, BotTaskDialog } from "./BotsPanel"
+import { BotSlack } from "./BotSlack"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
 const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
@@ -180,9 +182,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
           onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
       </>}>
-      {owner && <div className="management-filters" role="group" aria-label="Bot settings">
-        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label =>
-          <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
+      {owner && <div className="management-filters bot-settings-tabs" role="group" aria-label="Bot settings">
+        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label => {
+          const Icon = settingsIcons[label]
+          return <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}><Icon size={16} />{label}</button>
+        })}
       </div>}
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
@@ -210,7 +214,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         </div> : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
-        </div> : activeTab === "Slack" ? <BotSlack botId={bot.id} sessionId={session.id} owner={owner} />
+        </div> : activeTab === "Slack" ? <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
     {edit && bot && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}

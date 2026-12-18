@@ -3,6 +3,32 @@ import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
+export const BotSlackAccess = z.object({
+  revision: z.string().uuid().nullable(),
+  audience: z.enum(["owner", "shared"]),
+  members: z.array(z.string().regex(/^[UW][A-Z0-9]{1,31}$/)).max(200),
+  allowedChannels: z.array(z.string().regex(/^C[A-Z0-9]{1,31}$/)).max(200),
+}).strict()
+export type BotSlackAccess = z.infer<typeof BotSlackAccess>
+export interface BotSlackStatus {
+  available: boolean
+  workspace?: string
+  workspaceId?: string
+  redirectUrl?: string
+  linked?: boolean
+  authorized?: boolean
+  owner?: boolean
+  name?: string | null
+  needsUpdate?: boolean
+  hasJoined?: boolean
+  access?: BotSlackAccess
+}
+export interface BotSlackOption {
+  id: string
+  name: string
+  joined?: boolean
+}
+
 /** The redirect URL bot installs use, derived from the workspace app's admin redirect URL. */
 export function slackBotRedirectUrl(redirectUrl: string) {
   return redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)

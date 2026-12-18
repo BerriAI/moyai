@@ -4,7 +4,7 @@ import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type 
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
-import { ManagedApps } from "./managed.js"
+import { ManagedApps, managedConversation } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
@@ -824,7 +824,8 @@ export class SlackWorkspace {
     const next = resume ? "I’ll pick up your latest request."
       : admission && message.text.trim() ? "Send your command again in Slack." : "Then mention me with a task."
     try {
-      await this.deliverEphemeral(botToken, target,
+      const deliver = request.direct ? this.deliver : this.deliverEphemeral
+      await deliver(botToken, target,
         `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
     } catch (error) {
       const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
@@ -1014,11 +1015,13 @@ export class SlackWorkspace {
     }
     let botUserId = settings.botUserId
     if (managedBotId) {
-      if (!verified || !isMention || channelType === "im") return filter("not_mention_or_dm")
+      if (!verified || (isMention && channelType === "im")) return filter("not_mention_or_dm")
       if (event.subtype) return filter("unsupported_subtype")
       const app = await this.managed.get(settings.installation, managedBotId)
       if (!app?.botToken || !app.botUserId || app.appId !== payload.api_app_id
-        || typeof event.text !== "string" || !event.text.includes(`<@${app.botUserId}>`)) return filter("managed_app_mismatch")
+        || typeof event.text !== "string" || typeof event.channel !== "string"
+        || isDirectMessage !== event.channel.startsWith("D")
+        || (isMention ? !event.text.includes(`<@${app.botUserId}>`) : !app.messagesEnabled)) return filter("managed_app_mismatch")
       botUserId = app.botUserId
     }
     const files = managedBotId ? [] : slackFiles(event.files)
@@ -1067,10 +1070,20 @@ export class SlackWorkspace {
       if (!threadTs) return filter("invalid_event")
       // Leave unrelated channel traffic out of the inbox. A starting mention
       // can still be waiting on another replica before its binding exists.
-      if (!await this.inbox.starting(settings.installation, channel, threadTs)
-        && !await this.threads.owner(settings.installation, channel, threadTs)) return filter("unowned_thread")
+      if (managedBotId) {
+        // An unrelated reply must never enter this bot's inbox, even if the
+        // workspace app or another managed app is active in the same thread.
+        const sender = await this.messages.profile(settings.installation, userId)
+        if (!sender) return filter("unowned_thread")
+        const conversation = managedConversation(managedBotId, channel, threadTs)
+        if (!await this.messages.conversationSession(settings.installation, userId, sender.account.userId, conversation)
+          && !await this.inbox.starting(settings.installation, channel, threadTs, { botId: managedBotId, userId })) {
+          return filter("unowned_thread")
+        }
+      } else if (!await this.inbox.starting(settings.installation, channel, threadTs)
+          && !await this.threads.owner(settings.installation, channel, threadTs)) return filter("unowned_thread")
     }
-    const waitingForMention = isChannelReply && await this.steering.ignoresReply(request)
+    const waitingForMention = !managedBotId && isChannelReply && await this.steering.ignoresReply(request)
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
@@ -1131,7 +1144,7 @@ export class SlackWorkspace {
         ? "installation_changed"
         : admission && !await admission.current()
           ? admission.invalidReason() ?? "lease_lost"
-          : isChannelReply && await this.steering.ignoresReply(request) ? "thread_muted" : undefined
+          : !request.managedBotId && isChannelReply && await this.steering.ignoresReply(request) ? "thread_muted" : undefined
       blocker ??= reason
       return !reason
     }
@@ -1142,22 +1155,31 @@ export class SlackWorkspace {
         nativeReply: true, managedBotId: request.managedBotId,
       })
     }
-    if (request.managedBotId && threadTs) {
+    if (request.managedBotId) {
       const { installation, workspaceId } = settings
       const id = request.managedBotId
       const bot = await this.store.getBot(id)
       const app = await this.managed.get(installation, id)
-      if (!bot?.enabled || !workspaceId || !app?.botToken || !app.botUserId) {
+      if (!bot?.enabled || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")
       }
       const token = app.botToken
       const result = await this.messages.handle(installation, {
-        source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
+        source: {
+          kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: app.botUserId,
+          ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }),
+        },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
-        sender: { id: userId }, message, conversation: { id: `${id}/${channel}/${threadTs}` },
-        route: async owner => owner.account.userId !== bot.ownerId ? undefined : ({ owner, openingSettings: async () => ({
-          botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
-        }) }),
+        sender: { id: userId }, message, conversation: { id: managedConversation(id, channel, threadTs) },
+        followUpOnly: isChannelReply,
+        route: async owner => {
+          if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
+            return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
+          }
+          return { owner, openingSettings: async () => ({
+            botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
+          }) }
+        },
         onQueued,
         notifyTurn: async (runId, notice) => {
           if (notice !== "started") await this.notices.notify(runId, notice)
@@ -1165,8 +1187,8 @@ export class SlackWorkspace {
         isCurrentInstallation,
         offerProfileLink: () => offerProfileLink(workspaceId, token),
         reserveSignIn,
-      }, false)
-      await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text))
+      }, direct)
+      await complete(result, response => this.notifyRequester(installation, target, response, undefined, id))
       return
     }
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel

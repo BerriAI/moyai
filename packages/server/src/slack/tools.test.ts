@@ -46,6 +46,8 @@ async function fixture(
   const sends: Record<string, unknown>[] = []
   const controls = {
     manifests: [] as unknown[],
+    updatedApps: [] as unknown[],
+    joined: [] as unknown[],
     managedApproval: false,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
@@ -136,6 +138,16 @@ async function fixture(
       case "apps.manifest.create":
         controls.manifests.push(args.manifest)
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
+      case "apps.manifest.update":
+        controls.updatedApps.push(args.app_id)
+        return { ok: true, app_id: args.app_id }
+      case "conversations.join":
+        controls.joined.push(args.channel)
+        return { ok: true, channel: { id: args.channel } }
+      case "conversations.list": return { ok: true, channels: [
+        { id: "C1", name: "dev", is_member: true }, { id: "C3", name: "docs", is_member: false },
+        { id: "C4", name: "private", is_private: true }, { id: "C5", name: "external", is_shared: true },
+      ] }
       case "apps.managedInstall":
         await controls.beforeInstall?.()
         if (controls.managedApproval) throw new WebAPIPlatformError({ ok: false, error: "app_approval_request_eligible" })
@@ -2346,8 +2358,11 @@ test("managed bot installation and signed mentions keep public threads separate 
     settings: { event_subscriptions: { bot_events: string[] } }
     oauth_config: { scopes: { bot: string[] } }
   }
-  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read"])
-  assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention"])
+  assert.deepEqual(manifest.oauth_config.scopes.bot, [
+    "app_mentions:read", "chat:write", "channels:read", "groups:read", "channels:join",
+    "im:history", "channels:history", "groups:history",
+  ])
+  assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention", "message.im", "message.channels", "message.groups"])
   const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
     const payload = JSON.stringify({
       type: "event_callback", api_app_id: appId, team_id: "T1",
@@ -2437,4 +2452,114 @@ test("managed bot installation and signed mentions keep public threads separate 
   await workspace.recover()
   await workspace.recover()
   assert.deepEqual(notices.slice(before), ["Done."])
+})
+
+test("authorizing separately, upgrading a managed install, and joining approved channels", async t => {
+  const { store, workspace, sessions, controls } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-af01", name: "Docs", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const managed = workspace.managed
+  const auth = await managed.start(owner, bot.id, chat.id, "authorize")
+  assert.ok("url" in auth)
+  const params = new URL(auth.url).searchParams
+  assert.equal(params.get("redirect_uri"), "https://moyai.example/api/integrations/slack/bots/callback")
+  await managed.complete(owner, "example", params.get("state")!, auth.cookie)
+  assert.equal((await managed.status(owner, bot.id)).authorized, true)
+  assert.equal(controls.manifests.length, 0)
+  const key = `slack:managed:${(await workspace.current())!.installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    appId: "A42", botToken: "legacy", signingSecret: "existing", botUserId: "U42", name: bot.name,
+  }))
+  assert.equal((await managed.status(owner, bot.id)).needsUpdate, true)
+  await managed.start(owner, bot.id, chat.id, "install")
+  assert.deepEqual(controls.updatedApps, ["A42"])
+  assert.equal((await managed.status(owner, bot.id)).needsUpdate, false)
+  assert.deepEqual(await managed.choices(owner, bot.id, "channels"), [
+    { id: "C1", name: "dev", joined: true }, { id: "C3", name: "docs", joined: false },
+  ])
+  assert.deepEqual((await managed.choices(owner, bot.id, "members")).map(user => user.id), ["U1", "U9"])
+  await assert.rejects(managed.join(owner, bot.id, "C3"), /Allow this channel/)
+  const access = { ...(await managed.status(owner, bot.id)).access!, allowedChannels: ["C3", "C4", "C5"] }
+  await assert.rejects(managed.saveAccess({ ...owner, id: "other" }, bot.id, access), /unavailable/)
+  await managed.saveAccess(owner, bot.id, access)
+  await assert.rejects(managed.saveAccess(owner, bot.id, access), /changed/)
+  controls.channels.set("C5", { is_ext_shared: true })
+  await assert.rejects(managed.join(owner, bot.id, "C4"), /public channel/)
+  await assert.rejects(managed.join(owner, bot.id, "C5"), /public channel/)
+  await managed.join(owner, bot.id, "C3")
+  assert.deepEqual(controls.joined, ["C3"])
+  await managed.start(owner, bot.id, chat.id, "install", "Docs Helper")
+  const status = await managed.status(owner, bot.id)
+  assert.equal(status.name, "Docs Helper")
+  assert.equal(status.hasJoined, true)
+  assert.deepEqual(status.access?.allowedChannels, access.allowedChannels)
+  assert.equal(controls.manifests.length, 0)
+})
+
+test("managed DMs and thread follow-ups belong to the shared sender and honor revocation", async t => {
+  const { store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-aaa1", name: "Docs", ownerId: owner.id, harnessId: "codex",
+    systemPrompt: "Explain the docs.", createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const managed = workspace.managed
+  const auth = await managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  const settings = (await workspace.current())!
+  const event = { type: "message", channel_type: "im", user: "U3", channel: "D3", ts: "1800.101", text: "link" }
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", event })
+  await workspace.messages.link(settings.installation, notices.pop()!.split("`")[1], { id: "teammate", teamId: "team" }, false)
+  controls.teammate = true
+  controls.stream = [{ type: "message", text: "Answer." }, { type: "complete", text: "Answer." }]
+  async function send(changes: Partial<typeof event> & { thread_ts?: string }) {
+    await workspace.handleEvent({
+      type: "event_callback", team_id: "T1", api_app_id: "A42", event: { ...event, text: "Check docs", ...changes },
+    }, settings, bot.id)
+  }
+  await send({ ts: "1800.102" })
+  for (let i = 0; i < 100 && !notices.length; i++) await delay(5)
+  assert.match(notices.pop()!, /share this bot/)
+  assert.equal(turns.length, 0)
+  const current = (await managed.status(owner, bot.id)).access!
+  const shared = await managed.saveAccess(owner, bot.id, { ...current, members: ["U3"] })
+  await send({ ts: "1800.103" })
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  assert.equal(turns.length, 1)
+  const dm = (await store.getSession(turns[0].sessionId))!
+  assert.equal(dm.userId, "teammate")
+  assert.equal(dm.botId, bot.id)
+  assert.notEqual(dm.id, chat.id)
+  assert.ok(turns[0].prompt.includes("direct message"))
+  assert.ok(turns[0].prompt.includes(bot.systemPrompt))
+  assert.equal(turns[0].slackToken, undefined)
+  assert.equal(turns[0].hindsight, undefined)
+  const revoked = await managed.saveAccess(owner, bot.id, { ...shared, audience: "owner" })
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [])
+  await managed.saveAccess(owner, bot.id, { ...revoked, audience: "shared" })
+  await send({ ts: "1800.104" })
+  for (let i = 0; i < 100 && !notices.length; i++) await delay(5)
+  assert.deepEqual(notices, ["Answer."])
+  assert.equal(turns[1].sessionId, dm.id)
+  const room = { channel: "C1", channel_type: "channel", thread_ts: "1800.200" }
+  await send({ ...room, ts: "1800.201" })
+  await send({ ...room, type: "app_mention", ts: "1800.202", text: "<@U42> Help" })
+  for (let i = 0; i < 100 && notices.length < 2; i++) await delay(5)
+  await send({ ...room, ts: "1800.203", user: "U2" })
+  await send({ ...room, ts: "1800.204" })
+  for (let i = 0; i < 100 && notices.length < 3; i++) await delay(5)
+  assert.equal(turns.length, 4)
+  assert.notEqual(turns[2].sessionId, dm.id)
+  assert.equal(turns[2].sessionId, turns[3].sessionId)
+  assert.deepEqual(notices, ["Answer.", "Answer.", "Answer."])
 })
