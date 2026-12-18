@@ -19,7 +19,7 @@ interface McpContext {
   tools(id: string): Promise<readonly unknown[]>
 }
 
-async function permissions(send: Send, mcp: McpContext) {
+export async function gatewayPermissions(send: Send, mcp: Omit<McpContext, "tools">) {
   // The lightweight admin response omits the gateway-wide key list. We only
   // need the signed-in user row, never the installed LiteAdmin tool catalog.
   const signal = AbortSignal.timeout(5000)
@@ -64,7 +64,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
   const input = request.safeParse(body)
   if (!input.success) return reply.code(400).send({ error: "Invalid management action." })
   try {
-    const allowed = await permissions(send, mcp)
+    const allowed = await gatewayPermissions(send, mcp)
     if (!allowed) return reply.code(403).send({ error: "Gateway permissions unavailable." })
     if (input.data.group === "discover") return allowed
     const { group, operation } = input.data
