@@ -28,7 +28,20 @@ export type RunStatus = z.infer<typeof RunStatusSchema>
 export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied", "expired"])
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
 
-export type SessionFolder = { id: string; name: string }
+export const BoardStageSchema = z.enum(["backlog", "in_progress", "needs_input", "in_review", "done"])
+export type BoardStage = z.infer<typeof BoardStageSchema>
+export const ManualBoardStageSchema = z.enum(["backlog", "in_review", "done"])
+export type ManualBoardStage = z.infer<typeof ManualBoardStageSchema>
+
+export const SessionPullRequestSummarySchema = z.object({
+  repository: z.string(),
+  prNumber: z.number().int(),
+  branch: z.string(),
+  status: z.string(),
+})
+export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummarySchema>
+
+export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
 export const SessionSchema = z.object({
   id: z.string(),
@@ -51,6 +64,9 @@ export const SessionSchema = z.object({
   modelId: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
+  boardStage: BoardStageSchema.nullable().optional(),
+  pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
+  backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
@@ -144,6 +160,7 @@ export const CreateSessionInputSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
   folderId: z.string().nullable().optional(),
+  boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
