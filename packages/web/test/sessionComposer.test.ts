@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -37,7 +37,8 @@ async function sessionView(t: TestContext) {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [], hasRuns = false) => act(() => root.render(
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
+    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(
     React.createElement(MemoryRouter, null, React.createElement(SessionView, {
       key: session?.id,
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
@@ -45,12 +46,12 @@ async function sessionView(t: TestContext) {
       selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
       onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
       onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
-      hasRuns, onStartBacklog: startBacklog,
+      hasRuns: false, onStartBacklog: startBacklog,
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
+      ...overrides,
     })),
   ))
-
   const form = () => container.querySelector("form.composer")!
   return { window, container, form, render, submit, startBacklog }
 }
@@ -230,7 +231,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   await act(async () => start()!.click())
   assert.deepEqual(startBacklog.mock.calls.map(call => call.arguments[0]), [draft, draft])
   assert.equal(submit.mock.callCount(), 0)
-  await render(false, session, [], undefined, [], true)
+  await render(false, session, [], undefined, [], { hasRuns: true })
   assert.equal(banner(), null)
   await render(false, { ...session, latestEventSeq: 1 })
   assert.equal(banner(), null)
@@ -255,8 +256,8 @@ function clickButton(container: ParentNode, text: string) {
 test("refreshing loaded bot work keeps older tasks and updates their status", async t => {
   const { bot, chat } = botChat()
   const session = chat(bot.ownerId)
-  const work = Array.from({ length: 31 }, (_, index) => ({
-    id: `task-${index}`, title: index === 30 ? "Older task" : `Task ${index}`,
+  const work = Array.from({ length: 61 }, (_, index) => ({
+    id: `task-${index}`, title: index === 59 ? "Older task" : `Task ${index}`,
     status: "running", automationId: null, updatedAt: bot.updatedAt,
   }))
   t.mock.method(globalThis, "fetch", async (path: string) => {
@@ -271,9 +272,48 @@ test("refreshing loaded bot work keeps older tasks and updates their status", as
   assert.doesNotMatch(container.textContent, /Older task/)
   await clickButton(container, "Load more")
   assert.match(container.textContent, /Older taskWorking/)
-  work[30].status = "completed"
+  work[59].status = "completed"
+  work.unshift({ ...work[0], id: "new-task", title: "Newly started task" })
   await render(false, session, [], undefined, [session])
   assert.match(container.textContent, /Older taskDone/)
+  assert.match(container.textContent, /Newly started task/)
+  assert.doesNotMatch(container.textContent, /Task 60/)
+})
+
+test("Needs you opens from Workspace and routes an approval only for the review action", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), botPersonalTools: true, sandboxId: "sandbox" }
+  const child = { ...session, id: "task", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: child.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.includes("/activity")) return Response.json({ work: [], workCount: 0, pendingApprovals: [
+      { id: approval.id, sessionId: child.id, sessionTitle: "Child task", summary: approval.summary, createdAt: approval.createdAt },
+    ] })
+    return Response.json({ repositories: [], approvals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const open = t.mock.fn()
+  await render(false, session, [], undefined, [], { onSelectSession: open })
+  await clickButton(container, "Workspace")
+  assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
+  await clickButton(container, "Needs you1")
+  assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
+  await clickButton(container, "Review approval")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id, approval.id]])
+  await render(false, child, [], undefined, [], { approvals: [approval] })
+  assert.notEqual(document.activeElement?.id, "approval-ask")
+  await render(false, session)
+  await render(false, child, [], undefined, [], { initialApprovalId: approval.id, approvals: [approval] })
+  assert.equal(document.activeElement?.id, "approval-ask")
+  await render(false, session)
+  await render(false, child, [], undefined, [], { initialApprovalId: approval.id })
+  assert.match(container.textContent, /This approval was already handled/)
+  await clickButton(container, "Dismiss")
+  assert.doesNotMatch(container.textContent, /This approval was already handled/)
 })
 
 test("the visible Weekly account brief starter fills a new bot schedule", async t => {

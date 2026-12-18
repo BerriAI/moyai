@@ -50,6 +50,7 @@ async function botActivity(store: Store, userId: string, botId: string, offset: 
     for (const child of children.get(session.id) ?? []) pending.push(child)
   }
   const work = sessions.filter(session => !session.isBotChat && members.has(session.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   const page = work.slice(offset, offset + limit)
   const [statuses, approvals] = await Promise.all([
     store.latestRunStatuses(page.map(session => session.id)),
