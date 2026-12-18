@@ -398,7 +398,8 @@ describe("accounts, roles and settings", () => {
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
     const configure = (url: string) => call("PUT", settings, admin, { url, method: "personal-key" })
     assert.equal((await configure(gatewayUrl)).statusCode, 200)
-    const { revision } = (await call("GET", path, member)).json()
+    const currentRevision = async () => (await call("GET", path, member)).json().revision
+    let revision = await currentRevision()
     const save = (token: string) => call("PUT", path, member, { action: "save", token, revision })
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
     for (const url of ["/api/skills", "/api/integrations/mcps"]) {
@@ -424,7 +425,11 @@ describe("accounts, roles and settings", () => {
     restricted = true
     assert.equal((await discover()).statusCode, 403)
     assert.ok(last === "Bearer " + first)
+    revision = await currentRevision()
     assert.equal((await save(second)).statusCode, 200)
+    assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 409)
+    assert.equal((await save(first)).statusCode, 409)
+    revision = await currentRevision()
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
     assert.ok(String(last) === "Bearer " + second)
@@ -434,14 +439,15 @@ describe("accounts, roles and settings", () => {
     }
     assert.equal((await save(first)).statusCode, 409)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
-    await save(first)
+    revision = await currentRevision()
+    assert.equal((await save(first)).statusCode, 200)
+    revision = await currentRevision()
     await configure(nextGatewayUrl)
     assert.equal((await save(second)).statusCode, 409)
     assert.equal((await call("GET", path, member)).json().connected, false)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
     assert.equal((await call("DELETE", "/api/admin/users/" + user.id, admin)).statusCode, 200)
     assert.equal(await store.getGatewayGrant("personal-gateway:" + user.id), null)
-
   })
 
   it("configures a service account gateway without deployment values and never exposes the token", async (t) => {
