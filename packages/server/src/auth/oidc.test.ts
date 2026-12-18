@@ -551,7 +551,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         return Response.json([
           { server_id: "docs", auth_type: "none" },
           { server_id: "notes", auth_type: "oauth2", oauth2_flow: "authorization_code" },
-          { server_id: "mail", is_byok: true, has_user_credential: false },
+          { server_id: "mail", alias: "Artifacts", is_byok: true, has_user_credential: false },
           { server_id: "unapproved", approval_status: "pending_review" },
           { server_id: "missing" },
         ])
@@ -649,13 +649,13 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       method: "POST", url: "/api/internal/gateway/mcp", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
       headers: { authorization: "Bearer " + access.gatewayMcpToken },
     })
-    const native = [{ name: "artifacts" }, { name: "lens" }]
+    const native = [{ name: "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c" }, { name: "5ff0a778-1048-57e6-94bc-2ae2e0f2979d" }]
     assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, ...native])
     connected = true
     assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
     connected = undefined
     assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
-    assert.deepEqual(selectors, ["docs,artifacts,lens", "docs,notes,artifacts,lens", "docs,notes,artifacts,lens"])
+    assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }

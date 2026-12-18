@@ -132,6 +132,10 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
   return undefined
 }
 
+// Public LiteLLM constants ARTIFACTS_MCP_ID and LENS_MCP_ID. Unlike the
+// display names, these selectors do not match ordinary aliases such as "Lens".
+const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
+
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
   if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
   const { chat: _, ...policy } = model
@@ -417,10 +421,9 @@ export class LiteLLMGateway {
     // Preserve the gateway's aggregate endpoint (including built-ins) when
     // there is nothing to exclude. An empty header would select every server.
     if (ready.size === servers.length) return undefined
-    // Native tools may be absent from the registry. Keep them eligible for
-    // aggregate discovery only, without reselecting a disabled namesake.
-    for (const name of ["artifacts", "lens"]) {
-      if (!servers.some(server => server.name === name || server.id === name)) ready.add(name)
+    // Native servers can be absent from the registry. Only add them for aggregate discovery.
+    for (const id of nativeServerIds) {
+      if (!missing.has(id) && !servers.some(server => server.name.toLowerCase() === id || server.id.toLowerCase() === id)) ready.add(id)
     }
     return [...ready].join(",")
   }

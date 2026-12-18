@@ -143,7 +143,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
         const response = await this.gateway.request({ ...connection, token: personal.token }, path, init, onUpstreamRequest)
         if (response.status === 401) {
           await response.body?.cancel()
-          throw new AccountError("Your virtual key was rejected. Replace it in Settings → Profile.", 403)
+          throw new AccountError("Gateway access denied. Check your virtual key and its route permissions in Settings → Profile.", 403)
         }
         return response
       }

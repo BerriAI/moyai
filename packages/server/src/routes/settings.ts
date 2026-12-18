@@ -128,7 +128,8 @@ export function registerSettingsRoutes(
         const user = getRequestUser(request, config)!
         const connection = await gateway.current({ fresh: true })
         if (user.subject || connection?.method !== "personal-key") return { enabled: false }
-        return { enabled: true, url: connection.url, revision: connection.revision, connected: !!await gateway.personal(user.id, connection) }
+        const saved = await gateway.personal(user.id, connection)
+        return { enabled: true, url: connection.url, revision: saved?.revision ?? connection.revision, connected: !!saved }
       })
       routes.put(personalPath, async (request, reply) => {
         const user = getRequestUser(request, config)!
