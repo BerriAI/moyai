@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
+import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
@@ -32,16 +33,18 @@ async function sessionView(t: TestContext) {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
-    session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
-    models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
-    selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
-    onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
-    onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
-    hasRuns, onStartBacklog: startBacklog,
-    onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
-    onDecideApproval: async () => {},
-  })))
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(
+    React.createElement(MemoryRouter, null, React.createElement(SessionView, {
+      session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
+      models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
+      selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
+      onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
+      onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+      hasRuns, onStartBacklog: startBacklog,
+      onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
+      onDecideApproval: async () => {},
+    })),
+  ))
   const form = () => container.querySelector("form.composer")!
   return { window, container, form, render, submit, startBacklog }
 }

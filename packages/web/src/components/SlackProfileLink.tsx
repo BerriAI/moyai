@@ -3,7 +3,7 @@ import { Slack } from "lucide-react"
 import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand } from "../brand"
-import { clearSlackReturn } from "../sessionRoute"
+import { clearSlackReturn } from "../routing"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 

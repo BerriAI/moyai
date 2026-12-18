@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
 import type { AuthOptions, UserRole } from "@moyai/shared"
@@ -52,12 +53,16 @@ function saveCurrentRoute() {
 export function GatewaySignIn({ children }: {
   children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
 }) {
-  const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(location.search).has("local"))
+  const routerLocation = useLocation()
+  const routerNavigate = useNavigate()
+  const locationRef = React.useRef(routerLocation)
+  locationRef.current = routerLocation
+  const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(location.search).get("signin") ?? ""] ?? "")
+  const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
 
@@ -91,10 +96,10 @@ export function GatewaySignIn({ children }: {
       setStatus("setup")
       return
     }
-    const pendingRoute = consumePendingRoute(location.pathname)
-    if (pendingRoute) history.replaceState(history.state, "", pendingRoute)
+    const pendingRoute = consumePendingRoute(locationRef.current.pathname)
+    if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
     setStatus("ready")
-  }, [])
+  }, [routerNavigate])
 
   React.useEffect(() => {
     void load().catch(() => setStatus("error"))
@@ -129,10 +134,14 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       await action()
-      const url = new URL(location.href)
-      url.searchParams.delete("local")
-      url.searchParams.delete("signin")
-      history.replaceState(history.state, "", url)
+      const params = new URLSearchParams(locationRef.current.search)
+      params.delete("local")
+      params.delete("signin")
+      const search = params.toString()
+      routerNavigate(
+        { pathname: locationRef.current.pathname, search: search ? `?${search}` : "", hash: locationRef.current.hash },
+        { replace: true },
+      )
       await load()
     } catch (err) {
       setError(errorMessage(err))

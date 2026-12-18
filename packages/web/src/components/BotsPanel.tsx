@@ -1,4 +1,5 @@
 import React from "react"
+import { useLocation, useNavigate } from "react-router"
 import type { MessageFiles } from "../v2-api"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Pencil, Plus, Search, Slack, Trash2 } from "lucide-react"
 import type { Bot, Mention, Session } from "@moyai/shared"
@@ -285,20 +286,26 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
 }
 
 export function BotSlack({ botId, sessionId }: { botId: string; sessionId: string }) {
+  const routerLocation = useLocation()
+  const routerNavigate = useNavigate()
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(window.location.search).get("bot_slack_error") || "")
+  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
   React.useEffect(() => {
     let active = true
-    const url = new URL(window.location.href)
-    if (url.searchParams.has("bot_slack_error")) {
-      url.searchParams.delete("bot_slack_error")
-      window.history.replaceState(window.history.state, "", url)
+    const params = new URLSearchParams(routerLocation.search)
+    if (params.has("bot_slack_error")) {
+      params.delete("bot_slack_error")
+      const next = params.toString()
+      routerNavigate(
+        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
+        { replace: true },
+      )
     }
     void api.botSlack(botId).then(result => { if (active) setStatus(result) })
       .catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
-  }, [botId])
+  }, [botId, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
   async function add() {
     setBusy(true)
     try {
