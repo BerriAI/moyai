@@ -19,6 +19,7 @@ export interface SlackBinding {
   userId: string
   teamId: string | null
   loginRevision?: string
+  senderRevision?: string
   linkId: string
 }
 
@@ -156,7 +157,7 @@ export class SlackToolAccess {
 
   async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
-    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
+    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision, senderRevision } = this.binding
     const [run, session, current] = await Promise.all([
       this.store.getRun(this.runId), this.store.getSession(sessionId), this.workspace.current(),
     ])
@@ -167,7 +168,9 @@ export class SlackToolAccess {
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
-    if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
+    if (!profile || profile.linkId !== linkId || (senderRevision === undefined
+      ? profile.loginRevision !== loginRevision
+      : profile.senderRevision !== senderRevision)) throw denied()
     if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
       const speakers = await this.workspace.steering.participants(this.runId)
       if (this.grant.participant) speakers.push(this.grant.participant)

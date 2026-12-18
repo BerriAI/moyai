@@ -3,12 +3,11 @@ import test from "node:test"
 import {
   buildSessionUrl,
   clearSlackReturn,
-  consumePendingSessionId,
   parseSessionId,
   readSlackReturn,
-  savePendingSessionId,
   sessionPath,
 } from "../src/sessionRoute"
+import { consumePendingRoute, savePendingRoute } from "../src/appRoute"
 
 function memoryStorage() {
   const map = new Map<string, string>()
@@ -48,19 +47,19 @@ test("buildSessionUrl updates pathname without duplicating identical URLs", () =
   assert.equal(buildSessionUrl("https://moyai.example.com/sessions/sess-123?tab=1#top", "sess-456"), "/sessions/sess-456?tab=1#top")
 })
 
-test("savePendingSessionId and consumePendingSessionId preserve deep links across SSO redirects", () => {
+test("pending routes preserve session deep links across SSO redirects", () => {
   const storage = memoryStorage()
-  savePendingSessionId("/sessions/sess-abc", storage)
-  assert.equal(consumePendingSessionId("/", storage), "sess-abc")
-  assert.equal(consumePendingSessionId("/", storage), null)
+  savePendingRoute("/sessions/sess-abc", storage)
+  assert.equal(consumePendingRoute("/", storage), "/sessions/sess-abc")
+  assert.equal(consumePendingRoute("/", storage), null)
 
-  savePendingSessionId("/sessions/sess-abc", storage)
-  assert.equal(consumePendingSessionId("/sessions/sess-other", storage), null)
-  assert.equal(consumePendingSessionId("/", storage), null)
+  savePendingRoute("/sessions/sess-abc", storage)
+  assert.equal(consumePendingRoute("/sessions/sess-other", storage), null)
+  assert.equal(consumePendingRoute("/", storage), null)
 
-  savePendingSessionId("/sessions/sess-abc", storage)
-  savePendingSessionId("/", storage)
-  assert.equal(consumePendingSessionId("/", storage), null)
+  savePendingRoute("/sessions/sess-abc", storage)
+  savePendingRoute("/", storage)
+  assert.equal(consumePendingRoute("/", storage), null)
 })
 
 test("a Slack link stays in the tab through reloads and failed sign-ins until its page clears it", () => {

@@ -34,3 +34,16 @@ it("keeps explicit Messages thinking budgets valid when setting the output ceili
     { thinking, max_tokens: 4096 })
   assert.equal(thinking.budget_tokens, 2048)
 })
+
+it("applies the Gemini output ceiling without forwarding caller routing fields", () => {
+  const path = "gemini/streamGenerateContent"
+  const policy = { maxOutputTokens: 2048 }
+  const contents = [{ role: "user", parts: [{ text: "hello" }] }]
+  const tools = [{ functionDeclarations: [{ name: "lookup" }] }]
+  assert.deepEqual(applyModelPolicy(path, { contents, tools, model: "other", api_base: "https://example.test" }, policy),
+    { contents, tools, generationConfig: { maxOutputTokens: 2048 } })
+  assert.deepEqual(applyModelPolicy(path, { generationConfig: { maxOutputTokens: 4096, temperature: 0.3 } }, policy),
+    { generationConfig: { maxOutputTokens: 2048, temperature: 0.3 } })
+  assert.deepEqual(applyModelPolicy(path, { generationConfig: { maxOutputTokens: 128 } }, policy),
+    { generationConfig: { maxOutputTokens: 128 } })
+})

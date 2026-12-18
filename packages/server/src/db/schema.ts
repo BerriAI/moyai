@@ -1,5 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -20,6 +20,8 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   status: text("status").notNull().default("idle"),
+  boardStage: text("board_stage").$type<BoardStage>(),
+  backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
   sandboxEndpoint: text("sandbox_endpoint"),
@@ -279,6 +281,9 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   name TEXT NOT NULL,
   UNIQUE (user_id, name)
 )`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
@@ -316,6 +321,25 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
+`CREATE TABLE IF NOT EXISTS web_uploads (
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id UUID NOT NULL,
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  team_id TEXT,
+  name TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS web_upload_chunks (
+  storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (storage_id, seq)
+)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -357,6 +381,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS queued_login_revision TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT`,
