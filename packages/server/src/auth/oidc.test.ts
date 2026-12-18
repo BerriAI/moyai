@@ -793,6 +793,60 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     }
   })
 
+  for (const offlineAccess of [true, false]) it(`preserves the refresh token on same-account re-login with offline_access ${offlineAccess ? "requested" : "not requested"}`, async (t) => {
+    const key = makeKeyPair("ES256", "ec-reauth")
+    const storedToken = ["stored", "refresh", "fixture"].join("-")
+    let now = Date.now()
+    let nonce = ""
+    let revoked = 0
+    let refreshed = 0
+    t.mock.method(Date, "now", () => now)
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/revoke`) {
+        revoked++
+        return new Response(null, { status: 200 })
+      }
+      assert.equal(url, `${idpIssuer}/oauth2/token`)
+      const body = init?.body as URLSearchParams
+      const claims = baseClaims(nonce, Math.floor(now / 1000))
+      if (body.get("grant_type") === "refresh_token") {
+        assert.equal(body.get("refresh_token"), storedToken)
+        refreshed++
+        return Response.json({ id_token: signJwt(key, claims) })
+      }
+      return Response.json({
+        id_token: signJwt(key, claims),
+        ...(body.get("code") === "first" && { refresh_token: storedToken }),
+      })
+    })
+    const login = new OidcLogin({
+      ...oidcWithGatewayConfig,
+      ...(offlineAccess ? {} : { scopes: "openid profile email" }),
+    }, new MemoryStore())
+    async function signIn(code: string) {
+      const flow = await login.begin()
+      const params = new URL(flow.url).searchParams
+      assert.equal(params.get("scope")?.split(" ").includes("offline_access"), offlineAccess)
+      nonce = params.get("nonce")!
+      return login.finish(flow.flow, params.get("state"), code)
+    }
+
+    await signIn("first")
+    const session = await signIn("second")
+    assert.equal(revoked, 0, "must not revoke the existing refresh token")
+
+    now += 550_000
+    const user = await login.identify(session)
+    assert.equal(user.email, "alice@example.test")
+    assert.equal(refreshed, 1)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), offlineAccess
+      ? [["OIDC authorization code exchange did not return a refresh token despite requesting offline_access"]]
+      : [])
+  })
+
   it("handles reused refresh tokens on re-login, omitted id_token on refresh, and access-JWT continuity checks", async (t) => {
     const key = makeKeyPair("ES256", "ec-continuity")
     let now = Date.now()
