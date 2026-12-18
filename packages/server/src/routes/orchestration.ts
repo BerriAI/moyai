@@ -107,8 +107,17 @@ export function registerOrchestration(
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
-    const background = (await store.turnStart(caller.id, run.id))?.background === true
-    const restricted = background || !!caller.botId
+    const turn = await store.turnStart(caller.id, run.id)
+    const background = turn?.background === true
+    // A live Slack steer leaves the opening event unchanged. Recheck the
+    // participant grants on each MCP request, including calls after tools/list.
+    const source = turn?.source as Record<string, string> | undefined
+    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+      || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+    // Keep delegated turns inside their own subtree so they cannot steer a
+    // root session into exercising the owner's account permissions.
+    const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
+    const restricted = background || !!caller.botId || delegated
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole)
     const server = new McpServer(
@@ -124,7 +133,7 @@ export function registerOrchestration(
       catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
     }
 
-    if (automations) {
+    if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
         description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
@@ -133,13 +142,20 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...auto,
+            ...(restricted ? {
+              id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
+              timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
+            } : auto),
             nextRunAt: result.nextRuns[auto.id] ?? null,
           })),
-          sessionWakes: result.sessionWakes,
+          // Owner-wide wake prompts reveal other sessions' titles and saved
+          // instructions, so restricted or teammate-steered turns don't get them.
+          ...(restricted ? {} : { sessionWakes: result.sessionWakes }),
         }
       }))
+    }
 
+    if (automations && turn && !restricted) {
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",

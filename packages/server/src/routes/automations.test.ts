@@ -5,7 +5,7 @@ import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@mo
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { scheduleExpressions } from "../runtime/schedules.js"
+import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
@@ -30,12 +30,28 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("registers instants in UTC and recurring schedules in their own zone", () => {
+    const zone = "America/New_York"
+    assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {
+      cronExpressions: ["0 30 10 10 2 * 2035"], timezone: "UTC",
+    })
+    assert.deepEqual(scheduleSpec("2035-02-10T10:30:00", zone), {
+      cronExpressions: ["0 30 15 10 2 * 2035"], timezone: "UTC",
+    })
+    assert.deepEqual(scheduleSpec("30 10 * * *", zone), {
+      cronExpressions: ["0 30 10 * * * *"], timezone: zone,
+    })
+  })
+
   it("keeps Croner second and day-of-week semantics for Temporal", () => {
     assert.deepEqual(scheduleExpressions("10 * * * * *"), ["10 * * * * * *"])
     assert.deepEqual(scheduleExpressions("5/20 * * * * *"), ["5,25,45 * * * * * *"])
     assert.deepEqual(scheduleExpressions("0 9 * * 7"), ["0 0 9 * * 0 *"])
     assert.deepEqual(scheduleExpressions("0 9 * * FRI#2"), ["0 0 9 * * 5 *"])
     assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
+    // One-time instants are emitted as UTC parts and registered with a UTC
+    // schedule timezone, so the automation timezone cannot shift the moment.
+    assert.deepEqual(scheduleExpressions("2026-01-02T03:04:05Z"), ["5 4 3 2 1 * 2026"])
   })
 
   it("narrows last-day-of-month (L) candidates to days 28-31 instead of scheduling every day", () => {
@@ -58,13 +74,13 @@ describe("automation management", () => {
   })
 
   it("keeps future Croner matches when L is combined with a dynamic day of month", async t => {
-    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(Date.UTC(2026, 1, 10, 12)) })
     const context = setup()
     t.after(context.close)
     const auto = automation({ cronExpression: "0 9 L,? * *" })
     await context.store.upsertAutomation(auto)
     const candidates = scheduleExpressions(auto.cronExpression!)
-    const delivery = new Date(2026, 1, 11, 9)
+    const delivery = new Date(Date.UTC(2026, 1, 11, 9))
     t.mock.timers.setTime(delivery.getTime())
     await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
     assert.equal(context.calls.length, 1)
@@ -72,17 +88,35 @@ describe("automation management", () => {
   })
 
   it("keeps future Croner matches when L is combined with a dynamic day of week", async t => {
-    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 10, 12) })
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(Date.UTC(2026, 1, 10, 12)) })
     const context = setup()
     t.after(context.close)
     const auto = automation({ cronExpression: "0 0 9 L * ?" })
     await context.store.upsertAutomation(auto)
     const candidates = scheduleExpressions(auto.cronExpression!)
-    const delivery = new Date(2026, 1, 11, 9)
+    const delivery = new Date(Date.UTC(2026, 1, 11, 9))
     t.mock.timers.setTime(delivery.getTime())
     await context.scheduler.fire(auto.id, timestamp, "tick", delivery)
     assert.equal(context.calls.length, 1)
     assert.deepEqual(candidates, ["0 0 9 * * * *"])
+  })
+
+  it("rejects stale edits when timezone repair preserves the delivery revision", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation()
+    await context.store.upsertAutomation(auto)
+    const read = context.store.getAutomation.bind(context.store)
+    t.mock.method(context.store, "getAutomation", async (id: string) => {
+      const snapshot = await read(id)
+      await context.store.upsertAutomation({ ...auto, timezone: "America/New_York" })
+      return snapshot
+    }, { times: 1 })
+    const response = await context.app.inject({
+      method: "PATCH", url: `/api/automations/${auto.id}`, payload: { name: "Changed" },
+    })
+    assert.equal(response.statusCode, 409)
+    assert.equal((await read(auto.id))?.timezone, "America/New_York")
   })
 
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
