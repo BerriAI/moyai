@@ -24,7 +24,7 @@ import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
-import { SlackWorkspace } from "./workspace.js"
+import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -45,6 +45,8 @@ async function fixture(
   }))
   const sends: Record<string, unknown>[] = []
   const controls = {
+    authors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
+    ephemeralAuthors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
     manifests: [] as unknown[],
     managedApproval: false,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
@@ -87,8 +89,13 @@ async function fixture(
     store, config, sessions, login,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "example-bot" }), undefined,
-    async (_token, _target, text) => { notices.push(text); return "1800.100" },
-    async () => {}, async () => {},
+    async (token, target, text, link, blocks, author) => {
+      notices.push(text)
+      controls.authors.push(author)
+      if (token === "example-managed") return deliverSlackReply(token, target, text, link, blocks, author)
+      return "1800.100"
+    },
+    async (_token, _target, _text, _link, _blocks, author) => { controls.ephemeralAuthors.push(author) }, async () => {},
   )
   const tools: SlackTools = new SlackTools(store, config.sessionSecret, workspace)
   const app = Fastify()
@@ -133,7 +140,9 @@ async function fixture(
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
-      case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: { id: "U2", access_token: "example-manager" } }
+      case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: {
+        id: "U2", access_token: "example-manager", scope: "app_configurations:write,managed_apps:install,app_configurations:read",
+      } }
       case "apps.manifest.create":
         controls.manifests.push(args.manifest)
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
@@ -2397,12 +2406,169 @@ test("a Slack DM timer keeps slackToken unset", async t => {
   assert.equal(turns[1].slackScope, undefined)
 })
 
+test("older managed Slack installs can still post without the customization scope", async t => {
+  const sent: Record<string, unknown>[] = []
+  const missingScope = { ok: false, error: "missing_scope", needed: "chat:write.customize" }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
+    assert.equal(method, "chat.postMessage")
+    sent.push(args)
+    if (args.icon_url) throw new WebAPIPlatformError(missingScope)
+    return { ok: true, ts: "1800.100" }
+  })
+  const author = { username: "Docs Bot", icon_url: "https://moyai.example/avatar.png" }
+  const target = { channel: "C1", senderId: "U2", threadTs: "1700.123" }
+  assert.equal(await deliverSlackReply("example-managed", target, "Done.", undefined, undefined, author), "1800.100")
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].icon_url, author.icon_url)
+  assert.equal(sent[1].icon_url, undefined)
+  assert.equal(sent[1].username, undefined)
+})
+
+test("legacy managed manifest migration preserves Slack settings and only reinstalls once across replicas", async t => {
+  const { store, workspace, sessions } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const { installation } = (await workspace.current())!
+  const box = new SecretBox(config.sessionSecret)
+  const key = `slack:managed:${installation}:${bot.id}`
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    appId: "A42", signingSecret: "example-bot-signing", name: bot.name, botToken: "example-managed", botUserId: "U42",
+  }))
+  const legacy = {
+    display_information: { name: "Slack-specific name" },
+    oauth_config: { scopes: { bot: ["chat:write", "files:read"] } },
+    settings: { event_subscriptions: {
+      request_url: `https://moyai.example/hooks/slack/bots/${bot.id}`, bot_events: ["app_mention", "message.groups"],
+    } },
+  }
+  const calls: string[] = []
+  let approvalRequired = true
+  const approvalUrl = "https://slack.com/oauth/v2/authorize?team=T1"
+  const previous = WebClient.prototype.apiCall
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
+    if (method === "oauth.v2.access") return previous.call(this, method, args)
+    calls.push(method)
+    if (method === "apps.manifest.export") return { ok: true, manifest: legacy }
+    if (method === "apps.manifest.update") {
+      assert.deepEqual(args.manifest, {
+        ...legacy, oauth_config: { scopes: { bot: ["chat:write", "files:read", "chat:write.customize"] } },
+        settings: { event_subscriptions: {
+          ...legacy.settings.event_subscriptions, request_url: `https://moyai.example/hooks/slack/events?bot=${bot.id}`,
+        } },
+      })
+      return { ok: true, permissions_updated: true }
+    }
+    if (method === "apps.managedInstall" && approvalRequired) {
+      const denied = { ok: false, error: "app_approval_request_eligible", oauth_authorize_url: approvalUrl }
+      throw new WebAPIPlatformError(denied)
+    }
+    return previous.call(this, method, args)
+  })
+  assert.equal((await workspace.managed.status(owner, bot.id)).reauthorize, true)
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth && auth.cookie)
+  const replica = new SlackWorkspace(store, config, sessions)
+  t.after(() => replica.close())
+  const [result] = await Promise.all([
+    workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie),
+    replica.managed.status(owner, bot.id),
+  ])
+  assert.deepEqual(result, { sessionId: chat.id, url: approvalUrl })
+  assert.equal((await workspace.managed.get(installation, bot.id))?.botToken, "example-managed")
+  approvalRequired = false
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.equal((await replica.managed.status(owner, bot.id)).reauthorize, false)
+  assert.deepEqual(calls, ["apps.manifest.export", "apps.manifest.update", "apps.managedInstall", "apps.managedInstall", "auth.test"])
+})
+
+test("opening Slack settings and reauthorizing share one in-flight managed migration", async t => {
+  const { store, workspace, sessions, controls } = await fixture(t)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth && auth.cookie)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  const { installation } = (await workspace.current())!
+  const key = `slack:managed:${installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    appId: "A42", signingSecret: "example-bot-signing", name: bot.name, botToken: "example-managed",
+    botUserId: "U42", manifestUrl: `https://moyai.example/hooks/slack/events?bot=${bot.id}`, reinstall: true,
+  }))
+  let enter!: () => void
+  const entering = new Promise<void>(resolve => { enter = resolve })
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  t.after(() => release())
+  let installs = 0
+  controls.beforeInstall = async () => {
+    installs++
+    enter()
+    await released
+  }
+  const status = await workspace.managed.status(owner, bot.id)
+  await entering
+  const replica = new SlackWorkspace(store, config, sessions)
+  t.after(() => replica.close())
+  const start = workspace.managed.start(owner, bot.id, chat.id)
+  const nonce = new URL(auth.url).searchParams.get("state")!
+  const callback = workspace.managed.complete(owner, "example-local", nonce, auth.cookie)
+  let firstPoll!: () => void
+  const polling = new Promise<void>(resolve => { firstPoll = resolve })
+  let secondPoll!: () => void
+  const repolling = new Promise<void>(resolve => { secondPoll = resolve })
+  let attempts = 0
+  const updateGrant = store.updateGatewayGrant.bind(store)
+  t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof updateGrant>) => {
+    try {
+      await updateGrant(...args)
+    } finally {
+      if (args[0] === key) {
+        attempts++
+        if (attempts === 1) firstPoll()
+        if (attempts === 2) secondPoll()
+      }
+    }
+  })
+  const remoteCallback = replica.managed.complete(owner, "example-remote", nonce, auth.cookie)
+  const results = Promise.all([start, callback, remoteCallback])
+  const settled = Promise.race([start, callback, remoteCallback]).then(() => true, () => true)
+  void results.catch(() => {})
+  try {
+    assert.equal(status.migrating, true)
+    assert.equal((await workspace.managed.status(owner, bot.id)).migrating, true)
+    assert.equal((await replica.managed.status(owner, bot.id, true)).migrating, true)
+    assert.equal(await Promise.race([settled, delay(0, false)]), false)
+    assert.equal(await Promise.race([settled, polling.then(() => false)]), false)
+    t.mock.timers.tick(6_000)
+    assert.equal(await Promise.race([settled, repolling.then(() => delay(0, false))]), false)
+  } finally {
+    release()
+  }
+  const installed = { name: bot.name, appId: "A42" }
+  assert.deepEqual(await results, [installed, { sessionId: chat.id, ...installed }, { sessionId: chat.id, ...installed }])
+  const finished = await workspace.managed.status(owner, bot.id, true)
+  assert.equal(finished.migrating, false)
+  assert.equal(finished.reauthorize, false)
+  assert.equal(installs, 1)
+})
+
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {
-  const { app, store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
+  const { app, store, workspace, sessions, turns, complete, controls, notices, sends } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, harnessId: "codex",
+    avatarIcon: "fox", avatarColor: "violet",
     systemPrompt: "Check spelling carefully.", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -2420,25 +2586,40 @@ test("managed bot installation and signed mentions keep public threads separate 
   await assert.rejects(workspace.managed.complete(owner, "example", state, auth.cookie), /admin approval/)
   assert.match(String(competing), /already being added/)
   controls.managedApproval = false
-  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
-  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name })
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.equal((await workspace.managed.status(owner, bot.id)).appId, "A42")
   assert.equal(controls.manifests.length, 1)
   const manifest = controls.manifests[0] as {
-    settings: { event_subscriptions: { bot_events: string[] } }
+    settings: { event_subscriptions: { bot_events: string[]; request_url: string } }
     oauth_config: { scopes: { bot: string[] } }
   }
-  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read"])
+  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read", "chat:write.customize"])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention"])
-  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
-    const payload = JSON.stringify({
-      type: "event_callback", api_app_id: appId, team_id: "T1",
-      event: { type, channel_type: "channel", user: "U2", channel: "C1", ts, thread_ts: "1700.123", text },
-    })
+  const events = new URL(manifest.settings.event_subscriptions.request_url)
+  assert.equal(events.pathname, "/hooks/slack/events")
+  assert.equal(events.searchParams.get("bot"), bot.id)
+  const webhook = events.pathname + events.search
+  const legacyWebhook = "/hooks/slack/bots/" + bot.id
+  const inject = (url: string, body: object, key: string) => {
+    const payload = JSON.stringify(body)
     const timestamp = String(Math.floor(Date.now() / 1000))
     const sig = createHmac("sha256", key).update(`v0:${timestamp}:${payload}`).digest("hex")
-    const res = await app.inject({ method: "POST", url: "/hooks/slack/bots/" + bot.id, payload, headers: {
+    return app.inject({ method: "POST", url, payload, headers: {
       "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + sig,
     } })
+  }
+  const challenge = { type: "url_verification", challenge: "example-challenge" }
+  assert.deepEqual((await inject(webhook, challenge, "example-bot-signing")).json(), { challenge: challenge.challenge })
+  assert.equal((await inject(webhook, challenge, appCredentials.signingSecret)).statusCode, 401)
+  assert.equal((await inject(webhook + "&bot=" + bot.id, challenge, "example-bot-signing")).statusCode, 401)
+  assert.equal((await inject("/hooks/slack/events?bot=", challenge, appCredentials.signingSecret)).statusCode, 401)
+  assert.equal((await inject(legacyWebhook, challenge, "example-bot-signing")).statusCode, 200)
+  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs", user = "U2") => {
+    const res = await inject(webhook, {
+      type: "event_callback", api_app_id: appId, team_id: "T1",
+      event: { type, channel_type: "channel", user, channel: "C1", ts, thread_ts: "1700.123", text },
+    }, key)
     return res.statusCode
   }
   assert.equal(await send("app_mention", appCredentials.signingSecret), 401)
@@ -2489,6 +2670,31 @@ test("managed bot installation and signed mentions keep public threads separate 
   await workspace.recover()
   await workspace.recover()
   assert.deepEqual(notices, ["Done.", "Done."])
+  const firstAuthor = controls.authors.find(Boolean)
+  assert.equal(firstAuthor?.username, bot.name)
+  assert.ok(firstAuthor?.icon_url)
+  assert.deepEqual(controls.authors.slice(-2), [firstAuthor, firstAuthor])
+  assert.deepEqual(sends.map(({ username, icon_url }) => ({ username, icon_url })), [firstAuthor, firstAuthor])
+  assert.equal(await send("app_mention", undefined, undefined, "1700.125", "<@U42> Check the docs", "U3"), 200)
+  for (let i = 0; i < 100 && !controls.ephemeralAuthors.length; i++) await delay(5)
+  assert.deepEqual(controls.ephemeralAuthors, [firstAuthor])
+  const image = new URL(firstAuthor.icon_url)
+  assert.equal(image.origin, new URL(config.publicUrl).origin)
+  assert.match(image.pathname, /^\/hooks\/slack\/events\/avatar\//)
+  const avatar = await app.inject({ method: "GET", url: image.pathname + image.search })
+  assert.equal(avatar.statusCode, 200)
+  assert.equal(avatar.headers["content-type"], "image/png")
+  assert.deepEqual(avatar.rawPayload.subarray(0, 8), Buffer.from("89504e470d0a1a0a", "hex"))
+  assert.equal(avatar.rawPayload.readUInt32BE(16), 512)
+  assert.equal(avatar.rawPayload.readUInt32BE(20), 512)
+  const forged = new URL(image)
+  forged.searchParams.set("sig", "0".repeat(64))
+  assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
+  forged.searchParams.delete("sig")
+  assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
+  await store.upsertBot({ ...bot, enabled: false })
+  assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
+  await store.upsertBot(bot)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({
