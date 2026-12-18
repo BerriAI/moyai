@@ -1,10 +1,9 @@
-import { randomBytes } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { CredentialQuestion, type RunnerTurnRequest } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { configuredServer } from "./relay.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 
 type Access = NonNullable<RunnerTurnRequest["credentialAccess"]>
 const responseSchema = z.object({
@@ -37,34 +36,14 @@ function tools(access: Access, endpoint: URL, signal: AbortSignal) {
 }
 
 export function registerCredentials(app: FastifyInstance, server = configuredServer()) {
-  let current: { token: string; controller: AbortController; signal: AbortSignal; server: () => McpServer } | undefined
-  app.post("/credentials/mcp", async (request, reply) => {
-    if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) return reply.code(403).send()
-    const server = current.server()
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
-  })
+  const mcp = registerTurnMcp(app, "/credentials/mcp")
   return {
     begin(access: Access | undefined, runId: string, abort: AbortSignal) {
-      current?.controller.abort()
-      current = undefined
-      const address = app.server.address()
-      if (!access || !server || !address || typeof address === "string") return
-      if (!/^run-[a-f0-9-]{36}$/.test(runId)) return
+      if (!access || !server || !/^run-[a-f0-9-]{36}$/.test(runId)) return
       const endpoint = new URL(server)
       endpoint.pathname = `/api/internal/credentials/${runId}`
-      const controller = new AbortController()
-      const signal = AbortSignal.any([abort, controller.signal])
-      const token = randomBytes(32).toString("hex")
-      current = { token, controller, signal, server: () => tools(access, endpoint, signal) }
-      return { url: `http://localhost:${address.port}/credentials/mcp`, token }
+      return mcp.begin(abort, signal => tools(access, endpoint, signal))
     },
-    end() {
-      current?.controller.abort()
-      current = undefined
-    },
+    end: mcp.end,
   }
 }
