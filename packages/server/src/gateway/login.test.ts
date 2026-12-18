@@ -1,14 +1,14 @@
 import assert from "node:assert/strict"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import { AutomationSchema, BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createSandboxProvider, WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { createServer } from "../index.js"
@@ -468,7 +468,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info"])
   })
 
-  it("grants interactive tools independently of web mentions and keeps unattended turns isolated", async (t) => {
+  it("grants interactive tools independently of mentions and isolates unrelated background turns", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { orchestrator, store } = server
@@ -513,6 +513,102 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
     }
+  })
+
+  async function taskMcpFixture(t: TestContext) {
+    const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
+    const { app, store, orchestrator, close } = await createServer({ config, sandboxes })
+    const login = new GatewayLogin(config, store)
+    const turns = new Map<string, RunnerTurnRequest & { finish: () => void }>()
+    t.after(async () => {
+      for (const turn of turns.values()) turn.finish()
+      await close()
+    })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn: RunnerTurnRequest = JSON.parse(String(init.body))
+      await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
+      turns.delete(turn.sessionId)
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const post = async (url: string, payload: object) => {
+      const result = await app.inject({
+        method: "POST", url, payload, cookies: { [login.sessionCookie]: cookie }, headers: { origin: publicUrl },
+      })
+      assert.ok(result.statusCode < 300, result.body)
+      return result.json()
+    }
+    const task = async (sessionId: string) => {
+      for (let i = 0; i < 200 && !turns.has(sessionId); i++) await new Promise(resolve => setTimeout(resolve, 5))
+      const turn = turns.get(sessionId)
+      assert.ok(turn)
+      assert.equal(turn.gatewayScriptToken, undefined)
+      assert.equal(turn.gatewayImageToken, undefined)
+      assert.equal(turn.skills, undefined)
+      assert.equal(turn.computerKey, undefined)
+      assert.equal(turn.sessionLookup, undefined)
+      return turn
+    }
+    const automate = async (botId?: string) => {
+      const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
+      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
+    }
+    const call = (turn: RunnerTurnRequest, name: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${turn.gatewayMcpToken}` },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name } },
+    })
+    const { bot } = await post("/api/bots", { name: "Reader", mcpAccess: [{ serverId: "files", tools: ["files-read"] }] })
+    return { store, orchestrator, userId, post, task, automate, call, bot }
+  }
+
+  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+    const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
+    assert.ok((await automate()).gatewayMcpToken)
+    const scheduled = await automate(bot.id)
+    const parent = await orchestrator.createSession({ userId })
+    const { session } = await post(`/api/bots/${bot.id}/delegate`, {
+      parentSessionId: parent.id, prompt: "@Files Read", mentions: [{ kind: "connector", name: "Files", start: 0 }],
+    })
+    const delegated = await task(session.id)
+    for (const turn of [scheduled, delegated]) {
+      assert.ok(turn.gatewayMcpScope)
+      assert.equal((await call(turn, "files-read")).statusCode, 200)
+      assert.equal((await call(turn, "files-write")).statusCode, 403)
+    }
+    await store.upsertBot({ ...bot, mcpAccess: [] })
+    assert.equal((await call(scheduled, "files-read")).statusCode, 403)
+    assert.equal((await automate(bot.id)).gatewayMcpToken, undefined)
+  })
+
+  it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
+    const { store, orchestrator, task, automate, call, bot } = await taskMcpFixture(t)
+    const initial = await automate(bot.id)
+    assert.ok(initial.gatewayMcpToken)
+    assert.equal((await call(initial, "files-read")).statusCode, 200)
+    const session = await store.getSession(initial.sessionId)
+    const run = await store.getRun(initial.runId)
+    assert.ok(session && run)
+    const wake = await orchestrator.wakes.schedule(session, run, "Check again", { delaySeconds: 60 })
+    assert.ok(wake.dueAt)
+    initial.finish()
+    for (let i = 0; i < 200 && !(await store.getRun(run.id))?.finishedAt; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+
+    await orchestrator.wakes.tick(new Date(wake.dueAt))
+    const resumed = await task(session.id)
+    assert.notEqual(resumed.runId, initial.runId)
+    assert.equal((await store.getRun(resumed.runId))?.status, "running")
+    assert.equal(resumed.gatewayMcpToken, undefined)
+    assert.equal(resumed.gatewayMcpScope, undefined)
+    assert.equal((await call(initial, "files-read")).statusCode, 403)
   })
 
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
@@ -1518,7 +1614,7 @@ describe("automation gateway relay access", () => {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: now, finishedAt: null,
     })
-    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [ref])
+    const access = await gateway.runnerAccess(userId, run.id, "trace", false, undefined, [ref], "task")
     assert.deepEqual(access.skills?.selected, [ref])
     const relay = (method: string, name?: string) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
@@ -1535,20 +1631,29 @@ describe("automation gateway relay access", () => {
       payload: { mcp_servers: [{ name: "files" }] },
     })
     assert.equal(inline.statusCode, 403)
-    // The pinned skill downloads through the run's skills token.
-    const download = await app.inject({
+    // The pinned skill downloads through the run's skills token; the token
+    // cannot browse the hub or fetch a skill the automation does not pin.
+    const skills = (payload: object) => app.inject({
       method: "POST", url: "/api/internal/gateway/v1/skills",
       headers: { authorization: `Bearer ${access.skills!.token}` },
-      payload: { action: "load", skill: ref },
+      payload,
     })
+    const download = await skills({ action: "load", skill: ref })
     assert.equal(download.statusCode, 200)
     assert.equal(download.headers["content-type"], "application/zip")
-    // Withdrawing or deleting the grant refuses the same live run's next request.
-    await store.upsertAutomation({ ...auto, mcpAccess: null })
+    assert.equal((await skills({ action: "search", query: "", offset: 0 })).statusCode, 403)
+    assert.equal((await skills({ action: "load", skill: "other-skill" })).statusCode, 403)
+    // Withdrawing the grant or deleting the automation refuses the same live
+    // run's next request; clearing the selection back to null restores the default.
+    await store.upsertAutomation({ ...auto, mcpAccess: [] })
     assert.equal((await relay("tools/list")).statusCode, 403)
-    await store.upsertAutomation(auto)
+    assert.equal((await skills({ action: "load", skill: ref })).statusCode, 200)
+    await store.upsertAutomation({ ...auto, mcpAccess: null })
     assert.equal((await relay("tools/list")).statusCode, 200)
+    await store.upsertAutomation(auto)
+    assert.deepEqual((await relay("tools/list")).json().result, { tools: [read] })
     await store.deleteAutomation(auto.id)
     assert.equal((await relay("tools/list")).statusCode, 403)
+    assert.equal((await skills({ action: "load", skill: ref })).statusCode, 403)
   })
 })

@@ -164,8 +164,10 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
-  // Gateway access for this automation's unattended runs. Default none: the
-  // owner grants MCP tools and pins skills explicitly, unlike interactive chats.
+  // Gateway access for this automation's runs. mcpAccess null inherits the
+  // default (the owner's connected tools, capped by the bot's selection when
+  // one is set); a selection narrows it and [] disables MCP. Skills are pinned
+  // hub refs preloaded on unattended runs; default none.
   mcpAccess: BotMcpAccessSchema.nullable().default(null),
   skills: SkillSelection.default([]),
   harnessId: z.string().default("claude-code"),

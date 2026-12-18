@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
-import { botMcpServers, hasInlineMcp, intersectMcpAccess, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { automationMcpAccess, botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -21,6 +21,7 @@ import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
+  task?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -197,14 +198,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
-        // An automation run's access comes from its saved grants, never the chat gate.
+        // Only a run-scoped MCP credential can exercise a bot task's tools.
+        // Inline MCP declarations use the model credential and bypass tool filtering.
+        const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === session.userId
+        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
+        // An automation session's MCP never exceeds the automation's saved
+        // selection intersected with its bot's. The grant is reread on each
+        // request, so withdrawing it (or deleting the automation) applies to
+        // live runs immediately.
         const automation = usesMcp && session.automationId ? await store.getAutomation(session.automationId) : undefined
-        const automationAccess = automation && automation.ownerId === session.userId
-          ? intersectMcpAccess(automation.mcpAccess, bot?.bot.mcpAccess ?? "all") : null
-        if (usesMcp && session.automationId && (!automationAccess || (Array.isArray(automationAccess) && !automationAccess.length))) {
-          return refuseInactive("automation_access")
-        }
-        if (usesMcp && session.botId && !bot?.personal && !session.automationId) return refuseInactive("bot_access")
+        const automationAccess = usesMcp && session.automationId
+          ? automationMcpAccess(automation, session.userId, bot?.bot.mcpAccess) : undefined
+        if (Array.isArray(automationAccess) && !automationAccess.length) return refuseInactive("automation_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -214,9 +219,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (path === skillsPath) {
           reply.header("cache-control", "private, no-store")
           const input = skillRequest.parse(request.body)
+          // An unattended run never browses the hub: it may only download the
+          // automation's pinned skills, reread so withdrawing one applies live.
+          const auto = access.task && session.automationId ? await store.getAutomation(session.automationId) : undefined
+          const pinned = access.task ? (auto?.ownerId === session.userId ? auto.skills : []) : undefined
           if (input.action === "search") {
+            if (pinned) return refuseInactive("skills_access")
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
           }
+          const name = typeof input.skill === "string" ? input.skill : input.skill.name
+          if (pinned && !pinned.some(ref => ref.name === name)) return refuseInactive("skills_access")
           const archive = await gateway.skills.archive(access, input.skill)
           return reply.type("application/zip").send(archive)
         }

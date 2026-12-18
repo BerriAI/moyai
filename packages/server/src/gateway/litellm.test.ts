@@ -387,7 +387,7 @@ describe("gateway MCP connector OAuth endpoints", () => {
       seal: (purpose: string, value: { connectorId?: string }) => purpose + ":" + value.connectorId,
     } as unknown as DelegatedGatewayLogin
     const gateway = new LiteLLMGateway(config, login)
-    const wake = await gateway.runnerAccess("user-1", "run", "trace", false, undefined, undefined, "linear")
+    const wake = await gateway.runnerAccess("user-1", "run", "trace", false, undefined, undefined, { connectorId: "linear" })
     assert.equal(wake.gatewayMcpToken, "run-mcp:linear")
     assert.equal(wake.gatewayImageToken, undefined)
     assert.equal(wake.gatewayScriptToken, undefined)

@@ -38,7 +38,7 @@ import {
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
-import { turnGatewayGrants } from "../routes/bot-mcp.js"
+import { automationMcpAccess } from "../routes/bot-mcp.js"
 import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -95,7 +95,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean }
   followup?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
@@ -992,11 +992,14 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const interactive = !background && (await botContext(store, session))?.personal === true
+      const delegateMcp = input.delegateMcp === true && !background && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
-        interactive, background, loginRevision: interactive ? account?.revision : undefined, mentions: input.mentions,
+        interactive, background, loginRevision: interactive || automation || delegateMcp ? account?.revision : undefined,
+        mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
+          ...(delegateMcp && { delegateMcp: true }),
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
@@ -1050,7 +1053,8 @@ export class SessionOrchestrator {
       }
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
-    if (session.botId && params.mentions?.length && !(await botContext(store, session))?.personal) {
+    const connectorTask = params.taskOrigin?.delegateMcp && params.mentions?.every(item => item.kind === "connector")
+    if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
     await assertHarnessEnabled(store, session.harnessId)
@@ -1696,17 +1700,20 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const { userId, teamId, interactive } = actor
-    const { history, mentions, before, source, uploads } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
     const allowTools = interactive && (!session.botId || context?.personal === true)
-    // An automation's saved grants back its unattended runs. An owner mismatch gets nothing.
+    // Only the admitted task turn gets this grant. A result notification or
+    // later session wake must not inherit the automation's authority.
     const automation = session.automationId ? await this.store.getAutomation(session.automationId) : null
-    const grants = turnGatewayGrants({ allowTools, userId, automation, botAccess: bot?.mcpAccess })
-    const { allowMcp } = grants
+    const taskMcp = session.taskKey === run.operationKey && (session.automationId || delegateMcp)
+      && (!session.botId || bot?.ownerId === userId) && (!session.automationId || automation?.ownerId === userId)
+    // Unattended automation runs preload the automation's pinned skills.
+    const pinnedSkills = taskMcp && automation?.skills.length ? automation.skills : undefined
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1724,15 +1731,17 @@ export class SessionOrchestrator {
         }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId }, () => this.gateway.runnerAccess(
-          userId, run.id, traceparent, allowMcp, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
-          allowTools && mentions ? selectedSkills(mentions) : grants.skills, connectorId,
+          userId, run.id, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
+          allowTools && mentions ? selectedSkills(mentions) : pinnedSkills,
+          connectorId ? { connectorId } : taskMcp ? "task" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
-    // An automation's token is scoped to its selection intersected with its bot's.
-    const manual = Array.isArray(grants.effective) ? grants.effective : undefined
-    const gatewayMcpToken = !grants.effective || manual?.length === 0 ? undefined : access.gatewayMcpToken
+    // An automation's token is scoped to its saved selection intersected with its bot's.
+    const mcpSelection = session.automationId ? automationMcpAccess(automation, userId, bot?.mcpAccess) : bot?.mcpAccess
+    const manual = Array.isArray(mcpSelection) ? mcpSelection : undefined
+    const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     if ((workspace?.slackToken || gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         !session.botId && run.harnessId === "claude-code") {
       attachMcp?.({
@@ -1854,12 +1863,9 @@ export class SessionOrchestrator {
       gitHubRefresh,
       workloadIdentity,
       gatewayModelMetadata,
-      // Automation runs get only the grants the owner saved: no image, script or hub-browsing tokens.
-      gatewayImageToken: allowTools ? access.gatewayImageToken : undefined,
-      gatewayScriptToken: allowTools ? access.gatewayScriptToken : undefined,
-      gatewayMcpToken, gatewayMcpScope,
-      skills: allowTools || grants.skills ? access.skills : undefined,
-      attribution, restoreUrl,
+      gatewayImageToken: access.gatewayImageToken,
+      gatewayScriptToken: access.gatewayScriptToken,
+      gatewayMcpToken, gatewayMcpScope, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {
         ...blueprint.env, ...githubEnv,
@@ -2477,7 +2483,8 @@ export class SessionOrchestrator {
       history.push({ role: kind === "user_message" ? "user" : "assistant", content })
     }
     const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
-    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined }
+    const origin = prompt?.taskOrigin as TurnInput["taskOrigin"]
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true }
   }
 
   async deleteSession(sessionId: string) {

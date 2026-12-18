@@ -11,7 +11,7 @@ import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
-import { turnGatewayGrants } from "./bot-mcp.js"
+import { automationMcpAccess } from "./bot-mcp.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
 function automation(patch: Partial<Automation> = {}) {
@@ -522,38 +522,24 @@ describe("automation gateway grants", () => {
     }), { statusCode: 403 })
   })
 
-  it("grants unattended runs only what the owner saved, capped by the bot's selection", () => {
-    const automation = (patch: Partial<Automation>) => ({ ownerId: "user-dev", mcpAccess: null, skills: [], ...patch })
-    // Interactive turns keep the chat gate and ignore automation grants.
-    assert.deepEqual(turnGatewayGrants({ allowTools: true, userId: "user-dev", automation: automation({ mcpAccess: "all" }) }),
-      { allowMcp: true, skills: undefined, effective: "all" })
-    // Unattended runs without an automation, or for another owner's automation, get nothing.
-    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev" }),
-      { allowMcp: false, effective: "all" })
-    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ ownerId: "intruder", mcpAccess: "all", skills: [ref] }) }),
-      { allowMcp: false, effective: null })
-    // Interactive turns in an automation's session stay scoped to its grants too.
-    assert.deepEqual(turnGatewayGrants({ allowTools: true, userId: "user-dev", automation: automation({}) }),
-      { allowMcp: true, skills: undefined, effective: null })
-    // Default none; explicit grants flow through; a bot's manual selection caps them.
-    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({}) }),
-      { allowMcp: false, skills: undefined, effective: null })
-    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: "all" }) }),
-      { allowMcp: true, skills: undefined, effective: "all" })
-    assert.deepEqual(turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ skills: [ref] }) }),
-      { allowMcp: true, skills: [ref], effective: null })
+  it("caps a run's MCP selection by the automation's saved grant and its bot's", () => {
+    const automation = (patch: Partial<Automation>) => ({ ownerId: "user-dev", mcpAccess: null, ...patch })
+    // Default: inherit the owner's connected tools, capped by the bot's selection.
+    assert.equal(automationMcpAccess(automation({}), "user-dev", undefined), "all")
+    assert.deepEqual(automationMcpAccess(automation({}), "user-dev", files), files)
+    assert.equal(automationMcpAccess(automation({ mcpAccess: "all" }), "user-dev", "all"), "all")
+    // A missing automation or an owner mismatch gets nothing.
+    assert.deepEqual(automationMcpAccess(undefined, "user-dev", "all"), [])
+    assert.deepEqual(automationMcpAccess(automation({ ownerId: "intruder", mcpAccess: "all" }), "user-dev", "all"), [])
+    // An explicit selection narrows; [] disables; the bot's selection caps it.
+    assert.deepEqual(automationMcpAccess(automation({ mcpAccess: [] }), "user-dev", "all"), [])
+    assert.deepEqual(automationMcpAccess(automation({ mcpAccess: files }), "user-dev", undefined), files)
     assert.deepEqual(
-      turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: "all" }), botAccess: files }),
-      { allowMcp: true, skills: undefined, effective: files })
-    assert.deepEqual(
-      turnGatewayGrants({
-        allowTools: false, userId: "user-dev",
-        automation: automation({ mcpAccess: [{ serverId: "files", tools: ["files-read", "files-delete"] }, { serverId: "mail", tools: ["mail-send"] }] }),
-        botAccess: files,
-      }),
-      { allowMcp: true, skills: undefined, effective: [{ serverId: "files", tools: ["files-read"] }] })
-    assert.deepEqual(
-      turnGatewayGrants({ allowTools: false, userId: "user-dev", automation: automation({ mcpAccess: [{ serverId: "mail", tools: ["mail-send"] }] }), botAccess: files }),
-      { allowMcp: false, skills: undefined, effective: [] })
+      automationMcpAccess(automation({
+        mcpAccess: [{ serverId: "files", tools: ["files-read", "files-delete"] }, { serverId: "mail", tools: ["mail-send"] }],
+      }), "user-dev", files),
+      [{ serverId: "files", tools: ["files-read"] }])
+    assert.deepEqual(automationMcpAccess(automation({ mcpAccess: [{ serverId: "mail", tools: ["mail-send"] }] }), "user-dev", files), [])
+    assert.deepEqual(automationMcpAccess(automation({}), "user-dev", []), [])
   })
 })

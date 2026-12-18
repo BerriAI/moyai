@@ -36,11 +36,11 @@ export function automationScheduleLabel(auto: Automation) {
   return `Custom schedule · ${auto.cronExpression ?? "Not set"}`
 }
 
+// Only a narrowed grant is worth a label; the default (all connected tools) stays implicit.
 function automationToolsLabel(auto: Automation) {
-  const tools = auto.mcpAccess === "all" ? Infinity
-    : auto.mcpAccess?.reduce((count, entry) => count + entry.tools.length, 0) ?? 0
+  const tools = Array.isArray(auto.mcpAccess) ? auto.mcpAccess.reduce((count, entry) => count + entry.tools.length, 0) : null
   return [
-    tools === Infinity ? "All MCP tools" : tools ? `${tools} MCP tool${tools > 1 ? "s" : ""}` : null,
+    tools === null ? null : tools ? `${tools} MCP tool${tools > 1 ? "s" : ""}` : "No MCP tools",
     auto.skills.length ? `${auto.skills.length} skill${auto.skills.length > 1 ? "s" : ""}` : null,
   ].filter(Boolean).join(", ") || null
 }
