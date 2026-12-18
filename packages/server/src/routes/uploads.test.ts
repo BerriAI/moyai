@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { createServer as createStandIn } from "node:http"
+import { createServer as createStandIn, request as post } from "node:http"
 import type { AddressInfo } from "node:net"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -26,7 +26,9 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   if (backend !== "memory" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
   // Stands in for S3: keeps what is put at a path with a declared length, returns it and deletes it.
   const objects = new Map<string, Buffer>()
+  let refusing = false
   const s3 = createStandIn((request, response) => {
+    if (refusing) return response.writeHead(403).end()
     const parts: Buffer[] = []
     request.on("data", part => parts.push(part)).on("end", () => {
       const path = request.url!.split("?")[0]
@@ -131,6 +133,21 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   assert.deepEqual((await read(token)).rawPayload, bytes)
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await read(token)).statusCode, 403)
+  if (backend === "bucket") {
+    // The bucket refuses a file the browser is still sending. The browser can finish sending and read the reason.
+    refusing = true
+    const address = await app.listen({ port: 0, host: "127.0.0.1" })
+    const sending = post(`${address}/api/uploads?name=slow.zip`, {
+      method: "POST", headers: { ...owner, "content-type": UPLOAD_CONTENT_TYPE, "content-length": 32 * 1024 * 1024 },
+    })
+    for (const piece of [Buffer.concat([Buffer.from("504b0304", "hex"), Buffer.alloc(65532)]), Buffer.alloc(65536)]) {
+      sending.write(piece)
+      await delay(100)
+    }
+    sending.end(Buffer.alloc(32 * 1024 * 1024 - 131072))
+    await once(sending, "finish", { signal: AbortSignal.timeout(5000) })
+    refusing = false
+  }
   // A sent file stays with its chat: its uploader can no longer remove it, and no other chat can take it.
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: owner })
   assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)

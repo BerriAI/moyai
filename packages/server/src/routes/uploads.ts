@@ -81,7 +81,8 @@ export function registerUploads(app: FastifyInstance, config: AppConfig, store: 
         await store.attachments.draft(user, file, { size: file.size, signal: stopped.signal, read: async () => Readable.from(checked(name, body)) })
       } catch (error) {
         // Read the rest of a rejected file. The browser only receives the reason once it has finished sending.
-        body.resume()
+        // A listener keeps reading once the content check lets go of the request, which resume() alone does not.
+        body.on("data", () => {})
         throw error
       }
       return reply.code(201).send(file)
