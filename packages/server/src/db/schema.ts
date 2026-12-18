@@ -323,6 +323,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   PRIMARY KEY (storage_id, seq)
 )`,
 `CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

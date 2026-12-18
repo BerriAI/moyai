@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { once } from "node:events"
+import { createServer as createStandIn } from "node:http"
+import type { AddressInfo } from "node:net"
 import { test } from "node:test"
 import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
@@ -9,18 +12,36 @@ import { PostgresStore } from "../db/store.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { uploadToken } from "../runtime/delegation-access.js"
 
-const config = loadConfig({ MOYAI_AUTH_MODE: "local", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
+const env = { MOYAI_AUTH_MODE: "local", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" }
+const config = loadConfig(env)
+Object.assign(process.env, { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" })
 function auth(id: string) {
   const token = signSessionToken({ id, name: id, email: `${id}@example.test`, role: "member", teamId: null }, config.sessionSecret)
   return { authorization: `Bearer ${token}` }
 }
 
-for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, then binds them to the sent turn and its transcript`, async t => {
+for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads drafts, then binds them to the sent turn and its transcript`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL
-  if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  if (backend !== "memory" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  // Stands in for S3: keeps what is put at a path with a declared length, returns it and deletes it.
+  const objects = new Map<string, Buffer>()
+  const s3 = createStandIn((request, response) => {
+    const parts: Buffer[] = []
+    request.on("data", part => parts.push(part)).on("end", () => {
+      const path = request.url!.split("?")[0]
+      if (request.method === "PUT" && request.headers["content-length"]) objects.set(path, Buffer.concat(parts))
+      if (request.method === "DELETE") objects.delete(path)
+      response.writeHead(request.method !== "GET" || objects.has(path) ? 200 : 404).end(request.method === "GET" ? objects.get(path) : undefined)
+    })
+  }).listen(0)
+  t.after(() => s3.close())
+  await once(s3, "listening")
+  const stored = (id: string) => objects.has(`/files/uploads/${id}`)
   const { app, store, close } = await createServer({
-    config, sandboxes: new WarmEndpointPoolProvider([]),
-    store: backend === "postgres" ? new PostgresStore(database!) : undefined,
+    config: backend !== "bucket" ? config : loadConfig({
+      ...env, MOYAI_CHECKPOINT_STORAGE: "s3", MOYAI_S3_BUCKET: "files", MOYAI_S3_ENDPOINT: `http://127.0.0.1:${(s3.address() as AddressInfo).port}`,
+    }),
+    sandboxes: new WarmEndpointPoolProvider([]), store: backend === "memory" ? undefined : new PostgresStore(database!),
   })
   t.after(close)
   const owner = auth(randomUUID())
@@ -40,6 +61,8 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   const saved = await upload("notes.md", bytes)
   assert.equal(saved.statusCode, 201, saved.body)
   const { id } = saved.json()
+  // With a bucket the bytes are kept there. A refused or removed file leaves nothing behind.
+  assert.deepEqual([...objects.keys()], backend === "bucket" ? [`/files/uploads/${id}`] : [])
   // A send that fails on one file keeps the others for its retry, and leaves no empty chat.
   assert.equal((await send([id, removed])).statusCode, 409)
   assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
@@ -61,10 +84,15 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   // Files left unsent never block a new one: the 25th to load replaces the oldest. A rejected file replaces nothing.
   const crowd = auth(randomUUID())
   const left: string[] = []
-  for (let i = 0; i < 25; i++) left.push((await upload("a.md", Buffer.from("a"), crowd)).json().id)
+  for (let i = 0; i < 25; i++) left.push((await upload("a.png", Buffer.from("89504e470d0a1a0a", "hex"), crowd)).json().id)
   assert.equal((await upload("a.png", Buffer.from("a"), crowd)).statusCode, 400)
   assert.equal((await send([left[0]], "read", crowd)).statusCode, 409)
-  assert.equal((await send([left[1], left[24]], "read", crowd)).statusCode, 201)
+  assert.deepEqual([left[0], left[24]].map(stored), [false, backend === "bucket"])
+  const shown = (await send([left[1], left[24]], "read", crowd)).json()
+  const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
+  // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
+  assert.equal((await show(left[24])).headers["content-type"], "image/png")
+  if (objects.delete(`/files/uploads/${left[1]}`)) assert.equal((await show(left[1])).statusCode, 500)
   // A bot task refused for one of its files, or whose write failed, can be sent again under the same key.
   const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
   const delegate = (uploadIds: string[]) => app.inject({ method: "POST", url: `/api/bots/${bot.id}/delegate`, payload: { operationKey, prompt: "read", uploadIds }, headers: crowd })
@@ -102,5 +130,6 @@ for (const backend of ["memory", "postgres"]) test(`${backend} uploads drafts, t
   assert.deepEqual(copied.rawPayload, bytes)
   await store.deleteSession(fork.id)
   // A deleted chat's files are deleted with it.
+  assert.equal(stored(id), false)
   assert.equal((await send([id], "read", owner, randomUUID())).statusCode, 409)
 })

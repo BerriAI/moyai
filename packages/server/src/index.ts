@@ -14,7 +14,7 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
-import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
@@ -84,6 +84,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     max: config.databasePoolMax,
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined

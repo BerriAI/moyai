@@ -5,6 +5,7 @@ import type pg from "pg"
 import { MAX_UPLOADS, type Session, type Upload } from "@moyai/shared"
 import { sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
+import type { UploadBucket } from "../runtime/storage.js"
 
 type Bytes = { size: number; signal: AbortSignal; read(): Promise<Readable> }
 interface Source extends Bytes {
@@ -32,39 +33,71 @@ function unavailable(): never {
   throw Object.assign(new Error("An attachment expired or is unavailable. Remove it and attach it again."), { statusCode: 409 })
 }
 
-// Validate the declared length before publishing any part of an attachment.
+// Validate the declared length before publishing any part of an attachment. The last piece waits until the
+// whole file has passed its checks: a bucket keeps a file as soon as it holds every byte.
+async function* exact(source: Bytes) {
+  let total = 0, last: Buffer | undefined
+  for await (const piece of await source.read()) {
+    source.signal.throwIfAborted()
+    total += piece.length
+    if (total > source.size) throw new Error("Invalid attachment length.")
+    if (last) yield last
+    last = piece
+  }
+  if (total !== source.size) throw new Error("Incomplete attachment.")
+  if (last) yield last
+}
+
 // Stream in bounded chunks without holding a database connection across I/O.
 async function ingest(source: Bytes, put: (data: Buffer, seq: number) => Promise<void>) {
-  let total = 0, pending = 0, seq = 0
+  let pending = 0, seq = 0
   const chunks: Buffer[] = []
   const flush = async () => {
     await put(Buffer.concat(chunks, pending), seq++)
     chunks.length = pending = 0
   }
-  for await (const piece of await source.read()) {
-    source.signal.throwIfAborted()
-    total += piece.length
-    if (total > source.size) throw new Error("Invalid attachment length.")
+  for await (const piece of exact(source)) {
     chunks.push(piece)
     pending += piece.length
     if (pending >= 1024 * 1024) await flush()
   }
-  if (total !== source.size) throw new Error("Incomplete attachment.")
   if (pending) await flush()
   source.signal.throwIfAborted()
   return seq
 }
 
 export class PostgresAttachments implements AttachmentStore {
+  // With a bucket, a file's row stays here and its bytes go there: such a row has no chunks.
+  bucket?: UploadBucket
   constructor(private pool: pg.Pool, private db: NodePgDatabase<Record<string, unknown>>) {}
+
+  async held(sessionId: string) {
+    if (!this.bucket) return []
+    const { rows } = await this.pool.query<{ id: string }>("SELECT id FROM web_uploads WHERE session_id = $1 AND chunks = 0", [sessionId])
+    return rows
+  }
+
+  // Runs once the rows are deleted, so a failure leaves bytes nothing points to and never a file without bytes.
+  // A fork shares its source's bytes: they go when no chat holds the file. A fork locks its source chat, so that
+  // chat cannot be deleted before the fork's own rows can be seen here.
+  async sweep(files: { id: string }[]) {
+    if (!this.bucket || !files.length) return
+    const { rows } = await this.pool.query<{ id: string }>(`SELECT id FROM unnest($1::uuid[]) AS gone(id)
+      WHERE NOT EXISTS (SELECT 1 FROM web_uploads WHERE web_uploads.id = gone.id)`, [files.map(file => file.id)])
+    for (let at = 0; at < rows.length; at += 16) {
+      await Promise.all(rows.slice(at, at + 16).map(({ id }) => this.bucket!.remove(id)
+        .catch(error => console.warn("An attachment was not removed from the bucket:", id, error))))
+    }
+  }
 
   // Runs after each file starts and after it has loaded. Whichever runs last sees every file, so no lock is needed.
   // A file that finishes loading while this waits on its row is kept: the match includes whether it has loaded.
-  private trim(owner: Owner) {
-    return this.pool.query(`DELETE FROM web_uploads WHERE session_id IS NULL AND (
+  private async trim(owner: Owner) {
+    const { rows } = await this.pool.query<{ id: string }>(`DELETE FROM web_uploads WHERE session_id IS NULL AND (
       created_at < now() - $2 * interval '1 second' OR (storage_id, chunks IS NULL) IN (SELECT storage_id, loading FROM (
         SELECT storage_id, chunks IS NULL AS loading, row_number() OVER (PARTITION BY chunks IS NULL ORDER BY created_at DESC, storage_id) AS place
-        FROM web_uploads WHERE session_id IS NULL AND owner_id = $1) placed WHERE place > $3))`, [owner.id, draftLifetime / 1000, maxDrafts])
+        FROM web_uploads WHERE session_id IS NULL AND owner_id = $1) placed WHERE place > $3)) RETURNING id`, [owner.id, draftLifetime / 1000, maxDrafts])
+    await this.sweep(rows)
   }
 
   async draft(owner: Owner, { id, name, size }: Upload, bytes: Bytes) {
@@ -72,7 +105,8 @@ export class PostgresAttachments implements AttachmentStore {
       [id, owner.id, owner.teamId, name, size])
     try {
       await this.trim(owner)
-      const chunks = await ingest(bytes, async (data, seq) => {
+      if (this.bucket) await this.bucket.put(id, size, exact(bytes), bytes.signal)
+      const chunks = this.bucket ? 0 : await ingest(bytes, async (data, seq) => {
         await this.pool.query("INSERT INTO web_upload_chunks (storage_id, seq, data) VALUES ($1, $2, $3)", [id, seq, data])
       })
       // A file's day, and its place among the person's newest, start when it has loaded.
@@ -81,6 +115,7 @@ export class PostgresAttachments implements AttachmentStore {
       await this.trim(owner)
     } catch (error) {
       await this.pool.query("DELETE FROM web_uploads WHERE storage_id = $1 AND session_id IS NULL", [id])
+      await this.sweep([{ id }])
       // A draft replaced while it was still arriving has no row left to hold its next chunk.
       if ((error as { code?: string }).code === "23503") unavailable()
       throw error
@@ -88,8 +123,9 @@ export class PostgresAttachments implements AttachmentStore {
   }
 
   async discard(owner: Owner, id: string) {
-    await this.pool.query(`DELETE FROM web_uploads WHERE id = $1 AND session_id IS NULL
-      AND owner_id = $2 AND team_id IS NOT DISTINCT FROM $3`, [id, owner.id, owner.teamId])
+    const { rows } = await this.pool.query<{ id: string }>(`DELETE FROM web_uploads WHERE id = $1 AND session_id IS NULL
+      AND owner_id = $2 AND team_id IS NOT DISTINCT FROM $3 RETURNING id`, [id, owner.id, owner.teamId])
+    await this.sweep(rows)
   }
 
   // Runs in the transaction that queues the turn, and moves no bytes. A send that fails keeps every draft.
@@ -104,7 +140,8 @@ export class PostgresAttachments implements AttachmentStore {
   async read(sessionId: string, id: string) {
     const { rows: [row] } = await this.pool.query<{ storage_id: string; chunks: number }>(
       "SELECT storage_id, chunks FROM web_uploads WHERE session_id = $1 AND id = $2", [sessionId, id])
-    if (row) return this.file(row.storage_id, row.chunks, "SELECT data FROM web_upload_chunks WHERE storage_id = $1 AND seq = $2")
+    if (row?.chunks) return this.file(row.storage_id, row.chunks, "SELECT data FROM web_upload_chunks WHERE storage_id = $1 AND seq = $2")
+    if (row) return this.bucket?.get(id)
   }
 
   async open(source: Source) {

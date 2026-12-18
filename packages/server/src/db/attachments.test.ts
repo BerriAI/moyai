@@ -114,3 +114,27 @@ test("PostgreSQL keeps a draft that finished while cleanup was waiting for it", 
     assert.equal((await pool.query("SELECT 1 FROM web_uploads WHERE owner_id = $1 AND name = '24' AND chunks = 1", [owner.id])).rowCount, 1)
   } finally { client.release(true) }
 })
+
+test("PostgreSQL sends a bucket the last piece of a file only once it has passed, and takes back a file replaced while loading", async t => {
+  const database = process.env.MOYAI_TEST_DATABASE_URL
+  if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const pool = new pg.Pool({ connectionString: database })
+  const store = new PostgresStore(pool)
+  t.after(() => store.close())
+  await store.init()
+  const sent: string[] = [], removed: string[] = []
+  store.attachments.bucket = {
+    put: async (id, _size, source) => {
+      for await (const piece of source) sent.push(String(piece))
+      await pool.query("DELETE FROM web_uploads WHERE id = $1", [id])
+    },
+    get: async () => assert.fail(), remove: async id => { removed.push(id) },
+  }
+  const draft = (id: string, pieces: () => AsyncGenerator<Buffer>) => store.attachments.draft({ id: randomUUID(), teamId: null }, { id, name: "a.md", size: 2 }, {
+    size: 2, signal: new AbortController().signal, read: async () => Readable.from(pieces()),
+  })
+  const [replaced, refused] = [randomUUID(), randomUUID()]
+  await assert.rejects(draft(replaced, async function* () { yield Buffer.from("a"); yield Buffer.from("b") }), /expired or is unavailable/)
+  await assert.rejects(draft(refused, async function* () { yield Buffer.from("c"); yield Buffer.from("d"); throw new Error("refused") }), /refused/)
+  assert.deepEqual([sent, removed], [["a", "b", "c"], [replaced, refused]])
+})
