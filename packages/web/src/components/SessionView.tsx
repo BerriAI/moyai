@@ -56,7 +56,8 @@ interface SessionViewProps {
   compactionStartedAt?: string
   streamState?: StreamState
   onReconnectStream?: () => void
-  onSelectSession: (id: string) => void
+  onSelectSession: (id: string, approvalId?: string) => void
+  initialApprovalId?: string
   onViewBots: () => void
   pendingSkill?: SkillRef
   mentionsEnabled: boolean
@@ -98,6 +99,7 @@ export function SessionView({
   streamState = "open",
   onReconnectStream,
   onSelectSession,
+  initialApprovalId,
   onViewBots,
   pendingSkill,
   mentionsEnabled, allowToolChoice, onOpenSlackSettings,
@@ -116,7 +118,7 @@ export function SessionView({
 }: SessionViewProps) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
     `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`)
-  const approvalTarget = useApprovalTarget(session?.id, approvals, onSelectSession)
+  const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
@@ -364,7 +366,13 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotChatControls model={botChat} />}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || computer.open}
+            onSelect={view => {
+              setFilesOpen(false)
+              setFilesExpanded(false)
+              if (computer.open) computer.show(false)
+              botChat.select(view)
+            }} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
@@ -394,7 +402,10 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat" {...uploads.dropZone}>
-          {approvalTarget.handled && <p className="bot-approval-notice management-muted" role="status">This approval was already handled.</p>}
+          {approvalTarget.handled && <div className="bot-approval-notice management-muted">
+            <span role="status">This approval was already handled.</span>
+            <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>
+          </div>}
           {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
             ? <div className="bot-chat-welcome">
                 {botChat.bot && <BotAvatar bot={botChat.bot} />}

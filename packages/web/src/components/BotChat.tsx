@@ -26,6 +26,8 @@ export function useBotChatView(botId: string | undefined, revision: string) {
   const interacted = React.useRef(false)
   const request = React.useRef(0)
   const workPages = React.useRef(1)
+  const previousWorkCount = React.useRef<number>(undefined)
+  const loadedWorkCount = React.useRef(0)
   const select = (next: BotView | null) => { interacted.current = true; setView(next) }
   const refresh = React.useCallback(async (loadMore = false) => {
     if (!botId) return
@@ -33,10 +35,23 @@ export function useBotChatView(botId: string | undefined, revision: string) {
     const id = ++request.current
     if (loadMore) setLoadingMore(true)
     try {
-      const [data, ...pages] = await Promise.all(Array.from({ length: workPages.current }, (_, page) =>
+      const requested = workPages.current
+      const [data, ...pages] = await Promise.all(Array.from({ length: requested }, (_, page) =>
         api.botActivity(botId, page * workPageSize, workPageSize)))
       if (request.current !== id) return
-      setActivity({ ...data, work: [...new Map([data, ...pages].flatMap(page => page.work).map(row => [row.id, row])).values()] })
+      const growth = previousWorkCount.current === undefined ? 0 : Math.max(0, data.workCount - previousWorkCount.current)
+      const preserve = loadedWorkCount.current + growth
+      const needed = Math.ceil(Math.min(data.workCount, preserve) / workPageSize)
+      if (needed > requested) {
+        pages.push(...await Promise.all(Array.from({ length: needed - requested }, (_, page) =>
+          api.botActivity(botId, (requested + page) * workPageSize, workPageSize))))
+        if (request.current !== id) return
+      }
+      const work = [...new Map([data, ...pages].flatMap(page => page.work).map(row => [row.id, row])).values()]
+        .slice(0, Math.max(requested * workPageSize, preserve))
+      previousWorkCount.current = data.workCount
+      loadedWorkCount.current = work.length
+      setActivity({ ...data, work })
       if (data.workCount && !interacted.current) {
         interacted.current = true
         setView(current => current ?? "work")
@@ -66,13 +81,16 @@ export function useBotChatView(botId: string | undefined, revision: string) {
 
 type BotChatView = ReturnType<typeof useBotChatView>
 
-export function BotChatControls({ model }: { model: BotChatView }) {
+export function BotChatControls({ model, panelObscured, onSelect }: {
+  model: BotChatView; panelObscured: boolean; onSelect: (view: BotView | null) => void
+}) {
+  const view = panelObscured ? null : model.view
   return <div className="bot-chat-controls">
-    <Button variant={model.view === "work" ? "secondary" : "ghost"} size="sm" aria-expanded={model.view === "work"}
-      onClick={() => model.select(model.view === "work" ? null : "work")}><ClipboardList />Work{model.activity && <span className="bot-count">{model.activity.workCount}</span>}</Button>
-    <Button variant={model.view === "needs-you" ? "secondary" : "ghost"} size="sm" aria-expanded={model.view === "needs-you"}
-      onClick={() => model.select(model.view === "needs-you" ? null : "needs-you")}><CheckCircle2 />Needs you{model.activity && <span className="bot-count">{model.activity.pendingApprovals.length}</span>}</Button>
-    <Button variant="ghost" size="sm" onClick={() => model.select("settings")}><Settings />Settings</Button>
+    <Button variant={view === "work" ? "secondary" : "ghost"} size="sm" aria-expanded={view === "work"}
+      onClick={() => onSelect(view === "work" ? null : "work")}><ClipboardList />Work{model.activity && <span className="bot-count">{model.activity.workCount}</span>}</Button>
+    <Button variant={view === "needs-you" ? "secondary" : "ghost"} size="sm" aria-expanded={view === "needs-you"}
+      onClick={() => onSelect(view === "needs-you" ? null : "needs-you")}><CheckCircle2 />Needs you{model.activity && <span className="bot-count">{model.activity.pendingApprovals.length}</span>}</Button>
+    <Button variant="ghost" size="sm" onClick={() => onSelect("settings")}><Settings />Settings</Button>
   </div>
 }
 
