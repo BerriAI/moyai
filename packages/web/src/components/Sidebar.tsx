@@ -267,6 +267,7 @@ export function Sidebar({
         onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
         onAction={setAction}
         onMoveToFolder={onMoveSessionToFolder}
+        onOrganized={onOrganized}
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>

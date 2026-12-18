@@ -992,7 +992,7 @@ export class SlackWorkspace {
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(settings.installation, sender.account.userId, click.name)
-      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`/profile\` for a fresh list.`)
+      if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }
     if (click.kind === "agent") {

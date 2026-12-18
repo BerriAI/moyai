@@ -78,7 +78,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
       <span className="session-byline">
-        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Moyai"}
+        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Commit"}
         {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
         {quiet ? <span className="sr-only">{status}</span> :
           <span className="session-state" data-status={session.status}>{status}</span>}

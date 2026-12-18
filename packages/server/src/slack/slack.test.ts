@@ -436,7 +436,7 @@ test("a session syncs again after a lost Slack acknowledgement, a moved thread, 
   assert.equal(moved.resume, undefined)
   assert.equal((await sync("C1", moved.revision, "op-moved")).json().url, "https://slack.com/archives/C1/p1700103")
   turns.switchHarness = async () => ({ ...linked, harnessId: "codex" })
-  const again = slackEvent("/agent codex", "channel", "U2", { ts: "1700.2", threadTs: "1700.103" })
+  const again = slackEvent("!agent codex", "channel", "U2", { ts: "1700.2", threadTs: "1700.103" })
   assert.match((await send(again))!, /this thread stays on the previous session/)
 
   await send(slackEvent("unlink"))
@@ -1246,7 +1246,7 @@ test("a held task keeps its link preview, and its first turn reads what was adde
   const preview = { ...mention.event, type: "message", subtype: "message_changed", message: mention.event, previous_message: mention.event }
   await signedEvent(app, mention)
   await signedEvent(app, { type: "event_callback", team_id: "T1", event_id: randomUUID(), event: preview })
-  for (const [text, ts, sender, app] of [["earlier", "1700.100"], [mention.event.text, "1700.101"], ["/model gpt-5", "1700.102"],
+  for (const [text, ts, sender, app] of [["earlier", "1700.100"], [mention.event.text, "1700.101"], ["!model gpt-5", "1700.102"],
     ["teammate", "1700.103", "U3"], ["relayed", "1700.104", "U2", "B9"], ["also the tests", "1700.105"]]) reply(text, ts, sender, app)
   let read!: () => void
   slack.ready = new Promise<void>(resolve => { read = resolve })
@@ -1257,7 +1257,7 @@ test("a held task keeps its link preview, and its first turn reads what was adde
   assert.deepEqual(starts.map(turn => turn.prompt.split("\n")), [[
     "In this Slack thread (quoted context only)",
     "Exception: U2 sent the lines marked >+ after the request below. They add to it.",
-    '> [1700.100] U2  "earlier"', '>+ [1700.102] U2  "/model gpt-5"', '> [1700.103] U3  "teammate"',
+    '> [1700.100] U2  "earlier"', '>+ [1700.102] U2  "!model gpt-5"', '> [1700.103] U3  "teammate"',
     '> [1700.104] U2  "relayed"', '>+ [1700.105] U2  "also the tests"',
     "", "review https://example.com/pull/1",
   ], ["after linking"]])
@@ -1268,7 +1268,7 @@ test("a held task keeps its link preview, and its first turn reads what was adde
   assert.ok(!output.includes('"slack.disposition":"cancelled","slack.reason":"edit_or_delete"'))
 })
 
-for (const command of ["/model", "allow <@U3>", "/flag bad answer", "/feedback bad answer", "switch to Codex", "sleep"]) {
+for (const command of ["!model", "allow <@U3>", "!flag bad answer", "!feedback bad answer", "switch to Codex", "sleep"]) {
   test(`linking after "${command}" asks for a resend and supersedes an older task`, async t => {
     const { send, confirm, offers, starts, store } = await pendingLink(t)
     await send("first", "1700.101")
@@ -1782,7 +1782,15 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   team = "team-one"
   const third = await login.identify(await signIn())
   const refused = /linked to your Slack profile/
-  await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
+  // Another account's request heals the link just after this confirmation first reads
+  // it. That request is refused, and the person's own confirmation still succeeds.
+  const readGrant = store.getGatewayGrant.bind(store)
+  const reads = t.mock.method(store, "getGatewayGrant", async (key: string) => {
+    const row = await readGrant(key)
+    reads.mock.restore()
+    await assert.rejects(workspace.messages.confirmSignIn(installation, token, { id: "someone-else", teamId: "team-one" }), refused)
+    return row
+  })
   assert.equal(await workspace.messages.confirmSignIn(installation, token, third), "U2")
   await mention("after confirming")
   assert.equal(starts.length, 4)
@@ -1790,9 +1798,28 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
 
   // A working link never moves: a newer sign-in under another team cannot take it over.
   team = "team-two"
-  await assert.rejects(workspace.messages.confirmSignIn(installation, token, await login.identify(await signIn())), refused)
+  const other = await login.identify(await signIn())
+  await assert.rejects(workspace.messages.confirmSignIn(installation, token, other), refused)
   await mention("still the first team")
   assert.equal(starts.at(-1)?.teamId, "team-one")
+
+  // The first team's sign-in lapses once more. The confirmation heals the link while
+  // a mention is about to do the same: the mention still runs instead of asking again.
+  rejected = true
+  now += 550_000
+  await mention("lapsed a third time")
+  const latest = delivered.at(-1)!.text.match(/slack_sign_in=([\w.-]+)/)![1]
+  rejected = false
+  const writeGrant = store.updateGatewayGrant.bind(store)
+  const writes = t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof writeGrant>) => {
+    if (args[0].includes(":sender:")) {
+      writes.mock.restore()
+      assert.equal(await workspace.messages.confirmSignIn(installation, latest, other), "U2")
+    }
+    return writeGrant(...args)
+  })
+  await mention("racing the confirmation")
+  assert.equal(starts.at(-1)?.teamId, "team-two")
 })
 
 test("signed Slack requests distinguish an expired sign-in from an account replaced in flight", async t => {
@@ -2801,7 +2828,7 @@ test("an explicit Slack command waits for an earlier mention to bind the session
     await signedEvent(app, slackEvent("start", "channel", "U2", { ts: root }))
     await creating
     delivered.length = 0
-    await signedEvent(secondApp, slackEvent("/model", "channel", "U2", { threadTs: root, ts: "1700.101" }))
+    await signedEvent(secondApp, slackEvent("!model", "channel", "U2", { threadTs: root, ts: "1700.101" }))
     assert.equal(delivered.length, 0)
   } finally {
     resume()
@@ -3234,7 +3261,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
 
 test("a top-level feedback mention still reaches the linked sender's agent", async t => {
   const { starts, send, teammate } = await sharedThread(t)
-  await send(slackEvent("/feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
+  await send(slackEvent("!feedback keep the description short", "channel", "U3", { ts: "1701.100" }))
   assert.equal(starts.length, 2)
   assert.equal(starts[1].userId, teammate.id)
   assert.match(starts[1].prompt, /keep the description short/)
@@ -3245,7 +3272,7 @@ test("feedback and allow still work when both people have signed out of the brow
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(reply("1701.100", "/flag keep the description short", "U3"))
+  await send(reply("1701.100", "!flag keep the description short", "U3"))
   assert.equal(starts.length, 1)
   const [report] = await store.listSessionFeedback()
   assert.equal(report?.reporter, "U3")
@@ -3271,7 +3298,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   registerSlackRoutes(app, config, replica)
   t.after(async () => { await app.close(); await replica.close() })
   const feedback = (ts: string) => {
-    const event = slackEvent("/feedback change the description", "channel", "U3", { ts, threadTs: root, subtype: "file_share" })
+    const event = slackEvent("!feedback change the description", "channel", "U3", { ts, threadTs: root, subtype: "file_share" })
     return { ...event, event: { ...event.event, files: [{ id: "F12345", name: "image.png" }] } }
   }
   await signedEvent(app, feedback("1701.100"))
@@ -3412,7 +3439,7 @@ test("a tagged sleep silently pauses just this thread until the next mention", a
   const { starts, send, reply } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)
   assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
-  assert.equal(await send(reply("1700.103", "/help", "U3", "message")), undefined)
+  assert.equal(await send(reply("1700.103", "!help", "U3", "message")), undefined)
   assert.equal(await send(reply("1700.104", "/wake", "U2", "message")), undefined)
   assert.equal(starts.length, 1)
 
@@ -3428,7 +3455,7 @@ test("a tagged sleep silently pauses just this thread until the next mention", a
 test("sleep also ignores untagged prompts and commands delivered late", async t => {
   const { starts, send, reply } = await sharedThread(t)
   await send(reply("1700.103", "sleep", "U2"))
-  assert.equal(await send(reply("1700.102", "/help", "U3", "message")), undefined)
+  assert.equal(await send(reply("1700.102", "!help", "U3", "message")), undefined)
   await send(reply("1700.101", "delayed prompt", "U2", "message"))
   assert.equal(starts.length, 1)
 })
@@ -3440,10 +3467,10 @@ test("help stays available when a teammate cannot check the owner's account", as
     if (args[1] === "U2") throw new Error("renewal unavailable")
     return profile(...args)
   })
-  assert.equal(await send(reply("1700.101", "/help", "U3", "message")), slackCommandHelp)
+  assert.equal(await send(reply("1700.101", "!help", "U3", "message")), slackCommandHelp)
   assert.equal(lookup.mock.callCount(), 0)
   await send(reply("1700.102", "sleep", "U2"))
-  assert.equal(await send(reply("1700.103", "/help", "U3")), slackCommandHelp)
+  assert.equal(await send(reply("1700.103", "!help", "U3")), slackCommandHelp)
   await send(reply("1700.104", "still quiet", "U2", "message"))
   assert.equal(starts.length, 1)
 })
@@ -3567,7 +3594,7 @@ test("the latest sleep and its first later tag determine which delayed replies r
   // Sleep at 1 and 3. Tags at 2, 5 and 7. Only the reply at 6 should run.
   for (const [i, order] of ["12357", "15327", "12573", "75231", "31752", "72513"].entries()) {
     const ts = (n: string) => `${1701 + i}.${n}`
-    for (const n of order) await send(reply(ts(n), "13".includes(n) ? "sleep" : "/help", "U2"))
+    for (const n of order) await send(reply(ts(n), "13".includes(n) ? "sleep" : "!help", "U2"))
     const before = starts.length
     await send(reply(ts("4"), "paused", "U2", "message"))
     await send(reply(ts("6"), "resumed", "U2", "message"))
@@ -3585,7 +3612,7 @@ test("a teammate losing steering during membership lookup cannot change sleep", 
   assert.equal(starts.length, 2)
   controls.lookup = async () => {}
   await send(reply("1700.103", "allow <@U3>", "U2"))
-  controls.lookup = async () => { await send(reply("1700.104", "/revoke <@U3>", "U2")) }
+  controls.lookup = async () => { await send(reply("1700.104", "!revoke <@U3>", "U2")) }
   assert.match((await send(reply("1700.105", "sleep")))!, /can’t steer/)
   await send(reply("1700.106", "still awake after revoke", "U2", "message"))
   assert.equal(starts.length, 3)
@@ -3616,7 +3643,7 @@ test("only authorized mentions change sleep state and older deliveries cannot ov
   assert.match((await send(reply("1700.106", "continue")))!, /can’t steer/)
   await send(reply("1700.107", "still quiet", "U2", "message"))
   assert.equal(starts.length, 3)
-  assert.equal(await send(reply("1700.108", "/help", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.108", "!help", "U2")), slackCommandHelp)
   await send(reply("1700.109", "back again", "U2", "message"))
   assert.equal(starts.length, 4)
 })
@@ -3718,20 +3745,20 @@ test("a withdrawn steering mention is not a permission denial", { timeout: 5000 
 test("session commands show and change the model for the thread owner only", async t => {
   const { starts, send, reply, store } = await sharedThread(t)
   const sessionId = starts[0].sessionId
-  assert.equal(await send(reply("1700.101", "/help", "U2")), slackCommandHelp)
-  assert.equal(await send(reply("1700.102", "/help")), slackCommandHelp)
-  assert.match((await send(reply("1700.103", "/model", "U2")))!, /model `anthropic\/claude-fable-5`/)
-  assert.match((await send(reply("1700.104", "/model test/model-x")))!, /Only the session owner can change the agent or model/)
-  assert.match((await send(reply("1700.105", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.equal(await send(reply("1700.101", "!help", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.102", "!help")), slackCommandHelp)
+  assert.match((await send(reply("1700.103", "!model", "U2")))!, /model `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.104", "!model test/model-x")))!, /Only the session owner can change the agent or model/)
+  assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   assert.equal(await preferredModel(store, user.subject), "test/model-x")
-  assert.match((await send(reply("1700.106", "/model test/model-x", "U2")))!, /Already using/)
+  assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)
   // A save that fails leaves the thread unchanged, so sending the command again completes both.
   t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })
-  await send(reply("1700.1061", "/model test/model-y", "U2")).catch(() => undefined)
+  await send(reply("1700.1061", "!model test/model-y", "U2")).catch(() => undefined)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
-  assert.equal(await send(reply("1700.107", "/model one two", "U2")), slackCommandHelp)
+  assert.equal(await send(reply("1700.107", "!model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
   // A slash prompt for the coding agent still becomes a turn.
   await send(reply("1700.108", "/compact now", "U2"))
@@ -3746,7 +3773,7 @@ test("the signed Slack webhook routes a mention to the model command even if the
   t.after(() => app.close())
   delivered.length = 0
 
-  const mention = reply("1700.201", "/model", "U2")
+  const mention = reply("1700.201", "!model", "U2")
   await signedEvent(app, { ...mention, event_id: "Ev-message", event: { ...mention.event, type: "message" } })
   await signedEvent(app, mention)
   await signedEvent(app, mention)
@@ -3760,11 +3787,11 @@ test("the owner can switch the agent and the thread follows the linked session",
   const { starts, send, reply, store, turns } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
   assert.equal(source.harnessId, "claude-code")
-  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
-  assert.match((await send(reply("1700.102", "/agent warp", "U2")))!, /don’t know the agent `warp`/)
-  assert.match((await send(reply("1700.103", "/agent claude-code", "U2")))!, /Pick a different agent/)
-  assert.match((await send(reply("1700.104", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
-  assert.match((await send(reply("1700.105", "/agent codex", "U3")))!, /Only the session owner/)
+  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.102", "!agent warp", "U2")))!, /don’t know the agent `warp`/)
+  assert.match((await send(reply("1700.103", "!agent claude-code", "U2")))!, /Pick a different agent/)
+  assert.match((await send(reply("1700.104", "!agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.105", "!agent codex", "U3")))!, /Only the session owner/)
   turns.switchHarness = async params => {
     assert.equal(params.sessionId, source.id)
     assert.equal(params.userId, source.userId)
@@ -3773,7 +3800,7 @@ test("the owner can switch the agent and the thread follows the linked session",
       modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
     })
   }
-  assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!, /Switched to Codex with model `test\/model-y`.*continues there/)
+  assert.match((await send(reply("1700.106", "!agent codex test/model-y", "U2")))!, /Switched to Codex with model `test\/model-y`.*continues there/)
   const linked = (await store.listSessions()).find(session => session.id !== source.id)!
   assert.equal(linked.harnessId, "codex")
   assert.equal(linked.modelId, "test/model-y")
@@ -3781,7 +3808,7 @@ test("the owner can switch the agent and the thread follows the linked session",
   assert.equal(starts.length, 2)
   assert.equal(starts.at(-1)?.sessionId, linked.id)
   turns.switchHarness = async () => { throw new SessionBusy() }
-  assert.match((await send(reply("1700.108", "/agent claude-code", "U2")))!, /busy/)
+  assert.match((await send(reply("1700.108", "!agent claude-code", "U2")))!, /busy/)
 })
 
 test("Slack pickers and switches skip harnesses an admin disabled", async t => {
@@ -3790,10 +3817,10 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.listEnabledHarnesses = sessions.listEnabledHarnesses.bind(sessions)
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
-  assert.match((await send(reply("1700.101", "/agent codex", "U2")))!,
+  assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
     /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex agent is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "/agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
@@ -3802,17 +3829,17 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
 test("the owner saves, lists, applies and deletes agent × model profiles", async t => {
   const { send, reply, store, starts, turns, delivered, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "/agent codex", "U2")))!, /Switching agents isn’t available here/)
-  assert.match((await send(reply("1700.102", "/profile save fast", "U3")))!, /Only the session owner/)
-  assert.match((await send(reply("1700.103", "/profile save fast", "U2")))!, /Saved `fast` → Claude Code · `anthropic\/claude-fable-5`/)
-  assert.match((await send(reply("1700.104", "/profile", "U2")))!, /Now running Claude Code/)
+  assert.match((await send(reply("1700.101", "!agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.102", "!profile save fast", "U3")))!, /Only the session owner/)
+  assert.match((await send(reply("1700.103", "!profile save fast", "U2")))!, /Saved `fast` → Claude Code · `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.104", "!profile", "U2")))!, /Now running Claude Code/)
   const picker = delivered.at(-1)!
   const actions = (picker.blocks as Array<Record<string, unknown>>).find(block => block.type === "actions")!
   assert.equal(actions.block_id, `moyai_profile:${root}`)
@@ -3823,33 +3850,33 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.deepEqual([save.action_id, save.text.text], ["save", "Save"])
   // Applying a profile on the same agent only moves the model back.
   await store.updateSession(source.id, { modelId: "test/drifted" })
-  assert.match((await send(reply("1700.105", "/profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.105", "!profile fast", "U2")))!, /Switching to `anthropic\/claude-fable-5`/)
   assert.equal((await store.getSession(source.id))!.modelId, "anthropic/claude-fable-5")
-  // /agent with both arguments sets the agent and model together in one command.
+  // !agent with both arguments sets the agent and model together in one command.
   turns.switchHarness = async params => store.createSession({
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
   })
-  assert.match((await send(reply("1700.106", "/agent codex test/model-y", "U2")))!,
+  assert.match((await send(reply("1700.106", "!agent codex test/model-y", "U2")))!,
     /Switched to Codex with model `test\/model-y`.*continues there/)
-  assert.match((await send(reply("1700.107", "/profile save beast", "U2")))!, /Saved `beast` → Codex · `test\/model-y`/)
-  assert.match((await send(reply("1700.108", "/profile delete fast", "U2")))!, /Deleted profile `fast`/)
-  assert.match((await send(reply("1700.109", "/profile fast", "U2")))!, /No profile named `fast`/)
+  assert.match((await send(reply("1700.107", "!profile save beast", "U2")))!, /Saved `beast` → Codex · `test\/model-y`/)
+  assert.match((await send(reply("1700.108", "!profile delete fast", "U2")))!, /Deleted profile `fast`/)
+  assert.match((await send(reply("1700.109", "!profile fast", "U2")))!, /No profile named `fast`/)
   assert.equal(starts.length, 1)
 })
 
-test("/agent and /model render pickers whose staged choice applies on Save", async t => {
+test("!agent and !model render pickers whose staged choice applies on Save", async t => {
   const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "/agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
   assert.equal(agentSelect.type, "external_select")
   assert.equal(agentSelect.initial_option.value, "claude-code")
   assert.equal(agentSave.action_id, "save")
   // A bare slash reply works without tagging the bot.
-  assert.match((await send(reply("1700.102", "/model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
+  assert.match((await send(reply("1700.102", "!model", "U2", "message")))!, /model `anthropic\/claude-fable-5`/)
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
   const [select] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
@@ -3882,14 +3909,14 @@ test("/agent and /model render pickers whose staged choice applies on Save", asy
   assert.equal(starts.length, 1)
 })
 
-test("a mentioned /model opens the thread's session and shows the picker", async t => {
+test("a mentioned !model opens the thread's session and shows the picker", async t => {
   const { send, store, starts, delivered } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   // A bare slash reply in a thread Moyai doesn't know still explains how to start.
-  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.099", threadTs: "1799.100", type: "message" })))!,
+  assert.match((await send(slackEvent("!model", "channel", "U2", { ts: "1800.099", threadTs: "1799.100", type: "message" })))!,
     /Start a session in this thread first, or mention me/)
   assert.equal((await store.listSessions()).length, 1)
-  const opened = await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" }))
+  const opened = await send(slackEvent("!model", "channel", "U2", { ts: "1800.100" }))
   assert.match(opened!, /Started a session running Claude Code with model `anthropic\/claude-fable-5`/)
   const created = (await store.listSessions()).find(session => session.id !== starts[0].sessionId)!
   assert.equal(created.harnessId, "claude-code")
@@ -3898,7 +3925,7 @@ test("a mentioned /model opens the thread's session and shows the picker", async
   assert.ok(picker, "the opener reply carries the model picker")
   assert.equal(starts.length, 1)
   // Simulate inbox recovery after binding but before admission.
-  assert.match((await send(slackEvent("/model", "channel", "U2", { ts: "1800.100" })))!, /Started a session/)
+  assert.match((await send(slackEvent("!model", "channel", "U2", { ts: "1800.100" })))!, /Started a session/)
   assert.equal(starts.length, 1)
   assert.equal((await store.listSessions()).length, 2)
   // The next reply becomes the session's first turn.
@@ -3909,7 +3936,7 @@ test("a mentioned /model opens the thread's session and shows the picker", async
 
 test("all opening pickers show the session link and first task instructions in Slack", async t => {
   const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
-  for (const [i, command] of ["/agent", "/model", "/profile"].entries()) {
+  for (const [i, command] of ["!agent", "!model", "!profile"].entries()) {
     const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
     assert.match(fallback!, /Reply in this thread to give it a task/)
     const blocks = JSON.stringify(delivered.at(-1)!.blocks)
@@ -3918,12 +3945,12 @@ test("all opening pickers show the session link and first task instructions in S
   assert.equal(starts.length, 1)
 })
 
-test("an opening /agent mention starts the session on that agent and model directly", async t => {
+test("an opening !agent mention starts the session on that agent and model directly", async t => {
   const { send, store, starts } = await sharedThread(t)
-  assert.match((await send(slackEvent("/agent warp", "channel", "U2", { ts: "1800.200" })))!,
+  assert.match((await send(slackEvent("!agent warp", "channel", "U2", { ts: "1800.200" })))!,
     /don’t know the agent `warp`/)
   assert.equal((await store.listSessions()).length, 1)
-  const opened = await send(slackEvent("/agent codex test/model-y", "channel", "U2", { ts: "1800.201" }))
+  const opened = await send(slackEvent("!agent codex test/model-y", "channel", "U2", { ts: "1800.201" }))
   assert.match(opened!, /Started a session running Codex with model `test\/model-y`/)
   const created = (await store.listSessions()).find(session => session.harnessId === "codex")!
   assert.equal(created.modelId, "test/model-y")
@@ -3933,22 +3960,22 @@ test("an opening /agent mention starts the session on that agent and model direc
 test("profile edits need a session and rejected openers do not reserve a thread", async t => {
   const { send, store, starts } = await sharedThread(t)
   for (const [ts, op] of [["1800.210", "save"], ["1800.211", "delete"]]) {
-    assert.match((await send(slackEvent(`/profile ${op} fast`, "channel", "U2", { ts })))!, /Start a session/)
+    assert.match((await send(slackEvent(`!profile ${op} fast`, "channel", "U2", { ts })))!, /Start a session/)
   }
-  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.212" })))!, /No profile named/)
+  assert.match((await send(slackEvent("!profile missing", "channel", "U2", { ts: "1800.212" })))!, /No profile named/)
   assert.equal((await store.listSessions()).length, 1)
-  const opened = await send(slackEvent("/agent codex", "channel", "U3", { ts: "1800.213", threadTs: "1800.212" }))
+  const opened = await send(slackEvent("!agent codex", "channel", "U3", { ts: "1800.213", threadTs: "1800.212" }))
   assert.match(opened!, /Started a session running Codex/)
   assert.equal(starts.length, 1)
 })
 
-test("an opening /profile mention starts the session with the saved pair", async t => {
+test("an opening !profile mention starts the session with the saved pair", async t => {
   const { send, reply, store, starts } = await sharedThread(t)
-  assert.match((await send(reply("1700.150", "/model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
-  assert.match((await send(reply("1700.151", "/profile save fast", "U2")))!, /Saved `fast`/)
-  assert.match((await send(slackEvent("/profile missing", "channel", "U2", { ts: "1800.300" })))!,
+  assert.match((await send(reply("1700.150", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.match((await send(reply("1700.151", "!profile save fast", "U2")))!, /Saved `fast`/)
+  assert.match((await send(slackEvent("!profile missing", "channel", "U2", { ts: "1800.300" })))!,
     /No profile named `missing`/)
-  const opened = await send(slackEvent("/profile fast", "channel", "U2", { ts: "1800.301" }))
+  const opened = await send(slackEvent("!profile fast", "channel", "U2", { ts: "1800.301" }))
   assert.match(opened!, /Started a session running Claude Code with model `test\/model-x`/)
   const created = (await store.listSessions()).find(session =>
     session.id !== starts[0].sessionId && session.modelId === "test/model-x")!
@@ -4039,9 +4066,9 @@ test("a picker cannot change an old thread after the owner relinks on another te
 
 test("a profile named constructor is available only after the owner saves it", async t => {
   const { send, reply } = await sharedThread(t)
-  assert.match((await send(reply("1700.101", "/profile constructor", "U2")))!, /No profile named/)
-  assert.match((await send(reply("1700.102", "/profile save constructor", "U2")))!, /Saved `constructor`/)
-  assert.match((await send(reply("1700.103", "/profile constructor", "U2")))!, /Already using/)
+  assert.match((await send(reply("1700.101", "!profile constructor", "U2")))!, /No profile named/)
+  assert.match((await send(reply("1700.102", "!profile save constructor", "U2")))!, /Saved `constructor`/)
+  assert.match((await send(reply("1700.103", "!profile constructor", "U2")))!, /Already using/)
 })
 
 function postInteraction(app: ReturnType<typeof Fastify>, payload: object, signed = true) {
@@ -4075,7 +4102,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     { action_id: "pick_agent" }, { block_id: "moyai_pick_model:1.2" }, { value: null },
   ]) assert.deepEqual(await suggest(invalid), { options: [] })
   assert.equal(loads, 0)
-  await send(reply("1700.101", "/model", "U2"))
+  await send(reply("1700.101", "!model", "U2"))
   const models = await suggest({})
   assert.equal(models.option_groups[0].label.text, "openai")
   assert.deepEqual(models.option_groups[0].options.map((item: { value: string }) => item.value), ["openai/gpt-5"])
@@ -4092,7 +4119,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
   assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "custom"])
-  await send(reply("1700.102", "/profile save fast", "U2"))
+  await send(reply("1700.102", "!profile save fast", "U2"))
   const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")
   assert.equal((await suggest({ ...profiles, value: "FAST" })).options[0].value, "fast")
@@ -4107,7 +4134,7 @@ test("a profile Save tap applies the saved agent and model for the owner only", 
   registerSlackRoutes(app, config, workspace)
   t.after(() => app.close())
   const source = (await store.getSession(starts[0].sessionId))!
-  await send(reply("1700.101", "/profile save base", "U2"))
+  await send(reply("1700.101", "!profile save base", "U2"))
   const click = (user: string, name: string, actionTs: string) => ({
     type: "block_actions",
     team: { id: "T1" },
@@ -4143,8 +4170,8 @@ test("a profile Save tap applies the saved agent and model for the owner only", 
     ...source, id: `sess-${randomUUID()}`, harnessId: params.harnessId,
     modelId: params.modelId ?? source.modelId, linkedFromSessionId: source.id,
   })
-  await send(reply("1700.102", "/agent codex test/model-y", "U2"))
-  await send(reply("1700.103", "/profile save beast", "U2"))
+  await send(reply("1700.102", "!agent codex test/model-y", "U2"))
+  await send(reply("1700.103", "!profile save beast", "U2"))
   await workspace.handleInteraction(click("U2", "base", "1700.903"))
   const linked = (await store.listSessions()).filter(session => session.id !== source.id)
   assert.equal(linked.length, 2)
@@ -4311,7 +4338,7 @@ test("a pending model lookup does not let a later harness command overtake it", 
   try {
     await signedEvent(app, reply("1700.201", "switch to haiku", "U2", "message"))
     await lookingUp
-    await signedEvent(app, reply("1700.202", "/agent codex", "U2"))
+    await signedEvent(app, reply("1700.202", "!agent codex", "U2"))
     assert.equal((await store.listSessions()).length, 1)
   } finally {
     finishLookup()
@@ -4529,19 +4556,19 @@ test("feedback reports identify a thread owner's expired sign-in to a linked tea
     if (args[0] === user.id) throw new SignInRequired()
     return account(...args)
   })
-  assert.match((await send(reply("1701.101", "/feedback expected a fix", "U3")))!, /owner needs to reconnect/)
+  assert.match((await send(reply("1701.101", "!feedback expected a fix", "U3")))!, /owner needs to reconnect/)
   assert.deepEqual(await store.listSessionFeedback(), [])
 })
 
 test("retrying a Slack feedback delivery preserves the original snapshot and status", async t => {
   const { send, reply, store } = await sharedThread(t)
-  const report = reply("1701.101", "/feedback expected a fix", "U3")
+  const report = reply("1701.101", "!feedback expected a fix", "U3")
   await send(report)
   const [first] = await store.listSessionFeedback()
   await store.updateSessionFeedback(first.id, { status: "triaged" })
   await store.appendEvent(first.sessionId, null, "user_message", { text: "later" })
   await send(report)
   assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
-  await send(reply("1701.102", "/feedback expected a fix", "U3"))
+  await send(reply("1701.102", "!feedback expected a fix", "U3"))
   assert.equal((await store.listSessionFeedback()).length, 2)
 })

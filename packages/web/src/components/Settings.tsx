@@ -445,7 +445,7 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
+      description="Give each team a readable alias. People see the alias wherever Commit shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
@@ -682,7 +682,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         </Field>}
       </div>
       {method === "token-exchange" && <p className="management-muted">
-        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
+        Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
       </p>}
     </div>
@@ -715,7 +715,7 @@ function SsoSettings() {
         removeClientSecret: form.get("removeClientSecret") === "on",
         teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
       }))
-      setSaved("Single sign-on is ready. People who open Moyai now go straight to your identity provider.")
+      setSaved("Single sign-on is ready. People who open Commit now go straight to your identity provider.")
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 

@@ -44,8 +44,9 @@ export function summarizeFeedback({ trajectory: _trajectory, ...summary }: Sessi
 export function feedbackCommand(prompt: string, mentions?: readonly Mention[]): string | undefined {
   const trimmed = prompt.trim()
   const [command] = trimmed.split(/\s/, 1)
-  // "/feedback" stays as a hidden alias of the documented "/flag".
-  if (command !== "/flag" && command !== "/feedback") return undefined
+  // "feedback" stays as a hidden alias of the documented "flag"; the web
+  // composer takes both the ! and / prefixes.
+  if (!/^[!/](?:flag|feedback)$/.test(command)) return undefined
   // A skill mention at the leading token means a skill named "flag" or
   // "feedback" was picked from the hub, not the command typed.
   const leading = prompt.length - prompt.trimStart().length
