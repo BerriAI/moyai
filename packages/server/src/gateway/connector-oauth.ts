@@ -148,39 +148,58 @@ export class ConnectorOAuth {
     }
     const server = await this.visibleServer(userId, state.serverId).catch(() => undefined)
       ?? { id: state.serverId, name: state.serverId }
-    const pending = await this.queuePending(userId, state.serverId)
+    // Honor cards that were still live when the user started this sign-in.
+    await this.resume(userId, server, state.expires - stateTtlMs)
+    return { server: { id: server.id, name: server.name } }
+  }
+
+  private async resume(userId: string, server: Pick<GatewayMcpServer, "id" | "name">, startedAt: number) {
+    const pending = await this.queuePending(userId, server.id, startedAt)
     const event: ConnectorConnected = { userId, server: { id: server.id, name: server.name }, pending }
     for (const handler of this.handlers) {
       await handler(event).catch(() => console.warn("A connector-connected handler failed."))
     }
-    return { server: event.server }
   }
 
   /** Remembers a posted Connect card so completion can flip it and wake its session. */
   async notePending(userId: string, serverId: string, card: PendingConnectorCard): Promise<void> {
     const key = pendingKey(userId, serverId)
-    await this.store.withDirectoryLock(async tx => {
-      const current = await this.readPending(tx, key)
+    const recorded = await this.store.withDirectoryLock(async tx => {
+      const receipt = JSON.stringify([card.installation, card.channel, card.ts])
+      if (!await tx.recordWebhookDelivery("connector-card:" + receipt, "connector-card")) return false
+      // An in-flight OAuth callback can still claim a card for one state lifetime.
+      const current = await this.readPending(tx, key, Date.now() - stateTtlMs)
       const kept = current.filter(entry => entry.ts !== card.ts || entry.channel !== card.channel)
       await tx.putSetting(key, { cards: [...kept, card] })
+      return true
     })
+    if (!recorded) return
+    // Consent may finish between the initial status check and Slack confirming the post.
+    // Check after committing the card so either this path or the callback will consume it.
+    const status = await this.gateway.mcpAuthStatus(userId, serverId).catch(() => null)
+    if (this.authStatusOf(status) === "connected") {
+      const server = await this.visibleServer(userId, serverId).catch(() => undefined)
+      await this.resume(userId, server ?? { id: serverId, name: serverId }, Date.now())
+    }
   }
 
-  private async readPending(tx: Store, key: string): Promise<PendingConnectorCard[]> {
+  private async readPending(tx: Store, key: string, since: number): Promise<PendingConnectorCard[]> {
     const stored = await tx.getSetting(key)
     const cards = (stored?.value as { cards?: PendingConnectorCard[] } | null)?.cards
-    const now = Date.now()
-    return Array.isArray(cards) ? cards.filter(card => card && card.expiresAt > now) : []
+    return Array.isArray(cards) ? cards.filter(card => card && card.expiresAt > since) : []
   }
 
   // Enqueue and consume in one transaction. Never hold a database lock during a Slack request.
-  private async queuePending(userId: string, serverId: string): Promise<PendingConnectorCard[]> {
+  private async queuePending(userId: string, serverId: string, startedAt: number): Promise<PendingConnectorCard[]> {
     const key = pendingKey(userId, serverId)
     return this.store.withDirectoryLock(async tx => {
-      const cards = await this.readPending(tx, key)
+      const cards = await this.readPending(tx, key, startedAt)
       const sessions = new Set<string>()
       for (const card of cards.toReversed()) {
         if (sessions.has(card.sessionId)) continue
+        // Hold the row until the wake is committed. A missing session cannot satisfy the foreign key.
+        const session = await tx.getSession(card.sessionId, "update")
+        if (!session || session.status === "archived" || session.userId !== userId || session.teamId !== card.teamId) continue
         sessions.add(card.sessionId)
         await tx.saveWake({
           id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
@@ -189,8 +208,8 @@ export class ConnectorOAuth {
           dueAt: new Date().toISOString(),
         })
       }
-      if (cards.length) await tx.putSetting(key, null)
-      return cards
+      await tx.putSetting(key, null)
+      return cards.filter(card => sessions.has(card.sessionId))
     })
   }
 }

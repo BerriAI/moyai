@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import type { GatewayMcpServer } from "@moyai/shared"
-import { MemoryStore } from "../db/store.js"
+import { SessionSchema, type GatewayMcpServer } from "@moyai/shared"
+import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { ConnectorOAuth, pkceChallenge, type ConnectorConnected, type PendingConnectorCard } from "./connector-oauth.js"
 import type { LiteLLMGateway, McpAuthStatus, McpOAuthToken } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -60,6 +60,14 @@ function card(overrides: Partial<PendingConnectorCard> = {}): PendingConnectorCa
   }
 }
 
+async function waitingSession(store: Store, id: string) {
+  const now = new Date().toISOString()
+  await store.createSession(SessionSchema.parse({
+    id, userId: "user-1", teamId: null, title: "Waiting", harnessId: "codex",
+    modelId: "test-model", blueprintId: "test", createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+}
+
 describe("connector OAuth", () => {
   it("matches the public S256 test vector from RFC 7636 Appendix B", () => {
     assert.equal(pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
@@ -104,6 +112,7 @@ describe("connector OAuth", () => {
     await flow.begin("user-1", "linear-1")
     const state = calls.authorize[0]!.state
     await assert.rejects(flow.complete("user-2", "code-1", state), { statusCode: 403 })
+    await waitingSession(store, "session-1")
     await flow.notePending("user-1", "linear-1", card())
     const { server } = await flow.complete("user-1", "code-1", state)
     assert.equal(server.name, "Linear")
@@ -156,11 +165,50 @@ describe("connector OAuth", () => {
     assert.deepEqual(servers.map(server => server.authStatus), ["connected", "expired", "needs_auth", undefined, undefined])
   })
 
+  it("keeps a card that expires during consent and skips deleted sessions", async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    const store = database ? new PostgresStore(database) : new MemoryStore()
+    if (store instanceof PostgresStore) {
+      await store.init()
+      t.after(() => store.close())
+    }
+    const { gateway, calls } = fakeGateway()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    const live = crypto.randomUUID()
+    const deleted = crypto.randomUUID()
+    const now = Date.now()
+    t.mock.timers.enable({ apis: ["Date"], now })
+    for (const sessionId of [live, deleted]) {
+      await waitingSession(store, sessionId)
+      await flow.notePending("user-1", "linear-1", card({ sessionId, ts: sessionId }))
+    }
+    await flow.begin("user-1", "linear-1")
+    await store.deleteSession(deleted)
+    t.mock.timers.tick(90_000)
+    await flow.complete("user-1", "code", calls.authorize[0]!.state)
+    assert.equal((await store.sessionWakes({ sessionId: live })).length, 1)
+    assert.equal((await store.sessionWakes({ sessionId: deleted })).length, 0)
+    await store.deleteSession(live)
+  })
+
+  it("catches a card posted after completion without waking twice on a delivery replay", async () => {
+    const { gateway, calls } = fakeGateway({ status: () => ({ has_credential: true, is_expired: false }) })
+    const store = new MemoryStore()
+    const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
+    await waitingSession(store, "session-1")
+    await flow.begin("user-1", "linear-1")
+    await flow.complete("user-1", "code", calls.authorize[0]!.state)
+    await flow.notePending("user-1", "linear-1", card())
+    await flow.notePending("user-1", "linear-1", card())
+    assert.equal((await store.sessionWakes({ sessionId: "session-1" })).length, 1)
+  })
+
   it("queues concurrent cards once per session, even across simultaneous completions", async () => {
     const { gateway, calls } = fakeGateway()
     const store = new MemoryStore()
     const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
     await Promise.all(["first", "second"].map(async sessionId => {
+      await waitingSession(store, sessionId)
       await flow.notePending("user-1", "linear-1", card({ sessionId, ts: sessionId }))
       await flow.begin("user-1", "linear-1")
     }))
@@ -177,6 +225,7 @@ describe("connector OAuth", () => {
     const flow = new ConnectorOAuth(store, gateway, login, publicUrl)
     await flow.notePending("user-1", "linear-1", card({ ts: "1.0", expiresAt: Date.now() - 1 }))
     for (let i = 2; i <= 8; i++) {
+      await waitingSession(store, `session-${i}`)
       await flow.notePending("user-1", "linear-1", card({ ts: `${i}.0`, sessionId: `session-${i}` }))
     }
     await flow.notePending("user-1", "linear-1", card({ ts: "9.0", sessionId: "session-2", originRunId: "newest" }))
