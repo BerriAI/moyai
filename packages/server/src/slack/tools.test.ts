@@ -2325,8 +2325,15 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
-test("a Slack timer waits for its destination and sends no personal Slack tools", async t => {
-  const { store, sessions, turns, complete, start, controls } = await fixture(t)
+test("a Slack channel timer waits for its destination without granting Slack tools", async t => {
+  const { app, store, sessions, turns, complete, start, controls, workspace } = await fixture(t)
+  const replies: string[] = []
+  t.mock.method(workspace, "prepareReply", async () => async (target: { channel: string; threadTs?: string; senderId: string }, text: string) => {
+    assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+    replies.push(text)
+    return "1800.100"
+  })
+  controls.channels.set("C2", { id: "C2", name: "other" })
   controls.stream = [{ type: "complete", text: "Checked." }]
   const first = await start()
   const session = (await store.getSession(first.sessionId))!
@@ -2339,12 +2346,55 @@ test("a Slack timer waits for its destination and sends no personal Slack tools"
   assert.equal((await store.sessionWakes({ sessionId: first.sessionId })).length, 1)
   assert.equal(turns.length, 1)
   await store.updateGatewayGrant("slack:workspace", async () => settings)
+  let released = false
+  let release!: () => void
+  controls.body = new ReadableStream({
+    start(controller) {
+      release = () => {
+        if (released) return
+        released = true
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Timer result." }) + "\n"))
+        controller.close()
+      }
+    },
+  })
+  t.after(() => release())
   await sessions.wakes.tick(due)
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wakeTurn = turns[1]
+  assert.equal(wakeTurn.sessionId, session.id)
+  assert.equal((await store.getRun(wakeTurn.runId))?.initiatorUserId, null)
+  assert.equal((await store.getRun(wakeTurn.runId))?.initiatorSource, "system")
+  assert.equal(wakeTurn.streamMessages, true)
+  assert.equal(wakeTurn.slackToken, undefined)
+  assert.equal(wakeTurn.slackScope, undefined)
+  assert.ok(wakeTurn.prompt.includes("shared thread"))
+  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+  const listed = await app.inject({
+    method: "POST", url: "/api/internal/slack",
+    headers: { accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+  })
+  assert.equal(listed.statusCode, 403)
+  release()
+  for (let i = 0; i < 100 && !(await store.getRun(wakeTurn.runId))?.finishedAt; i++) await delay(5)
+  assert.equal((await store.getRun(wakeTurn.runId))?.status, "completed")
+  await workspace.recover()
+  assert.ok(replies.includes("Timer result."))
+})
+
+test("a Slack DM timer keeps slackToken unset", async t => {
+  const { store, sessions, turns, complete, start, controls } = await fixture(t, undefined, "dm")
+  controls.stream = [{ type: "complete", text: "Checked." }]
+  const first = await start()
+  const session = (await store.getSession(first.sessionId))!
+  await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Check later", { delaySeconds: 30 })
+  await complete()
+  await sessions.wakes.tick(new Date(Date.now() + 60_000))
   for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
   assert.equal(turns[1].sessionId, session.id)
   assert.equal(turns[1].slackToken, undefined)
-  assert.ok(turns[1].prompt.includes("shared thread"))
-  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+  assert.equal(turns[1].slackScope, undefined)
 })
 
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {

@@ -1,7 +1,8 @@
 import { execFile, spawn } from "node:child_process"
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { promisify } from "node:util"
 import { createReadStream, createWriteStream } from "node:fs"
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -14,6 +15,12 @@ import { workspacePreparationState } from "./workspace-preparation.js"
 import { agentIsolation, isolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
+const agentHome = "/home/moyai-agent"
+const nativeStateEntry = ".moyai-private-native-state-v1"
+const nativeHomePaths: Record<string, string[]> = {
+  ".claude": [".claude/projects"],
+  ".codex": [".codex/sessions", ".codex/archived_sessions"],
+}
 
 /**
  * Patterns excluded from durable workspace bundles so short-lived credentials
@@ -171,11 +178,34 @@ function changedWhileArchiving(error: unknown): boolean {
 
 type WorkspaceBundle = { path: string; bytes: number }
 
+async function sealNativeState(scratch: string, extraPaths: string[], key: string) {
+  const targets = [...new Set(extraPaths.flatMap(path => nativeHomePaths[path] ?? []))]
+  if (!targets.length) return false
+  const nonce = randomBytes(12)
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
+  const archive = join(scratch, "native.tar.gz")
+  await archiveAsAgent([
+    "-czf", "-", "--ignore-failed-read",
+    ...hardExcludes.concat(ambiguousNames, ".env.*", "auth.json", "*.lock").flatMap(p => ["--exclude", p]),
+    "-C", agentHome, ...targets,
+  ], Buffer.alloc(0), archive)
+  const sealed = join(scratch, nativeStateEntry)
+  await writeFile(sealed, nonce, { mode: 0o640 })
+  await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }))
+  const file = await open(sealed, "a")
+  try { await file.write(cipher.getAuthTag()) }
+  finally { await file.close() }
+  await chmod(scratch, 0o750)
+  await chmod(sealed, 0o640)
+  return true
+}
+
 export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
   archiveDeadline?: number,
+  nativeStateKey?: string,
 ): Promise<T> {
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
@@ -184,6 +214,7 @@ export async function createWorkspaceBundle<T>(
   const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
+    const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey)
     const tracked = await trackedWorkspacePaths(workspaceDir)
     const manifest = join(scratch, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
@@ -191,6 +222,7 @@ export async function createWorkspaceBundle<T>(
       "-czf",
       agentIsolation ? "-" : outPath,
       ...excludeArgs,
+      "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
@@ -198,6 +230,7 @@ export async function createWorkspaceBundle<T>(
       "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
+      ...(hasNativeState ? ["-C", scratch, nativeStateEntry] : []),
     ]
     for (let attempt = 1; ; attempt++) {
       const startedAt = performance.now()
@@ -254,21 +287,70 @@ export async function clearWorkspace(workspaceDir: string, rmEntry: typeof rm = 
 export async function extractWorkspaceBundle(
   workspaceDir: string,
   bundle: WorkspaceBundle,
+  emptyWorkspace = false,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
   if (!agentIsolation) {
-    await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
+    await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir, "--exclude=" + nativeStateEntry])
     return
   }
-  const tar = isolatedHarness("tar", ["-xzf", "-", "-C", workspaceDir,
-    "--no-same-owner", "--no-same-permissions", "--no-overwrite-dir", "--mode=g+rwX"])
+  await extractAsAgent(workspaceDir, bundle.path, ["--exclude=" + nativeStateEntry, "--mode=g+rwX"],
+    emptyWorkspace ? "--skip-old-files" : "--no-overwrite-dir")
+}
+
+async function extractAsAgent(destination: string, path: string, args: string[] = [], existing = "--no-overwrite-dir") {
+  const tar = isolatedHarness("tar", ["-xzf", "-", "-C", destination,
+    "--no-same-owner", "--no-same-permissions", existing, ...args])
   const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
   try {
-    await Promise.all([extracting, pipeline(createReadStream(bundle.path), extracting.child.stdin!)])
+    await Promise.all([extracting, pipeline(createReadStream(path), extracting.child.stdin!)])
   } catch (error) {
     extracting.child.kill()
     await extracting.catch(() => {})
     throw error
+  }
+}
+
+export async function restoreNativeState(bundle: WorkspaceBundle, key: string): Promise<boolean> {
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-native-restore-"))
+  try {
+    const sealed = join(scratch, "sealed")
+    const tar = spawn("tar", ["-xOzf", bundle.path, "--occurrence=1", nativeStateEntry], {
+      env: { PATH: process.env.PATH, LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"],
+    })
+    let errors = ""
+    tar.stderr.setEncoding("utf8").on("data", text => { errors = (errors + text).slice(-4096) })
+    const exit = new Promise<number | null>((resolve, reject) => {
+      tar.once("error", reject)
+      tar.once("close", resolve)
+    })
+    const [code] = await Promise.all([exit, pipeline(tar.stdout, createWriteStream(sealed, { mode: 0o600 }))])
+    if (code !== 0) {
+      if (errors.includes(nativeStateEntry + ": Not found in archive")) return false
+      throw new Error("Could not read checkpoint native state.")
+    }
+    const size = (await stat(sealed)).size
+    if (size <= 28) return false
+    const nonce = Buffer.alloc(12), tag = Buffer.alloc(16)
+    const file = await open(sealed, "r")
+    try {
+      await file.read(nonce, 0, nonce.length, 0)
+      await file.read(tag, 0, tag.length, size - tag.length)
+    } finally { await file.close() }
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
+    decipher.setAuthTag(tag)
+    const archive = join(scratch, "native.tar.gz")
+    try {
+      await pipeline(createReadStream(sealed, { start: nonce.length, end: size - tag.length - 1 }),
+        decipher, createWriteStream(archive, { mode: 0o600 }))
+    } catch (error) {
+      if (error instanceof Error && error.message === "Unsupported state or unable to authenticate data") return false
+      throw error
+    }
+    await extractAsAgent(agentHome, archive)
+    return true
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
   }
 }
 

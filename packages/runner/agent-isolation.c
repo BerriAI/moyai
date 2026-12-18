@@ -53,9 +53,10 @@ static int live_agent_processes(void) {
 int main(int argc, char **argv) {
     if (getuid() != RUNNER_UID || geteuid() != 0 || argc < 2) return 1;
     int reset = argc == 2 && strcmp(argv[1], "reset") == 0;
+    int stop = argc == 2 && strcmp(argv[1], "stop") == 0;
     int signal_group = argc == 4 && strcmp(argv[1], "signal") == 0;
     int git = argc >= 3 && strcmp(argv[1], "workspace-git") == 0;
-    if (!reset && !signal_group && !git && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
+    if (!reset && !stop && !signal_group && !git && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
     gid_t groups[] = { WORKSPACE_GID };
     if (setgroups(1, groups) || setresgid(AGENT_GID, AGENT_GID, AGENT_GID) ||
         setresuid(AGENT_UID, AGENT_UID, AGENT_UID) ||
@@ -68,13 +69,14 @@ int main(int argc, char **argv) {
         if (*end || group < 2 || group > 4194304 || !signal) return 1;
         return kill(-(pid_t)group, signal) && errno != ESRCH;
     }
-    if (reset) {
+    if (reset || stop) {
         const struct timespec delay = { .tv_nsec = 20 * 1000 * 1000 };
         for (int attempts = 0; attempts < 250; attempts++) {
             if (kill(-1, SIGKILL) && errno != ESRCH) return 1;
             int live = live_agent_processes();
             if (live < 0) return 1;
             if (!live) {
+                if (stop) return 0;
                 char *args[] = { "/usr/bin/find", AGENT_HOME, "-xdev", "-mindepth", "1", "-delete", NULL };
                 char *env[] = { "PATH=/usr/bin:/bin", NULL };
                 execve(args[0], args, env);

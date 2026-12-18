@@ -46,6 +46,78 @@ assert not Path("/home/moyai-agent/.git-credentials").exists()
 assert pid_file.exists(), "principal reset must preserve shared work"
 print("UID teardown killed the setsid double-fork child and wiped its private home")
 
+run_as_runner("node", "--input-type=module", "-e", """
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
+import { promisify } from "node:util"
+import { Display } from "/app/packages/runner/dist/computer/display.js"
+const exec = promisify(execFile)
+Display.prototype.page = async () => {}
+const desktop = await Display.start()
+try {
+  await desktop.launchAgentApp("mousepad", ["--disable-server"])
+  let window
+  for (let i = 0; i < 50 && !window; i++) {
+    window = (await desktop.run("xdotool", "search", "--onlyvisible", "--class", "mousepad").catch(() => "")).trim().split("\\n")[0]
+    if (!window) await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.ok(window, "the isolated editor must open on the shared display")
+  const { stdout } = await exec("xprop", ["-id", window, "_NET_WM_PID"], { env: desktop.env })
+  const pid = Number(stdout.match(/= (\\d+)/)?.[1])
+  assert.ok(pid)
+  assert.match(await readFile(`/proc/${pid}/status`, "utf8"), /Uid:\\s+1001\\s+1001\\s+1001\\s+1001/)
+  const apps = await desktop.native("list_apps", {})
+  assert.match(JSON.stringify(apps.content), /mousepad/i)
+} finally {
+  await desktop.close()
+}
+""")
+print("Agent-controlled Mousepad opens on the shared desktop and runs as UID 1001")
+
+with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.TemporaryDirectory(dir="/workspace") as restored:
+    os.chown(workspace, 1000, 1000)
+    Path(workspace).chmod(0o2775)
+    os.chown(restored, 1000, 1000)
+    Path(restored).chmod(0o2775)
+    run_as_runner("node", "--input-type=module", "-e", """
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import { access, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { resetAgent } from "/app/packages/runner/dist/agent-isolation.js"
+import { createWorkspaceBundle, extractWorkspaceBundle, restoreNativeState } from "/app/packages/runner/dist/workspace.js"
+const workspace = process.argv[1]
+const exec = promisify(execFile)
+const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
+const sessionFile = "/home/moyai-agent/.codex/sessions/conversation.jsonl"
+const alice = randomBytes(32).toString("base64url")
+const bob = randomBytes(32).toString("base64url")
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json")
+await writeFile(join(workspace, "shared.txt"), "shared work")
+await resetAgent({ preserveHome: true })
+await agent("/usr/bin/test", "-f", sessionFile)
+await createWorkspaceBundle(workspace, [".codex"], async bundle => {
+  const { stdout } = await exec("tar", ["-tzf", bundle.path])
+  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+  await resetAgent()
+  assert.equal(await restoreNativeState(bundle, bob), false)
+  await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
+  assert.equal(await restoreNativeState(bundle, alice), true)
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
+  const restored = process.argv[2]
+  await extractWorkspaceBundle(restored, bundle, true)
+  await access(join(restored, "shared.txt"))
+  await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+}, undefined, alice)
+await resetAgent()
+""", workspace, restored)
+print("Checkpoint restores encrypted native state only for its original principal")
+
 with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir="/workspace") as restore:
     source = Path(tmp)
     source.chmod(0o755)

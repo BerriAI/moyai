@@ -41,7 +41,7 @@ import {
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -297,7 +297,7 @@ class SessionHasUnfinishedRun extends SessionBusy {}
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; instructions: string } | undefined>
+) => Promise<{ slackToken?: string; slackScope?: "wake"; instructions: string } | undefined>
 
 const WATCH_EVENTS_PAGE_SIZE = 100
 
@@ -1898,9 +1898,15 @@ export class SessionOrchestrator {
       secrets.push(grant.capability)
       cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
     }
+    const nativeStateKey = userId && this.config.sessionSecret !== DEFAULT_SESSION_SECRET && this.config.sessionSecret.length >= 32
+      ? createHmac("sha256", this.config.sessionSecret)
+        .update(JSON.stringify(["native-checkpoint-v1", sessionId, userId, harness.id])).digest("base64url")
+      : undefined
+    if (nativeStateKey) secrets.push(nativeStateKey)
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       initiatorUserId: automation ? `automation:${run.id}` : userId,
+      nativeStateKey,
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
@@ -1916,7 +1922,7 @@ export class SessionOrchestrator {
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
+      slackToken: workspace?.slackToken, slackScope: workspace?.slackScope, steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -2808,7 +2814,7 @@ export class SessionOrchestrator {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
-        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
+        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching harnesses.")
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
@@ -2878,12 +2884,12 @@ export class SessionOrchestrator {
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
-          if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
+          if (fork) throw new Error("Could not switch harnesses: the runner did not complete the workspace checkpoint.", { cause: err })
           throw err
         })
         if (!res.ok) {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
-          throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
+          throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
         moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
@@ -3043,7 +3049,7 @@ export class SessionOrchestrator {
       }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
-        message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+        message: `Switched harness from ${sourceHarnessName} to ${targetHarnessName}`,
       })
       await store.appendEvent(source.id, null, "harness_switched", {
         linkedSessionId: linked.id,
@@ -3057,7 +3063,7 @@ export class SessionOrchestrator {
       if (existing?.linkedFromSessionId !== source.id) return
       if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
           existing.blueprintId === linked.blueprintId) return existing
-      throw taskError(409, "This session already switched agents. Continue from the linked session.")
+      throw taskError(409, "This session already switched harnesses. Continue from the linked session.")
     }
     if (source.sandboxId) {
       const existing = await existingSwitch(this.store)
@@ -3071,7 +3077,7 @@ export class SessionOrchestrator {
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-          throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+          throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
         }
         await publish(store, current, current.latestCheckpointKey)
       }
@@ -3181,7 +3187,7 @@ export class SessionOrchestrator {
         case "error":
         case "harness_switched":
           if (text) entries.push(text + "\n")
-          else if (kind === "harness_switched") entries.push("Agent switched\n")
+          else if (kind === "harness_switched") entries.push("Harness switched\n")
           break
       }
     }

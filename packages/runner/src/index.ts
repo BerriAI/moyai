@@ -59,6 +59,7 @@ import {
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
+  restoreNativeState,
   uploadBundle,
   checkpointOrigins,
 } from "./workspace.js"
@@ -98,6 +99,7 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
 function collectTurnSecrets(req: {
+  nativeStateKey?: string
   gatewayApiKey?: string
   gatewayMcpToken?: string
   gatewayImageToken?: string
@@ -118,6 +120,7 @@ function collectTurnSecrets(req: {
   workloadIdentity?: { capability: string }
 }): string[] {
   const secrets: string[] = []
+  if (req.nativeStateKey) secrets.push(req.nativeStateKey)
   secrets.push(...Object.values(req.personalSecrets ?? {}))
   if (req.env?.MOYAI_GIT_READ_RELAY) {
     const grant = JSON.parse(req.env.MOYAI_GIT_READ_RELAY) as { token?: string }
@@ -211,6 +214,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
+  let nativeStateKey: string | undefined
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -588,6 +592,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         entries.map((entry) => rm(join(workspaceDir, entry), { recursive: true, force: true })),
       )
       previousPrincipal = undefined
+      nativeStateKey = undefined
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -607,6 +612,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
       await resetAgent()
       await bridge.clear()
+      previousPrincipal = undefined
+      nativeStateKey = undefined
       await rm(join(workspaceDir, workspacePreparationState), { recursive: true, force: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.restore",
@@ -643,8 +650,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
-      await resetAgent()
       await bridge.clear()
+      await resetAgent({ preserveHome: true })
       const bytes = await withRunnerSpan(
         "moyai.runner.checkpoint",
         { "moyai.session_id": parsed.sessionId, "moyai.writer_epoch": parsed.writerEpoch },
@@ -657,7 +664,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
             )
             return bundle.bytes
-          }, archiveDeadline)
+          }, archiveDeadline, nativeStateKey)
         },
       )
       return reply.send({ ok: true, bytes })
@@ -786,16 +793,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }, prepare)
     steering = input
     turn = stream
-    if (parsed.acpPeerToken) {
-      acpPeer.bind({
-        sessionId: parsed.sessionId,
-        writerEpoch: parsed.writerEpoch,
-        token: parsed.acpPeerToken,
-        harnessId: parsed.harness.id,
-        nativeSessionId: parsed.nativeSessionId ?? null,
-        activeRunId: parsed.runId,
-      })
-    }
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
@@ -820,18 +817,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          if (agentIsolation && previousPrincipal === undefined && !parsed.restoreUrl) parsed.nativeSessionId = null
           if (principalChanged) {
             await resetAgent()
             await bridge.clear()
             if (pending) await dropPreparedMcp(pending)
             await computer?.reset()
-            if (agentIsolation) parsed.nativeSessionId = null
+            if (agentIsolation && !parsed.restoreUrl) parsed.nativeSessionId = null
           }
           previousPrincipal = parsed.initiatorUserId ?? null
+          nativeStateKey = parsed.nativeStateKey
           if (pending && !reuseFiles && preparedMcp === pending) await dropPreparedMcp(pending)
           if (parsed.restoreUrl) {
             if (!principalChanged) await resetAgent()
             await bridge.clear()
+            let nativeRestored = false
             await withRunnerSpan(
               "moyai.runner.restore",
               { "moyai.session_id": parsed.sessionId, "moyai.run_id": parsed.runId },
@@ -855,7 +855,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 try {
                   await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
                     span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
-                    await restore(() => extractWorkspaceBundle(workspaceDir, bundle))
+                    await restore(async () => {
+                      await extractWorkspaceBundle(workspaceDir, bundle, true)
+                      if (agentIsolation && parsed.nativeSessionId && nativeStateKey) {
+                        nativeRestored = await restoreNativeState(bundle, nativeStateKey)
+                      }
+                    })
                   }, controller.signal)
                 } catch (error) {
                   if (!(error instanceof CheckpointObjectMissing)) throw error
@@ -869,7 +874,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                 }
               },
             )
+            if (agentIsolation && !nativeRestored) parsed.nativeSessionId = null
           }
+          if (parsed.acpPeerToken) {
+            acpPeer.bind({
+              sessionId: parsed.sessionId,
+              writerEpoch: parsed.writerEpoch,
+              token: parsed.acpPeerToken,
+              harnessId: parsed.harness.id,
+              nativeSessionId: parsed.nativeSessionId ?? null,
+              activeRunId: parsed.runId,
+            })
+          }
+          delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
           if (files.length > 0) {
             await withRunnerSpan(
@@ -914,15 +931,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
             additionalServers.slack = slack
-            let files
-            if (reuseFiles && pending) {
-              const attached = await pending.attached.then(result => result.attached, () => false)
-              if (attached && !pending.cancel.signal.aborted) files = pending.files
-              else await dropPreparedMcp(pending)
+            if (parsed.slackScope !== "wake") {
+              let files
+              if (reuseFiles && pending) {
+                const attached = await pending.attached.then(result => result.attached, () => false)
+                if (attached && !pending.cancel.signal.aborted) files = pending.files
+                else await dropPreparedMcp(pending)
+              }
+              controller.signal.throwIfAborted()
+              files ??= attachments.begin(slack, controller.signal)
+              if (files) additionalServers.slack_files = files
             }
-            controller.signal.throwIfAborted()
-            files ??= attachments.begin(slack, controller.signal)
-            if (files) additionalServers.slack_files = files
           }
           controller.signal.throwIfAborted()
           workloadIdentity.begin(parsed.workloadIdentity)

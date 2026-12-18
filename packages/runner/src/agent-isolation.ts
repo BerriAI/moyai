@@ -11,12 +11,12 @@ export const agentDirectoryMode = agentIsolation ? 0o750 : 0o700
 
 export const workspaceGitExecutable = agentIsolation ? control : "git"
 
-export async function resetAgent() {
+export async function resetAgent({ preserveHome = false } = {}) {
   if (!agentIsolation) return
   try {
-    await exec(control, ["reset"], { timeout: 10_000, env: {} })
+    await exec(control, [preserveHome ? "stop" : "reset"], { timeout: 10_000, env: {} })
   } catch {
-    throw new Error("Could not clear the isolated agent UID and home.")
+    throw new Error(preserveHome ? "Could not stop the isolated agent UID." : "Could not clear the isolated agent UID and home.")
   }
 }
 
