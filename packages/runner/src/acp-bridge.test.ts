@@ -608,11 +608,13 @@ describe("ACP process reuse", () => {
         root, new AbortController().signal, event => events.push(event))
       return events.find(event => event.type === "complete")?.text ?? ""
     }
-    assert.equal(await promptFor(claude), `${BACKGROUND_WAIT_INSTRUCTIONS}\n\nhello`)
+    const location = `Create the log and status files inside the Moyai workspace (${root}), not in /tmp or a hidden directory.`
+    assert.equal(await promptFor(claude), `${location} ${BACKGROUND_WAIT_INSTRUCTIONS}\n\nhello`)
     // A '&'-detached job was observed not to survive the launching exec shell
     // on Codex, so its recipe must keep the launcher alive with a trailing
     // wait rather than point at a detached background mode.
     const codexPrompt = await promptFor(codex)
+    assert.ok(codexPrompt.startsWith(location))
     assert.ok(codexPrompt.endsWith("\n\nhello"))
     assert.ok(codexPrompt.includes("& echo bg-started; wait"))
     assert.ok(!codexPrompt.includes("shell's background mode"))
