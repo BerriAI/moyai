@@ -71,7 +71,16 @@ describe("connector OAuth", () => {
       { id: "linear-1", name: "Linear", authType: "oauth2" },
       { id: "keys-1", name: "ApiKeyServer", authType: "api_key" },
     ] })
-    const flow = new ConnectorOAuth(new MemoryStore(), gateway, login, publicUrl)
+    let expectedChallenge = ""
+    const capture = {
+      ...login,
+      seal(purpose: string, payload: object) {
+        // Check the original random PKCE pair independently of opening the sealed browser state.
+        expectedChallenge = pkceChallenge((payload as { verifier: string }).verifier)
+        return login.seal(purpose, payload)
+      },
+    }
+    const flow = new ConnectorOAuth(new MemoryStore(), gateway, capture, publicUrl)
     await assert.rejects(flow.begin("user-1", "missing"), { statusCode: 404 })
     await assert.rejects(flow.begin("user-1", "keys-1"), /does not use a per-user OAuth/)
     const location = await flow.begin("user-1", "linear-1")
@@ -81,7 +90,9 @@ describe("connector OAuth", () => {
     const state = login.open<{ userId: string; serverId: string; verifier: string }>("mcp-oauth", request.state)
     assert.equal(state?.userId, "user-1")
     assert.equal(state?.serverId, "linear-1")
-    assert.equal(request.codeChallenge, pkceChallenge(state!.verifier))
+    assert.match(request.codeChallenge, /^[A-Za-z0-9_-]{43}$/)
+    assert.equal(request.codeChallenge, expectedChallenge)
+    assert.notEqual(request.codeChallenge, state!.verifier)
   })
 
   it("completes once per state, for the signed-in account only, and stores the credential", async () => {
