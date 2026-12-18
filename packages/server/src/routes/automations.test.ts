@@ -3,9 +3,11 @@ import assert from "node:assert/strict"
 import Fastify from "fastify"
 import { AutomationSchema, BotSchema, SessionSchema, type Automation } from "@moyai/shared"
 import { loadConfig } from "../config.js"
+import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
+import { admitTask } from "../runtime/tasks.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
@@ -30,6 +32,28 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("lets owners pause schedules linked to missing or foreign bots without granting access", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const foreignBot = await store.upsertBot(BotSchema.parse({
+      id: "bot-foreign", name: "Foreign bot", ownerId: "other-user", harnessId: "codex",
+      modelId: "selected-model", blueprintId: "portable-default", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    for (const botId of ["bot-missing", foreignBot.id]) {
+      const auto = automation({ id: "auto-" + botId, botId })
+      await store.upsertAutomation(auto)
+      const url = "/api/automations/" + auto.id
+      const patch = (payload: object) => app.inject({ method: "PATCH", url, payload })
+      assert.equal((await patch({ enabled: false, botId: "bot-other-missing" })).statusCode, 404)
+      const paused = await patch({ enabled: false })
+      assert.equal(paused.statusCode, 200)
+      assert.equal(paused.json().automation.botId, botId)
+      assert.equal(paused.json().automation.enabled, false)
+      assert.equal((await patch({ enabled: true })).statusCode, 404)
+      assert.equal((await app.inject({ method: "POST", url: url + "/run" })).statusCode, 404)
+    }
+  })
+
   it("registers instants in UTC and recurring schedules in their own zone", () => {
     const zone = "America/New_York"
     assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {
@@ -41,6 +65,32 @@ describe("automation management", () => {
     assert.deepEqual(scheduleSpec("30 10 * * *", zone), {
       cronExpressions: ["0 30 10 * * * *"], timezone: zone,
     })
+  })
+
+  it("preserves an explicit timezone across edits and validates deliveries in that timezone", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1) })
+    const { app, scheduler, calls, close } = setup()
+    t.after(close)
+    const create = (timezone?: string) => app.inject({
+      method: "POST", url: "/api/automations",
+      payload: { name: "Daily review", prompt: "Review CI", cronExpression: "0 9 * * *", timezone },
+    })
+    assert.equal((await create("Imaginary/City")).statusCode, 400)
+    const defaultZone = (await create()).json().automation
+    assert.equal(defaultZone.timezone, "UTC")
+    assert.equal(scheduler.nextRun(defaultZone.id), "2026-06-01T09:00:00.000Z")
+    const created = await create("America/New_York")
+    assert.equal(created.statusCode, 201)
+    const { id } = created.json().automation
+    const renamed = await app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload: { name: "Renamed review" } })
+    assert.equal(renamed.statusCode, 200)
+    const { automation: adjusted } = renamed.json()
+    assert.equal(adjusted.timezone, "America/New_York")
+    assert.equal(scheduler.nextRun(id), "2026-06-01T13:00:00.000Z")
+    await scheduler.fire(id, adjusted.updatedAt, "too-early", new Date("2026-06-01T09:00:00Z"))
+    await scheduler.fire(id, adjusted.updatedAt, "correct-time", new Date("2026-06-01T13:00:00Z"))
+    assert.deepEqual(calls.map(call => call.operationKey), ["correct-time"])
+    assert.deepEqual(scheduleExpressions("2026-06-01T13:00:00Z", adjusted.timezone), ["0 0 13 1 6 * 2026"])
   })
 
   it("keeps Croner second and day-of-week semantics for Temporal", () => {
@@ -293,5 +343,143 @@ describe("automation management", () => {
       const after = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
       assert.equal(after.sessionWakes.length, 0)
     } finally { await context.close() }
+  })
+
+  it("records unavailable webhook bots without keeping an earlier session or success", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation({
+      triggerType: "webhook", webhookProvider: "webhook", cronExpression: null,
+      botId: "missing", lastRunStatus: "succeeded", lastRunSessionId: "previous", lastRunAt: timestamp,
+    })
+    await context.store.upsertAutomation(auto)
+    assert.equal(await context.scheduler.trigger(auto, "{}", undefined, false, true), null)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "failed")
+    assert.equal(saved?.lastRunSessionId, null)
+    assert.notEqual(saved?.lastRunAt, timestamp)
+    assert.match(saved?.lastRunError ?? "", /bot is unavailable/)
+    await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "succeeded" })
+    const response = await context.app.inject({ method: "POST", url: `/api/automations/${auto.id}/run` })
+    assert.equal(response.statusCode, 404)
+    assert.equal(response.json().error, "Bot not found")
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
+
+    await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "running", lastRunSessionId: "active" })
+    await context.scheduler.trigger(auto, "{}", undefined, false, true)
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunSessionId, "active")
+    assert.match((await context.store.getAutomation(auto.id))?.lastStartError ?? "", /unavailable/)
+    await context.store.recordAutomationOutcome(auto.id, { expectedSessionId: "active", lastRunStatus: "succeeded" })
+    await context.store.upsertAutomation({ ...auto, botId: "replacement", updatedAt: "2026-02-01T00:00:00.000Z" })
+    await context.scheduler.trigger(auto, "{}", undefined, false, true)
+    assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "succeeded")
+    assert.equal(context.calls.length, 0)
+  })
+
+  it("keeps the app signed in and clears stale session links on gateway sign-in failure", async t => {
+    const context = setup(async () => { throw new SignInRequired() })
+    t.after(context.close)
+    const auto = automation({ lastRunStatus: "succeeded", lastRunSessionId: "old", lastRunAt: timestamp })
+    await context.store.upsertAutomation(auto)
+    const response = await context.app.inject({ method: "POST", url: `/api/automations/${auto.id}/run` })
+    assert.equal(response.statusCode, 409)
+    assert.match(response.json().error, /Sign in/)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+    assert.equal(saved?.lastRunSessionId, null)
+    assert.notEqual(saved?.lastRunAt, timestamp)
+  })
+
+  it("keeps the later start failure in either completion order", async () => {
+    for (const order of [[0, 1], [1, 0]]) {
+      const failures: Array<(error: Error) => void> = []
+      const context = setup(() => new Promise<void>((_, reject) => failures.push(reject)))
+      try {
+        const auto = automation()
+        await context.store.upsertAutomation(auto)
+        const starts = [context.scheduler.trigger(auto), context.scheduler.trigger(auto)]
+        await new Promise(resolve => setImmediate(resolve))
+        for (const index of order) {
+          failures[index]!(new Error(`attempt ${index}`))
+          await assert.rejects(starts[index]!, /attempt/)
+        }
+        assert.equal((await context.store.getAutomation(auto.id))?.lastRunError, "attempt 1")
+      } finally { await context.close() }
+    }
+  })
+
+  it("keeps a newer completed run when an earlier start fails late", async t => {
+    const auto = automation()
+    const context = setup(async () => {
+      await context.store.recordAutomationOutcome(auto.id, { lastRunSessionId: "new", lastRunStatus: "succeeded" })
+      throw new Error("Delayed failure")
+    })
+    t.after(context.close)
+    await context.store.upsertAutomation(auto)
+    await assert.rejects(context.scheduler.trigger(auto), /Delayed failure/)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "succeeded")
+    assert.equal(saved?.lastRunSessionId, "new")
+  })
+
+  it("records auth_required, skipped_concurrency, and failed run outcomes without swallowing failures", async () => {
+    const store = new MemoryStore()
+    let mode: "auth" | "skip" | "fail" = "auth"
+    const orchestrator = {
+      async startTask() {
+        if (mode === "auth") throw new SignInRequired("Sign in required")
+        if (mode === "skip") return null
+        throw new Error("Sandbox allocation timed out")
+      },
+    } as unknown as SessionOrchestrator
+    const scheduler = new AutomationScheduler(store, orchestrator)
+    const auto = automation()
+    await store.upsertAutomation(auto)
+
+    // Scheduled run on SignInRequired records auth_required instead of silently disappearing
+    assert.equal(await scheduler.trigger(auto, undefined, "op-1", true), null)
+    let saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+    assert.match(saved?.lastRunError ?? "", /Sign in/i)
+
+    // Background webhook trigger on SignInRequired records auth_required without throwing
+    assert.equal(await scheduler.trigger(auto, "{}", "op-1b", false, true), null)
+    // Manual trigger still rethrows SignInRequired
+    await assert.rejects(() => scheduler.trigger(auto, undefined, "op-1c", false, false), SignInRequired)
+
+    // Non-concurrency null return from startTask (e.g. edited/paused) does not clobber status
+    mode = "skip"
+    assert.equal(await scheduler.trigger(auto, undefined, "op-2", true), null)
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+
+    // admitTask distinguishes edited/paused ("rejected") from concurrency limit ("concurrency")
+    assert.equal(await admitTask(store, { userId: auto.ownerId, automation: { ...auto, updatedAt: "stale" }, prompt: auto.prompt }), "rejected")
+    await store.upsertAutomation({ ...auto, enabled: false })
+    const paused = (await store.getAutomation(auto.id))!
+    assert.equal(await admitTask(store, { userId: paused.ownerId, automation: paused, prompt: paused.prompt, scheduled: true }), "rejected")
+    await store.upsertAutomation({ ...auto, enabled: true, maxConcurrency: 0 })
+    const zeroConc = (await store.getAutomation(auto.id))!
+    assert.equal(await admitTask(store, { userId: zeroConc.ownerId, automation: zeroConc, prompt: zeroConc.prompt }), "concurrency")
+
+    // Unexpected failure records failed + error message and rethrows
+    mode = "fail"
+    await assert.rejects(() => scheduler.trigger(auto, undefined, "op-3", true), /Sandbox allocation timed out/)
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "failed")
+    assert.equal(saved?.lastRunError, "Sandbox allocation timed out")
+
+    // expectedSessionId prevents an older concurrent run from overwriting a newer run's outcome
+    await store.recordAutomationOutcome(auto.id, { lastRunSessionId: "sess-new", lastRunStatus: "running", lastRunError: null })
+    await store.recordAutomationOutcome(auto.id, { expectedSessionId: "sess-old", lastRunStatus: "succeeded", lastRunError: null })
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunSessionId, "sess-new")
+    assert.equal(saved?.lastRunStatus, "running")
+
+    // Concurrent config edit via upsertAutomation preserves cleared lastRunError: null
+    await store.upsertAutomation({ ...auto, name: "Renamed", lastRunError: "stale error" })
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.name, "Renamed")
+    assert.equal(saved?.lastRunError, null)
   })
 })

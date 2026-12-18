@@ -229,7 +229,7 @@ export function IntegrationsPanel({
             <p>Each channel mention runs all active Slack automations. DMs and replies use the workspace bot.</p>
             <a className="integration-doc-link" href={SLACK_DOCS} target="_blank" rel="noreferrer">Slack Events API <ExternalLink size={13} /></a>
           </> : <>
-            <p>POST JSON to run all active webhook automations. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
+            <p>New webhook automations created in chat receive a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token returned at creation time. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
             {endpoint && <CopyValue label="Example request" value={webhookExample} multiline />}
           </>}
           <details className="management-details">
