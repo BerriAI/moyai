@@ -2023,7 +2023,7 @@ test("an additional requester in a sealed turn must also belong to the channel",
 })
 
 test("scopes a teammate's Slack grant to their linked account even when the session has another team", async t => {
-  const { start, complete, store, tools, workspace, join } = await fixture(t)
+  const { start, complete, store, tools, workspace, join, rpc, sends } = await fixture(t)
   const { sessionId, runId } = await start()
   const route = await join(runId, "teammate-team")
   const session = (await store.getSession(sessionId))!
@@ -2035,8 +2035,18 @@ test("scopes a teammate's Slack grant to their linked account even when the sess
     const linked = await profile(installation, senderId)
     return senderId === "U3" && linked ? { ...linked, allowChannelTools: true } : linked
   })
-  assert.ok(await tools.forTurn(session, { ...run, initiatorUserId: "teammate" }, { ...actor, interactive: false }, source))
+  const participantRun = { ...run, initiatorUserId: "teammate" }
+  const getRun = store.getRun.bind(store)
+  const getParticipantRun = t.mock.method(store, "getRun", (id: string) => id === runId ? Promise.resolve(participantRun) : getRun(id))
+  const grant = await tools.forTurn(session, participantRun, { ...actor, interactive: false }, source)
+  assert.ok(grant?.slackToken)
   await assert.rejects(tools.forTurn(session, run, { ...actor, interactive: false }, source))
+  await store.appendEvent(sessionId, runId, "user_message", { source, text: "Post in this channel" })
+  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update" }, grant.slackToken)
+  assert.equal(posted.statusCode, 200, posted.body)
+  assert.equal(posted.json().result.isError, undefined, posted.body)
+  assert.equal(sends.at(-1)?.text, "Teammate update")
+  getParticipantRun.mock.restore()
   await complete()
 })
 

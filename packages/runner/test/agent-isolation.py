@@ -64,4 +64,12 @@ await extractWorkspaceBundle(process.argv[1], { path: process.argv[2] })
     assert Path(restore).stat().st_uid == 1000
     assert (Path(restore) / "repo" / ".git").stat().st_uid == 1001
     run_as_runner(control, "exec", "/usr/bin/git", "-C", str(Path(restore) / "repo"), "status", "--porcelain")
+    attachment = run_as_runner("node", "--input-type=module", "-e", """
+import { saveAttachment } from "/app/packages/runner/dist/attachments.js"
+const response = new Response("file", { headers: { "content-length": "4" } })
+console.log(await saveAttachment(process.argv[1], response, new AbortController().signal))
+""", restore, capture_output=True, text=True).stdout.strip()
+    assert Path(attachment).stat().st_mode & 0o777 == 0o640
+    assert run_as_runner(control, "exec", "/bin/cat", attachment, capture_output=True).stdout == b"file"
 print("UID 1001 can run Git in a restored checkout without a safe.directory override")
+print("UID 1001 can read files downloaded by the runner")

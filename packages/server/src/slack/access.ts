@@ -32,6 +32,7 @@ interface Grant {
   writerEpoch: number
   sandboxId: string
   binding: SlackBinding
+  conversationLinkId?: string
   sessionTeamId?: string | null
   origin?: Target
   fromSlack: boolean
@@ -102,7 +103,7 @@ export class SlackTools {
       teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
       expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
-      binding, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      binding, conversationLinkId: owner.linkId, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
       fromSlack: sender.success, participant, nativeReply: workspaceReply(source)?.streamMessages,
     }
@@ -280,7 +281,7 @@ export class SlackToolAccess {
     }
     const latest = await this.store.latestUserMessage(sessionId, runId)
     const author = sourceSchema.safeParse(latest?.source)
-    if (!latest?.text || !author.success || author.data.linkId !== this.binding.linkId
+    if (!latest?.text || !author.success || author.data.linkId !== (this.grant.conversationLinkId ?? this.binding.linkId)
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
     if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
