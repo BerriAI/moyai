@@ -11,7 +11,7 @@ import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
-import { agentIsolation } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -232,9 +232,20 @@ export async function extractWorkspaceBundle(
   bundle: WorkspaceBundle,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
-  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir,
-    ...(agentIsolation ? ["--no-same-permissions", "--mode=g+rwX"] : []),
-  ])
+  if (!agentIsolation) {
+    await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
+    return
+  }
+  const tar = isolatedHarness("tar", ["-xzf", "-", "-C", workspaceDir,
+    "--no-same-owner", "--no-same-permissions", "--no-overwrite-dir", "--mode=g+rwX"])
+  const extracting = execFileAsync(tar.executable, tar.args)
+  try {
+    await Promise.all([extracting, pipeline(createReadStream(bundle.path), extracting.child.stdin!)])
+  } catch (error) {
+    extracting.child.kill()
+    await extracting.catch(() => {})
+    throw error
+  }
 }
 
 export function checkpointOrigins(values: string[]): ReadonlySet<string> {

@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -44,3 +45,23 @@ if status.exists():
 assert not Path("/home/moyai-agent/.git-credentials").exists()
 assert pid_file.exists(), "principal reset must preserve shared work"
 print("UID teardown killed the setsid double-fork child and wiped its private home")
+
+with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir="/workspace") as restore:
+    source = Path(tmp)
+    source.chmod(0o755)
+    repo = source / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    archive = source / "workspace.tar.gz"
+    subprocess.run(["tar", "-czf", str(archive), "-C", tmp, "repo"], check=True)
+    archive.chmod(0o640)
+    os.chown(archive, 1000, 1000)
+    os.chown(restore, 1000, 1000)
+    Path(restore).chmod(0o2775)
+    run_as_runner("node", "--input-type=module", "-e", """
+import { extractWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
+await extractWorkspaceBundle(process.argv[1], { path: process.argv[2] })
+""", restore, str(archive))
+    assert Path(restore).stat().st_uid == 1000
+    assert (Path(restore) / "repo" / ".git").stat().st_uid == 1001
+    run_as_runner(control, "exec", "/usr/bin/git", "-C", str(Path(restore) / "repo"), "status", "--porcelain")
+print("UID 1001 can run Git in a restored checkout without a safe.directory override")

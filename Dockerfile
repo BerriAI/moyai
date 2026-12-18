@@ -116,8 +116,6 @@ RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
     chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
     rm /tmp/agent-isolation.c
 ENV MOYAI_ISOLATE_HARNESS=true
-RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
-    python3 /tmp/agent-isolation.py && rm /workspace/child.pid
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
@@ -129,6 +127,8 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
+    python3 /tmp/agent-isolation.py && rm /workspace/child.pid
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

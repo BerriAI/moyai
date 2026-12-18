@@ -3099,6 +3099,24 @@ describe("ACP process reuse", () => {
     assert.equal((await fetch(first.output.gateway + "/models")).status, 404)
   })
 
+  it("leases Git relay credentials to a secret-bearing turn without keeping its adapter warm", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    const token = randomUUID()
+    const verify = t.mock.method(GitHubCredentialLease.prototype, "begin")
+    const close = t.mock.method(GitHubCredentialLease.prototype, "close")
+    await turn(bridge, {
+      ...req,
+      personalSecrets: { EXAMPLE: randomUUID() },
+      env: { ...req.env, MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: "https://gateway.example/api/internal/git/", token }) },
+    })
+    assert.equal(verify.mock.callCount(), 1)
+    assert.match(verify.mock.calls[0]!.arguments[0].MOYAI_GIT_READ_RELAY!, new RegExp(token))
+    assert.equal(close.mock.callCount(), 1)
+    await waitForExit((await messages()).at(-1)!.pid)
+  })
+
   it("disposes the adapter when GitHub credential cleanup throws", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())

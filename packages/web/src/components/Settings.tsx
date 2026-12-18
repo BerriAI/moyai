@@ -15,6 +15,7 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
+import { savePersonalSecret } from "../personalSecrets"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -127,12 +128,12 @@ function PersonalSecrets() {
     })
     return () => { active = false }
   }, [])
-  async function save(name: string, value: string | null) {
+  async function save(name: string, value: string | null, reset?: () => void) {
     setError("")
     setBusy(true)
     try {
-      await api.changeSecret(name, value)
-      setNames((await api.secretNames()).names)
+      await savePersonalSecret(api.changeSecret, name, value, reset)
+      setNames(current => value === null ? current.filter(item => item !== name) : [...new Set([...current, name])].sort())
     } catch {
       setError("Could not update the secret.")
     } finally {
@@ -150,12 +151,12 @@ function PersonalSecrets() {
     </table></div>}
     <form className="settings-card" onSubmit={event => {
       event.preventDefault()
-      const data = new FormData(event.currentTarget)
-      event.currentTarget.reset()
-      void save(String(data.get("name")), String(data.get("value")))
+      const form = event.currentTarget
+      const data = new FormData(form)
+      void save(String(data.get("name")), String(data.get("value")), () => form.reset())
     }}>
-      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" /></Field>
-      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" /></Field>
+      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
+      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
       <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
     </form>
   </section>

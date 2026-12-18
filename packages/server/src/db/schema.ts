@@ -388,6 +388,33 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
   WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message')`,
+`WITH legacy_turns AS (
+  SELECT DISTINCT ON (run.id) run.id, command.user_id, event.payload
+  FROM runs run
+  JOIN session_commands command ON command.run_id = run.id AND command.session_id = run.session_id
+    AND command.kind = 'turn'
+  JOIN session_events event ON event.run_id = run.id AND event.session_id = run.session_id
+    AND event.kind = 'user_message'
+  WHERE run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+    AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  ORDER BY run.id, event.seq, command.seq
+)
+UPDATE runs run
+SET initiator_user_id = legacy.user_id,
+    initiator_source = CASE WHEN legacy.payload->'source'->>'kind' = 'slack' THEN 'slack' ELSE 'web' END
+FROM legacy_turns legacy
+WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+  AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  AND legacy.payload->>'userId' = legacy.user_id
+  AND legacy.payload->'background' IS DISTINCT FROM 'true'::jsonb
+  AND legacy.payload->'automatic' IS DISTINCT FROM 'true'::jsonb
+  AND NOT legacy.payload ? 'taskOrigin'
+  AND (NOT legacy.payload ? 'source' OR (
+    legacy.payload->'source'->>'kind' = 'slack'
+    AND legacy.payload->'source'->>'senderId' IS NOT NULL
+    AND (legacy.payload->'source'->>'ownerId' IS NULL
+      OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')
+  ))`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
