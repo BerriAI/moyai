@@ -19,7 +19,7 @@ export const SETTINGS_SECTIONS = [
 
 export type SettingsSection = typeof SETTINGS_SECTIONS[number]
 
-const ROUTED_TABS = ["bots", "automations", "skills", "integrations"] as const
+const ROUTED_TABS = ["board", "bots", "automations", "skills", "integrations"] as const
 type SimpleTab = typeof ROUTED_TABS[number]
 
 export type NavTab = "sessions" | "settings" | SimpleTab

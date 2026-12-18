@@ -10,6 +10,9 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { readSlackProfileLink, SlackProfileLink } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar } from "./components/Sidebar"
+import { KanbanBoard } from "./components/KanbanBoard"
+import type { BoardScope } from "./components/kanbanState"
+import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
@@ -62,7 +65,11 @@ function App({ account, onAccountChange }: {
   })
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
+  const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
+  const [boardScope, setBoardScope] = React.useState<BoardScope>({ kind: "view", view: "all" })
+  const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
+  const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
   React.useEffect(() => {
     const params = new URLSearchParams(search)
@@ -531,8 +538,8 @@ function App({ account, onAccountChange }: {
     <SlackSessions.Provider value={slackSessions}><div className="app">
       <Sidebar
         account={account}
-        collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
+        collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
+        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
@@ -542,6 +549,20 @@ function App({ account, onAccountChange }: {
         sessions={sessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
+        boardScope={boardScope}
+        onSelectBoardScope={setBoardScope}
+        onMoveSessionToFolder={async (sessionId, folderId) => {
+          try {
+            await api.editSession(sessionId, { folderId })
+            await refreshSessions()
+          } catch (error) {
+            setSessionError(error instanceof Error ? error.message : "Could not move this task.")
+          }
+        }}
+        externalAction={boardAction}
+        onExternalActionHandled={() => setBoardAction(undefined)}
+        externalDeleting={boardDeleting}
+        onExternalDeletingHandled={() => setBoardDeleting(undefined)}
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
@@ -654,6 +675,28 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
+        {activeTab === "board" && (
+          <KanbanBoard
+            sessions={sessions}
+            folders={folders}
+            harnesses={harnesses}
+            models={models}
+            defaults={defaults}
+            modelsLoading={modelsLoading}
+            modelError={modelError}
+            signedIn={Boolean(account)}
+            scope={boardScope}
+            sidebarCollapsed={boardCollapsed}
+            onSelectScope={setBoardScope}
+            onOpenSession={(id) => {
+              navigateSession(id)
+              void refreshSessions().catch(() => {})
+            }}
+            onOrganized={() => refreshSessions().catch(() => {})}
+            onAction={setBoardAction}
+            onDeleteSession={setBoardDeleting}
+          />
+        )}
         {activeTab === "skills" && account?.skillsEnabled && <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} />}
         {activeTab === "bots" && (
           <BotsPanel
