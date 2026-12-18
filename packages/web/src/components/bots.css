@@ -18,13 +18,21 @@
 .bot-instructions-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bot-catalog-section + .bot-catalog-section { margin-top: 24px; }
 .bot-catalog-section h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
-.bot-template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
-.bot-template { display: grid; align-content: start; justify-items: start; gap: 8px; padding: 16px; border: 1px solid var(--ui-border); border-radius: 12px; }
-.bot-template h3, .bot-template p { margin: 0; }
-.bot-template h3 { font-size: 14px; font-weight: 600; }
-.bot-template p, .bot-owner, .bot-work-list small { color: var(--ui-muted); font-size: 13px; }
-.bot-template details { width: 100%; }
-.bot-template details p { margin: 8px 0 0; }
+.bot-template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 14px; }
+.bot-template {
+  container-type: inline-size;
+  display: grid; grid-template: auto 1fr auto / auto 1fr; column-gap: 12px;
+  padding: 18px; border: 1px solid var(--ui-border); border-radius: 14px;
+}
+.bot-template .bot-avatar { grid-row: span 2; width: 48px; height: 48px; }
+.bot-template h3 { align-self: center; font-size: 16px; font-weight: 600; }
+.bot-template p { margin-top: 4px; color: var(--ui-muted); }
+.bot-template button { grid-column: 1 / -1; margin-top: 18px; min-height: var(--ui-control-height); }
+@container (max-width: 280px) {
+  .bot-template .bot-avatar { grid-row: auto; width: 32px; height: 32px; }
+  .bot-template p { grid-column: 1 / -1; margin-top: 8px; }
+}
+.bot-owner, .bot-work-list small { color: var(--ui-muted); font-size: 13px; }
 .bot-empty-actions, .bot-chat-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .bot-chat-controls { justify-content: flex-end; }
 .bot-count { min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--ui-hover); font-size: 11px; text-align: center; }

@@ -10,10 +10,10 @@ import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
 const templates = [
-  ["Start from scratch", botTemplates.custom],
-  ["Review pull requests", botTemplates.reviewer],
-  ["Fix failing checks", botTemplates.ci],
-  ["Prepare an account brief", botTemplates.account],
+  [botTemplates.engineer, "Build and test product changes."],
+  [botTemplates.reviewer, "Catch regressions in pull requests."],
+  [botTemplates.ci, "Diagnose failing tests and builds."],
+  [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
 export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
@@ -32,15 +32,20 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
-    footer={draft && <>{!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}<Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
-      {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
-    </Button></>}>
-    {!draft ? <div className="bot-template-grid">{templates.map(([label, template]) => <article className="bot-template" key={label}>
-      <BotAvatar bot={template} /><h3>{label}</h3><p>{template.description || "Tell the bot its job in chat. It remembers."}</p>
-      {template.systemPrompt && <details className="management-details"><summary>Preview instructions</summary>
-        <p className="bot-instructions-preview">{template.systemPrompt}</p></details>}
-      <Button variant="outline" onClick={() => setDraft(template)}>{template.name ? "Use template" : "Start from scratch"}</Button>
-    </article>)}</div> : <form id="bot-editor" className="management-form" onSubmit={save}>
+    footer={draft ? <>
+      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
+      <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
+        {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
+      </Button>
+    </> : <Button onClick={() => setDraft(botTemplates.custom)}><Plus aria-hidden />Start from scratch</Button>}>
+    {!draft ? <div className="bot-template-grid">
+      {templates.map(([template, summary]) => <article className="bot-template" key={template.name} aria-label={template.name}>
+        <BotAvatar bot={template} />
+        <h3>{template.name}</h3>
+        <p>{summary}</p>
+        <Button variant="outline" onClick={() => setDraft(template)}>Use template</Button>
+      </article>)}
+    </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
