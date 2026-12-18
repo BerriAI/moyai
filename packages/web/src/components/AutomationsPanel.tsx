@@ -176,7 +176,7 @@ export function AutomationsPanel({
           {(["all", "active", "paused"] as const).map((value) =>
             <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
-              <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
+              <span>{value === "all" ? items.length + wakes.length : value === "active" ? activeCount + wakes.length : items.length - activeCount}</span>
             </button>)}
         </div>
       </div>}

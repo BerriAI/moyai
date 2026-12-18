@@ -1,6 +1,13 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
+// IANA zone names are plain identifiers, so they can be inlined into the
+// bootstrap SQL below; anything unexpected falls back to UTC.
+function serverTimezone(): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  return /^[A-Za-z0-9_+/-]+$/.test(zone) ? zone : "UTC"
+}
+
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
@@ -486,7 +493,12 @@ CREATE TABLE IF NOT EXISTS session_commands (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
-`ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`,
+// Preserve server-local cron schedules when upgrading directly. Reset the
+// default for new rows in the same transaction.
+`DO $tz$ BEGIN
+  ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT '${serverTimezone()}';
+  ALTER TABLE automations ALTER COLUMN timezone SET DEFAULT 'UTC';
+END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_session_id TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_status TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_error TEXT`,
@@ -495,6 +507,17 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
   changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+// #1334 (3dc0cc28) initially added the column with a UTC default. Only
+// untouched schedules predating that merge can be repaired unambiguously.
+// Preserve the revision so in-flight one-time deliveries remain valid.
+`WITH repaired AS (
+  UPDATE automations SET timezone = '${serverTimezone()}'
+  WHERE trigger_type = 'cron' AND timezone = 'UTC' AND '${serverTimezone()}' <> 'UTC'
+    AND updated_at < TIMESTAMPTZ '2026-12-18 07:02:50+00'
+  RETURNING id
+)
+INSERT INTO schedule_changes (automation_id) SELECT id FROM repaired
+ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `CREATE TABLE IF NOT EXISTS connections (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
