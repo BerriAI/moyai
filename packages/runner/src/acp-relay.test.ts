@@ -177,3 +177,44 @@ it("reconnects a stateful MCP stream when GET is the first request of a new turn
     ["DELETE", second, "upstream-" + second],
   ])
 })
+
+it("binds script requests to the active turn and keeps them off the harness and MCP routes", async t => {
+  const calls: Array<[string | undefined, string | undefined]> = []
+  const upstream = createServer((req, reply) => {
+    calls.push([req.url, req.headers.authorization])
+    reply.end("{}")
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const port = (upstream.address() as { port: number }).port
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const base = await relay.listen()
+  const session = relay.open(base)
+  const gateway = { url: `http://127.0.0.1:${port}/api/internal/gateway/v1`, headers: { authorization: "Bearer pinned" } }
+  const call = async (path = "models", key = session.scriptKey) => {
+    const response = await fetch(`${base}/v1/${path}`, { headers: { authorization: `Bearer ${key}` } })
+    await response.body?.cancel()
+    return response.status
+  }
+  const start = (scriptToken?: string) => session.begin({ ...gateway, scriptToken }, [], {}, AbortSignal.timeout(5000))
+  assert.equal(await call(), 403)
+  start("first")
+  assert.equal(await call("models", "pinned"), 401)
+  assert.equal(await call("mcp"), 404)
+  assert.equal(await call("responses"), 404)
+  assert.equal(await call(), 200)
+  await session.end()
+  assert.equal(await call(), 403)
+  start()
+  assert.equal(await call(), 403)
+  await session.end()
+  start("second")
+  assert.equal(await call(), 200)
+  await session.close()
+  assert.equal(await call(), 401)
+  assert.deepEqual(calls, [
+    ["/api/internal/gateway/scripts/v1/models", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/models", "Bearer second"],
+  ])
+})

@@ -15,6 +15,7 @@ import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
 import { SlackSessions } from "./SlackThread"
+import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
@@ -25,8 +26,6 @@ const destinations = [
   ["skills", "Skills", BookOpen],
   ["integrations", "Integrations", Plug],
 ] as const
-
-export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -42,6 +41,7 @@ interface SidebarProps {
   activeSessionId: string | null
   onSelectSession: (id: string | null) => void
   onDeleteSession: (id: string) => Promise<void>
+  onTogglePinSession: (session: Session) => Promise<void>
   boardScope: BoardScope
   onSelectBoardScope: (scope: BoardScope) => void
   onMoveSessionToFolder: (sessionId: string, folderId: string | null) => Promise<void>
@@ -182,7 +182,7 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
-  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession,
+  folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
@@ -208,7 +208,6 @@ export function Sidebar({
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
-    onSelectTab("sessions")
   }
 
   async function remove() {
@@ -244,11 +243,6 @@ export function Sidebar({
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
-                const recent = id === "bots" && sessions.find(session => session.isBotChat)
-                if (recent) {
-                  if (collapsed) onToggle()
-                  return open(recent.id)
-                }
                 onSelectTab(id)
               }}>
               <Icon size={18} />
@@ -272,6 +266,7 @@ export function Sidebar({
         onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
         onAction={setAction}
         onMoveToFolder={onMoveSessionToFolder}
+        onOrganized={onOrganized}
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
@@ -298,7 +293,8 @@ export function Sidebar({
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
-          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting} />
+          selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
+          onTogglePin={session => void onTogglePinSession(session)} />
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}

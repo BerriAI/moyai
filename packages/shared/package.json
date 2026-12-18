@@ -6,6 +6,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./mcp-http": {
+      "types": "./dist/mcp-http.d.ts",
+      "import": "./dist/mcp-http.js"
+    },
     "./skill-archive": {
       "types": "./dist/skill-archive.d.ts",
       "import": "./dist/skill-archive.js"
@@ -21,12 +25,14 @@
     "test": "node --import tsx --test src/*.test.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "crc-32": "1.2.2",
     "yaml": "^2.9.1",
     "yauzl": "3.4.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
-    "@types/yauzl": "3.4.0"
+    "@types/yauzl": "3.4.0",
+    "fastify": "^5.2.1"
   }
 }

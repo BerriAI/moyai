@@ -30,4 +30,21 @@ describe("sign-in notice", () => {
       /Your sign-in stopped working because it expired\. Sign in to Moyai/,
     )
   })
+
+  it("carries the private link after the explanation", () => {
+    assert.equal(
+      signInNotice("Slack", publicUrl, { active: false, reason: "expired" }, publicUrl + "/#slack_sign_in=example"),
+      "Your Slack profile is still linked. Your sign-in stopped working because it expired."
+        + " [Sign in to Moyai](<https://moyai.example.test/#slack_sign_in=example>) with the same account,"
+        + " then send your message again. This link expires in five minutes.",
+    )
+  })
+
+  it("promises to pick up a held message and leaves the link to the button", () => {
+    assert.equal(
+      signInNotice("Slack", publicUrl, undefined, publicUrl + "/#slack_sign_in=example", true, true),
+      "Your Slack profile is still linked. Sign in to Moyai with the same account,"
+        + " and I’ll pick up your message. This link expires in five minutes.",
+    )
+  })
 })
