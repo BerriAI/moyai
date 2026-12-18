@@ -1370,7 +1370,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-password"] as const) it(
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-management", "slack-password"] as const) it(
   mode.startsWith("slack")
     ? `preserves the sender revision for a queued ${mode} turn`
     : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
@@ -1382,11 +1382,11 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
   const login = new OidcLogin(oidcWithGatewayConfig, store)
   const settings = new GatewaySettings(config, store)
-  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: "service-account", revision: "gateway-revision" }))
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: mode === "slack-management" ? "token-exchange" : "service-account", revision: "gateway-revision" }))
   const accountLogin = new AccountLogin(config, store, {
     startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
   }, settings)
-  const gateway = new LiteLLMGateway(config, accountLogin)
+  const gateway = new LiteLLMGateway(config, accountLogin, settings)
   const fromSlack = mode.startsWith("slack")
   const withSkill = mode === "skill" || mode === "skill-slack"
   const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
@@ -1412,6 +1412,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   let nonce = ""
   let submitted = false
   let slackGranted = false
+  let managementGranted = false
   t.mock.method(gateway, "directModelMetadata", async () => undefined)
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1427,7 +1428,9 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     }
     if (url === `${sandboxEndpoint}/turns`) {
       submitted = true
-      slackGranted = Boolean(JSON.parse(String(init?.body)).slackToken)
+      const turn = JSON.parse(String(init?.body))
+      slackGranted = Boolean(turn.slackToken)
+      managementGranted = Boolean(turn.skills?.management)
       return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
     }
     throw new Error(`Unexpected fetch: ${url}`)
@@ -1485,6 +1488,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
     assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    assert.equal(managementGranted, mode === "slack-management")
     if (mode === "skill") {
       await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
     }

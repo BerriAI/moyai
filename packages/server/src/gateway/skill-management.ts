@@ -24,7 +24,10 @@ async function upload(input: Extract<SkillOperation, { archive: unknown }>) {
     bytes = Buffer.from(archive.zip_base64, "base64")
   }
   if (bytes.length > 10 * 1024 * 1024) throw new Error("Oversized archive.")
-  await readSkillArchive(bytes)
+  // The gateway also supports ZIPs with an enclosing folder. Only unpack
+  // locally generated archives here. User archives go straight to its validator.
+  if ("markdown" in archive) await readSkillArchive(bytes)
+  else if (bytes.length < 4 || bytes.readUInt32LE() !== 0x04034b50) throw new Error("Invalid ZIP.")
   const form = new FormData()
   form.set("file", new Blob([new Uint8Array(bytes)], { type: "application/zip" }), "skill.zip")
   if ("metadata" in input && input.metadata) form.set("metadata", JSON.stringify(input.metadata))

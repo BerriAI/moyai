@@ -1,3 +1,4 @@
+import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
@@ -21,6 +22,7 @@ async function permissions(send: Send) {
   }
   if (!response.ok) {
     await response.body?.cancel()
+    if (response.status === 401) throw new SignInRequired()
     return
   }
   const result = profile.safeParse(await response.json())
@@ -65,7 +67,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
     const { path, method, body: payload, file } = target
     const response = await send(path, {
-      method, body: payload, signal: AbortSignal.timeout(40_000),
+      method, body: payload, signal: AbortSignal.timeout(35_000),
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
     })
     if (!response.ok) {
@@ -78,7 +80,8 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     const text = await response.text()
     if (!text) return { status: response.status === 202 ? "accepted" : "success" }
     return reply.type("application/json").send(JSON.stringify(JSON.parse(text), publicResult))
-  } catch {
+  } catch (error) {
+    if (error instanceof SignInRequired) return reply.code(401).send({ error: "Sign in again." })
     return reply.code(502).send({ error: "Gateway request failed. Check current state before retrying." })
   }
 }
