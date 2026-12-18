@@ -647,6 +647,8 @@ describe("platform tools catalog and conversational automations", () => {
     const bgSession = await orchestrator.createSession({ userId: "alice", title: "Background job" })
     await activeRun(store, aliceSession.id, "run-alice")
     await activeRun(store, bobSession.id, "run-bob")
+    await store.appendEvent(aliceSession.id, "run-alice", "user_message", { text: "create" })
+    await store.appendEvent(bobSession.id, "run-bob", "user_message", { text: "list" })
     await activeRun(store, bgSession.id, "run-bg")
     await store.appendEvent(bgSession.id, "run-bg", "user_message", { text: "background check", background: true })
     const call = toolCaller(app, config)
@@ -681,6 +683,31 @@ describe("platform tools catalog and conversational automations", () => {
     // Background caller can list, but mutation tools are not registered.
     const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
     assert.equal(listedBg.automations.length, 1)
+    assert.equal(listedBg.sessionWakes, undefined)
+    assert.equal(listedBg.automations[0].prompt, undefined)
+    const slack = { kind: "slack", senderId: "U2", linkId: "link-1" }
+    for (const [id, source] of [["participant", { ...slack, ownerId: "U1" }], ["steered", slack]] as const) {
+      await activeRun(store, aliceSession.id, id)
+      await store.appendEvent(aliceSession.id, id, "user_message", { text: "delete", source })
+      if (id === "steered") {
+        const owner = parseJson((await call(id, undefined, "list_automations")).result)
+        assert.deepEqual(owner.sessionWakes, [])
+        await store.updateGatewayGrant(`slack:turn:${id}:participant:1`, async () => "test-marker")
+      }
+      const shared = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(shared.sessionWakes, undefined)
+      assert.equal(shared.automations[0].prompt, undefined)
+      assert.equal(shared.automations[0].id, created.automation.id)
+      const result = await call(id, undefined, "delete_automation", { id: created.automation.id })
+      assert.ok(!result.result || result.result.isError)
+      assert.ok(await store.getAutomation(created.automation.id))
+    }
+    const child = await orchestrator.createSession({ userId: "alice", parentSessionId: aliceSession.id })
+    await activeRun(store, child.id, "run-child")
+    await store.appendEvent(child.id, "run-child", "user_message", { text: "delete" })
+    const denied = await call("run-child", undefined, "delete_automation", { id: created.automation.id })
+    assert.ok(!denied.result || denied.result.isError)
+    assert.ok(await store.getAutomation(created.automation.id))
     const bgCreate = await app.inject({
       method: "POST",
       url: "/api/internal/orchestration/run-bg",
