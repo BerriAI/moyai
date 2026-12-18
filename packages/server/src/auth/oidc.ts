@@ -2,6 +2,7 @@ import {
   constants, createCipheriv, createDecipheriv, createHash, createPublicKey,
   hkdfSync, randomBytes, verify, type JsonWebKey,
 } from "node:crypto"
+import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
@@ -89,11 +90,27 @@ interface OidcGrant extends GrantIdentity {
 }
 
 // Retain the identity binding when the provider needs interactive sign-in.
-function needsSignIn(grant: OidcGrant): boolean {
+function signInReason(grant: OidcGrant) {
   const { tokens } = grant
-  const now = Date.now()
-  return grant.awaitingSignIn === true || Boolean(tokens && !tokens.refreshToken && tokens.renewAt <= now)
+  if (grant.awaitingSignIn) return "grant_needs_sign_in"
+  if (tokens && !tokens.refreshToken && tokens.renewAt <= Date.now()) return "no_refresh_token"
 }
+
+function needsSignIn(grant: OidcGrant): boolean {
+  return signInReason(grant) !== undefined
+}
+
+type GrantRejection = NonNullable<ReturnType<typeof signInReason>> |
+  "grant_missing" | "grant_unusable" | "revision_mismatch" | "revision_mismatch_other_subject" | "refresh_rejected"
+
+function rejectedGrant(reason: GrantRejection) {
+  trace.getActiveSpan()?.setAttribute("moyai.oidc.grant_rejection_reason", reason)
+  console.warn("OIDC grant rejected", { reason })
+  return new SignInRequired("Sign in with your organization identity provider again.")
+}
+
+const QUEUED_REVISION_PREFIX = "oidc-queue:"
+type QueuedIdentity = { sub: string; teamId: string | null }
 
 interface VerifiedIdToken {
   sub: string
@@ -641,24 +658,49 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
   private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<OidcGrant> {
     const purpose = `oidc-grant:${userId}`
-    const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
-    if (!current || !matchesGrant(current, userId, revision, scope) || needsSignIn(current)) {
-      throw new SignInRequired("Sign in with your organization identity provider again.")
+    const queuedRevision = scope === "task" && revision?.startsWith(QUEUED_REVISION_PREFIX) ? revision : undefined
+    const queuedIdentity = queuedRevision
+      ? this.open<QueuedIdentity>(`oidc-queue:${userId}`, queuedRevision.slice(QUEUED_REVISION_PREFIX.length))
+      : null
+    const rejection = (grant: OidcGrant): GrantRejection | undefined => {
+      if (queuedRevision) {
+        if (!queuedIdentity || !matchesGrant(grant, userId, undefined, "task") ||
+            queuedIdentity.sub !== grant.sub || queuedIdentity.teamId !== grant.user.teamId) {
+          return "revision_mismatch_other_subject"
+        }
+      } else if (!matchesGrant(grant, userId, revision, scope)) {
+        return "revision_mismatch"
+      }
+      return signInReason(grant) ?? (this.hasGatewayExchange && !grant.tokens ? "grant_unusable" : undefined)
     }
+    const current = this.open<OidcGrant>(purpose, await this.store.getGatewayGrant(userId))
+    if (!current) throw rejectedGrant("grant_missing")
+    const reason = rejection(current)
+    if (reason) throw rejectedGrant(reason)
     if (!current.tokens || current.tokens.renewAt > Date.now()) return current
 
     const firstAttempt = await this.claimRefresh(userId, current)
     let refreshed: OidcGrant | null = null
+    let renewalRejection: GrantRejection = "refresh_rejected"
     await this.store.updateGatewayGrant(userId, async (encrypted) => {
       const saved = this.open<OidcGrant>(purpose, encrypted)
-      if (!saved || !saved.tokens || saved.revision !== current.revision || !matchesGrant(saved, userId, revision, scope)) {
+      if (!saved) {
+        renewalRejection = "grant_missing"
         return encrypted
       }
-      if (saved.tokens.renewAt > Date.now()) {
+      const reason = !queuedRevision && saved.revision !== current.revision ? "revision_mismatch" : rejection(saved)
+      if (reason) {
+        renewalRejection = reason
+        return encrypted
+      }
+      if (!saved.tokens || saved.tokens.renewAt > Date.now()) {
         refreshed = saved
         return encrypted
       }
-      if (!saved.tokens.refreshToken) return encrypted
+      if (!saved.tokens.refreshToken) {
+        renewalRejection = "no_refresh_token"
+        return encrypted
+      }
       try {
         const metadata = await this.discovery()
         const tokenRes = await this.requestIdpToken(metadata, {
@@ -710,7 +752,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
         throw new RenewalUnavailable()
       }
     })
-    if (!refreshed) throw new SignInRequired("Sign in with your organization identity provider again.")
+    if (!refreshed) throw rejectedGrant(renewalRejection)
     return refreshed
   }
 
@@ -743,8 +785,15 @@ export class OidcLogin implements DelegatedGatewayLogin {
   }
 
   async account(userId: string, expectedRevision?: string, scope?: AccountScope) {
-    const { user, revision, senderRevision, runRevision } = await this.grant(userId, expectedRevision, scope)
-    return { user, revision, runRevision: runRevision ?? revision, ...(scope === "sender" && { senderRevision: senderRevision ?? revision }) }
+    const { user, revision, senderRevision, runRevision, sub } = await this.grant(userId, expectedRevision, scope)
+    return {
+      user, revision, runRevision: runRevision ?? revision,
+      ...(scope === "sender" && { senderRevision: senderRevision ?? revision }),
+      ...(scope === "queue" && {
+        // The seal is scoped to this issuer and Moyai account.
+        queuedRevision: QUEUED_REVISION_PREFIX + this.seal(`oidc-queue:${userId}`, { sub, teamId: user.teamId } satisfies QueuedIdentity),
+      }),
+    }
   }
 
   async resolveRunRevision(userId: string, runRevision: string) {

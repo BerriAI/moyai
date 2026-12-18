@@ -6,10 +6,13 @@ const day = (ms?: number) => (ms ? new Date(ms).toISOString().slice(0, 10) : und
  * The sign-in prompt for a sender whose profile link is intact but whose
  * account cannot work. When the grant records why it stopped working, the
  * prompt says so, with the last sign-in date, so a re-ask explains itself.
+ * A private link lets Moyai confirm the sign-in afterwards.
  */
-export function signInNotice(channelName: string, publicUrl: string, status?: GrantStatus): string {
+export function signInNotice(channelName: string, publicUrl: string, status?: GrantStatus, privateLink?: string): string {
   const linked = `Your ${channelName} profile is still linked.`
-  const ask = `Sign in to Moyai at ${publicUrl} with the same account, then try again.`
+  const ask = privateLink
+    ? `[Sign in to Moyai](<${privateLink}>) with the same account, then send your message again. This link expires in five minutes.`
+    : `Sign in to Moyai at ${publicUrl} with the same account, then try again.`
   if (!status || status.active) return `${linked} ${ask}`
   const since = day(status.signedInAt)
   const ended = day(status.parkedAt)
