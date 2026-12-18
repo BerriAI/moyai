@@ -62,6 +62,8 @@ interface SessionViewProps {
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
   onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
+  hasRuns: boolean
+  onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -99,6 +101,8 @@ export function SessionView({
   onChangeHarness,
   onChangeModel,
   onSubmitPrompt,
+  hasRuns,
+  onStartBacklog,
   onInterrupt,
   onCheckpoint,
   onSwitchHarness,
@@ -271,6 +275,8 @@ export function SessionView({
   </>
 
   const { files, filesTruncated } = timeline
+  const backlogDraft = session?.latestEventSeq === 0 && !hasRuns && timeline.items.length === 0
+    ? session.backlogDraft : undefined
   if (!session) return (
     <section className="home">
       <div className="home-content">
@@ -372,7 +378,17 @@ export function SessionView({
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
-          <div className="composer-wrap">{composer}</div>
+          <div className="composer-wrap">
+            {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
+              <div className="backlog-draft-header">
+                <h2>Backlog draft</h2>
+                <Button type="button" size="sm" disabled={blocked || running || session.status === "archived"}
+                  onClick={() => void perform(() => onStartBacklog(backlogDraft))}>Start task</Button>
+              </div>
+              <p>{backlogDraft.content}</p>
+            </section>}
+            {composer}
+          </div>
         </div>
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}

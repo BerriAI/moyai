@@ -3,9 +3,9 @@ import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
-  BoardStageSchema,
   CreateSessionInputSchema,
   GeneratedImageName,
+  ManualBoardStageSchema,
   OpenSessionPullRequest,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
@@ -127,7 +127,7 @@ export function registerSessionRoutes(
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
-      z.object({ boardStage: BoardStageSchema.nullable() }).strict(),
+      z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {

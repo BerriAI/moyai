@@ -23,9 +23,9 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, Session, SessionFolder } from "@moyai/shared"
+import type { HarnessEntry, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type ModelItem, type SessionDefaults } from "../v2-api"
+import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -33,6 +33,8 @@ import type { OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
   boardTasks,
+  canMoveToStage,
+  defaultFolderForNewTask,
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
@@ -55,8 +57,7 @@ const stageActions = [
   { stage: "done", label: "Mark done", Icon: CircleCheck },
   { stage: "backlog", label: "Move to backlog", Icon: Inbox },
   { stage: "in_review", label: "Move to review", Icon: CircleDot },
-] as const
-type ManualStage = typeof stageActions[number]["stage"]
+] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
 
 function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): string {
   const entry = harnesses.find(h => h.id === harnessId)
@@ -220,6 +221,8 @@ function KanbanCard({
   showProjectTag,
   layout,
   pending,
+  dragging,
+  onDragTask,
   onOpen,
   onSelectProject,
   onAction,
@@ -232,14 +235,15 @@ function KanbanCard({
   showProjectTag: boolean
   layout: BoardLayout
   pending: boolean
+  dragging: boolean
+  onDragTask: (id: string | null) => void
   onOpen: (id: string) => void
   onSelectProject: (folderId: string) => void
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
-  onMoveStage: (session: Session, stage: ManualStage) => void
+  onMoveStage: (session: Session, stage: ManualBoardStage) => void
   onStart: (session: Session) => void
 }) {
-  const [dragging, setDragging] = React.useState(false)
   const { session, title, isSlack, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
@@ -260,12 +264,12 @@ function KanbanCard({
       draggable={!pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
       onDragStart={event => {
-        setDragging(true)
+        onDragTask(session.id)
         event.dataTransfer.setData(DRAG_MIME, session.id)
         event.dataTransfer.setData("text/plain", session.id)
         event.dataTransfer.effectAllowed = "move"
       }}
-      onDragEnd={() => setDragging(false)}
+      onDragEnd={() => onDragTask(null)}
     >
       <div className="kanban-card-meta">
         {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
@@ -330,7 +334,7 @@ function KanbanCard({
                 <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
                   <MessageSquare size={15} />Open task
                 </DropdownMenu.Item>
-                {task.column !== "archived" && stageActions.filter(action => action.stage !== task.column).map(({ stage, label, Icon }) => (
+                {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
                   <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
                     <Icon size={15} />{label}
                   </DropdownMenu.Item>
@@ -613,7 +617,8 @@ export function KanbanBoard({
   const [creating, setCreating] = React.useState(false)
   const [notice, setNotice] = React.useState<{ session: Session; backlog: boolean } | null>(null)
   const [moveError, setMoveError] = React.useState("")
-  const [dropStage, setDropStage] = React.useState<ManualStage | null>(null)
+  const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
+  const [draggedTaskId, setDraggedTaskId] = React.useState<string | null>(null)
   const pendingEdits = React.useRef(new Set<string>())
   const [pending, setPending] = React.useState<ReadonlySet<string>>(new Set())
 
@@ -634,7 +639,7 @@ export function KanbanBoard({
     }
   }
 
-  function moveStage(session: Session, stage: ManualStage) {
+  function moveStage(session: Session, stage: ManualBoardStage) {
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
   }
 
@@ -642,7 +647,7 @@ export function KanbanBoard({
     const draft = session.backlogDraft
     if (!draft) return onOpenSession(session.id)
     void changeTask(session, async () => {
-      await api.sendMessage(session.id, draft.content, undefined, draft.mentions, `board-start-${session.id}`)
+      await startBacklogTask(session.id, draft)
       setNotice({ session, backlog: false })
     })
   }
@@ -656,9 +661,10 @@ export function KanbanBoard({
   )
   const columns = React.useMemo(() => groupBoardColumns(visibleTasks), [visibleTasks])
   const projectGroups = React.useMemo(() => groupBoardByProject(visibleTasks, folders), [visibleTasks, folders])
+  const draggedTask = draggedTaskId ? visibleTasks.find(task => task.session.id === draggedTaskId) : undefined
 
   const title = scopeHeading(resolvedScope, folders)
-  const activeFolderId = resolvedScope.kind === "project" ? resolvedScope.folderId : folders.find(folder => folder.isDefault)?.id ?? null
+  const activeFolderId = defaultFolderForNewTask(resolvedScope, folders)
   const filterHarnessIds = React.useMemo(() => {
     const ids = new Set<string>(harnesses.map(h => h.id))
     for (const id of summary.presentHarnessIds) ids.add(id)
@@ -687,6 +693,7 @@ export function KanbanBoard({
   function renderTask(task: KanbanTask) {
     return <KanbanCard key={task.session.id} task={task} harnesses={harnesses} layout={layout}
       pending={pending.has(task.session.id)} showProjectTag={layout === "board" && resolvedScope.kind === "all"}
+      dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
       onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onStart={startTask} />
   }
@@ -840,9 +847,10 @@ export function KanbanBoard({
             {columns.map(column => {
               const stage = stageActions.find(action => action.stage === column.id)?.stage
               return <section className="kanban-column" key={column.id} aria-label={column.label}
-                data-drop-target={stage != null && dropStage === stage || undefined}
+                data-drop-target={stage != null && dropStage === stage && draggedTask && canMoveToStage(draggedTask.session, stage) || undefined}
                 onDragOver={stage && (event => {
-                  if (!event.dataTransfer.types.includes(DRAG_MIME)) return
+                  if (!event.dataTransfer.types.includes(DRAG_MIME) || !draggedTask ||
+                    draggedTask.column === stage || !canMoveToStage(draggedTask.session, stage)) return
                   event.preventDefault()
                   event.dataTransfer.dropEffect = "move"
                   setDropStage(stage)
@@ -853,11 +861,12 @@ export function KanbanBoard({
                   }
                 })}
                 onDrop={stage && (event => {
-                  event.preventDefault()
                   setDropStage(null)
                   const id = event.dataTransfer.getData(DRAG_MIME)
                   const task = visibleTasks.find(item => item.session.id === id)
-                  if (task && task.column !== stage && task.column !== "archived") moveStage(task.session, stage)
+                  if (!task || task.column === stage || !canMoveToStage(task.session, stage)) return
+                  event.preventDefault()
+                  moveStage(task.session, stage)
                 })}>
                 <header className="kanban-column-header">
                   <div className="kanban-column-title">

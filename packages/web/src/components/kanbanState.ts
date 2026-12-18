@@ -1,4 +1,4 @@
-import type { BoardStage, Session, SessionFolder } from "@moyai/shared"
+import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
 import { historyRows } from "./SessionHistory"
 
@@ -60,6 +60,14 @@ export function isWorkingStatus(status: Session["status"]): boolean {
   return status === "running" || status === "allocating" || status === "checkpointing"
 }
 
+export function canMoveToStage(session: Session, stage: ManualBoardStage): boolean {
+  const { status, pullRequests } = session
+  if (status === "archived" || isWorkingStatus(status) || status === "waiting_approval" || status === "failed") return false
+  if (stage === "in_review" && pullRequests?.length &&
+    (pullRequests.every(pr => pr.status === "merged") || pullRequests.every(pr => pr.status === "closed"))) return false
+  return true
+}
+
 export function columnForSession(session: Session): KanbanColumnId | "archived" {
   const { status, boardStage, pullRequests } = session
   if (status === "archived") return "archived"
@@ -99,6 +107,12 @@ export function resolveBoardRoute(route: AppRoute, folders: readonly Pick<Sessio
   if (route.tab !== "board" || !folders) return route
   const scope = resolveBoardScope(route.scope, folders)
   return scope === route.scope ? route : { ...route, scope }
+}
+
+export function defaultFolderForNewTask(scope: BoardScope, folders: SessionFolder[]): string | null {
+  if (scope.kind === "project") return scope.folderId
+  if (scope.kind === "unassigned") return null
+  return folders.find(folder => folder.isDefault)?.id ?? null
 }
 
 export function matchesBoardScope(task: KanbanTask, scope: BoardScope): boolean {
@@ -203,7 +217,7 @@ export function summarizeBoard(tasks: KanbanTask[], folders: SessionFolder[]): B
 }
 
 export function isStaleNeedsInput(task: KanbanTask, now: Date = new Date()): boolean {
-  return task.column === "needs_input" && now.getTime() - Date.parse(task.session.updatedAt) >= 24 * 60 * 60 * 1000
+  return task.column === "needs_input" && now.getTime() - Date.parse(task.session.lastActiveAt) >= 24 * 60 * 60 * 1000
 }
 
 function sortProjectTasks(tasks: KanbanTask[]): KanbanTask[] {

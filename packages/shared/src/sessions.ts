@@ -29,6 +29,8 @@ export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
 
 export const BoardStageSchema = z.enum(["backlog", "in_progress", "needs_input", "in_review", "done"])
 export type BoardStage = z.infer<typeof BoardStageSchema>
+export const ManualBoardStageSchema = z.enum(["backlog", "in_review", "done"])
+export type ManualBoardStage = z.infer<typeof ManualBoardStageSchema>
 
 export const SessionPullRequestSummarySchema = z.object({
   repository: z.string(),
@@ -157,7 +159,7 @@ export const CreateSessionInputSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
   folderId: z.string().nullable().optional(),
-  boardStage: BoardStageSchema.nullable().optional(),
+  boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),

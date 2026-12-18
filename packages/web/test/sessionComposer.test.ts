@@ -30,18 +30,20 @@ async function sessionView(t: TestContext) {
   const root = createRoot(container)
   cleanup.push(() => act(() => root.unmount()))
   const submit = t.mock.fn(async (_prompt: string) => {})
+  const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null) => act(() => root.render(React.createElement(SessionView, {
+  const render = (modelsLoading: boolean, session: Session | null = null, hasRuns = false) => act(() => root.render(React.createElement(SessionView, {
     session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses: [],
     models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
     selectedHarness: "", selectedModel: "test-model", mentionsEnabled: false,
     onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
     onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
+    hasRuns, onStartBacklog: startBacklog,
     onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
     onDecideApproval: async () => {},
   })))
   const form = () => container.querySelector("form.composer")!
-  return { window, container, form, render, submit }
+  return { window, container, form, render, submit, startBacklog }
 }
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
@@ -64,6 +66,39 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "Keep this draft")
   assert.equal(input.value, "")
+})
+
+test("opening an unstarted backlog task shows its full draft and starts it only on request", async t => {
+  const now = "2026-12-17T10:00:00Z"
+  const draft = { content: "Review @docs and list gaps.\nSummarize the findings.", mentions: [
+    { kind: "connector" as const, name: "docs", start: 7 },
+  ] }
+  const session = SessionSchema.parse({
+    id: "backlog-session", userId: "alex", title: "Review the docs", harnessId: "claude-code",
+    modelId: "test-model", blueprintId: "portable-default", createdAt: now, updatedAt: now, lastActiveAt: now,
+    boardStage: "backlog", backlogDraft: draft,
+  })
+  const { container, render, startBacklog, submit } = await sessionView(t)
+  const banner = () => container.querySelector('section[aria-label="Backlog draft"]')
+  const start = () => banner()?.querySelector<HTMLButtonElement>("button")
+  await render(false, { ...session, backlogDraft: null })
+  assert.equal(banner(), null)
+  await render(false, session)
+  assert.equal(banner()?.querySelector("p")?.textContent, draft.content)
+  assert.equal(start()?.textContent, "Start task")
+  assert.equal(startBacklog.mock.callCount(), 0)
+
+  startBacklog.mock.mockImplementationOnce(async () => { throw new Error("Could not start task") })
+  await act(async () => start()!.click())
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, "Could not start task")
+  assert.equal(banner()?.querySelector("p")?.textContent, draft.content)
+  await act(async () => start()!.click())
+  assert.deepEqual(startBacklog.mock.calls.map(call => call.arguments[0]), [draft, draft])
+  assert.equal(submit.mock.callCount(), 0)
+  await render(false, session, true)
+  assert.equal(banner(), null)
+  await render(false, { ...session, latestEventSeq: 1 })
+  assert.equal(banner(), null)
 })
 
 function botChat() {

@@ -23,7 +23,7 @@ import {
   BotsPanel,
   IntegrationsPanel,
 } from "./components/Panels"
-import { ApiError, api, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
+import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
@@ -538,6 +538,25 @@ function App({ account, onAccountChange }: {
     transcriptRef.current?.present(project)
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
+  const submitSessionMessage = (sessionId: string, send: () => Promise<{ run?: Run }>) =>
+    applySubmittedRun(
+      async () => (await send()).run,
+      sessionRefreshRef,
+      appliedSessionRevision,
+      () => activeSessionIdRef.current === sessionId,
+      run => setRuns(prev => prev.some(r => r.id === run.id) ? prev : [...prev, run]),
+      async () => {
+        const revision = ++sessionRefreshRef.current
+        const fresh = await api.getSession(sessionId, true).catch(() => null)
+        if (activeSessionIdRef.current !== sessionId) return
+        if (!fresh) {
+          if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
+          return
+        }
+        applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
+      },
+    )
+
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[]) => {
     // /flag files a report about this session instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
@@ -576,23 +595,8 @@ function App({ account, onAccountChange }: {
       void refreshSessions().catch(() => {})
     } else {
       const sessionId = activeSessionId
-      await applySubmittedRun(
-        async () => (await api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions)).run,
-        sessionRefreshRef,
-        appliedSessionRevision,
-        () => activeSessionIdRef.current === sessionId,
-        run => setRuns(prev => prev.some(r => r.id === run.id) ? prev : [...prev, run]),
-        async () => {
-          const revision = ++sessionRefreshRef.current
-          const fresh = await api.getSession(sessionId, true).catch(() => null)
-          if (activeSessionIdRef.current !== sessionId) return
-          if (!fresh) {
-            if (revision === sessionRefreshRef.current) setSessionError("Couldn’t refresh this session.")
-            return
-          }
-          applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
-        },
-      )
+      await submitSessionMessage(sessionId, () =>
+        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions))
     }
   }
 
@@ -713,6 +717,10 @@ function App({ account, onAccountChange }: {
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
             onSubmitPrompt={handleSubmitPrompt}
+            hasRuns={runs.some(run => run.sessionId === activeSessionId)}
+            onStartBacklog={async draft => {
+              if (activeSessionId) await submitSessionMessage(activeSessionId, () => startBacklogTask(activeSessionId, draft))
+            }}
             onInterrupt={async () => {
               const sessionId = activeSessionId
               if (!sessionId) return

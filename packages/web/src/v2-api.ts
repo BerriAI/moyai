@@ -2,7 +2,6 @@ import type {
   Approval,
   Automation,
   Blueprint,
-  BoardStage,
   Bot,
   Connection,
   ComputerAction,
@@ -13,6 +12,7 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  ManualBoardStage,
   Run,
   Session,
   SessionFolder,
@@ -119,6 +119,10 @@ function slackChanged<T>(result: T) {
   return result
 }
 
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>) {
+  return api.sendMessage(sessionId, draft.content, undefined, draft.mentions, `board-start-${sessionId}`)
+}
+
 export const api = {
   authConfig: () => req<AuthOptions>("/api/auth/config"),
   setup: (body: { name: string; email: string; password: string }) =>
@@ -193,7 +197,7 @@ export const api = {
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
-  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: BoardStage | null }) =>
+  editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
@@ -236,7 +240,7 @@ export const api = {
     blueprintId?: string
     modelId?: string
     folderId?: string | null
-    boardStage?: BoardStage | null
+    boardStage?: "backlog"
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>

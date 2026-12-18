@@ -115,6 +115,12 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(draft.run, null)
     assert.deepEqual(await store.listRuns(draft.session.id), [])
     assert.equal((await store.getSession(draft.session.id))?.backlogDraft?.content, prompt)
+    const reopened = await app.inject({ method: "GET", url: `/api/sessions/${draft.session.id}` })
+    assert.equal(reopened.statusCode, 200)
+    const detail = reopened.json()
+    assert.deepEqual(detail.runs, [])
+    assert.deepEqual(detail.events, [])
+    assert.equal(detail.session.backlogDraft.content, prompt)
     const unassigned = (await create({ title: "No project", folderId: null })).session
     assert.equal(unassigned.folderId, null)
     const explicit = (await create({ title: "First project", folderId: first.id })).session
@@ -122,13 +128,24 @@ for (const backend of ["memory", "postgres"]) {
 
     assert.equal((await patchStage(draft.session.id, "in_review")).json().session.boardStage, "in_review")
     assert.equal((await patchStage(draft.session.id, "finished")).statusCode, 400)
+    for (const boardStage of ["in_progress", "needs_input", "in_review", "done", null]) {
+      const response = await app.inject({ method: "POST", url: "/api/sessions", payload: { boardStage } })
+      assert.equal(response.statusCode, 400, response.body)
+    }
+    for (const boardStage of ["in_progress", "needs_input"]) {
+      assert.equal((await patchStage(draft.session.id, boardStage)).statusCode, 400)
+    }
+    assert.equal((await patchStage(draft.session.id, "done")).json().session.boardStage, "done")
     assert.equal((await patchStage(draft.session.id, null)).json().session.boardStage, null)
     assert.equal((await patchStage(draft.session.id, "backlog")).statusCode, 200)
-    const started = await app.inject({
-      method: "POST", url: `/api/sessions/${draft.session.id}/messages`, payload: { content: prompt },
+    const start = () => app.inject({
+      method: "POST", url: `/api/sessions/${draft.session.id}/messages`,
+      payload: { content: detail.session.backlogDraft.content, operationKey: `board-start-${draft.session.id}` },
     })
+    const started = await start()
     assert.equal(started.statusCode, 202, started.body)
     assert.equal(started.json().run.prompt, prompt)
+    assert.equal((await start()).json().run.id, started.json().run.id)
     const afterStart = await store.getSession(draft.session.id)
     assert.equal(afterStart?.boardStage, null)
     assert.equal(afterStart?.backlogDraft, null)
