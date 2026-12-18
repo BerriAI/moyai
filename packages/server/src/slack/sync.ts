@@ -1,20 +1,7 @@
 import type { UsersConversationsResponse, WebClient } from "@slack/web-api"
 import { slackMessageUrl } from "@moyai/shared"
-import type { Store } from "../db/store.js"
-import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
+import { WorkspaceError } from "../workspace/messages.js"
 import { localRoom, memberRoom } from "./access.js"
-import type { Destination } from "./reply.js"
-
-// A conversation can also originate in Slack. Only an explicit web sync
-// grants permission to post new messages from this particular session.
-type WebSync = Pick<Destination, "installation" | "linkId" | "target">
-
-export const webSyncKey = (sessionId: string) => `slack:web-sync:${sessionId}`
-
-export async function webSync(store: Store, box: SecretBox, sessionId: string) {
-  const key = webSyncKey(sessionId)
-  return box.open<WebSync>(key, await store.getGatewayGrant(key))
-}
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
   if (threadTs) return slackMessageUrl(channel, threadTs)

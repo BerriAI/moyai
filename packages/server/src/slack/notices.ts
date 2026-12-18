@@ -61,7 +61,6 @@ export class SlackNotices {
     })
     const heartbeat = setInterval(() => void renew().catch(() => {}), leaseMs / 2)
     let sent = false
-    let more = false
     try {
       // A muted private notice remains eligible for recovery while still relevant.
       sent = await this.send(runId, claimed, notice, renew) !== "deferred"
@@ -73,13 +72,6 @@ export class SlackNotices {
       await this.store.updateGatewayGrant(key, async raw => {
         const current = this.box.open<Watch>(key, raw)
         if (current?.lease?.id !== id) return raw
-        if (current.webMessages && claimed.webMessages) {
-          // A steer can commit during Slack I/O. Retain its sequence for recovery.
-          const through = sent ? claimed.webMessages.at(-1) : claimed.through
-          current.webMessages = current.webMessages.filter(seq => seq > (through ?? 0))
-          if (!current.webMessages.length) return null
-          more = sent
-        }
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through
@@ -92,7 +84,6 @@ export class SlackNotices {
         return this.box.seal(key, current)
       })
     }
-    if (more) await this.notify(runId, "message")
   }
 
   private async send(runId: string, watch: Watch, notice: Exclude<TurnNotice, "timeout">, renew: () => Promise<void>) {
@@ -100,7 +91,6 @@ export class SlackNotices {
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
-    if (watch.webMessages) return replyInPlace(this.store, this.box, this.workspace, session, run, watch, renew)
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
       if (watch.nativeReply && (notice === "completed" || notice === "message")) {
@@ -150,7 +140,6 @@ export class SlackNotices {
   }
 
   private async recoverRun(run: Run, watch: Watch) {
-    if (watch.webMessages) return this.notify(run.id, "message")
     if (run.finishedAt) {
       if (run.status === "failed" || run.status === "interrupted") return this.notify(run.id, run.status)
       const events = await this.store.listEvents(run.sessionId, watch.cursor)

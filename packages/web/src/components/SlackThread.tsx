@@ -68,14 +68,11 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
     retry()
     const onVisible = () => { if (!document.hidden) retry() }
     document.addEventListener("visibilitychange", onVisible)
-    // A sync renewed in this tab changes whether web messages are shared.
-    window.addEventListener("moyai-slack-changed", retry)
     return () => {
       controller.abort()
       reader.current = undefined
       setThread(undefined)
       document.removeEventListener("visibilitychange", onVisible)
-      window.removeEventListener("moyai-slack-changed", retry)
     }
   }, [connected, sessionId, retry])
 
@@ -89,10 +86,7 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   const project = React.useCallback((events: SessionEvent[]) =>
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
-  const destination = current?.page?.webMessages
-    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the linked Slack channel"
-    : undefined
-  return { project, changed, failed: current?.failed, retry, destination }
+  return { project, changed, failed: current?.failed, retry }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {

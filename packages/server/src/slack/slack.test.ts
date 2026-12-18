@@ -4,13 +4,12 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { BotSchema, RunSchema } from "@moyai/shared"
-import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient } from "@slack/web-api"
+import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRequestError, WebClient } from "@slack/web-api"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { preferredModel, rememberModel } from "../session-defaults.js"
@@ -246,12 +245,10 @@ test("Slack puts the session link after a multiline reply without changing artif
 
 async function webChat(t: import("node:test").TestContext) {
   const ctx = await setup()
-  const { workspace, sessions, login, store, signIn, send, link } = ctx
+  const { workspace, sessions, signIn, send, link } = ctx
   const replica = ctx.makeWorkspace()
   const app = Fastify()
-  const dev = { ...config, authMode: "dev" as const }
-  registerSlackRoutes(app, dev, workspace)
-  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace)
+  registerSlackRoutes(app, { ...config, authMode: "dev" as const }, workspace)
   t.after(async () => { await app.close(); await workspace.close(); await replica.close() })
   await signIn("first")
   const session = await sessions.createSession({ title: "Review <@U3> & <!channel>", userId: user.id, teamId: user.teamId })
@@ -260,42 +257,25 @@ async function webChat(t: import("node:test").TestContext) {
   }, config.sessionSecret)}` }
   const url = `/api/integrations/slack/threads/${session.id}/sync`
   const preview = async () => (await app.inject({ method: "GET", url, headers })).json()
-  // One key stands for one open dialog. A reopened dialog sends another.
-  const sync = async (channel: string, revision: string, operationKey = "op-dialog") =>
-    app.inject({ method: "POST", url, headers, payload: { channel, revision, operationKey } })
-  const submit = (content: string, operationKey = content) => app.inject({
-    method: "POST", url: `/api/sessions/${session.id}/messages`, headers, payload: { content, operationKey },
-  })
+  const sync = (channel: string) => app.inject({ method: "POST", url, headers, payload: { channel } })
   assert.deepEqual(await preview(), { state: "link" })
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
     is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
   const posts: Record<string, unknown>[] = []
-  const controls = { member: true, offline: false, transient: false, limited: false, lost: false }
+  const controls = { member: true, offline: false }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "users.conversations") {
       if (controls.offline) throw new Error("channel list unavailable")
       return { ok: true, channels: [room, { ...room, id: body.user ? "C2" : "C3" }, { ...room, id: "C4", is_ext_shared: true }] }
     }
     if (method === "conversations.info") return { ok: true, channel: room }
-    if (method === "conversations.members") {
-      if (controls.transient) throw new WebAPIPlatformError({ ok: false, error: "internal_error" })
-      return { ok: true, members: controls.member ? ["U2"] : [] }
-    }
+    if (method === "conversations.members") return { ok: true, members: controls.member ? ["U2"] : [] }
     assert.equal(method, "chat.postMessage")
-    if (controls.limited) throw new WebAPIRateLimitedError(0)
     posts.push(body)
-    if (controls.lost || String(body.text).endsWith("unknown")) throw new Error("Lost acknowledgement")
-    return { ok: true, channel: body.channel === "U2" ? "D1" : String(body.channel).replace(/^U/, "D"), ts: `1700.10${posts.length}` }
+    return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
   })
-  const { installation } = (await workspace.current())!
-  async function queue(text: string, id = session.id, runId?: string) {
-    runId ??= (await ctx.turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })).run.id
-    const event = await store.appendEvent(id, runId, "user_message", { text, userId: user.id })
-    await (await workspace.webMessage(id, user.teamId))?.onQueued(store, runId, event.seq)
-    return runId
-  }
-  return { ...ctx, installation, replica, session, preview, sync, submit, posts, controls, queue }
+  return { ...ctx, installation: (await workspace.current())!.installation, replica, session, preview, sync, posts, controls }
 }
 
 for (const channel of ["dm", "C1"]) {
@@ -309,17 +289,17 @@ for (const channel of ["dm", "C1"]) {
     await assert.rejects(workspace.sessionSync(user, archived.id), { statusCode: 409 })
     const dm = channel === "dm"
     controls.offline = dm
-    const { state, channels, revision } = await preview()
+    const { state, channels } = await preview()
     assert.equal(state, "ready")
     assert.deepEqual(channels, dm ? null : [{ id: "C1", name: "release" }])
-    for (const id of ["U3", "D2"]) assert.equal((await sync(id, revision)).statusCode, 400)
+    for (const id of ["U3", "D2"]) assert.equal((await sync(id)).statusCode, 400)
     controls.member = false
-    assert.equal((await sync("C1", revision)).statusCode, 403)
+    assert.equal((await sync("C1")).statusCode, 403)
     controls.member = true
-    const post = () => sync(channel, revision)
-    const result = { state: "synced", url: `https://slack.com/archives/${dm ? "D1" : channel}/p1700101`, webMessages: true }
-    assert.ok((await Promise.all([post(), post()])).some(res => res.statusCode === 200))
-    assert.deepEqual((await post()).json(), result)
+    const result = { state: "synced", url: `https://slack.com/archives/${dm ? "D1" : channel}/p1700101` }
+    assert.deepEqual((await sync(channel)).json(), result)
+    // A second click, or another tab, gets the thread that already exists.
+    assert.deepEqual((await sync(channel)).json(), result)
     assert.deepEqual(await preview(), result)
     assert.deepEqual(await replica.sessionIds(user), [session.id])
     assert.equal(posts.length, 1)
@@ -339,185 +319,36 @@ for (const channel of ["dm", "C1"]) {
   })
 }
 
-test("web admission and live corrections mirror only the new authored text to the synced DM", async t => {
-  const { workspace, replica, store, session, sync, preview, submit, posts } = await webChat(t)
-  await sync("dm", (await preview()).revision)
-  const text = "Check <@U3> & <!channel> in `release.md`"
-  const first = await submit(text, "first")
-  assert.equal(first.statusCode, 202)
-  const run = first.json().run
-  assert.equal((await submit(text, "first")).json().deduplicated, true)
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(posts[1], {
-    channel: "D1", thread_ts: "1700.101", text: `You · Moyai web\n${text}`, mrkdwn: false,
-    parse: "none", unfurl_links: false, unfurl_media: false,
-  })
-
-  await store.updateSession(session.id, { status: "running", sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
-  await store.updateRun(run.id, { status: "running", sandboxId: "sandbox", finishedAt: null })
-  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
-  assert.equal((await submit("also check staging", "steer")).json().steered, true)
-  await submit("also check staging", "steer")
-  await store.appendEvent(session.id, run.id, "assistant_message", { text: "private answer" })
-  await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
-  await Promise.all([workspace.recover(), replica.recover()])
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(posts.slice(1).map(post => post.text), [`You · Moyai web\n${text}`, "You · Moyai web\nalso check staging"])
-  const events = await store.listEvents(session.id)
-  assert.deepEqual(events.filter(e => e.payload.mirrored).map(e => e.payload.ts), ["1700.102", "1700.103"])
-  assert.equal(events.filter(e => e.kind === "user_message").length, 2)
-})
-
-test("web delivery recovers transient failures, respects membership and never repeats an uncertain post", async t => {
-  const { workspace, replica, store, session, send, starts, installation, preview, sync, posts, controls, queue } = await webChat(t)
-  await queue("before sync")
-  await sync("C1", (await preview()).revision)
-  await queue("after sync")
-  for (const error of ["transient", "limited"] as const) {
-    controls[error] = true
-    await replica.recover()
-    assert.equal(posts.length, 1)
-    controls[error] = false
-  }
-  await Promise.all([workspace.recover(), replica.recover()])
-  await queue("unknown")
-  await replica.recover()
-  await queue("left channel")
-  controls.member = false
-  await workspace.recover()
-  controls.member = true
-  await send(slackEvent("unrelated DM"))
-  const unrelated = starts.at(-1)!.sessionId
-  assert.notEqual(unrelated, session.id)
-  const original = await workspace.sessionSync(user, unrelated)
-  assert.ok(original.state === "synced" && !original.webMessages)
-  await queue("a session originally started in Slack", unrelated)
-  await queue("thread moved")
-  await workspace.messages.rebindConversation(installation, "U2", user.id, "C1:1700.101", session.id, "another")
-  await replica.recover()
-  assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter sync", "Session owner · Moyai web\nunknown"])
-  const events = await store.listEvents(session.id)
-  assert.equal(events.filter(e => e.payload.code === "slack_sync_unavailable").length, 1)
-  assert.equal(events.filter(e => e.payload.code === "reply_refused").length, 2)
-})
-
-test("a retry after a failed bind reuses its Slack post, and renewal after a changed profile shares the messages still waiting", async t => {
-  const { workspace, send, installation, session, sync, preview, posts, controls, queue } = await webChat(t)
-  const watching = t.mock.method(SlackThreadEvents.prototype, "watch", async () => { throw new Error("store unavailable") })
-  assert.equal((await sync("C1", (await preview()).revision)).statusCode, 500)
-  watching.mock.restore()
-  assert.equal((await sync("C1", (await preview()).revision)).json().webMessages, true)
-  controls.limited = true
-  const run = await queue("before renewal")
-  await workspace.recover()
-  controls.limited = false
-  await workspace.messages.setPreferences(installation, user, { allowChannelTools: true })
-  const renew = await preview()
-  assert.equal(renew.resume, "C1")
-  assert.equal((await sync("dm", renew.revision, "op-reopened")).statusCode, 409)
-  assert.equal((await sync(renew.resume, renew.revision, "op-reopened")).json().webMessages, true)
-  await workspace.recover()
-  await queue("after renewal", session.id, run)
-  await workspace.recover()
-  assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nbefore renewal", "Session owner · Moyai web\nafter renewal"])
-  await send(slackEvent("unlink"))
-  assert.equal((await sync("C1", renew.revision)).statusCode, 409)
-  assert.equal(posts.length, 3)
-})
-
-test("a session syncs again after a lost Slack acknowledgement, a moved thread, another linked profile or a return to the first", async t => {
-  const { workspace, sessions, turns, starts, send, link, installation, session, sync, preview, posts, controls } = await webChat(t)
-  await send(slackEvent("started in a DM"))
-  const direct = starts.at(-1)!.sessionId
-  controls.lost = true
-  assert.equal((await sync("dm", (await preview()).revision)).statusCode, 409)
-  controls.lost = false
-  assert.equal((await sync("dm", (await preview()).revision)).statusCode, 409)
-  assert.equal((await sync("dm", (await preview()).revision, "op-reopened")).json().url, "https://slack.com/archives/D1/p1700102")
-
-  const linked = await sessions.createSession({ title: "linked", userId: user.id, teamId: user.teamId })
-  assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, "D1:1700.102", session.id, linked.id))
-  const moved = await preview()
-  assert.equal(moved.resume, undefined)
-  assert.equal((await sync("C1", moved.revision, "op-moved")).json().url, "https://slack.com/archives/C1/p1700103")
-  turns.switchHarness = async () => ({ ...linked, harnessId: "codex" })
-  const again = slackEvent("!agent codex", "channel", "U2", { ts: "1700.2", threadTs: "1700.103" })
-  assert.match((await send(again))!, /this thread stays on the previous session/)
-
-  await send(slackEvent("unlink"))
-  await link((await send(slackEvent("link", "im", "U9")))!.split("`")[1], false)
-  const relinked = await preview()
-  assert.equal(relinked.resume, undefined)
-  assert.equal((await sync("dm", relinked.revision, "op-relinked")).json().url, "https://slack.com/archives/D9/p1700104")
-  const fresh = await workspace.sessionSync(user, direct)
-  assert.ok(fresh.state === "ready")
-  await workspace.sessionSync(user, direct, { channel: "dm", revision: fresh.revision, operationKey: "op-direct" })
-
-  await send(slackEvent("unlink", "im", "U9"))
-  await link((await send(slackEvent("link")))!.split("`")[1], false)
-  const returned = await preview()
-  assert.equal(returned.resume, "C1")
-  assert.equal((await sync("C1", returned.revision, "op-returned")).json().url, "https://slack.com/archives/C1/p1700103")
-  // The session started in a bare DM has no thread to resume in.
-  assert.equal((await workspace.sessionSync(user, direct)).state, "synced")
-  assert.equal(posts.length, 5)
-})
-
 test("two dialogs syncing one session at once bind a single Slack thread", { timeout: 5000 }, async t => {
   const { workspace, installation, session, sync, preview, posts } = await webChat(t)
-  const { revision } = await preview()
   const bind = workspace.messages.rebindConversation.bind(workspace.messages)
   t.mock.method(workspace.messages, "rebindConversation", async (...args: Parameters<typeof bind>) => {
     while (posts.length < 2) await new Promise(resolve => setImmediate(resolve))
     return bind(...args)
   })
-  const results = await Promise.all([sync("dm", revision, "op-tab-1"), sync("C1", revision, "op-tab-2")])
+  const results = await Promise.all([sync("dm"), sync("C1")])
   assert.deepEqual(results.map(res => res.statusCode).sort(), [200, 409])
   const bound = (await workspace.messages.conversations(installation, user)).filter(b => b.sessionId === session.id)
   assert.equal(bound.length, 1)
   assert.equal((await preview()).url, results.find(res => res.statusCode === 200)!.json().url)
 })
 
-test("a paused Slack thread keeps web messages in Moyai, tells the owner and shares again after a mention", async t => {
-  const { workspace, store, session, send, installation, preview, sync, posts, queue } = await webChat(t)
-  await sync("C1", (await preview()).revision)
-  const reply = (ts: string, text: string, type?: string) => slackEvent(text, "channel", "U2", { ts, threadTs: "1700.101", type })
-  await send(reply("1700.102", "continue", "message"))
-  await send(reply("1700.103", "sleep"))
-  assert.equal(await workspace.steering.asleep(installation, "C1", "1700.101"), true)
-  const notices = async () => (await store.listEvents(session.id)).filter(e => e.payload.code === "reply_refused")
-  const run = await queue("while paused")
-  await queue("still paused", session.id, run)
-  await workspace.recover()
-  assert.equal((await notices()).length, 2)
-  // A long message is sent in parts. A thread resumed after the first part gets none of them.
-  let checks = 0
-  const resumed = t.mock.method(workspace.steering, "asleep", async () => !checks++)
-  await queue("x".repeat(4000))
-  await workspace.recover()
-  resumed.mock.restore()
-  assert.equal(posts.length, 1)
-  await send(reply("1700.104", "wake up"))
-  // Recovery can run a message twice. It stays in Moyai, with one notice.
-  const { seq } = (await store.listEvents(session.id)).find(e => e.payload.text === "still paused")!
-  await (await workspace.webMessage(session.id, user.teamId))!.onQueued(store, run, seq)
-  await queue("after the mention")
-  await workspace.recover()
-  assert.deepEqual(posts.slice(1).map(p => p.text), ["Session owner · Moyai web\nafter the mention"])
-  const paused = await notices()
-  assert.deepEqual(paused.map(e => e.payload.reason), ["thread_paused", "thread_paused", "thread_paused"])
-  assert.match(String(paused[0].payload.message), /paused/)
-})
+test("a failed thread registration leaves the session unsynced, and a session whose thread moved gets a new one", async t => {
+  const { workspace, sessions, turns, send, installation, session, sync, preview, posts } = await webChat(t)
+  const watching = t.mock.method(SlackThreadEvents.prototype, "watch", async () => { throw new Error("store unavailable") })
+  assert.equal((await sync("C1")).statusCode, 500)
+  watching.mock.restore()
+  assert.equal((await preview()).state, "ready")
+  assert.equal((await sync("C1")).json().url, "https://slack.com/archives/C1/p1700102")
 
-test("an account with a second linked Slack profile can renew sharing in the thread its first profile synced", async t => {
-  const { workspace, send, link, installation, sync, preview, posts } = await webChat(t)
-  await sync("C1", (await preview()).revision)
-  await workspace.messages.setPreferences(installation, user, { allowChannelTools: true })
-  await link((await send(slackEvent("link", "im", "U3")))!.split("`")[1], false)
-  const renew = await preview()
-  assert.equal(renew.resume, "C1")
-  assert.equal((await sync(renew.resume, renew.revision)).json().webMessages, true)
-  assert.equal(posts.length, 1)
+  const linked = await sessions.createSession({ title: "linked", userId: user.id, teamId: user.teamId })
+  assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, "C1:1700.102", session.id, linked.id))
+  assert.equal((await sync("C1")).json().url, "https://slack.com/archives/C1/p1700103")
+  // Repeating the agent switch in the new thread must not give the linked session a second thread.
+  turns.switchHarness = async () => ({ ...linked, harnessId: "codex" })
+  const again = slackEvent("!agent codex", "channel", "U2", { ts: "1700.2", threadTs: "1700.103" })
+  assert.match((await send(again))!, /this thread stays on the previous session/)
+  assert.equal(posts.length, 3)
 })
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {

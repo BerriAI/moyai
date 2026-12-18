@@ -165,18 +165,3 @@ it("merges a duplicate SSO row created before linking into the password account 
     [(await store.findUserByGrant(subject))?.id, (await store.findUserByGrant(`oidc-old-${suffix}`))?.id, (await store.findUserByGrant(alphaId))?.id],
     [userId, userId, userId])
 })
-
-it("reads grants on the transaction's own connection", { skip: !databaseUrl }, async t => {
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 1000 })
-  const store = new PostgresStore(pool)
-  const key = `grant-${randomUUID()}`
-  t.after(() => store.close())
-  await store.init()
-  await assert.rejects(store.updateGatewayGrant(key, async (_raw, tx) => {
-    await tx.updateGatewayGrant(`${key}:child`, async () => "uncommitted")
-    assert.equal(await tx.getGatewayGrant(`${key}:child`), "uncommitted")
-    assert.deepEqual(await tx.listGatewayGrants(key), [{ key: `${key}:child`, encrypted: "uncommitted" }])
-    throw new Error("roll back")
-  }), /roll back/)
-  assert.equal(await store.getGatewayGrant(`${key}:child`), null)
-})

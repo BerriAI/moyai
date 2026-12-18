@@ -467,8 +467,9 @@ export class WorkspaceMessages {
   }
 
   /**
-   * Bind a new conversation or move one after an agent switch. A null
-   * predecessor can only create or renew a binding to the same session.
+   * Bind a new conversation (no predecessor) or move one after an agent
+   * switch. The compare-and-swap under the grant lock keeps a concurrent
+   * rebind or a replayed command from moving the thread twice.
    */
   async rebindConversation(
     installation: string, senderId: string, userId: string, conversationId: string,
@@ -478,7 +479,7 @@ export class WorkspaceMessages {
     let rebound = false
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const binding = this.box.open<{ id: string; openingMessageId?: string }>(key, raw)
-      if (raw ? binding?.id !== (fromSessionId ?? toSessionId) : fromSessionId !== null) return raw
+      if (raw ? binding?.id !== fromSessionId : fromSessionId !== null) return raw
       await onBind?.(tx)
       rebound = true
       return this.box.seal(key, { ...binding, id: toSessionId })
