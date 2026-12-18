@@ -101,6 +101,24 @@ describe("automation management", () => {
     assert.deepEqual(candidates, ["0 0 9 * * * *"])
   })
 
+  it("rejects stale edits when timezone repair preserves the delivery revision", async t => {
+    const context = setup()
+    t.after(context.close)
+    const auto = automation()
+    await context.store.upsertAutomation(auto)
+    const read = context.store.getAutomation.bind(context.store)
+    t.mock.method(context.store, "getAutomation", async (id: string) => {
+      const snapshot = await read(id)
+      await context.store.upsertAutomation({ ...auto, timezone: "America/New_York" })
+      return snapshot
+    }, { times: 1 })
+    const response = await context.app.inject({
+      method: "PATCH", url: `/api/automations/${auto.id}`, payload: { name: "Changed" },
+    })
+    assert.equal(response.statusCode, 409)
+    assert.equal((await read(auto.id))?.timezone, "America/New_York")
+  })
+
   it("rejects stale schedule deliveries after edits, pauses or deletion", async t => {
     const context = setup()
     t.after(context.close)
