@@ -30,6 +30,28 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("lets owners pause schedules linked to missing or foreign bots without granting access", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const foreignBot = await store.upsertBot(BotSchema.parse({
+      id: "bot-foreign", name: "Foreign bot", ownerId: "other-user", harnessId: "codex",
+      modelId: "selected-model", blueprintId: "portable-default", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    for (const botId of ["bot-missing", foreignBot.id]) {
+      const auto = automation({ id: "auto-" + botId, botId })
+      await store.upsertAutomation(auto)
+      const url = "/api/automations/" + auto.id
+      const patch = (payload: object) => app.inject({ method: "PATCH", url, payload })
+      assert.equal((await patch({ enabled: false, botId: "bot-other-missing" })).statusCode, 404)
+      const paused = await patch({ enabled: false })
+      assert.equal(paused.statusCode, 200)
+      assert.equal(paused.json().automation.botId, botId)
+      assert.equal(paused.json().automation.enabled, false)
+      assert.equal((await patch({ enabled: true })).statusCode, 404)
+      assert.equal((await app.inject({ method: "POST", url: url + "/run" })).statusCode, 404)
+    }
+  })
+
   it("registers instants in UTC and recurring schedules in their own zone", () => {
     const zone = "America/New_York"
     assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {

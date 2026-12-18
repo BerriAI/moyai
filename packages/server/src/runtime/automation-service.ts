@@ -74,14 +74,14 @@ export class AutomationService {
     private readonly scheduler: AutomationScheduler,
   ) {}
 
-  private save(auto: Automation, previous?: Automation): Promise<Automation | null> {
+  private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
     if (!botId && !previous) return this.store.upsertAutomation(auto)
     return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
       // The legacy timezone repair preserves the revision for pending
       // deliveries. Compare the original zone under the same lock as the edit.
       if (previous && (await tx.getAutomation(auto.id))?.timezone !== previous.timezone) return null
-      if (botId) {
+      if (botId && !pauseOnly) {
         const bot = await tx.getBot(botId)
         if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
         if (auto.enabled && !bot.enabled) {
@@ -175,9 +175,10 @@ export class AutomationService {
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const auto: Automation = { ...current, ...parsed.data, updatedAt: revision }
-    const error = validateAutomationSchedule(auto)
+    const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
+    const error = pauseOnly ? null : validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
-    const saved = await this.save(auto, current)
+    const saved = await this.save(auto, current, pauseOnly)
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     return saved
