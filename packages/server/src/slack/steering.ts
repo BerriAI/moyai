@@ -226,7 +226,7 @@ export class SlackSteering {
       }
       return
     }
-    if (!isMention && ignoresReply(thread, ts)) return
+    if (!isMention && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
     if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
       await this.recordMention(request, current)

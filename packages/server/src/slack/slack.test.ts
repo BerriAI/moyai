@@ -3186,6 +3186,22 @@ test("help stays available when a teammate cannot check the owner's account", as
   assert.equal(starts.length, 1)
 })
 
+test("a reply muted before steering reads the thread records the mute decision", async t => {
+  const { workspace, starts, reply, send } = await sharedThread(t)
+  const decisions = t.mock.method(console, "info", () => {})
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    if (args[0].ts === "1700.102") await send(reply("1700.101", "sleep", "U2"))
+    return route(...args)
+  })
+  assert.equal(await send(reply("1700.102", "queued", "U2", "message")), undefined)
+  assert.equal(starts.length, 1)
+  const output = decisions.mock.calls.map(call => String(call.arguments[0]))
+    .filter(line => line.includes('"slack.message.ts":"1700.102"')).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
+})
+
 test("a queued reply rechecks sleep before starting a turn", async t => {
   const { workspace, starts, reply, send } = await sharedThread(t)
   const decisions = t.mock.method(console, "info", () => {})

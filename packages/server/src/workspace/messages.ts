@@ -159,7 +159,7 @@ export interface WorkspaceContext {
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
-    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked" | "shutdown" | "profile_refreshed",
+    | "turn_queued" | "direction_injected" | "not_allowed_to_steer" | "inactive_conversation" | "access_revoked" | "shutdown" | "profile_refreshed" | "thread_muted",
     outcome: "ignored" | "deduped" | "notice_pending" | "notice_sent" | "admitted" | "handled",
     turn?: { runId?: string; sessionId: string }): undefined
   progress?(phase: WorkspaceProgress, detail?: string): void
