@@ -978,6 +978,7 @@ test("only the latest Slack task resumes when mentions finish out of order", asy
 
 test("a held task keeps its link preview, and its first turn reads what was added under it", async t => {
   const { app, confirm, starts, reply, slack } = await pendingLink(t)
+  const decisions = t.mock.method(console, "info", () => {})
   const event = (text: string, ts: string, type?: string) => slackEvent(text, "channel", "U2", { ts, type, threadTs: type && "1700.101" })
   const mention = event("review https://example.com/pull/1", "1700.101")
   const preview = { ...mention.event, type: "message", subtype: "message_changed", message: mention.event, previous_message: mention.event }
@@ -998,6 +999,11 @@ test("a held task keeps its link preview, and its first turn reads what was adde
     '> [1700.104] U2  "relayed"', '>+ [1700.105] U2  "also the tests"',
     "", "review https://example.com/pull/1",
   ], ["after linking"]])
+  const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"stored","slack.reason":"waiting_for_link"'))
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"unchanged_message"'))
+  assert.ok(output.includes('"slack.disposition":"lease_acquired","slack.reason":"link_confirmed"'))
+  assert.ok(!output.includes('"slack.disposition":"cancelled","slack.reason":"edit_or_delete"'))
 })
 
 for (const command of ["/model", "allow <@U3>", "/flag bad answer", "/feedback bad answer", "switch to Codex", "sleep"]) {
@@ -1016,6 +1022,7 @@ for (const command of ["/model", "allow <@U3>", "/flag bad answer", "/feedback b
 for (const subtype of ["message_changed", "message_deleted"]) {
   test(`a signed ${subtype} withdraws a task before profile confirmation`, async t => {
     const { app, send, confirm, starts, store } = await pendingLink(t)
+    const decisions = t.mock.method(console, "info", () => {})
     await send("older", "1700.100")
     const mention = slackEvent("original", "channel", "U2", { ts: "1700.101" })
     await signedEvent(app, mention)
@@ -1026,11 +1033,20 @@ for (const subtype of ["message_changed", "message_deleted"]) {
     assert.equal(await confirm(), false)
     assert.deepEqual(starts, [])
     assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
+    const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+    assert.ok(output.includes('"slack.disposition":"cancelled","slack.reason":"link_ticket_superseded"'))
+    assert.ok(output.includes('"slack.disposition":"cancelled","slack.reason":"edit_or_delete"'))
+    assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"link_ticket_unavailable"'))
   })
 }
 
 test("a deletion during resumed session creation stops the turn", async t => {
   const { app, send, confirm, turns, starts } = await pendingLink(t)
+  let stopped!: () => void
+  const withdrawal = new Promise<void>(resolve => { stopped = resolve })
+  const decisions = t.mock.method(console, "info", (line: string) => {
+    if (line.includes('"slack.reason":"withdrawn"')) stopped()
+  })
   const create = turns.createSession
   turns.createSession = async params => {
     const mention = slackEvent("original", "channel", "U2", { ts: "1700.101" })
@@ -1040,7 +1056,54 @@ test("a deletion during resumed session creation stops the turn", async t => {
   }
   await send("original", "1700.101")
   assert.equal(await confirm(), true)
+  await Promise.race([withdrawal, new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error("No dispatch withdrawal decision")), 2_000).unref()
+  })])
   assert.deepEqual(starts, [])
+  const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"cancelled","slack.reason":"withdrawn"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
+})
+
+test("a failed profile-link notice falls back without reporting a failed dispatch", async t => {
+  const privateError = randomUUID()
+  const { send, offers } = await pendingLink(t, async () => {
+    throw new TypeError(privateError)
+  })
+  const info = t.mock.method(console, "info", () => {})
+  const warn = t.mock.method(console, "warn", () => {})
+  await send("resume", "1700.101")
+  const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"handled","slack.reason":"link_offer_fallback"'))
+  assert.ok(output.includes('"error.type":"TypeError"'))
+  assert.ok(output.includes('"slack.disposition":"notice_sent","slack.reason":"sender_unlinked"'))
+  assert.ok(!output.includes(privateError))
+  assert.ok(!warn.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"dispatch_error"')))
+  assert.equal(offers.length, 1)
+})
+
+test("profile-link decisions are discarded when the enclosing grant update fails", async t => {
+  const { send, confirm, store } = await pendingLink(t)
+  const info = t.mock.method(console, "info", () => {})
+  await send("first", "1700.101")
+  const update = store.updateGatewayGrant.bind(store)
+  let abort = true
+  t.mock.method(store, "updateGatewayGrant", async (key: string, change: Parameters<typeof update>[1]) => {
+    if (!key.startsWith("slack:sender:") || !abort) return update(key, change)
+    await update(key, async (raw, tx) => {
+      await change(raw, tx)
+      throw new Error("grant update failed")
+    })
+  })
+  await send("newer", "1700.102")
+  const output = () => info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(!output().includes('"slack.reason":"link_ticket_superseded"'))
+  assert.ok(output().includes('"slack.reason":"link_offer_fallback"'))
+  await assert.rejects(confirm(), /grant update failed/)
+  assert.ok(!output().includes('"slack.reason":"link_ticket_unavailable"'))
+  abort = false
+  assert.equal(await confirm(), false)
+  assert.ok(output().includes('"slack.reason":"link_ticket_unavailable"'))
 })
 
 test("failing to deliver the latest link notice withdraws its held task", async t => {
@@ -1048,12 +1111,17 @@ test("failing to deliver the latest link notice withdraws its held task", async 
   const { send, confirm, starts, store } = await pendingLink(t, async () => {
     if (reject) throw new WebAPIPlatformError({ ok: false, error: "user_not_in_channel" })
   })
+  const info = t.mock.method(console, "info", () => {})
   await send("first", "1700.101")
   reject = true
   await send("never delivered", "1700.102")
   assert.equal(await confirm(), false)
   assert.deepEqual(starts, [])
   assert.deepEqual(await store.listGatewayGrants("slack:incoming:"), [])
+  const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"handled","slack.reason":"link_notice_rejected"'))
+  assert.ok(output.includes('"slack.disposition":"cancelled","slack.reason":"link_offer_withdrawn"'))
+  assert.ok(!output.includes("user_not_in_channel"))
 })
 
 for (const [kind, error] of [
@@ -1066,12 +1134,16 @@ for (const [kind, error] of [
     const { send, confirm, starts, store } = await pendingLink(t, async () => {
       if (fail) throw error
     })
+    const info = t.mock.method(console, "info", () => {})
     await send("first", "1700.101")
     fail = true
     await send("latest", "1700.102")
     assert.equal(await confirm(), true)
     assert.deepEqual(starts.map(start => start.operationKey), ["C1:1700.102"])
     assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
+    const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+    assert.ok(output.includes('"slack.disposition":"handled","slack.reason":"link_notice_uncertain"'))
+    assert.ok(!output.includes('"slack.reason":"link_offer_withdrawn"'))
   })
 }
 
@@ -1097,6 +1169,7 @@ for (const edit of ["remove", "replace", "reorder"] as const) {
 for (const when of ["after receipt", "before reserving", "after claim"] as const) {
   test(`a task uses the current linked profile when linking ${when}`, async t => {
     const { send, confirm, starts, receiver, workspace, store } = await pendingLink(t)
+    const info = t.mock.method(console, "info", () => {})
     const { installation } = (await receiver.current())!
     const nextTick = () => new Promise(resolve => setImmediate(resolve))
     if (when === "after claim") {
@@ -1138,6 +1211,7 @@ for (const when of ["after receipt", "before reserving", "after claim"] as const
     }
     await nextTick()
     assert.deepEqual(starts.map(start => start.operationKey), ["C1:1700.101"])
+    assert.ok(info.mock.calls.some(call => String(call.arguments[0]).includes('"slack.disposition":"handled","slack.reason":"profile_refreshed"')))
   })
 }
 
@@ -1172,6 +1246,7 @@ test("unlinking after confirmation cancels a held task even if the sender relink
 
 test("recovery expires a resumed task at its original link deadline", async t => {
   const { send, confirm, starts, store, receiver, turns, signIn } = await pendingLink(t)
+  const info = t.mock.method(console, "info", () => {})
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
   await send("do not resume after expiry", "1700.101")
@@ -1191,6 +1266,7 @@ test("recovery expires a resumed task at its original link deadline", async t =>
   await receiver.recover()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(starts, [])
+  assert.ok(info.mock.calls.some(call => String(call.arguments[0]).includes('"slack.disposition":"cancelled","slack.reason":"link_wait_expired"')))
 })
 
 test("a failed post-link turn stays in the inbox for one recovery on another replica", async t => {
@@ -1281,8 +1357,11 @@ test("signed mentions survive logout, restart, expiry and refresh without anothe
 
   rejected = true
   now += 86400 * 1000
+  const decisions = t.mock.method(console, "info", () => {})
   await mention("provider rejected renewal")
   assert.match(delivered.at(-1)!.text, /still linked.*sign in to Moyai.*#slack_sign_in=/i)
+  assert.ok(decisions.mock.calls.some(({ arguments: args }) =>
+    String(args[0]).includes('"slack.disposition":"notice_sent","slack.reason":"needs_sign_in"')))
   assert.equal(await replica.messages.isLinked(installation, account.id), true)
   assert.equal(await replica.messages.profile(installation, "U2"), undefined)
   assert.equal(await replica.messages.issueProfileLink(installation, "U2", now + 60_000), undefined)
@@ -1396,6 +1475,9 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   await mention("works")
   assert.equal(starts.length, 1)
 
+  const info = t.mock.method(console, "info", () => {})
+  const decisions = () => info.mock.calls.map(call => String(call.arguments[0]))
+
   // The gateway rejects the next renewal. The reply still asks for a sign-in,
   // but now says when the sign-in was and why it stopped working.
   rejected = true
@@ -1404,6 +1486,7 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   assert.equal(starts.length, 1)
   assert.match(delivered.at(-1)!.text, /still linked/i)
   assert.match(delivered.at(-1)!.text, /stopped working because the gateway ended it on \d{4}-\d{2}-\d{2}\..*#slack_sign_in=/)
+  assert.ok(decisions().some(line => line.includes('"slack.disposition":"notice_sent","slack.reason":"needs_sign_in"')))
 
   // The user does what the message says, but their default team changed, which
   // lands the sign-in on a new team-scoped account. The next mention heals the
@@ -1412,15 +1495,20 @@ test("a mention explains a lapsed sign-in and heals the link after a team switch
   team = "team-two"
   const second = await login.identify(await signIn())
   assert.notEqual(second.id, first.id)
+  info.mock.resetCalls()
   await mention("after team switch")
   assert.equal(starts.length, 2)
   assert.equal(starts.at(-1)?.userId, second.id)
   assert.equal(starts.at(-1)?.teamId, "team-two")
+  assert.ok(decisions().some(line => line.includes('"slack.disposition":"handled","slack.reason":"profile_refreshed"')))
+  assert.ok(decisions().some(line => line.includes('"slack.disposition":"admitted","slack.reason":"turn_queued"')))
 
   // The healed link keeps working without another heal or re-link.
+  info.mock.resetCalls()
   await mention("again")
   assert.equal(starts.length, 3)
   assert.equal(starts.at(-1)?.userId, second.id)
+  assert.ok(!decisions().some(line => line.includes('"slack.reason":"profile_refreshed"')))
 
   // The sign-in lapses again and this time lands back on the first team. Opening
   // the private link confirms it: the browser heals the link as a mention does.
@@ -1471,6 +1559,37 @@ test("signed Slack requests distinguish an expired sign-in from an account repla
   assert.deepEqual(delivered, [])
   assert.deepEqual(starts.map(turn => turn.prompt), ["start"])
 })
+
+for (const when of ["before", "after"] as const) {
+  test(`a signed Slack message reports an unlink ${when} the final profile read`, async t => {
+    const { send, link, starts, signIn, workspace } = await setup()
+    const app = Fastify()
+    registerSlackRoutes(app, config, workspace)
+    t.after(async () => { await app.close(); await workspace.close() })
+    await signIn("first")
+    await link((await send(slackEvent("link")))!.split("`")[1], false)
+
+    const read = workspace.messages.profileId.bind(workspace.messages)
+    let reads = 0
+    t.mock.method(workspace.messages, "profileId", async (...args: Parameters<typeof read>) => {
+      const finalRead = ++reads === 2
+      if (finalRead && when === "before") assert.match((await send(slackEvent("unlink")))!, /unlinked/)
+      const id = await read(...args)
+      if (finalRead && when === "after") assert.match((await send(slackEvent("unlink")))!, /unlinked/)
+      return id
+    })
+
+    const info = t.mock.method(console, "info", () => {})
+    const event = { ...slackEvent("do not start"), event_id: "EvUNLINK" }
+    await signedEvent(app, event)
+    assert.equal(reads, 2)
+    assert.deepEqual(starts, [])
+    const decisions = info.mock.calls.map(call => JSON.parse(String(call.arguments[0])))
+      .filter(decision => decision["slack.event.id"] === event.event_id)
+    assert.deepEqual(decisions.map(decision => decision["slack.reason"]), ["received", "received", "link_changed"])
+    assert.equal(decisions.at(-1)?.["slack.disposition"], "ignored")
+  })
+}
 
 test("a completed assistant response stays private when LiteLLM renewal becomes due", async () => {
   const { send, link, signIn, workspace } = await setup()
@@ -2944,7 +3063,10 @@ test("an expired sign-in sends its link only to the person who has to sign in", 
     return account(...args)
   })
   t.mock.method(turns, "startTurn", async () => { throw new SignInRequired() })
+  const info = t.mock.method(console, "info", () => {})
   assert.equal(await send(reply("1701.101", "continue", "U3")), "The session owner needs to sign in to Moyai again.")
+  assert.ok(info.mock.calls.some(call =>
+    String(call.arguments[0]).includes('"slack.disposition":"notice_sent","slack.reason":"needs_sign_in"')))
   assert.equal(await send(reply("1701.102", "more detail", "U3", "message")), undefined)
   assert.match((await send(reply("1701.103", "continue", "U2")))!, /still linked.*#slack_sign_in=/)
   // The owner's sign-in ends and the teammate's own check fails for another reason: still no link.
@@ -2988,8 +3110,12 @@ test("only the owner can grant steering, and a grant never transfers the session
   const initial = starts[0]
   assert.equal(initial.interactive, false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  const decisions = t.mock.method(console, "info", () => {})
   assert.equal(await send(reply("1700.101", "hello", "U3", "message")), undefined)
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
+  const output = decisions.mock.calls.map(({ arguments: args }) => String(args[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"not_allowed_to_steer"'))
+  assert.ok(output.includes('"slack.disposition":"notice_sent","slack.reason":"not_allowed_to_steer"'))
   assert.match((await send(reply("1700.103", "allow <@U3>")))!, /Only the session owner/)
   assert.match((await send(reply("1700.104", "allow <@U3>", "U2")))!, /can now steer/)
   await send(reply("1700.1031", "delayed old instruction", "U3", "message"))
@@ -3060,8 +3186,25 @@ test("help stays available when a teammate cannot check the owner's account", as
   assert.equal(starts.length, 1)
 })
 
+test("a reply muted before steering reads the thread records the mute decision", async t => {
+  const { workspace, starts, reply, send } = await sharedThread(t)
+  const decisions = t.mock.method(console, "info", () => {})
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    if (args[0].ts === "1700.102") await send(reply("1700.101", "sleep", "U2"))
+    return route(...args)
+  })
+  assert.equal(await send(reply("1700.102", "queued", "U2", "message")), undefined)
+  assert.equal(starts.length, 1)
+  const output = decisions.mock.calls.map(call => String(call.arguments[0]))
+    .filter(line => line.includes('"slack.message.ts":"1700.102"')).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
+})
+
 test("a queued reply rechecks sleep before starting a turn", async t => {
   const { workspace, starts, reply, send } = await sharedThread(t)
+  const decisions = t.mock.method(console, "info", () => {})
   const route = workspace.steering.route.bind(workspace.steering)
   t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
     const result = await route(...args)
@@ -3070,6 +3213,34 @@ test("a queued reply rechecks sleep before starting a turn", async t => {
   })
   await send(reply("1700.102", "queued", "U2", "message"))
   assert.equal(starts.length, 1)
+  const output = decisions.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"admission_expired"'))
+})
+
+test("a late successful installation check does not erase an earlier blocker", { timeout: 5000 }, async t => {
+  const { workspace, reply } = await sharedThread(t)
+  const info = t.mock.method(console, "info", () => {})
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let checks = 0
+  t.mock.method(workspace.steering, "ignoresReply", async () => {
+    if (++checks === 1) {
+      await pending
+      return false
+    }
+    return true
+  })
+  t.mock.method(workspace.messages, "handle", async (_installation: string, context: Parameters<typeof workspace.messages.handle>[1]) => {
+    const healthy = context.isCurrentInstallation!()
+    assert.equal(await context.isCurrentInstallation!(), false)
+    release()
+    assert.equal(await healthy, true)
+  })
+  await workspace.handleEvent(reply("1700.102", "queued", "U2", "message"))
+  const output = info.mock.calls.map(call => String(call.arguments[0])).join("\n")
+  assert.ok(output.includes('"slack.disposition":"ignored","slack.reason":"thread_muted"'))
+  assert.ok(!output.includes('"slack.reason":"no_turn"'))
 })
 
 test("the inbox retries only follow-ups sent after a delayed resume mention", async t => {
@@ -3249,6 +3420,37 @@ test("a linked teammate steers a shared thread by default until the owner opts o
   assert.match((await send(reply("1700.102", "take over")))!, /can’t steer <@U2>/)
   await send(reply("1700.103", "ignored", "U3", "message"))
   assert.equal(starts.length, 2)
+})
+
+test("a withdrawn steering mention is not a permission denial", { timeout: 5000 }, async t => {
+  const { starts, reply, workspace } = await sharedThread(t)
+  const settings = (await workspace.current())!
+  const ts = "1700.102"
+  const expected = '"slack.disposition":"cancelled","slack.reason":"withdrawn"'
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  const logs = t.mock.method(console, "info", (line: string) => {
+    if (line.includes(expected)) finish()
+  })
+  const route = workspace.steering.route.bind(workspace.steering)
+  t.mock.method(workspace.steering, "route", async (...args: Parameters<typeof route>) => {
+    const result = await route(...args)
+    if (typeof result === "object" && result.allowed) {
+      const allowed = result.allowed
+      result.allowed = async () => {
+        const mention = reply(ts, "steer")
+        await workspace.observeEvent({
+          ...mention, event: { ...mention.event, type: "message", subtype: "message_deleted", deleted_ts: ts },
+        }, settings)
+        return allowed()
+      }
+    }
+    return result
+  })
+  await workspace.handleEvent(reply(ts, "steer"), settings)
+  await finished
+  assert.equal(starts.length, 1)
+  assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"not_allowed_to_steer"')))
 })
 
 test("session commands show and change the model for the thread owner only", async t => {
@@ -4011,9 +4213,18 @@ for (const [stage, prompt] of [["createSession", "start"], ["startTurn", "start"
     assert.equal((await post()).statusCode, 200)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(failure.mock.callCount(), 1)
-    assert.deepEqual(warning.mock.calls.map(call => call.arguments), [
-      ["Slack inbox dispatch failed", { kind: "mention", admitted: false }],
-    ])
+    assert.equal(warning.mock.callCount(), 1)
+    assert.deepEqual(JSON.parse(String(warning.mock.calls[0].arguments[0])), {
+      message: "Slack inbox decision",
+      "slack.disposition": "failed",
+      "slack.reason": "dispatch_error",
+      "slack.event.type": "app_mention",
+      "slack.team.id": "T1",
+      "slack.channel.id": "C1",
+      "slack.message.ts": "1700.101",
+      "slack.installation.id": (await workspace.current())!.installation,
+      "error.type": "Error",
+    })
     failure.mock.restore()
     assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
     assert.equal(starts.length, 0)
