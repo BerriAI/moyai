@@ -766,6 +766,23 @@ describe("ACP process reuse", () => {
     assert.equal(events.some(event => event.type === "complete"), false)
   })
 
+  it("does not complete a fallback answer after a gateway SSE error", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = { ...request(), harness: { ...claude, command: "moyai-test-missing-adapter" } }
+    const message = "The upstream model request timed out waiting for data."
+    const error = { type: "error", error: { type: "api_error", message } }
+    t.mock.method(globalThis, "fetch", async () => new Response(
+      'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n' +
+      `event: error\ndata: ${JSON.stringify(error)}\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ))
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => events.push(event)), { message: `AI gateway error: ${message}` })
+    assert.equal(events.find(event => event.type === "delta")?.text, "Partial")
+    assert.equal(events.some(event => event.type === "complete"), false)
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
