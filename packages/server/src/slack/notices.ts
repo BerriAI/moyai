@@ -72,8 +72,8 @@ export class SlackNotices {
       await this.store.updateGatewayGrant(key, async raw => {
         const current = this.box.open<Watch>(key, raw)
         if (current?.lease?.id !== id) return raw
-        // A web follow-up can commit during Slack I/O. The notice is not done until that one is sent too.
-        if (current.webMessages?.some(seq => seq > (claimed.through ?? 0))) sent = false
+        // A web follow-up can commit during Slack I/O. The notice is not done until a later pass has seen it.
+        if ((current.webMessages?.length ?? 0) > (claimed.webMessages?.length ?? 0)) sent = false
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through

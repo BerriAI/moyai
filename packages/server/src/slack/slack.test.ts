@@ -291,8 +291,12 @@ async function webChat(t: import("node:test").TestContext) {
     return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
   })
   // A composer message queued without waking the worker: the next recovery pass delivers it.
+  // Without a run, it gets a turn of its own that has already completed.
   async function queue(text: string, id = session.id, runId?: string, uploads?: object[]) {
-    runId ??= (await ctx.turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })).run.id
+    if (!runId) {
+      runId = (await ctx.turns.startTurn({ sessionId: id, userId: user.id, operationKey: randomUUID(), prompt: "private execution prompt" })).run.id
+      await store.updateRun(runId, { finishedAt: new Date().toISOString() })
+    }
     const event = await store.appendEvent(id, runId, "user_message", { text, userId: user.id, ...(uploads && { uploads }) })
     await (await workspace.webMessage({ ...session, id }))?.onQueued(store, runId, event.seq)
     return runId
@@ -399,11 +403,13 @@ test("new web messages and follow-ups are posted once in the synced DM thread, a
   await store.updateSession(session.id, { status: "running", sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
   await store.updateRun(run.id, { status: "running", sandboxId: "sandbox", finishedAt: null })
   t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
-  const long = "x".repeat(1501)
+  const long = "a" + "😀".repeat(1500)
   assert.equal((await submit(long)).json().steered, true)
   await submit(long)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal((posts[2].blocks as unknown[]).length, 3)
+  // The Slack client throws on half an emoji, as this does.
+  encodeURIComponent(String(posts[2].text))
   // The turn fails with one message waiting, and another commits while that one is being posted.
   await queue("waiting", session.id, run.id)
   controls.posting = () => queue("committed during the last delivery", session.id, run.id)
@@ -420,10 +426,12 @@ test("new web messages and follow-ups are posted once in the synced DM thread, a
   assert.deepEqual(await kept(), [])
   assert.equal(await store.getGatewayGrant(`slack:turn:${run.id}:watch`), null)
   assert.equal((await replica.sessionThread(user, session.id)).webMessages, true)
+  await workspace.saveApp((await workspace.current())!.revision, null)
+  assert.equal(await workspace.webMessage(session), undefined)
 })
 
 test("a web message that cannot be shared stays in Moyai and tells the owner, and a rate-limited one is sent later", async t => {
-  const { workspace, replica, session, send, starts, installation, sync, queue, posts, shared, kept, controls } = await webChat(t)
+  const { workspace, replica, store, session, send, starts, installation, sync, queue, posts, shared, kept, controls } = await webChat(t)
   await queue("before sync")
   await sync("C1")
   controls.limited = true
@@ -446,6 +454,11 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await workspace.recover()
   controls.gone = false
   await queue(ATTACHMENT_PROMPT, session.id, undefined, [{ id: "upload" }])
+  await workspace.recover()
+  await queue("archived before it was sent")
+  await store.updateSession(session.id, { status: "archived" })
+  await workspace.recover()
+  await store.updateSession(session.id, { status: session.status })
   await send(slackEvent("unrelated DM"))
   assert.notEqual(starts.at(-1)!.sessionId, session.id)
   await queue("a session started in Slack", starts.at(-1)!.sessionId)
@@ -464,6 +477,8 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await replica.recover()
   assert.equal(await workspace.webMessage(session), undefined)
   assert.deepEqual(shared(), ["after sync", "lost acknowledgement", "after the mention", "thread moved"])
+  // Every turn here has finished, so none keeps its record, shared or not.
+  assert.deepEqual((await store.listGatewayGrants("slack:turn:")).filter(grant => grant.key.endsWith(":watch")), [])
   assert.deepEqual((await kept()).map(note => /did not accept or confirm|no longer share|paused/.exec(note)?.[0]),
     ["did not accept or confirm", "no longer share", "did not accept or confirm", "paused", "paused", "no longer share"])
 })

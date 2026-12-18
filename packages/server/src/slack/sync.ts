@@ -61,13 +61,15 @@ export async function postSessionThread(bot: WebClient, channel: string, senderI
 // Notifications and thread readers get the fallback text, where escaping &, < and > does the same.
 export async function postWebMessage(bot: WebClient, { channel, threadTs }: SlackTarget, text: string) {
   const author = `${channel.startsWith("D") ? "You" : "Session owner"} · Moyai web`
-  const escaped = text.slice(0, 3000).replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
+  // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
+  // The u flag cuts between characters, never inside an emoji.
+  const parts = text.match(/[\s\S]{1,1500}/gu) ?? []
+  const escaped = parts.slice(0, 2).join("").replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
   const sent = await bot.chat.postMessage({
     channel, thread_ts: threadTs, text: `${author}\n${escaped}`,
     blocks: [
       { type: "context", elements: [{ type: "plain_text", text: author }] },
-      // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
-      ...(text.match(/[\s\S]{1,1500}/gu) ?? []).map(part => ({ type: "section" as const, text: { type: "plain_text" as const, text: part } })),
+      ...parts.map(part => ({ type: "section" as const, text: { type: "plain_text" as const, text: part } })),
     ],
     unfurl_links: false, unfurl_media: false,
   })

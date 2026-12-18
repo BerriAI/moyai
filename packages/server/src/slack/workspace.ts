@@ -392,12 +392,13 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
-  // The thread this session was synced to from the web, while the session still holds it.
+  // The thread this session was synced to from the web, while Slack is still connected and the session still holds it.
   private async webSync(session: Pick<Session, "id" | "userId" | "teamId">) {
     const key = webSyncKey(session.id)
     const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
-    const { channel, threadTs, senderId } = sync?.target ?? {}
-    if (sync && senderId && await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
+    if (!sync || sync.installation !== (await this.current())?.installation) return
+    const { channel, threadTs, senderId } = sync.target
+    if (await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
   }
 
   // A web-synced session shares the composer's new messages. Queue the exact
@@ -498,7 +499,7 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, senderId, botUserId, ...((await this.webSync(session))?.installation === installation && { webMessages: true }) }
+    const base = { channel, senderId, botUserId, ...(await this.webSync(session) && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
