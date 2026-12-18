@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Route, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -222,15 +222,15 @@ export function SessionView({
     }
     if (session && command && (command.action === "model" || command.action === "agent")) {
       if (command.action === "agent" && command.harnessId && !harnesses.length) {
-        setSubmissionError("The agent list is unavailable. Wait for it to load or reload the page.")
+        setSubmissionError("The harness list is unavailable. Wait for it to load or reload the page.")
         return
       }
       const switchesAgent = command.action === "agent" && command.harnessId
         && findHarness(harnesses, command.harnessId)?.id !== selectedHarness
       if ((running || desktopBusy) && (switchesAgent || (session.isBotChat && command.modelId))) {
         setSubmissionError(desktopBusy
-          ? "Close Computer before switching agents."
-          : "Wait for the running task to finish before switching agents.")
+          ? "Close Computer before switching harnesses."
+          : "Wait for the running task to finish before switching harnesses.")
         return
       }
     }
@@ -310,12 +310,14 @@ export function SessionView({
             options={Object.entries(profiles).sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, profile]) => ({
               value: name, label: name, icon: <HarnessLogo harnessId={profile.harnessId} size={15} />,
             }))} onChange={name => void perform(() => onApplyProfile(profiles[name]))} />}
-          {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
-            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
+          {harnesses.length > 0 && <SearchSelect compact label="Harness" value={session?.harnessId ?? selectedHarness}
+            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching harnesses" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked || Boolean(session?.isBotChat && (running || desktopBusy))}
-            options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))}
+            options={models.map(m => ({ value: m.id, label: m.id,
+              badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
+            }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
         </div>
         {controls.stop.visible &&

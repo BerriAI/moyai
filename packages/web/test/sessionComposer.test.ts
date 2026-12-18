@@ -17,8 +17,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     for (const close of cleanup.reverse()) await close()
   })
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
-    HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
-    Element: window.Element, Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
+    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
     requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: window.clearTimeout.bind(window),
     getComputedStyle: window.getComputedStyle.bind(window),
@@ -149,6 +149,37 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("the composer distinguishes auto routers in model options and the selected value", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, form, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const models = [
+    { id: "balanced", provider: "litellm", isAutoRouter: true },
+    { id: "direct-model", provider: "test" },
+  ]
+  const onChangeModel = t.mock.fn<(id: string) => void>()
+  await render(false, null, [], undefined, [], { models, selectedModel: "direct-model", onChangeModel })
+  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Model, "]')!
+  assert.equal(trigger().querySelector(".select-badge"), null)
+
+  await act(async () => trigger().click())
+  const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+  assert.deepEqual(options().map(option => option.querySelector(".select-badge")?.textContent), ["Auto router", undefined])
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "auto router")
+    search.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(options().length, 1)
+  await act(async () => options()[0].click())
+  assert.deepEqual(onChangeModel.mock.calls.map(call => call.arguments), [["balanced"]])
+
+  await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
+  assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
+  assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
+})
+
 test("the new-session composer holds a typed draft until models finish loading", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
@@ -202,7 +233,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
 
   await render(session({ isBotChat: true, botId: "bot1" }), [claude])
-  assert.ok(container.querySelector(".composer-selects button[aria-label^='Agent,']"))
+  assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
   assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
   assert.equal(container.querySelector(".composer-selects button[aria-label^='Profile,']"), null)
   await sendPrompt("!model test-model")
@@ -250,7 +281,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await render(session({}))
   await sendPrompt("!agent Custom ACP Harness")
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /agent list is unavailable/)
+  assert.match(notice(), /harness list is unavailable/)
   await render(session({}), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 1)

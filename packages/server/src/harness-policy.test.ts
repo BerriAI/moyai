@@ -44,7 +44,7 @@ describe("disabled harness policy", () => {
 
     const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "codex" } })
     assert.equal(created.statusCode, 400)
-    assert.match(created.json().error, /The Codex agent is disabled by an administrator\./)
+    assert.match(created.json().error, /The Codex harness is disabled by an administrator\./)
 
     const source = (await server.app.inject({ method: "POST", url: "/api/sessions" })).json().session
     assert.equal(source.harnessId, "claude-code")
@@ -52,13 +52,13 @@ describe("disabled harness policy", () => {
       method: "POST", url: `/api/sessions/${source.id}/switch-harness`, payload: { harnessId: "codex" },
     })
     assert.equal(switched.statusCode, 400)
-    assert.match(switched.json().error, /The Codex agent is disabled by an administrator\./)
+    assert.match(switched.json().error, /The Codex harness is disabled by an administrator\./)
 
     const turn = await server.app.inject({
       method: "POST", url: `/api/sessions/${existing.id}/messages`, payload: { content: "continue" },
     })
     assert.equal(turn.statusCode, 400)
-    assert.match(turn.json().error, /The Codex agent is disabled by an administrator\./)
+    assert.match(turn.json().error, /The Codex harness is disabled by an administrator\./)
     assert.deepEqual(await server.store.listRuns(existing.id), [])
 
     // Disabling the deployment default routes new sessions to the first enabled harness.

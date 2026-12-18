@@ -90,6 +90,8 @@ test("the agent picker renders a dropdown plus Save with the active agent presel
   const [select, save] = agents.elements
   assert.equal(select.action_id, "pick_agent")
   assert.equal(select.type, "static_select")
+  assert.equal(select.placeholder.text, "Search harnesses…")
+  assert.match(JSON.stringify(blocks), /Search for a harness, then tap Save/)
   assert.deepEqual(select.options.map((option: { value: string; text: { text: string } }) => [option.value, option.text.text]),
     [["claude-code", "Claude Code"], ["codex", "Codex"]])
   assert.equal(select.initial_option.value, "codex")

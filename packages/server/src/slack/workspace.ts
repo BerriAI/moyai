@@ -993,7 +993,7 @@ export class SlackWorkspace {
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }
     if (click.kind === "agent") {
-      if (!click.harnessId) return respond("Pick an agent from the dropdown first, then tap Save.")
+      if (!click.harnessId) return respond("Pick a harness from the dropdown first, then tap Save.")
       return respond(await this.commands.applyPick(request, sender, session, { harnessId: click.harnessId }))
     }
     if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")

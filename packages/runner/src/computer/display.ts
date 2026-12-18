@@ -85,7 +85,8 @@ export class Display {
     }
   }
 
-  async page(): Promise<Page> {
+  async page(signal?: AbortSignal): Promise<Page> {
+    signal?.throwIfAborted()
     if (!this.browser) {
       // Playwright owns a private pipe to the visible Chromium. No debug port.
       const context = await chromium.launchPersistentContext(join(this.dir, "chromium"), {
@@ -100,8 +101,10 @@ export class Display {
     }
     const pages = this.browser.pages()
     for (const page of pages) {
+      signal?.throwIfAborted()
       if (await page.evaluate("document.visibilityState === 'visible'").catch(() => false)) return page
     }
+    signal?.throwIfAborted()
     return pages.at(-1) ?? this.browser.newPage()
   }
 

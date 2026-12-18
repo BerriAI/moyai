@@ -41,7 +41,7 @@ function picker(
   const { select, kind } = pickers[block]
   const common = {
     action_id: select,
-    placeholder: plainText(`Search ${kind}s…`),
+    placeholder: plainText(`Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
     ...(active && { initial_option: active }),
   }
   const menu: ExternalSelect | StaticSelect = choices
@@ -173,7 +173,7 @@ export function agentPickerReply(
 ): WorkspaceReply {
   if (!harnesses.length) return { text }
   const active = harnesses.find(agent => agent.id === current.harnessId)
-  const hint = "Search for an agent, then tap Save to continue in a linked session."
+  const hint = "Search for a harness, then tap Save to continue in a linked session."
   return { text, blocks: [
     nowRunning(current, harnessName),
     ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint, { options: agentOptions(harnesses, "").options }),

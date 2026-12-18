@@ -489,7 +489,7 @@ function NewTaskDialog({
           <textarea
             autoFocus
             rows={4}
-            placeholder="Describe what you want the agent to build, fix, or investigate…"
+            placeholder="Describe what to build, fix, or investigate…"
             value={prompt}
             disabled={busy}
             onChange={event => setPrompt(event.target.value)}
@@ -528,8 +528,8 @@ function NewTaskDialog({
         )}
 
         <div className="management-field">
-          <span>Agent</span>
-          <div className="kanban-harness-grid" role="group" aria-label="Agent">
+          <span>Harness</span>
+          <div className="kanban-harness-grid" role="group" aria-label="Harness">
             {harnessChoices.map(entry => (
               <button
                 key={entry.id}
@@ -745,7 +745,7 @@ export function KanbanBoard({
               <span className="kanban-working-logos" aria-hidden>
                 {summary.workingHarnessIds.slice(0, 3).map(id => <HarnessLogo key={id} harnessId={id} size={12} />)}
               </span>
-              <span>{summary.workingCount} {summary.workingCount === 1 ? "agent" : "agents"} working</span>
+              <span>{summary.workingCount} {summary.workingCount === 1 ? "task" : "tasks"} working</span>
             </span>
           )}
           <Button size="sm" onClick={() => setCreating(true)}>
@@ -759,9 +759,9 @@ export function KanbanBoard({
           <SearchField value={search} onChange={onSearchChange} placeholder="Search tasks" />
 
           {filterHarnessIds.length > 0 && (
-            <div className="kanban-harness-filters" role="group" aria-label="Filter by agent">
+            <div className="kanban-harness-filters" role="group" aria-label="Filter by harness">
               <button type="button" aria-pressed={harnessFilter === null} onClick={() => onHarnessFilterChange(null)}>
-                All agents
+                All harnesses
               </button>
               {filterHarnessIds.map(id => (
                 <button
@@ -810,7 +810,7 @@ export function KanbanBoard({
             <EmptyState
               icon={Layers}
               title="No matching tasks"
-              description="Try a different search term or clear your agent filter."
+              description="Try a different search term or clear your harness filter."
             >
               <Button variant="secondary" onClick={clearFilters}>
                 Clear filters

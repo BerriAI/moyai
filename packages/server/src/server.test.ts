@@ -2379,7 +2379,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       method: "POST", url: `/api/sessions/${sourceId}/switch-harness`, payload: { harnessId: "codex" },
     })
     assert.equal(response.statusCode, 500, response.body)
-    assert.match(response.json().error, /Could not switch agents:.*checkpoint.*413/i)
+    assert.match(response.json().error, /Could not switch harnesses:.*checkpoint.*413/i)
     assert.equal((await server.store.listSessions()).length, 1)
     assert.equal((await server.store.getSession(sourceId))?.status, "idle")
     assert.equal((await server.store.getSession(sourceId))?.sandboxId, before?.sandboxId)
@@ -2802,13 +2802,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const withTrailingNotice = formatInlineHandoffTranscript(
       [
         `### Assistant\n\n${"x".repeat(400)}important-ending\n`,
-        "### Status\n\nSwitched agent from Claude Code to Codex\n",
+        "### Status\n\nSwitched harness from Claude Code to Codex\n",
       ],
       path,
       200,
     )
     assert.match(withTrailingNotice, /important-ending/)
-    assert.match(withTrailingNotice, /Switched agent from Claude Code to Codex/)
+    assert.match(withTrailingNotice, /Switched harness from Claude Code to Codex/)
     assert.ok(withTrailingNotice.length <= 200)
 
     const omission = `[Earlier transcript omitted; read \`${path}\` for the full history.]\n\n`
