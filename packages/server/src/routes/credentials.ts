@@ -15,7 +15,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
     reply.header("cache-control", "no-store")
-    return { names: Object.keys(await broker.secrets(user.id)).sort() }
+    return { names: Object.keys(await broker.personalSecrets.read(user.id)).sort() }
   })
   app.put(path, { bodyLimit: 32_768 }, async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -23,7 +23,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() })
       .strict().safeParse(request.body)
     if (!parsed.success) return reply.code(400).send({ error: "Invalid secret name or value." })
-    await broker.changeSecret(user.id, parsed.data.name, parsed.data.value)
+    await broker.personalSecrets.change(user.id, parsed.data.name, parsed.data.value)
     return { ok: true }
   })
 
@@ -50,8 +50,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           try {
             const signal = AbortSignal.timeout(120_000)
             const repo = repository.data.slice(0, -4)
-            const response = receive ? await broker.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
-              : await broker.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
+            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
+              : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
               method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
               signal,
             })

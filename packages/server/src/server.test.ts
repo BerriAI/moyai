@@ -2109,7 +2109,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("redacts tool input keys without rewriting structured event fields", async t => {
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
-    t.mock.method(server.orchestrator.credentials, "secrets", async () => ({ SHORT: "output" }))
+    t.mock.method(server.orchestrator.credentials.personalSecrets, "read", async () => ({ SHORT: "output" }))
     const sourceId = await createSource("Inspect the repo")
     const prompt = "Check tool output"
     runnerStreams.set(prompt, [
@@ -2184,8 +2184,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       ...later, id: "later-linked-run", operationKey: "later-linked-run", status: "running",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, finishedAt: null,
     })
-    const open = t.mock.method(server.orchestrator.credentials, "openPullRequest", async () => ({ url: "unused" }))
-    const handoff = t.mock.method(server.orchestrator.credentials, "requestPullRequestHandoff")
+    const open = t.mock.method(server.orchestrator.credentials.github, "openPullRequest", async () => ({ url: "unused" }))
+    const handoff = t.mock.method(server.orchestrator.credentials.github, "requestPullRequestHandoff")
     const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
       baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
     for (const caller of [run, await server.store.createRun({

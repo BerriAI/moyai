@@ -19,7 +19,8 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin, LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
-import { activeCredentialGrant, automationMcpCreator } from "../credentials/broker.js"
+import { automationMcpCreator } from "../credentials/gateway.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string

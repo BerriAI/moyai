@@ -4,7 +4,9 @@ import { setTimeout as delay } from "node:timers/promises"
 import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
-import { activeCredentialGrant, CredentialBroker } from "../credentials/broker.js"
+import { CredentialBroker } from "../credentials/broker.js"
+import { activeCredentialGrant, humanRunPrincipal } from "../credentials/grants.js"
+import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
@@ -41,7 +43,7 @@ import {
   type Mention,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
-import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
+import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -55,9 +57,8 @@ import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
+import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
-import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
@@ -112,14 +113,6 @@ interface TurnInput {
   operationKey?: string
   userId: string
   teamId?: string | null
-}
-
-interface TurnActor {
-  userId: string
-  teamId: string | null
-  interactive: boolean
-  loginRevision?: string | null
-  queuedLoginRevision?: string | null
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
@@ -295,10 +288,6 @@ export class SessionBusy extends Error {
 class SessionCheckpointing extends SessionBusy {}
 class SessionHasUnfinishedRun extends SessionBusy {}
 
-export type WorkspaceTools = (
-  session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; slackScope?: "wake"; instructions: string } | undefined>
-
 const WATCH_EVENTS_PAGE_SIZE = 100
 
 export function isEventCursor(value: number): boolean {
@@ -370,7 +359,7 @@ export class SessionOrchestrator {
     private readonly storage: CheckpointStorage,
     private readonly gateway: LiteLLMGateway,
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
-    private readonly workspaceTools?: WorkspaceTools,
+    workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
   ) {
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
@@ -378,7 +367,7 @@ export class SessionOrchestrator {
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.credentials = new CredentialBroker(config, store, github, gateway)
+    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
@@ -1535,7 +1524,7 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.gitPushRelay(session, input),
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input),
         }),
       })
     })
@@ -1569,11 +1558,11 @@ export class SessionOrchestrator {
     }
     await assertActive()
     if (input.asOriginalRequester) {
-      const original = await this.credentials.originalRequester(session.id)
+      const original = await this.credentials.github.originalRequester(session.id)
       if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
       if (original.initiatorUserId !== run.initiatorUserId) {
         if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
-        const action = await this.credentials.requestPullRequestHandoff(run, original, input)
+        const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
         if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
         const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
         if (action.created) {
@@ -1584,11 +1573,11 @@ export class SessionOrchestrator {
       }
     }
     if (input.handoffId) {
-      const consumed = await this.credentials.consumePullRequest(run, input.handoffId, input)
+      const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
       input = consumed
     }
-    const opened = await this.credentials.openPullRequest(run, { ...input, updateExisting: true }, async () => {
+    const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
       const current = await this.store.getSession(session.id)
@@ -1599,7 +1588,7 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.gitPushRelay(session, input, run),
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run),
           runId: run.id,
         }),
       }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
@@ -1735,7 +1724,7 @@ export class SessionOrchestrator {
   private prepareGitHubContext(session: Session, run: Run) {
     const context = withSpan("moyai.github.workspace_context",
       { "moyai.session_id": session.id, "moyai.user_id": run.initiatorUserId ?? undefined },
-      () => this.credentials.githubContext(run))
+      () => this.credentials.github.context(run))
     void context.catch(() => {})
     return context
   }
@@ -1758,7 +1747,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const automation = run.initiatorSource === "automation"
-    const userId = automation ? null : run.initiatorUserId ?? null
+    const userId = humanRunPrincipal(run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -1782,12 +1771,10 @@ export class SessionOrchestrator {
     // authenticated actor and can always continue without an optional connector.
     const [workspace, access, handoff] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
-        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () => automation ? undefined : this.workspaceTools?.(session, run, actor, source).catch(error => {
-          if (error instanceof WorkspaceAccessRevoked || (source && run.operationKey.startsWith(wakePrefix))) throw error
-          return undefined
-        }))),
+        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
+          this.credentials.slack.forTurn(session, run, actor, source))),
       withPreSubmitSpan("build_request.gateway_access", () =>
-        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gatewayAccess(
+        withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
           connectorId ? { connectorId } : taskMcp ? "task" : undefined,
@@ -1826,7 +1813,7 @@ export class SessionOrchestrator {
       ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
-    const reply = workspaceReply(source)
+    const reply = this.credentials.slack.reply(source)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
@@ -1857,9 +1844,9 @@ export class SessionOrchestrator {
     const toolBinding = session.sandboxId && userId ? {
       sessionId, runId: run.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
     } : undefined
-    const pending = await this.credentials.pendingPullRequests(run)
+    const pending = await this.credentials.github.pendingPullRequests(run)
     const originalRequester = toolBinding && !repositories.promptPrefix
-      ? (await this.credentials.originalRequester(sessionId))?.initiatorUserId : null
+      ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
     const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
@@ -1877,12 +1864,9 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const gitRelay = this.credentials.gitRelay(session, run, repositories.repositories ?? [])
-    const gitIdentity = repositories.env["MOYAI_GIT_COMMITTER"]
-    const personalSecrets = userId ? await this.credentials.secrets(userId) : {}
+    const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
-    secrets.push(...Object.values(personalSecrets))
-    if (gitRelay) secrets.push(gitRelay.token)
+    secrets.push(...bundle.redactions)
     let workloadIdentity
     let cloudAccessHint
     if (userId === session.userId && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
@@ -1898,15 +1882,9 @@ export class SessionOrchestrator {
       secrets.push(grant.capability)
       cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
     }
-    const nativeStateKey = userId && this.config.sessionSecret !== DEFAULT_SESSION_SECRET && this.config.sessionSecret.length >= 32
-      ? createHmac("sha256", this.config.sessionSecret)
-        .update(JSON.stringify(["native-checkpoint-v1", sessionId, userId, harness.id])).digest("base64url")
-      : undefined
-    if (nativeStateKey) secrets.push(nativeStateKey)
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
-      initiatorUserId: automation ? `automation:${run.id}` : userId,
-      nativeStateKey,
+      ...bundle.credentials,
       workspacePreparation,
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
@@ -1922,26 +1900,21 @@ export class SessionOrchestrator {
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, slackScope: workspace?.slackScope, steeringKey, uploadToken: fileToken,
+      steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
-      gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
-      personalSecrets,
       workloadIdentity,
       gatewayModelMetadata,
-      gatewayImageToken: access.gatewayImageToken,
-      gatewayScriptToken: access.gatewayScriptToken,
-      gatewayMcpToken, gatewayMcpScope, skills: access.skills, attribution, restoreUrl,
-      workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
+      gatewayMcpScope, attribution, restoreUrl,
+      workspaceFiles: { ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
         ...blueprint.env,
-        ...(gitIdentity ? { MOYAI_GIT_COMMITTER: gitIdentity } : {}),
-        ...(gitRelay ? { MOYAI_GIT_READ_RELAY: JSON.stringify(gitRelay) } : {}),
+        ...bundle.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
       },
     })
-    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2046,8 +2019,8 @@ export class SessionOrchestrator {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
-      const secrets: string[] = recovery?.submitted && run.initiatorUserId && run.initiatorSource !== "automation"
-        ? Object.values(await this.credentials.secrets(run.initiatorUserId)) : []
+      const recoveredPrincipal = recovery?.submitted ? humanRunPrincipal(run) : null
+      const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
       let renewal: NodeJS.Timeout | undefined

@@ -7,7 +7,7 @@ import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
-import { activeCredentialGrant } from "../credentials/broker.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"

@@ -8,7 +8,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { signInNotice } from "./sign-in-notice.js"
-import { pullRequestApprovalId } from "../credentials/broker.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">

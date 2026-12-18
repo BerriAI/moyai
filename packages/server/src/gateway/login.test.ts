@@ -613,7 +613,7 @@ describe("delegated LiteLLM sign-in", () => {
     const { store, orchestrator, userId, post, task } = await taskMcpFixture(t)
     const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2 })
     const { session: parent } = await post(`/api/bots/${bot.id}/chat`, {})
-    t.mock.method(orchestrator.credentials, "secrets", async (principal: string) => {
+    t.mock.method(orchestrator.credentials.personalSecrets, "read", async (principal: string) => {
       assert.equal(principal, userId)
       return { TEST: "test value" }
     })

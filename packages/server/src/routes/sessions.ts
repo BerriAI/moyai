@@ -24,7 +24,7 @@ import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
-import { pullRequestApprovalId } from "../credentials/broker.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.

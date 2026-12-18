@@ -4,6 +4,8 @@ A session owns the workspace and reply destination. A run owns execution authori
 
 ## Architecture
 
+`packages/server/src/credentials/broker.ts` assembles the credential and context bundle for each turn. It gives the runner workspace files, environment entries and scoped capabilities. `grants.ts` holds the shared principal and live-run checks. Provider-specific rules live in `github.ts` (repository context, Git relays and PR handoffs), `gateway.ts` (model and MCP access), `slack.ts` (Slack tools and reply mode), and `personal-secrets.ts` (encrypted secret storage), all under `packages/server/src/credentials/`.
+
 ```mermaid
 flowchart LR
   Web[Authenticated web request] --> Admission

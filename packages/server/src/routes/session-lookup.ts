@@ -6,7 +6,7 @@ import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { botContext } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
-import { activeCredentialGrant } from "../credentials/broker.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 
 const SNIPPET_CHARS = 200

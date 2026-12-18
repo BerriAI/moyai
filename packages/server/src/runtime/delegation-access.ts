@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { AppConfig } from "../config.js"
-import type { CredentialGrant } from "../credentials/broker.js"
+import type { CredentialGrant } from "../credentials/grants.js"
 import { SecretBox } from "../workspace/messages.js"
 import { checkpointSecret } from "./checkpoint-auth.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
