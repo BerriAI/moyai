@@ -188,7 +188,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession }: 
     {creating && <BotEditor open onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
-        setArchived(false); setSearch("")
+        setArchived(false); onSearchChange("")
         void chat.open(saved)
         window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
