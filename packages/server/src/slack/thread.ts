@@ -1,4 +1,4 @@
-import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
+import { SlackFileRef, type WorkspaceThreadMessage } from "@moyai/shared"
 import { WebAPIPlatformError, type ConversationsHistoryResponse, type ConversationsMembersResponse, type ConversationsRepliesResponse, type WebClient } from "@slack/web-api"
 import { WorkspaceThreads } from "../workspace/threads.js"
 import { WorkspaceError } from "../workspace/messages.js"
@@ -39,21 +39,7 @@ export class SlackThreadEvents extends WorkspaceThreads {
       if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
       return
     }
-    const key = this.threadKey(installation, event.channel, threadTs)
-    const ids = await this.subscribers(installation, event.channel, threadTs)
-    if (!ids.size) return
-    // Commit the receipt and all session cursors together before acknowledging
-    // Slack. A retry on another replica cannot duplicate or lose an update.
-    await this.store.updateGatewayGrant(key, async (raw, tx) => {
-      if (!await tx.recordWebhookDelivery(`slack:thread:${installation}:${eventId}`, "slack")) return raw
-      for (const id of ids) {
-        const session = await tx.getSession(id, "update")
-        if (!session || session.status === "archived") continue
-        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
-        if (invalidate) await tx.clearSlackPreview(id, ts)
-      }
-      return raw
-    })
+    await this.changed(installation, event.channel, threadTs, ts, eventId, deleted, invalidate)
   }
 }
 
@@ -102,7 +88,7 @@ export function slackFiles(value: unknown): SlackFileRef[] {
   return [...files.values()]
 }
 
-export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
+export function threadMessage(message: SlackMessage, botUserId: string): WorkspaceThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
   const files = slackFiles(message.files)
@@ -125,7 +111,7 @@ export async function replyPage(
     channel, ts: threadTs, oldest, latest, inclusive: Boolean(oldest), limit: 200, cursor,
   })
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
-  const messages: SlackThreadMessage[] = []
+  const messages: WorkspaceThreadMessage[] = []
   for (const message of result.messages ?? []) {
     if (message.thread_ts && message.thread_ts !== threadTs) continue
     const item = threadMessage(message, botUserId)
@@ -147,13 +133,13 @@ const historyMaxMessageChars = 2_000
 export async function slackThreadContext(
   client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
-  const messages = new Map<string, SlackThreadMessage>()
+  const messages = new Map<string, WorkspaceThreadMessage>()
   const seen = new Set<string>()
   let chars = 0
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
-  const add = (message: SlackThreadMessage) => {
+  const add = (message: WorkspaceThreadMessage) => {
     const { ts, text } = message
     if (messages.has(ts) || ts === messageTs) return
     const truncated = text.length > historyMaxMessageChars
@@ -199,7 +185,7 @@ export async function slackThreadContext(
     ).catch(() => senderId))
   }
   // An app can post under the sender's ID. Only what they typed after the request adds to it.
-  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
+  const adds = ({ senderId, bot, ts }: WorkspaceThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
   const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
   if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)

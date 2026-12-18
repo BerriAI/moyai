@@ -6,8 +6,8 @@ import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
-import { SlackMessage } from "./SlackThread"
-import type { SlackMessageView } from "./slackTimeline"
+import { WorkspaceMessage } from "./WorkspaceThread"
+import type { WorkspaceMessageView } from "./workspaceTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 
@@ -133,7 +133,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
               {text && <ResponseText text={text} sessionId={session.id} media={media} />}
             </article>
           }
-          if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
+          if (kind === "user_message" && payload.workspaceMessage) return <WorkspaceMessage key={id} sessionId={session.id} message={payload.workspaceMessage as WorkspaceMessageView} />
           if (kind === "user_message") {
             const queuedRunId = event.runId
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1

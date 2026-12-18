@@ -137,7 +137,7 @@ function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>
   const slack = source?.kind === "slack"
   const text = (slack ? slackVisibleText(payload.text) : payload.text).replace(/\s+/g, " ").trim()
   // Leave the full message in the transcript. Avoid cutting a surrogate pair.
-  return { text: text.slice(0, 96).replace(/[\uD800-\uDBFF]$/, ""), slackTs: slack ? source.ts : undefined }
+  return { text: text.slice(0, 96).replace(/[\uD800-\uDBFF]$/, ""), slackTs: slack || source?.kind === "teams" ? source.ts : undefined }
 }
 
 const sessionSearchKinds = ["user_message", "assistant_message"] as const satisfies readonly SessionEventKind[]

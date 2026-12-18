@@ -1,12 +1,57 @@
 import type { Store } from "../db/store.js"
-import type { SecretBox, WorkspaceMessages } from "./messages.js"
+import { WorkspaceAccessRevoked, type SecretBox, type WorkspaceMessages, type WorkspaceContext } from "./messages.js"
+import type { Admission, WorkspaceRequest } from "./inbox.js"
+import type { WorkspaceNotices } from "./notices.js"
+import type { WorkspaceSteering } from "./steering.js"
 
 // A reverse index only. The encrypted sender and conversation grants still decide
 // access. No message text from other participants is copied into session events.
 export class WorkspaceThreads {
   constructor(protected readonly store: Store, protected readonly box: SecretBox, protected readonly messages: WorkspaceMessages) {}
 
-  protected threadKey(installation: string, channel: string, threadTs: string) {
+  // Persist the reply destination in the same transaction as turn admission.
+  context(request: WorkspaceRequest, admission: Admission | undefined, workspaceId: string, botUserId: string,
+    steering: WorkspaceSteering, notices: WorkspaceNotices, signal: AbortSignal): WorkspaceContext {
+    const { installation, message, userId, channel, threadTs, ts, direct, isChannelReply, managedBotId, serviceUrl } = request
+    return {
+      sender: { id: userId }, message, signal, followUpOnly: isChannelReply,
+      source: { kind: this.messages.channel.id, channel, ts, senderId: userId, botUserId, ...(serviceUrl && { serviceUrl }),
+        delivery: direct ? "dm" : "thread", ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }) },
+      conversation: { id: threadTs ? `${channel}:${threadTs}` : channel },
+      linkId: admission?.linkId, admitted: admission?.admitted,
+      route: !direct && threadTs ? sender => steering.route(request, workspaceId, sender, admission?.current) : undefined,
+      onSession: async (id, ownerId) => {
+        if (threadTs && !direct) await this.watch(installation, channel, threadTs, id, ownerId)
+      },
+      onQueued: async (tx, runId, cursor, senderId, linkId) => {
+        if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
+        await notices.watch(tx, runId, {
+          installation, target: { channel, threadTs, senderId, serviceUrl }, linkId, cursor, nativeReply: true, managedBotId,
+        })
+      },
+    }
+  }
+
+  async changed(installation: string, channel: string, threadTs: string, ts: string, eventId: string, deleted: boolean, invalidate: boolean) {
+    const provider = this.messages.channel.id
+    const key = this.threadKey(installation, channel, threadTs)
+    const ids = await this.subscribers(installation, channel, threadTs)
+    if (!ids.size) return
+    // Commit the receipt and all session cursors together before acknowledging
+    // the event. A retry on another replica cannot duplicate or lose an update.
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (!await tx.recordWebhookDelivery(`${provider}:thread:${installation}:${eventId}`, provider)) return raw
+      for (const id of ids) {
+        const session = await tx.getSession(id, "update")
+        if (!session || session.status === "archived") continue
+        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+        if (invalidate) await tx.clearSlackPreview(id, ts)
+      }
+      return raw
+    })
+  }
+
+  private threadKey(installation: string, channel: string, threadTs: string) {
     return `${this.messages.channel.id}:thread:${installation}:${channel}:${threadTs}`
   }
 
@@ -18,7 +63,7 @@ export class WorkspaceThreads {
     })
   }
 
-  protected async subscribers(installation: string, channel: string, threadTs: string) {
+  private async subscribers(installation: string, channel: string, threadTs: string) {
     const key = this.threadKey(installation, channel, threadTs)
     const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key))
     const ids = new Set<string>()

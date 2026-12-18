@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, MessagesSquare, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -13,16 +13,17 @@ function displayTitle(title: string, slack: boolean, preview: string) {
   return clean.trim() || preview || title
 }
 
-export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
+export function historyRows(sessions: Session[], slack: ReadonlySet<string>, teams?: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
     const isSlack = slack.has(session.id)
+    const isTeams = teams?.has(session.id)
     const text = message?.text ?? ""
-    const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
+    const title = session.titleEdited ? session.title : displayTitle(isTeams ? session.title.replace(/^Teams · /, "") : session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
     const preview = text.startsWith(title.replace(/\s+/g, " ").trim()) ? "" : text
-    return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+    return { session, isSlack, isTeams, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
 
@@ -57,10 +58,10 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
+function SessionRow({ row: { session, title, preview, isSlack, isTeams, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
-  const Source = child ? GitBranch : isSlack ? Slack : MessageSquare
+  const Source = child ? GitBranch : isSlack ? Slack : isTeams ? MessagesSquare : MessageSquare
   const status = sessionStatus[session.status]
   const quiet = session.status === "paused" || session.status === "idle"
   return <div className="sidebar-session">
@@ -68,7 +69,7 @@ function SessionRow({ row: { session, title, preview, isSlack, day, clock }, chi
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
       <span className="session-byline">
-        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Moyai"}
+        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : isTeams ? "Teams" : "Moyai"}
         {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
         {quiet ? <span className="sr-only">{status}</span> :
           <span className="session-state" data-status={session.status}>{status}</span>}

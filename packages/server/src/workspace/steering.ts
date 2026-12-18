@@ -27,7 +27,7 @@ function ignoresReply(thread: Thread | null | undefined, ts: string) {
 
 // Slack can deliver a sleep after several later tags. Keep the first tag
 // after the latest sleep plus recent tags covering Slack's retry window.
-function applyMention(thread: Thread, ts: string, sleep: boolean) {
+function applyMention(thread: Thread, ts: string, sleep: boolean, window: number) {
   if (thread.sleptAt && Number(ts) <= Number(thread.sleptAt)) return
   const tags = thread.resumeTags ?? []
   if (sleep) {
@@ -38,7 +38,7 @@ function applyMention(thread: Thread, ts: string, sleep: boolean) {
   if (tags.includes(ts)) return
   tags.push(ts)
   tags.sort((a, b) => Number(a) - Number(b))
-  const cutoff = Number(tags.at(-1)) - mentionReorderMs / 1000
+  const cutoff = Number(tags.at(-1)) - window
   thread.resumeTags = tags.filter((tag, i) => i === 0 || Number(tag) >= cutoff)
 }
 
@@ -188,7 +188,7 @@ export class WorkspaceSteering {
         }
       }
       allowed = true
-      applyMention(thread, ts, command?.action === "sleep")
+      applyMention(thread, ts, command?.action === "sleep", this.messages.channel.id === "teams" ? mentionReorderMs : mentionReorderMs / 1000)
       return this.box.seal(id, thread)
     })
     return allowed

@@ -11,6 +11,7 @@ import type { TeamsWorkspace } from "../teams/workspace.js"
 export type ReplyWorkspace = SlackWorkspace | TeamsWorkspace
 
 export interface ReplyTarget {
+  serviceUrl?: string
   channel: string
   threadTs?: string
   senderId: string
@@ -74,7 +75,10 @@ async function postRefusal(
 ): Promise<ReplyRefusal | undefined> {
   const { target, installation, linkId } = watch
   if ("authorizeTurn" in workspace) {
-    return await workspace.authorizeTurn(session, run, source) ? undefined : "conversation_unlinked"
+    if (source.threadTs !== target.threadTs || source.serviceUrl !== target.serviceUrl) return "thread_changed"
+    const latest = await store.getSession(session.id)
+    if (!latest || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
+    return await workspace.authorizeTurn(latest, run, source) ? undefined : "conversation_unlinked"
   }
   if (watch.managedBotId) {
     if (watch.managedBotId !== session.botId || source.threadTs !== target.threadTs) return "thread_changed"
@@ -182,7 +186,7 @@ export async function replyInPlace(
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
-      if (source.kind === "slack" && sent.ts && target.threadTs) {
+      if (sent.ts && target.threadTs) {
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
       }
     } catch (error) {

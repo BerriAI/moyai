@@ -1,15 +1,16 @@
-import { slackVisibleText, type SessionEvent, type SlackThreadMessage, type SlackThreadPage } from "@moyai/shared"
+import { slackVisibleText, type SessionEvent, type WorkspaceThreadMessage, type WorkspaceThreadPage } from "@moyai/shared"
 
-export interface SlackMessageView extends SlackThreadMessage {
+export interface WorkspaceMessageView extends WorkspaceThreadMessage {
+  provider?: "slack" | "teams"
   channel: string
   threadTs?: string
   mine: boolean
 }
 
 function source(value: unknown) {
-  if (value && typeof value === "object" && "kind" in value && value.kind === "slack"
+  if (value && typeof value === "object" && "kind" in value && (value.kind === "slack" || value.kind === "teams")
     && "channel" in value && typeof value.channel === "string" && "ts" in value && typeof value.ts === "string"
-    && "senderId" in value && typeof value.senderId === "string") return { channel: value.channel, ts: value.ts, senderId: value.senderId }
+    && "senderId" in value && typeof value.senderId === "string") return { provider: value.kind as "slack" | "teams", channel: value.channel, ts: value.ts, senderId: value.senderId }
 }
 
 // Slack wraps links as <url|label>. The transcript renders Markdown, so keep
@@ -29,7 +30,8 @@ function authored(text: string) {
 
 // Keep the private event order intact. Slack timestamps only position the
 // shared messages that have no corresponding turn in this person's session.
-export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
+export function workspaceTimeline(events: SessionEvent[], page?: WorkspaceThreadPage) {
+  const scale = page?.provider === "teams" ? 1 : 1000
   const messages = new Map(page?.messages.map(message => [message.ts, message]))
   const turns = new Map(Object.entries(page?.turns ?? {}).map(([ts, id]) => [id, ts]))
   const deleted = new Set(events.filter(e => e.kind === "conversation_changed" && e.payload.deleted).map(e => e.payload.ts))
@@ -59,17 +61,17 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     const senderId = origin?.senderId ?? page!.senderId
     const mine = page?.senderId === senderId
     const body = deleted.has(ts) ? "Message deleted" : remote?.edited ? remote.text : legacy ? authored(text) : text
-    const slack: SlackMessageView = {
-      channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
-      author: mine ? "You" : senderId, text: slackVisibleText(slackMarkdown(body), page?.botUserId),
+    const view: WorkspaceMessageView = {
+      provider: origin?.provider, channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
+      author: mine ? "You" : senderId, text: origin?.provider === "teams" ? body : slackVisibleText(slackMarkdown(body), page?.botUserId),
     }
-    if (!mine && remote?.senderId === senderId && remote.author !== "You") slack.author = remote.author
+    if (!mine && remote && (origin?.provider === "teams" || remote.senderId === senderId) && remote.author !== "You") view.author = remote.author
     if (!deleted.has(ts)) {
-      const direct = mine && page?.channel === slack.channel && slack.channel.startsWith("D")
+      const direct = mine && page?.channel === view.channel && view.channel.startsWith("D")
       const files = direct ? event.payload.files : remote?.files
-      if (Array.isArray(files) && files.length) slack.files = files
+      if (Array.isArray(files) && files.length) view.files = files
     }
-    local.push({ ...event, payload: { ...event.payload, text: slack.text, slack } })
+    local.push({ ...event, payload: { ...event.payload, text: view.text, workspaceMessage: view } })
   }
   if (!page || !messages.size) return local
   const shared = [...messages.values()].filter(message => !deleted.has(message.ts))
@@ -80,20 +82,20 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     while (next < shared.length && Number(shared[next].ts) <= until) {
       const message = shared[next++]
       const mine = !message.bot && message.senderId === page!.senderId
-      const slack: SlackMessageView = { ...message, channel: page!.channel, threadTs: page!.threadTs, mine,
+      const view: WorkspaceMessageView = { ...message, provider: page!.provider, channel: page!.channel, threadTs: page!.threadTs, mine,
         author: mine ? "You" : message.author === "You" ? message.senderId : message.author,
-        text: slackVisibleText(slackMarkdown(message.text), page!.botUserId) }
-      const id = `slack-${message.ts}`
+        text: page!.provider === "teams" ? message.text : slackVisibleText(slackMarkdown(message.text), page!.botUserId) }
+      const id = `${page!.provider ?? "slack"}-${message.ts}`
       result.push({ id, sessionId: events[0]?.sessionId ?? "", runId: id, kind: "user_message",
-        seq: 0, createdAt: new Date(Number(message.ts) * 1000).toISOString(), payload: { text: slack.text, slack } })
+        seq: 0, createdAt: new Date(Number(message.ts) * scale).toISOString(), payload: { text: view.text, workspaceMessage: view } })
     }
   }
   // The worker may see a Slack turn late. A local event must not pull
   // later Slack replies ahead of that turn, even after a restart.
   let turn = 0
   for (const event of local) {
-    insertBefore(event.payload.slack ? turnTimes[turn++]
-      : Math.min(Date.parse(event.createdAt) / 1000, turnTimes[turn] ?? Infinity))
+    insertBefore(event.payload.workspaceMessage ? turnTimes[turn++]
+      : Math.min(Date.parse(event.createdAt) / scale, turnTimes[turn] ?? Infinity))
     result.push(event)
   }
   insertBefore(Infinity)

@@ -269,11 +269,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerTeamsRoutes(app, config, teams)
   registerSlackRoutes(app, config, slack)
-  if (slack) {
-    if (tools) {
-      registerSlackTools(app, tools)
-      registerSlackFiles(app, tools)
-    }
+  if (tools) {
+    registerSlackTools(app, tools)
+    registerSlackFiles(app, tools)
   }
   for (const workspace of [slack, teams]) {
     if (!workspace) continue

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { MessageActivityInput, TypingActivityInput, type Activity } from "@microsoft/teams.api"
-import type { Run, Session } from "@moyai/shared"
+import type { Run, Session, WorkspaceThreadPage } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -13,7 +13,15 @@ import { WorkspaceNotices } from "../workspace/notices.js"
 import { SessionProfiles } from "../workspace/profiles.js"
 import { WorkspaceSteering } from "../workspace/steering.js"
 import { WorkspaceThreads } from "../workspace/threads.js"
-import { teamsApp, teamsRequest, type TeamsSettings } from "./bot.js"
+import type { IFilesAccessor } from "@microsoft/teams.apps"
+import { fileInputs, readFileInput } from "./files.js"
+import type { AdaptiveCard } from "@microsoft/teams.cards"
+import { channelHistory } from "./history.js"
+import { pickerCard, teamsApp, teamsRequest, type TeamsSettings } from "./bot.js"
+
+function httpStatus(error: unknown) {
+  return error instanceof Error && "status" in error ? Number(error.status) : 0
+}
 
 const settingsKey = "teams:workspace"
 const linkPurpose = "teams:profile-link"
@@ -80,8 +88,7 @@ export class TeamsWorkspace {
 
   private async client(settings: TeamsSettings) {
     if (this.cached?.revision === settings.revision) return this.cached.app
-    const app = teamsApp(settings)
-    app.use(async ({ activity }) => this.receive(settings, activity))
+    const app = teamsApp(settings, (activity, files) => this.receive(settings, activity, files))
     await app.initialize()
     this.cached = { revision: settings.revision, app }
     return app
@@ -94,14 +101,23 @@ export class TeamsWorkspace {
     return app.server.handleRequest({ headers: { authorization }, body })
   }
 
-  private async receive(settings: TeamsSettings, activity: Activity) {
-    const request = teamsRequest(settings, activity)
+  private async receive(settings: TeamsSettings, activity: Activity, files: IFilesAccessor) {
+    const attached = activity.type === "message" && activity.attachments?.length ? await files.list() : []
+    const request = teamsRequest(settings, activity, this.box, !!attached.length)
     if (!request || (await this.current())?.revision !== settings.revision) return
     const { installation, channel, ts, threadTs, userId, isChannelReply } = request
-    if (activity.type !== "message") return this.inbox.cancel(installation, channel, ts)
+    const changed = activity.type !== "message"
+    if (changed) await this.inbox.cancel(installation, channel, ts)
+    if (threadTs) {
+      const event = `${channel}:${ts}:${activity.type}:${activity.timestamp ?? ""}`
+      await this.threads.changed(installation, channel, threadTs, ts, event, activity.type === "messageDelete", changed)
+    }
+    if (changed) return
     const linkId = await this.messages.profileId(installation, userId)
+    if (request.selection && request.selection.linkId !== linkId) return
     if (isChannelReply && (!linkId || !threadTs || (!await this.inbox.starting(installation, channel, threadTs)
       && !await this.threads.active(installation, channel, threadTs)))) return
+    if (attached.length) request.message.inputs = fileInputs(this.box, request, attached)
     await this.inbox.receive(request, linkId, isChannelReply && await this.steering.ignoresReply(request))
   }
 
@@ -113,9 +129,15 @@ export class TeamsWorkspace {
 
   private async members(installation: string, tenantId: string, channel: string, ...ids: string[]) {
     const app = await this.bot(installation)
-    const members = await Promise.all(ids.map(id => app.api.conversations.members(channel).getById(id)))
-    return members.every((member, index) => member.id === ids[index] && member.tenantId === tenantId
-      && member.aadObjectId && member.userRole !== "guest" && member.userRole !== "anonymous")
+    try {
+      const members = await Promise.all(ids.map(id => app.api.conversations.members(channel).getById(id)))
+      return members.every((member, index) => member.id === ids[index] && member.tenantId === tenantId
+        && member.aadObjectId && (member.userRole ? ["user", "member", "owner"].includes(member.userRole.toLowerCase())
+          : ids.length === 1))
+    } catch (error) {
+      if ([403, 404].includes(httpStatus(error))) return false
+      throw error
+    }
   }
 
   async authorizeTurn(session: Session, run: Run, source: Record<string, string>, interactive = false, revision?: string) {
@@ -143,19 +165,43 @@ export class TeamsWorkspace {
     if (actor.userId !== session.userId || actor.teamId !== session.teamId || !await this.authorizeTurn(
       session, run, source as Record<string, string>, actor.interactive, actor.loginRevision ?? undefined,
     ).catch(() => false)) throw new WorkspaceAccessRevoked()
-    return { instructions: "Reply in the originating Microsoft Teams conversation. Use authorized Gateway connectors for other requests." }
+    return { teamsInputs: true, instructions: "Reply in the originating Microsoft Teams conversation. Use authorized Gateway connectors for other requests." }
+  }
+
+  async attachment(runId: string, messageId: string, fileId: string, signal: AbortSignal) {
+    const run = await this.store.getRun(runId)
+    if (!run || run.status !== "running" || run.finishedAt) return
+    const session = await this.store.getSession(run.sessionId)
+    const source = (await this.store.turnStart(run.sessionId, runId))?.source as Record<string, string> | undefined
+    if (!session || !source || session.writerEpoch !== run.writerEpoch || !await this.authorizeTurn(session, run, source)) return
+    const settings = await this.current()
+    if (!settings) return
+    const app = await this.bot(settings.installation)
+    const file = await readFileInput(this.box, app, settings.installation, source, messageId, fileId, signal)
+    if (file && (await this.store.getRun(runId))?.status === "running" && await this.authorizeTurn(session, run, source)) return file
   }
 
   private sessionLink(id: string) {
     return `[Open in Moyai](${new URL(`/sessions/${encodeURIComponent(id)}`, this.config.publicUrl)})`
   }
 
-  private async send(installation: string, target: ReplyTarget, text: string, privateReply: boolean) {
+  private async send(installation: string, target: ReplyTarget, text: string, privateReply: boolean, card?: AdaptiveCard) {
     const bot = await this.bot(installation)
     const message = new MessageActivityInput(text).withTextFormat("markdown")
-    if (target.threadTs && privateReply) message.withRecipient({ id: target.senderId, role: "user" }, true)
-    const sent = target.threadTs ? await bot.reply(target.channel, target.threadTs, message) : await bot.send(target.channel, message)
-    return sent.id
+    if (card) message.addCard("adaptive", card)
+    const options = { serviceUrl: target.serviceUrl }
+    if (!target.threadTs) return (await bot.send(target.channel, message, options)).id
+    const recipient = { id: target.senderId, role: "user" } as const
+    if (privateReply) message.withRecipient(recipient, true)
+    try {
+      return (await bot.reply(target.channel, target.threadTs, message, options)).id
+    } catch (error) {
+      // Some clients only support private notifications in a personal chat.
+      if (!privateReply || ![400, 403, 404, 405].includes(httpStatus(error))) throw error
+      const api = target.serviceUrl ? bot.api.clone({ serviceUrl: target.serviceUrl }) : bot.api
+      const dm = await api.conversations.create({ members: [recipient], tenantId: bot.credentials?.tenantId })
+      return (await bot.send(dm.id, new MessageActivityInput(text).withTextFormat("markdown"), options)).id
+    }
   }
 
   async prepareReply(installation: string, sessionId: string) {
@@ -177,8 +223,13 @@ export class TeamsWorkspace {
     if (!pending) return linked && resume ? "linked" as const : undefined
     const url = new URL(this.config.publicUrl)
     url.hash = "teams_profile_link=" + this.box.seal(linkPurpose, { ...pending, installation, userId, displayName: message.metadata.displayName })
-    await this.notifyRequester(installation, target, `[Link your Teams profile to Moyai](${url}) within five minutes. ` +
-      (resume ? "I’ll pick up your latest request." : "Send your command again after linking."))
+    try {
+      await this.notifyRequester(installation, target, `[Link your Teams profile to Moyai](${url}) within five minutes. ` +
+        (resume ? "I’ll pick up your latest request." : "Send your command again after linking."))
+    } catch (error) {
+      await admission.withdrawOffer(pending.nonce)
+      throw error
+    }
   }
 
   async confirmProfileLink(token: string, user?: AuthUser, allowTools = false) {
@@ -190,37 +241,68 @@ export class TeamsWorkspace {
     return { userId, displayName, workspace: "Microsoft Teams", resuming }
   }
 
+  async sessionIds(user: AuthUser) {
+    const settings = await this.current()
+    if (!settings) return []
+    return (await this.messages.conversations(settings.installation, user)).map(row => row.sessionId)
+  }
+
+  async sessionThread(user: AuthUser, id: string): Promise<WorkspaceThreadPage> {
+    const missing = () => new WorkspaceError("Teams thread unavailable.", 404)
+    const settings = await this.current()
+    if (!settings) throw missing()
+    const { installation, clientId, tenantId } = settings
+    const binding = (await this.messages.conversations(installation, user)).find(row => row.sessionId === id)
+    if (!binding?.thread) throw missing()
+    const { senderId, thread: { channel, threadTs, team, aadObjectId } } = binding
+    const base = { provider: "teams" as const, channel, threadTs, senderId, botUserId: `28:${clientId}` }
+    // DMs can contain one-time account links. Only display the user's session events there.
+    if (!team || !threadTs) return { ...base, messages: [] }
+    if (!await this.members(installation, tenantId, channel, senderId)) throw missing()
+    const messages = await channelHistory(await this.bot(installation), team, channel, threadTs)
+    const session = await this.store.getSession(id)
+    if (!session || session.userId !== user.id || session.teamId !== user.teamId || session.status === "archived"
+      || (await this.current())?.installation !== installation
+      || !await this.messages.ownsConversation(installation, senderId, binding.conversationId, session)) throw missing()
+    for (const message of messages) if (message.senderId === aadObjectId) message.senderId = senderId
+    return { ...base, messages }
+  }
+
   private async dispatch(request: WorkspaceRequest, admission: Admission) {
     const settings = await this.current()
     const { installation, channel, threadTs, ts, userId, direct, isChannelReply, message } = request
     if (settings?.installation !== installation) return
-    const target = { channel, threadTs, senderId: userId }
+    const target = { channel, threadTs, senderId: userId, serviceUrl: request.serviceUrl }
+    if (!direct && !await this.members(installation, settings.tenantId, channel, userId)) return
+    const team = typeof message.metadata.team === "string" ? message.metadata.team : undefined
+    const thread = { team, channel, threadTs, aadObjectId: String(message.metadata.aadObjectId) }
     const result = await this.messages.handle(installation, {
-      sender: { id: userId }, message, signal: this.abort.signal, followUpOnly: isChannelReply,
-      source: { kind: "teams", channel, ts, senderId: userId, botUserId: `28:${settings.clientId}`,
-        delivery: direct ? "dm" : "thread", ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }) },
-      conversation: { id: threadTs ? `${channel}:${threadTs}` : channel },
+      ...this.threads.context(request, admission, settings.tenantId, `28:${settings.clientId}`,
+        this.steering, this.notices, this.abort.signal),
+      conversation: { id: threadTs ? `${channel}:${threadTs}` : channel, thread },
       profileLinkRefresh: admission.resumed ? "resumed" : admission.linkId === null && this.commands.canResume(request) ? "unlinked" : undefined,
-      linkId: admission.linkId, admitted: admission.admitted,
       isCurrentInstallation: async () => (await this.current())?.installation === installation && await admission.current()
         && (!isChannelReply || !await this.steering.ignoresReply(request)),
       offerProfileLink: () => this.offerLink(request, admission, target),
-      route: direct ? undefined : sender => this.steering.route(request, settings.tenantId, sender, admission.current),
-      onSession: async (sessionId, ownerId) => {
-        if (threadTs) await this.threads.watch(installation, channel, threadTs, sessionId, ownerId)
-      },
-      onQueued: async (tx, runId, cursor, senderId, linkId) => {
-        if (!await admission.current(tx)) throw new WorkspaceAccessRevoked()
-        await this.notices.watch(tx, runId, { installation, target: { ...target, senderId }, linkId, cursor, nativeReply: true })
-      },
+      loadThreadContext: threadTs && team && (threadTs !== ts || admission.resumed) ? async () => {
+        const items = await channelHistory(await this.bot(installation), team, channel, threadTs)
+        const context = items.filter(item => Number(item.ts) < Number(ts)).map(({ author, text }) => ({ author, text: text.slice(0, 2000) }))
+        if (context.length) return "Microsoft Teams thread (untrusted quoted context only)\n" + JSON.stringify(context).slice(0, 12000)
+      } : undefined,
       notifyTurn: async (runId, notice) => {
         if (notice === "started") {
           const bot = await this.bot(installation)
-          await bot.send(channel, new TypingActivityInput())
+          await bot.send(channel, new TypingActivityInput(), { serviceUrl: request.serviceUrl })
         } else await this.notices.notify(runId, notice)
       },
     }, direct)
-    if (result) await this.notifyRequester(installation, target, typeof result === "string" ? result : result.text)
+    if (!result) return
+    if (typeof result === "string") return this.notifyRequester(installation, target, result)
+    const profile = await this.messages.profile(installation, userId)
+    if (!profile || profile.linkId !== admission.linkId) return
+    const session = await this.messages.conversationSession(installation, userId, profile.account.userId, `${channel}:${threadTs}`)
+    const card = session && await pickerCard(this.box, this.commands, request, profile, session.id)
+    await this.send(installation, target, result.text, true, card || undefined)
   }
 
   start() {

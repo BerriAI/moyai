@@ -49,13 +49,13 @@ import {
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs, type WorkspaceThreadRef } from "../workspace/messages.js"
 import { workspaceContinuation } from "../workspace/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
-import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess } from "./delegation-access.js"
+import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, teamsInputAccess } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
@@ -73,7 +73,7 @@ interface NewSession {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
-  conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
+  conversation?: { key: string; loginRevision?: string; openingMessageId?: string; thread?: WorkspaceThreadRef }
 }
 
 export interface AuthoredMessage {
@@ -284,7 +284,7 @@ class SessionHasUnfinishedRun extends SessionBusy {}
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; instructions: string } | undefined>
+) => Promise<{ slackToken?: string; teamsInputs?: boolean; instructions: string } | undefined>
 
 const WATCH_EVENTS_PAGE_SIZE = 100
 
@@ -819,7 +819,7 @@ export class SessionOrchestrator {
             session = existing
             return raw
           }
-          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
+          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId, thread: conversation.thread })
           await tx.createSession(session)
           return reference
         })
@@ -1684,6 +1684,8 @@ export class SessionOrchestrator {
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
     const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
+    const teamsInputs = workspace?.teamsInputs ? teamsInputAccess(this.config, run.id) : undefined
+    if (teamsInputs) secrets.push(teamsInputs.token)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
     const sessionLookup = allowTools ? sessionLookupAccess(this.config, run.id) : undefined
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -1727,7 +1729,7 @@ export class SessionOrchestrator {
       prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, inputFiles: workspaceInputs(source, this.box),
+      slackToken: workspace?.slackToken, teamsInputs, steeringKey, inputFiles: workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
       gitHubRefresh,

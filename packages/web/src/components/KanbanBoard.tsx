@@ -19,7 +19,7 @@ import {
   MessageSquare,
   Pencil,
   Plus,
-  Slack,
+  MessagesSquare, Slack,
   Trash2,
   X,
 } from "lucide-react"
@@ -31,7 +31,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import type { OrganizationAction } from "./SessionHistory"
 import { sessionStatus } from "./SessionStatus"
-import { SlackSessions } from "./SlackThread"
+import { WorkspaceSessions } from "./WorkspaceThread"
 import {
   boardTasks,
   filterBoardTasks,
@@ -227,10 +227,10 @@ function KanbanCard({
   onDelete: (session: Session) => void
 }) {
   const [dragging, setDragging] = React.useState(false)
-  const { session, title, isSlack, sent, folderName } = task
+  const { session, title, isSlack, isTeams, sent, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : null
+  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isTeams ? MessagesSquare : isBotTask ? Bot : null
   const agentName = harnessDisplayName(session.harnessId, harnesses)
   const statusLabel = sessionStatus[session.status]
 
@@ -565,7 +565,7 @@ export function KanbanBoard({
   onAction: (action: OrganizationAction) => void
   onDeleteSession: (session: Session) => void
 }) {
-  const slack = React.useContext(SlackSessions)
+  const { slack, teams } = React.useContext(WorkspaceSessions)
   const [search, setSearch] = React.useState("")
   const [harnessFilter, setHarnessFilter] = React.useState<string | null>(null)
   const [filtersOpen, setFiltersOpen] = React.useState(false)
@@ -573,7 +573,7 @@ export function KanbanBoard({
   const [startedTask, setStartedTask] = React.useState<Session | null>(null)
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack])
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, teams), [sessions, folders, slack, teams])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter),

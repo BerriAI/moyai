@@ -1,16 +1,16 @@
 import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
-import { Slack } from "lucide-react"
+import { MessagesSquare, Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
 import { Markdown } from "./Markdown"
-import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
-import { api } from "../v2-api"
-import { accessDenied, slackHistory } from "./slackHistory"
-import { slackTimeline, type SlackMessageView } from "./slackTimeline"
+import type { Session, SessionEvent, WorkspaceThreadPage } from "@moyai/shared"
+import { api, type WorkspaceProvider } from "../v2-api"
+import { accessDenied, workspaceHistory } from "./workspaceHistory"
+import { workspaceTimeline, type WorkspaceMessageView } from "./workspaceTimeline"
 
-export const SlackSessions = React.createContext<ReadonlySet<string>>(new Set())
+export const WorkspaceSessions = React.createContext<{ slack: ReadonlySet<string>; teams: ReadonlySet<string> }>({ slack: new Set(), teams: new Set() })
 
-export function useSlackSessions(sessions: Session[], activeSessionId: string | null) {
+export function useWorkspaceSessions(provider: WorkspaceProvider, sessions: Session[], activeSessionId: string | null) {
   const [ids, setIds] = React.useState(new Set<string>())
   const key = React.useMemo(() => {
     const ids = new Set(sessions.map(s => s.id))
@@ -27,10 +27,10 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
       if (document.hidden) return
       request = new AbortController()
       const { signal } = request
-      void api.slackSessions(signal).then(result => {
+      void api.workspaceSessions(provider, signal).then(result => {
         if (signal.aborted) return
         setIds(new Set(result.sessions))
-        // Unlinking from a Slack DM can happen outside this tab.
+        // Unlinking from a DM can happen outside this tab.
         timer = setTimeout(sync, 60_000)
       }).catch(error => {
         if (signal.aborted) return
@@ -40,28 +40,28 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
     }
     sync()
     document.addEventListener("visibilitychange", sync)
-    window.addEventListener("moyai-slack-changed", sync)
+    window.addEventListener("moyai-workspace-changed", sync)
     return () => {
       clearTimeout(timer)
       request?.abort()
       document.removeEventListener("visibilitychange", sync)
-      window.removeEventListener("moyai-slack-changed", sync)
+      window.removeEventListener("moyai-workspace-changed", sync)
     }
-  }, [key])
+  }, [key, provider])
   return ids
 }
 
-export function useSlackThread(sessionId: string | null, connected: boolean) {
-  const [thread, setThread] = React.useState<{ id: string; page?: SlackThreadPage; failed: boolean }>()
-  const reader = React.useRef<ReturnType<typeof slackHistory> | undefined>(undefined)
+export function useWorkspaceThread(sessionId: string | null, provider?: WorkspaceProvider) {
+  const [thread, setThread] = React.useState<{ id: string; page?: WorkspaceThreadPage; failed: boolean }>()
+  const reader = React.useRef<ReturnType<typeof workspaceHistory> | undefined>(undefined)
   const retry = React.useCallback(() => { void reader.current?.() }, [])
 
   React.useEffect(() => {
-    if (!connected || !sessionId) return
+    if (!provider || !sessionId) return
     const controller = new AbortController()
     const { signal } = controller
-    reader.current = slackHistory(
-      (cursor, oldest) => api.slackThread(sessionId, signal, cursor, oldest),
+    reader.current = workspaceHistory(
+      (cursor, oldest) => api.workspaceThread(provider, sessionId, signal, cursor, oldest),
       (page, failed) => setThread({ id: sessionId, page, failed }),
       signal,
     )
@@ -74,7 +74,7 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
       setThread(undefined)
       document.removeEventListener("visibilitychange", onVisible)
     }
-  }, [connected, sessionId, retry])
+  }, [provider, sessionId, retry])
 
   const changed = React.useCallback(({ kind, payload }: SessionEvent) => {
     if (kind === "conversation_changed" && typeof payload.ts === "string" && !payload.mirrored) {
@@ -82,20 +82,24 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
     }
   }, [])
 
-  const current = connected && thread?.id === sessionId ? thread : undefined
+  const current = provider && thread?.id === sessionId ? thread : undefined
   const project = React.useCallback((events: SessionEvent[]) =>
-    current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
+    current?.page || events.some(event => event.payload.source) ? workspaceTimeline(events, current?.page) : events,
   [current?.page])
   return { project, changed, failed: current?.failed, retry }
 }
 
-export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {
+export function WorkspaceMessage({ message, sessionId }: { message: WorkspaceMessageView; sessionId: string }) {
   const { author, channel, mine, text, ts, edited } = message
-  const date = new Date(Number(ts) * 1000)
-  const url = slackMessageUrl(channel, ts, message.threadTs)
-  return <article className={`message slack-message${mine ? " user-message" : ""}`} aria-label={`${author} on Slack`}>
-    <a href={url} target="_blank" rel="noreferrer" title="Open in Slack">
-      <Slack size={13} aria-label="Slack" /><strong>{author}</strong>
+  const teams = message.provider === "teams"
+  const name = teams ? "Teams" : "Slack"
+  const Icon = teams ? MessagesSquare : Slack
+  const date = new Date(Number(ts) * (teams ? 1 : 1000))
+  const url = teams ? `https://teams.microsoft.com/l/message/${encodeURIComponent(channel)}/${encodeURIComponent(ts)}`
+    : slackMessageUrl(channel, ts, message.threadTs)
+  return <article className={`message slack-message${mine ? " user-message" : ""}`} aria-label={`${author} on ${name}`}>
+    <a href={url} target="_blank" rel="noreferrer" title={`Open in ${name}`}>
+      <Icon size={13} aria-label={name} /><strong>{author}</strong>
       {Number.isFinite(date.valueOf()) && <time dateTime={date.toISOString()} title={date.toLocaleString()}>
         {date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
       </time>}

@@ -18,15 +18,6 @@ const appCredentials = z.object({
   clientSecret: z.string().trim().max(4096).optional(),
   signingSecret: z.string().trim().max(4096).optional(),
 }).strict()
-function trimTrailingSlashes(value: string): string {
-  let end = value.length
-  while (end > 0 && value.charCodeAt(end - 1) === 47) end--
-  return value.slice(0, end)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
 
 export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace) {
   const baseUrl = stripTrailingSlashes(config.publicUrl)

@@ -25,11 +25,11 @@ async function downloadPackage(status: TeamsStatus, form: FormData) {
   const manifest = {
     $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json",
     manifestVersion: "1.19", version: "1.0.0", id: status.clientId,
-    name: { short: "Moyai" },
+    name: { short: "Moyai", full: "Moyai coding agent" },
     developer: { name: "Moyai", websiteUrl: origin, privacyUrl: form.get("privacy"), termsOfUseUrl: form.get("terms") },
     description: { short: "Work with Moyai in Teams", full: "Message Moyai or mention it in a channel to start and steer a coding session." },
     icons: { color: "color.png", outline: "outline.png" }, accentColor: "#2563EB",
-    bots: [{ botId: status.clientId, scopes: ["personal", "team", "groupChat"] }],
+    bots: [{ botId: status.clientId, supportsFiles: true, scopes: ["personal", "team", "groupChat"] }],
     validDomains: [hostname], webApplicationInfo: { id: status.clientId },
     authorization: { permissions: { resourceSpecific: [{ name: "ChannelMessage.Read.Group", type: "Application" }] } },
   }
@@ -96,7 +96,7 @@ export default function MicrosoftTeams({ admin, allowToolChoice }: { admin: bool
     }} title={dialog === "disconnect" ? "Disconnect Microsoft Teams?" : dialog === "package" ? "Install Moyai in Teams" : connect}
       description={dialog === "disconnect" ? "This removes the encrypted bot credentials. Everyone will need to link again after reconnecting."
         : dialog === "package" ? "Upload the ZIP as a custom app in Teams. ChannelMessage.Read.Group lets Moyai receive replies without another mention in the installed team."
-        : "Use a single-tenant Azure Bot with the Microsoft Teams channel enabled. Set its messaging endpoint to this URL."}
+        : "Use a single-tenant Azure Bot with the Microsoft Teams channel enabled. Set its messaging endpoint to this public HTTPS URL."}
       footer={<>
         {dialog === "connect" && status.revision && <Button variant="outline" disabled={busy} onClick={() => setDialog("disconnect")}>Disconnect</Button>}
         <Button type="submit" form="teams-setup" disabled={busy}>{busy ? "Working…" : action}</Button>

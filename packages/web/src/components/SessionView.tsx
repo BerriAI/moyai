@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, MessagesSquare, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
 import { feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -12,7 +12,7 @@ import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionGit } from "./SessionGit"
-import { SlackSessions } from "./SlackThread"
+import { WorkspaceSessions } from "./WorkspaceThread"
 import { WorkspaceAccess } from "./WorkspaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
@@ -100,7 +100,7 @@ export function SessionView({
   onDecideApproval,
   onSendNow,
 }: SessionViewProps) {
-  const slack = React.useContext(SlackSessions)
+  const { slack, teams } = React.useContext(WorkspaceSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
   const [filesOpen, setFilesOpen] = React.useState(false)
@@ -283,6 +283,7 @@ export function SessionView({
     .filter(item => item.parentSessionId === session.id)
     .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const isSlack = slack.has(session.id)
+  const isTeams = teams.has(session.id)
   return (
     <div className="conversation">
       <header className="topbar">
@@ -294,7 +295,8 @@ export function SessionView({
           </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title}
+            {isTeams && <MessagesSquare size={15} aria-label="Teams" />}
+            {(isSlack || isTeams) && !session.titleEdited ? session.title.replace(/^(?:Teams|Slack) · /, "") : session.title}
           </h1>
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}

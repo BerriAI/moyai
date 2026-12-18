@@ -1,7 +1,6 @@
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox } from "./messages.js"
-import type { SlackSettings } from "../slack/workspace.js"
 import type { Destination } from "./delivery-reply.js"
 
 export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch: Destination) {
@@ -22,17 +21,17 @@ export async function workspaceContinuation(store: Store, box: SecretBox, parent
     if (managedBotId || origin.delivery !== "dm" || (origin.kind === "slack" && !origin.channel.startsWith("D"))) return
   }
   // Never replay a file grant or a participant's message as an automatic request.
-  const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts } = origin
-  const source = { kind, channel, senderId, linkId, delivery, botUserId, ts, ...(threadTs ? { threadTs } : {}) }
+  const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts, serviceUrl } = origin
+  const source = { kind, channel, senderId, linkId, delivery, botUserId, ts, ...(serviceUrl && { serviceUrl }), ...(threadTs ? { threadTs } : {}) }
   const key = `${kind}:workspace`
-  const settings = box.open<SlackSettings>(key, await store.getGatewayGrant(key))
+  const settings = box.open<{ installation: string; clientId: string; botUserId?: string; botToken?: string }>(key, await store.getGatewayGrant(key))
   if (!settings || (kind === "slack" && !settings.botToken)) return
   if (kind === "teams" && (managedBotId || botUserId !== `28:${settings.clientId}`)) return
   if (kind === "slack" && !managedBotId && settings.botUserId !== botUserId) return
   return {
     message: { text: scheduled ?? "Continue after the delegated task result.", source },
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
-      provider: kind, installation: settings.installation, target: { channel, threadTs, senderId },
+      provider: kind, installation: settings.installation, target: { channel, threadTs, senderId, serviceUrl },
       linkId, cursor, managedBotId: managedBotId ?? undefined, nativeReply: true,
     }),
   }

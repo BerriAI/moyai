@@ -58,7 +58,8 @@ export function parseSlackCommand(rawText: string, botUserId?: string): Workspac
   const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
   const commandText = mention ? mention[2].trim() : trimmed
-  return parseCommand(commandText, Boolean(mention))
+  const teammate = /^\S+\s+<@([A-Z0-9]+)>$/i.exec(commandText)?.[1]
+  return parseCommand(commandText, Boolean(mention), teammate)
 }
 
 export function parseCommand(commandText: string, mention: boolean, teammate?: string): WorkspaceCommand | undefined {
@@ -71,8 +72,6 @@ export function parseCommand(commandText: string, mention: boolean, teammate?: s
   if (!commandKeywords.has(action)) return
   if (action === "allow" || action === "revoke") {
     if (teammate) return { action, target: teammate }
-    const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
-    if (target) return { action, target: target[1] }
     return slash ? { action: "help" } : undefined
   }
   // "feedback" stays as a hidden alias; Slack's own /feedback slash command
@@ -355,6 +354,8 @@ export class SessionCommands {
     request: WorkspaceRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
   ): Promise<string | WorkspaceReply | null | undefined> {
     const { installation, threadTs } = request
+    const { selection } = request
+    if (selection && (selection.sessionId !== session?.id || selection.linkId !== sender.linkId || selection.expiresAt <= Date.now())) return null
     let { command } = request
     if (command?.action === "feedback") {
       return session ? this.recordFeedback(session, command.expectations, request)

@@ -13,6 +13,8 @@ export type WorkspaceCommand =
 
 export interface WorkspaceRequest {
   managedBotId?: string
+  serviceUrl?: string
+  selection?: { sessionId: string; linkId: string; expiresAt: number }
   installation: string
   channel: string
   threadTs?: string

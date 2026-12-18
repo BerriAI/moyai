@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackThreadPage } from "@moyai/shared"
+import { slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type WorkspaceThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "../workspace/delivery.js"
 import { ManagedApps } from "./managed.js"
@@ -407,7 +407,7 @@ export class SlackWorkspace {
     }
   }
 
-  async readThread(session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string): Promise<SlackThreadPage> {
+  async readThread(session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string): Promise<WorkspaceThreadPage> {
     const thread = await this.threadFor(session)
     const settings = await this.current()
     if (!thread || !settings?.botUserId || thread.installation !== settings.installation) {
@@ -952,13 +952,8 @@ export class SlackWorkspace {
     const profileLinkRefresh = admission?.resumed ? "resumed"
       : admission?.linkId === null && isMention && !direct && this.commands.canResume(request) ? "unlinked" : undefined
     const target: ReplyTarget = { channel, threadTs, senderId: userId }
-    const onQueued: WorkspaceContext["onQueued"] = async (tx, runId, cursor, ownerId, linkId) => {
-      if (await admission?.current(tx) === false) throw new WorkspaceAccessRevoked()
-      await this.notices.watch(tx, runId, {
-        installation: settings.installation, target: { ...target, senderId: ownerId }, linkId, cursor,
-        nativeReply: true, managedBotId: request.managedBotId,
-      })
-    }
+    const base = this.threads.context(request, admission, settings.workspaceId!, settings.botUserId!,
+      this.steering, this.notices, this.abort.signal)
     if (request.managedBotId && threadTs) {
       const { installation, workspaceId } = settings
       const id = request.managedBotId
@@ -973,7 +968,7 @@ export class SlackWorkspace {
         route: async owner => ({ owner, openingSettings: async () => ({
           botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
         }) }),
-        onQueued,
+        onQueued: base.onQueued,
         notifyTurn: async (runId, notice) => {
           if (notice !== "started") await this.notices.notify(runId, notice)
         },
@@ -984,7 +979,6 @@ export class SlackWorkspace {
       if (result) await this.deliverEphemeral(token, target, typeof result === "string" ? result : result.text)
       return
     }
-    const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const handlerId = randomUUID()
     const activity = threadTs && !request.command
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
@@ -992,16 +986,7 @@ export class SlackWorkspace {
     // Account links, approval requests and failure notices belong only to the requester.
     const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, target, response)
     const context: WorkspaceContext = {
-      source: {
-        kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
-        ...(threadTs && { threadTs }),
-        ...(isChannelReply && { intent: "reply" }),
-      },
-      linkId: admission?.linkId,
-      profileLinkRefresh,
-      admitted: admission?.admitted,
-      route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current) : undefined,
-      onQueued,
+      ...base, profileLinkRefresh,
       notifyTurn: async (runId, notice) => {
         if (notice === "started") {
           activity?.start()
@@ -1010,14 +995,6 @@ export class SlackWorkspace {
           await this.notices.notify(runId, notice)
         }
       },
-      onSession: async (id, ownerId) => {
-        if (threadTs && !direct) await this.threads.watch(settings.installation, channel, threadTs, id, ownerId)
-      },
-      message,
-      sender: { id: userId },
-      conversation: { id: conversationId },
-      signal: this.abort.signal,
-      followUpOnly: isChannelReply,
       progress: activity && ((phase, detail) => {
         activity.update(phase, detail)
         if (phase === "queued" && isMention && admission?.linkId) activity.start()

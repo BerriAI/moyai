@@ -139,6 +139,8 @@ export function workspaceInputs(source: unknown, box: SecretBox) {
   return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
 }
 
+export type WorkspaceThreadRef = { channel: string; threadTs?: string; team?: string; aadObjectId: string }
+
 // Normalized workspace message context passed to Moyai.
 export interface WorkspaceContext {
   sender: { id: string }
@@ -151,7 +153,7 @@ export interface WorkspaceContext {
     metadata: Readonly<Record<string, unknown>>
   }
   source?: Record<string, string>
-  conversation: { id: string }
+  conversation: { id: string; thread?: WorkspaceThreadRef }
   onSession?(sessionId: string, ownerId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
@@ -410,7 +412,7 @@ export class WorkspaceMessages {
 
   /** Existing conversation grants are authoritative, including sessions predating source metadata. */
   async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
-    const result: Array<{ sessionId: string; senderId: string; conversationId: string }> = []
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string; thread?: WorkspaceThreadRef }> = []
     const senders = `${this.channel.id}:sender:${installation}:`
     for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
@@ -419,8 +421,8 @@ export class WorkspaceMessages {
       const senderId = key.slice(senders.length)
       const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
       for (const grant of await this.store.listGatewayGrants(prefix)) {
-        const binding = this.box.open<{ id: string }>(grant.key, grant.encrypted)
-        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length) })
+        const binding = this.box.open<{ id: string; thread?: WorkspaceThreadRef }>(grant.key, grant.encrypted)
+        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length), thread: binding.thread })
       }
     }
     return result
@@ -506,7 +508,7 @@ export class WorkspaceMessages {
       }
     }
     if (!sender || sender.linkId !== pending.linkId) {
-      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+      throw new WorkspaceError(`Sign in with the Moyai account linked to your ${this.channel.name} profile, then reopen the link.`, 403)
     }
     // The delivery record is first-wins on every replica, so one prompt sends one DM.
     const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
@@ -850,7 +852,7 @@ export class WorkspaceMessages {
           conversation: {
             key: conversationKey,
             loginRevision: revision,
-            openingMessageId: message.id,
+            openingMessageId: message.id, thread: context.conversation.thread,
           },
         })
         if (route.configure) {

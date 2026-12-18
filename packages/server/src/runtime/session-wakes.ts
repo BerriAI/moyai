@@ -24,6 +24,7 @@ export type SessionWake = {
   userId: string
   teamId: string | null
   originRunId: string
+  // Persisted key predates Teams. Rows without a provider belong to Slack.
   slack: false | { provider?: "slack" | "teams"; linkId: string; senderId: string }
   prompt: string
   dueAt: string | null

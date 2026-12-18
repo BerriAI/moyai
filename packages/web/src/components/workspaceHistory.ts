@@ -1,4 +1,4 @@
-import type { SlackThreadPage } from "@moyai/shared"
+import type { WorkspaceThreadPage } from "@moyai/shared"
 
 export function accessDenied(error: unknown) {
   return error instanceof Error && "status" in error && [401, 403, 404, 409].includes(Number(error.status))
@@ -6,12 +6,12 @@ export function accessDenied(error: unknown) {
 
 // Serialize reads for one open thread. Changes received mid-page become a
 // single follow-up from the earliest changed timestamp, including edits.
-export function slackHistory(
-  read: (cursor?: string, oldest?: string) => Promise<SlackThreadPage>,
-  publish: (page: SlackThreadPage | undefined, failed: boolean) => void,
+export function workspaceHistory(
+  read: (cursor?: string, oldest?: string) => Promise<WorkspaceThreadPage>,
+  publish: (page: WorkspaceThreadPage | undefined, failed: boolean) => void,
   signal: AbortSignal,
 ) {
-  let current: SlackThreadPage | undefined
+  let current: WorkspaceThreadPage | undefined
   let pending: { oldest?: string } | undefined
   let reading = false
   let complete = false

@@ -793,6 +793,7 @@ test("recalls the newest prompt the user sent from this UI", () => {
   assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
   // Relayed and automatic messages are not what the user typed here.
   timeline.append(event("user_message", { text: "From Slack", slack: { channel: "C1" } }, "third"))
+  timeline.append(event("user_message", { text: "From Teams", workspaceMessage: { provider: "teams" } }, "teams"))
   timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
   assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
 })
