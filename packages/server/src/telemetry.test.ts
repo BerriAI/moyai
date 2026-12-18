@@ -388,6 +388,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         lastRunSessionId: null,
         lastRunStatus: null,
         lastRunError: null,
+        lastStartError: null,
         createdAt: now,
         updatedAt: now,
       }

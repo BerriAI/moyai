@@ -203,6 +203,7 @@ export function AutomationsPanel({
                 {!item.enabled && <span className="management-status">Paused</span>}
                 {status && <span className={`management-status automation-status-${status.tone}`}>{status.text}</span>}
                 <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name].filter(Boolean).join(" · ")}</p>
+                {item.lastStartError && <p className="automation-error-note">Later start failed. {item.lastStartError}</p>}
                 {item.lastRunError && <p className="automation-error-note">{item.lastRunError}</p>}
                 <details>
                   <summary>{item.enabled && nextRuns[item.id] ? `Next ${dateLabel(nextRuns[item.id]!)}`

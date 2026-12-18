@@ -320,6 +320,7 @@ describe("automation management", () => {
     await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "running", lastRunSessionId: "active" })
     await context.scheduler.trigger(auto, "{}", undefined, false, true)
     assert.equal((await context.store.getAutomation(auto.id))?.lastRunSessionId, "active")
+    assert.match((await context.store.getAutomation(auto.id))?.lastStartError ?? "", /unavailable/)
     await context.store.recordAutomationOutcome(auto.id, { expectedSessionId: "active", lastRunStatus: "succeeded" })
     await context.store.upsertAutomation({ ...auto, botId: "replacement", updatedAt: "2026-02-01T00:00:00.000Z" })
     await context.scheduler.trigger(auto, "{}", undefined, false, true)
@@ -339,6 +340,24 @@ describe("automation management", () => {
     assert.equal(saved?.lastRunStatus, "auth_required")
     assert.equal(saved?.lastRunSessionId, null)
     assert.notEqual(saved?.lastRunAt, timestamp)
+  })
+
+  it("keeps the later start failure in either completion order", async () => {
+    for (const order of [[0, 1], [1, 0]]) {
+      const failures: Array<(error: Error) => void> = []
+      const context = setup(() => new Promise<void>((_, reject) => failures.push(reject)))
+      try {
+        const auto = automation()
+        await context.store.upsertAutomation(auto)
+        const starts = [context.scheduler.trigger(auto), context.scheduler.trigger(auto)]
+        await new Promise(resolve => setImmediate(resolve))
+        for (const index of order) {
+          failures[index]!(new Error(`attempt ${index}`))
+          await assert.rejects(starts[index]!, /attempt/)
+        }
+        assert.equal((await context.store.getAutomation(auto.id))?.lastRunError, "attempt 1")
+      } finally { await context.close() }
+    }
   })
 
   it("keeps a newer completed run when an earlier start fails late", async t => {

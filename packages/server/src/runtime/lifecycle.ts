@@ -939,6 +939,7 @@ export class SessionOrchestrator {
       if (admission !== "admitted") {
         if (admission === "concurrency" && automation) {
           await store.recordAutomationOutcome(automation.id, {
+            attempt: input.automationAttempt,
             lastRunStatus: "skipped_concurrency",
             lastRunError: "Skipped because a previous run is still active.",
           })
@@ -996,6 +997,7 @@ export class SessionOrchestrator {
         await store.recordAutomationOutcome(automation.id, {
           lastRunAt: new Date().toISOString(),
           lastRunSessionId: session.id,
+          attempt: input.automationAttempt,
           lastRunStatus: "running",
           lastRunError: null,
         })

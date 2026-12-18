@@ -165,6 +165,16 @@ function canChangeApproval(
   return run.status === "waiting_approval" || (expected.status !== "pending" && run.status === "running")
 }
 
+type AutomationOutcome = {
+  attempt?: number
+  expectedSessionId?: string
+  lastRunAt?: string
+  lastRunSessionId?: string | null
+  lastRunStatus: Automation["lastRunStatus"]
+  lastRunError?: string | null
+  lastStartError?: string | null
+}
+
 export interface Store {
   readonly attachments: AttachmentStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
@@ -206,13 +216,8 @@ export interface Store {
   findTask(key: string): Promise<Session | null>
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
   noteAutomationRun(id: string): Promise<void>
-  recordAutomationOutcome(id: string, outcome: {
-    expectedSessionId?: string
-    lastRunAt?: string
-    lastRunSessionId?: string | null
-    lastRunStatus: Automation["lastRunStatus"]
-    lastRunError?: string | null
-  }): Promise<void>
+  nextAutomationAttempt(): Promise<number>
+  recordAutomationOutcome(id: string, outcome: AutomationOutcome): Promise<void>
 
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
@@ -435,23 +440,30 @@ export class PostgresStore implements Store {
     await this.db.update(automationsTable).set({ lastRunAt: new Date() }).where(eq(automationsTable.id, id))
   }
 
-  async recordAutomationOutcome(id: string, outcome: {
-    expectedSessionId?: string
-    lastRunAt?: string
-    lastRunSessionId?: string | null
-    lastRunStatus: Automation["lastRunStatus"]
-    lastRunError?: string | null
-  }) {
+  async nextAutomationAttempt() {
+    const result = await this.db.execute(sql`SELECT nextval('automation_attempt_seq') AS attempt`)
+    return Number(result.rows[0].attempt)
+  }
+
+  async recordAutomationOutcome(id: string, outcome: AutomationOutcome) {
     const patch: Partial<typeof automationsTable.$inferInsert> = {
       lastRunStatus: outcome.lastRunStatus,
       lastRunError: outcome.lastRunError ?? null,
     }
     if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
     if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
-    const where = outcome.expectedSessionId !== undefined
-      ? and(eq(automationsTable.id, id), eq(automationsTable.lastRunSessionId, outcome.expectedSessionId))
-      : eq(automationsTable.id, id)
-    await this.db.update(automationsTable).set(patch).where(where)
+    // A completion belongs to its session. A new attempt supersedes only
+    // older attempts, even when workers finish in the opposite order.
+    if (!outcome.expectedSessionId) {
+      patch.lastAttempt = outcome.attempt ?? await this.nextAutomationAttempt()
+      patch.lastStartError = outcome.lastStartError ?? null
+    }
+    await this.db.update(automationsTable).set(patch).where(and(
+      eq(automationsTable.id, id),
+      outcome.expectedSessionId
+        ? eq(automationsTable.lastRunSessionId, outcome.expectedSessionId)
+        : sql`last_attempt < ${patch.lastAttempt}`,
+    ))
   }
 
   async enqueue(
@@ -1688,7 +1700,7 @@ export class PostgresStore implements Store {
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
-      const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, ...settings } = a
+      const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
@@ -1705,6 +1717,7 @@ export class PostgresStore implements Store {
           lastRunSessionId: lastRunSessionId ?? null,
           lastRunStatus: lastRunStatus ?? null,
           lastRunError: lastRunError ?? null,
+          lastStartError: lastStartError ?? null,
         }).onConflictDoUpdate({ target: automationsTable.id, set: values }).returning()
       if (!saved) return null
       await tx.execute(sql`INSERT INTO schedule_changes (automation_id) VALUES (${id})
@@ -2159,16 +2172,21 @@ export class MemoryStore implements Store {
     if (auto) auto.lastRunAt = new Date().toISOString()
   }
 
-  async recordAutomationOutcome(id: string, outcome: {
-    expectedSessionId?: string
-    lastRunAt?: string
-    lastRunSessionId?: string | null
-    lastRunStatus: Automation["lastRunStatus"]
-    lastRunError?: string | null
-  }) {
+  private attempt = 0
+  private lastAttempts = new Map<string, number>()
+
+  async nextAutomationAttempt() { return ++this.attempt }
+
+  async recordAutomationOutcome(id: string, outcome: AutomationOutcome) {
     const auto = this.automations.get(id)
     if (!auto) return
     if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
+    if (!outcome.expectedSessionId) {
+      const attempt = outcome.attempt ?? ++this.attempt
+      if (attempt <= (this.lastAttempts.get(id) ?? 0)) return
+      this.lastAttempts.set(id, attempt)
+      auto.lastStartError = outcome.lastStartError ?? null
+    }
     if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
     if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
     auto.lastRunStatus = outcome.lastRunStatus
@@ -2652,6 +2670,7 @@ export class MemoryStore implements Store {
       lastRunSessionId: current.lastRunSessionId,
       lastRunStatus: current.lastRunStatus,
       lastRunError: current.lastRunError,
+      lastStartError: current.lastStartError,
     } : { ...a }
     this.automations.set(a.id, saved)
     return { ...saved }
@@ -2932,7 +2951,7 @@ function mapApproval(r: typeof approvalsTable.$inferSelect): Approval {
   }
 }
 
-function mapAutomation(r: typeof automationsTable.$inferSelect): Automation {
+function mapAutomation({ lastAttempt: _, ...r }: typeof automationsTable.$inferSelect): Automation {
   return {
     ...r,
     triggerType: r.triggerType as Automation["triggerType"],

@@ -127,6 +127,7 @@ export const AutomationSchema = z.object({
   lastRunSessionId: z.string().nullable().default(null),
   lastRunStatus: AutomationRunStatusSchema.nullable().default(null),
   lastRunError: z.string().nullable().default(null),
+  lastStartError: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
