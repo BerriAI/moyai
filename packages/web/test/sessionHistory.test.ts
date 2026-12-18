@@ -32,10 +32,13 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  // The child renders inside the parent's group, under the parent's day, labelled as a child.
+  // Nesting communicates the relationship without a source label on either row.
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
   assert.match(markup, /session-children[^>]*>.*Write the API layer/s)
-  assert.match(markup, /Child</)
+  assert.doesNotMatch(markup, /lucide-(message-square|git-branch)|(?:Commit|Child)</)
+  assert.match(markup, /class="session-title">Build the dashboard<\/span><time dateTime="2026-11-22T12:00:00Z"/i)
+  assert.match(markup, /class="session-title">Write the API layer<\/span><time dateTime="2026-11-24T12:00:00Z"/i)
+  assert.match(markup, /data-status="running">Running/)
   // Only the parent and the orphan appear as top-level rows (child is newer but must not lead).
   const topLevel = markup.split('class="session-children"')[0]
   assert.match(topLevel, /Build the dashboard/)
@@ -46,6 +49,7 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
     rows: historyRows([parent, child, orphan], new Set()), flat: true, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.doesNotMatch(flatMarkup, /class="session-children"/)
+  assert.doesNotMatch(flatMarkup, /lucide-(message-square|git-branch)|(?:Commit|Child)</)
   assert.ok(flatMarkup.indexOf("Write the API layer") < flatMarkup.indexOf("Build the dashboard"))
 })
 
@@ -79,6 +83,7 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
     rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-current="page"/)
+  assert.match(markup, /lucide-slack.*<\/svg>Slack/)
   assert.match(markup, /data-status="waiting_approval">Needs approval/)
   assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)

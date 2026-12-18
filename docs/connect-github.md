@@ -7,7 +7,7 @@
 3. If the app is already installed in your GitHub organization, Moyai detects it when you save credentials or refresh GitHub access. Otherwise, choose **Install GitHub App**. On GitHub, select the organization and choose **All repositories** or **Only select repositories**. Authorize the app if prompted so Moyai can verify the installation. If GitHub offers **Request** instead of **Install**, an organization owner must approve it.
 4. Moyai returns you to **Settings > GitHub** and shows the connected organization. Choose **Connect another organization** to repeat the installation for another organization. Use **Update credentials** if you rotate the client secret or private key for the same app.
 
-Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if agents need to push and open pull requests. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
+Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if harnesses need to push and open pull requests. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
 
 Use the deployment's existing database, secure browser authentication, and public URL. Credentials are encrypted using the existing deployment session secret (or the existing proxy secret in proxy mode). In development with an in-memory store, connections last only as long as the server process. Use a GitHub organization owner or an account allowed by that organization's GitHub App installation policy.
 
@@ -19,13 +19,13 @@ Describe a repository task in a session; there is no repository picker required 
 
 After committing changes on a task branch, choose **Open PR** and review the proposed title and description. Moyai pushes the selected commit without force-pushing or including uncommitted changes, then opens a pull request ready for review against the repository's default branch as your linked GitHub user. Check **Create as draft** in the dialog to open a draft instead. The GitHub App must be installed on that repository with **Contents: Read and write** and **Pull requests: Read and write**, and your account must have write access. The pull request link appears in the session header.
 
-The server and runner need network access to `api.github.com` and `github.com`. The Moyai image includes Git, Claude Code, and Codex. Opening a pull request from the session does not require the GitHub CLI (`gh`); a custom sandbox image can include it for agents that need the CLI.
+The server and runner need network access to `api.github.com` and `github.com`. The Moyai image includes Git, Claude Code, and Codex. Opening a pull request from the session does not require the GitHub CLI (`gh`); a custom sandbox image can include it for harnesses that need the CLI.
 
 Select **Disconnect** to remove the GitHub account link from Moyai. To revoke authorization on GitHub as well, use your GitHub account's application settings. To change the organization's repository grant or uninstall the app, use **Manage access** or the organization's **Settings → GitHub Apps**. Removing a grant does not erase source already cloned into a sandbox or retained in a checkpoint.
 
 ## Receive GitHub webhooks
 
-To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Enter the same signing secret in both places. Moyai encrypts it and never displays it after saving. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
+To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Choose **Generate secret**, then copy the new secret into your GitHub App before closing the dialog. Moyai encrypts it and won't show it again. If your GitHub App already has a signing secret, choose **Use an existing secret** instead. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
 
 ## Optional deployment overrides
 

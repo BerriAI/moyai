@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FastifyInstance } from "fastify"
@@ -8,6 +8,7 @@ import { z } from "zod"
 import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
+import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import {
   ORCHESTRATION_SKILL_CONTENT,
   ORCHESTRATION_SKILL_DESCRIPTION,
@@ -101,12 +102,13 @@ class TurnSkills {
     // be captured by a workspace checkpoint. Nothing in the ZIP is executed.
     const directory = await mkdtemp(join(tmpdir(), "moyai-skill-"))
     this.directories.add(directory)
+    await chmod(directory, agentDirectoryMode)
     const { instructions, files } = await readSkillArchive(zip, async (file, data, executable) => {
       this.signal.throwIfAborted()
       this.done.signal.throwIfAborted()
       const path = join(directory, file)
       await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, data, { flag: "wx", mode: executable ? 0o700 : 0o600 })
+      await writeFile(path, data, { flag: "wx", mode: executable ? agentDirectoryMode : agentFileMode })
     })
     return `Skill /${name}\nDirectory: ${directory}\nFiles: ${files.join(", ")}\n\n${instructions}`
   }

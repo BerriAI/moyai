@@ -187,6 +187,7 @@ const githubWebhookEvents = ["Issue comment", "Pull request", "Pull request revi
 function GitHubWebhookSettings() {
   const [settings, setSettings] = React.useState<Awaited<ReturnType<typeof api.githubWebhookSettings>> | null>(null)
   const [dialog, setDialog] = React.useState<"edit" | "clear" | null>(null)
+  const [generatedSecret, setGeneratedSecret] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const refresh = React.useCallback(async () => {
@@ -199,7 +200,18 @@ function GitHubWebhookSettings() {
   function show(next: typeof dialog) {
     if (busy) return
     setError("")
+    setGeneratedSecret(null)
     setDialog(next)
+  }
+
+  async function generate() {
+    setBusy(true); setError("")
+    try {
+      const { configured, url, secret } = await api.generateGitHubWebhookSecret()
+      setSettings({ configured, url })
+      setGeneratedSecret(secret)
+    } catch (e) { setError(errorMessage(e)) }
+    finally { setBusy(false) }
   }
 
   async function save(secret: string | null) {
@@ -228,26 +240,44 @@ function GitHubWebhookSettings() {
     {!dialog && error && <ErrorNotice>{error}</ErrorNotice>}
     {settings && <ManagementDialog open={dialog === "edit"} onOpenChange={open => { if (!open) show(null) }}
       title="GitHub webhook" description="Use the same signing secret in Moyai and your GitHub App."
-      footer={<>
+      footer={generatedSecret ? <Button onClick={() => show(null)}>Done</Button> : <>
         {settings.configured && <Button variant="ghost" disabled={busy} onClick={() => show("clear")}>Clear secret…</Button>}
         <Button variant="outline" disabled={busy} onClick={() => show(null)}>Cancel</Button>
-        <Button type="submit" form="github-webhook-secret" disabled={busy}>{busy ? "Saving…" : "Save secret"}</Button>
       </>}>
-      <form className="management-form" id="github-webhook-secret" onSubmit={event => {
-        event.preventDefault()
-        void save(String(new FormData(event.currentTarget).get("secret")))
-      }}>
+      <div className="management-form">
         <CopyValue label="Webhook URL" value={settings.url} />
         <div className="github-webhook-events">
           <h3>GitHub App events</h3>
           <p>Send JSON deliveries and subscribe to these events in your GitHub App settings.</p>
           <ul>{githubWebhookEvents.map(event => <li key={event}>{event}</li>)}</ul>
         </div>
-        <Field label={settings.configured ? "New signing secret" : "Signing secret"} hint="Moyai encrypts this secret and never displays it again.">
-          <input name="secret" type="password" required maxLength={1024} autoComplete="new-password" />
-        </Field>
+        {generatedSecret ? <div className="github-webhook-signing" role="status">
+          <h3>Copy your new secret</h3>
+          <p>Paste it into the Secret field in your GitHub App's webhook settings. You won't be able to see it again after closing this dialog.</p>
+          <CopyValue label="Generated signing secret" value={generatedSecret} />
+        </div> : <>
+          <div className="github-webhook-signing">
+            <h3>Signing secret</h3>
+            <p>{settings.configured
+              ? "Rotating replaces the current secret immediately. Update your GitHub App to resume deliveries."
+              : "Generate a secret in Moyai, then copy it into your GitHub App."}</p>
+            <Button disabled={busy} onClick={() => void generate()}>{settings.configured ? "Rotate secret" : "Generate secret"}</Button>
+          </div>
+          <details className="github-webhook-manual">
+            <summary>Use an existing secret</summary>
+            <form className="management-form" onSubmit={event => {
+              event.preventDefault()
+              void save(String(new FormData(event.currentTarget).get("secret")))
+            }}>
+              <Field label="Signing secret" hint="Moyai encrypts the secret and won't display it after saving.">
+                <input name="secret" type="password" required maxLength={1024} autoComplete="new-password" />
+              </Field>
+              <Button type="submit" variant="outline" disabled={busy}>Save secret</Button>
+            </form>
+          </details>
+        </>}
         {error && <ErrorNotice>{error}</ErrorNotice>}
-      </form>
+      </div>
     </ManagementDialog>}
     <ManagementDialog open={dialog === "clear"} onOpenChange={open => { if (!open) show(null) }} title="Clear GitHub webhook secret?"
       description="GitHub watches will be unavailable until you save a new secret."

@@ -3503,7 +3503,7 @@ test("legacy threads skip archived sessions and stale timeline entries when choo
 })
 
 test("only the owner can grant steering, and a grant never transfers the session or upgrades a DM opt-in", async t => {
-  const { starts, send, reply, store, workspace, installation, turns } = await sharedThread(t)
+  const { starts, send, reply, store, workspace, installation, turns, teammate } = await sharedThread(t)
   const initial = starts[0]
   assert.equal(initial.interactive, false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
@@ -3523,7 +3523,8 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(next.sessionId, initial.sessionId)
   assert.equal(next.userId, user.id)
   assert.equal(next.teamId, user.teamId)
-  assert.equal(next.loginRevision, "first")
+  assert.equal(next.loginRevision, "second")
+  assert.deepEqual(next.initiator, { source: "slack", userId: teammate.id })
   assert.equal(next.interactive, false)
   assert.equal(next.message?.text, "change the title")
   assert.equal(next.message?.source.senderId, "U3")
@@ -3861,7 +3862,7 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal(await send(reply("1700.101", "!help", "U2")), slackCommandHelp)
   assert.equal(await send(reply("1700.102", "!help")), slackCommandHelp)
   assert.match((await send(reply("1700.103", "!model", "U2")))!, /model `anthropic\/claude-fable-5`/)
-  assert.match((await send(reply("1700.104", "!model test/model-x")))!, /Only the session owner can change the agent or model/)
+  assert.match((await send(reply("1700.104", "!model test/model-x")))!, /Only the session owner can change the harness or model/)
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   assert.equal(await preferredModel(store, user.subject), "test/model-x")
@@ -3900,10 +3901,10 @@ test("the owner can switch the agent and the thread follows the linked session",
   const { starts, send, reply, store, turns } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
   assert.equal(source.harnessId, "claude-code")
-  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
-  assert.match((await send(reply("1700.102", "!agent warp", "U2")))!, /don’t know the agent `warp`/)
-  assert.match((await send(reply("1700.103", "!agent claude-code", "U2")))!, /Pick a different agent/)
-  assert.match((await send(reply("1700.104", "!agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.102", "!agent warp", "U2")))!, /don’t know the harness `warp`/)
+  assert.match((await send(reply("1700.103", "!agent claude-code", "U2")))!, /Pick a different harness/)
+  assert.match((await send(reply("1700.104", "!agent codex", "U2")))!, /Switching harnesses isn’t available here/)
   assert.match((await send(reply("1700.105", "!agent codex", "U3")))!, /Only the session owner/)
   turns.switchHarness = async params => {
     assert.equal(params.sessionId, source.id)
@@ -3931,9 +3932,9 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex agent is disabled by an administrator\. Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
-  assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex agent is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available agents: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator/)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
@@ -3942,14 +3943,14 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
 test("the owner saves, lists, applies and deletes agent × model profiles", async t => {
   const { send, reply, store, starts, turns, delivered, root } = await sharedThread(t)
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "!agent codex", "U2")))!, /Switching agents isn’t available here/)
+  assert.match((await send(reply("1700.101", "!agent codex", "U2")))!, /Switching harnesses isn’t available here/)
   assert.match((await send(reply("1700.102", "!profile save fast", "U3")))!, /Only the session owner/)
   assert.match((await send(reply("1700.103", "!profile save fast", "U2")))!, /Saved `fast` → Claude Code · `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "!profile", "U2")))!, /Now running Claude Code/)
@@ -3982,7 +3983,7 @@ test("!agent and !model render pickers whose staged choice applies on Save", asy
   const { send, reply, store, starts, turns, workspace, responses, delivered, root } = await sharedThread(t,
     async () => ["anthropic/claude-fable-5", "openai/gpt-5"].map(id => ({ id, provider: "litellm" })))
   const source = (await store.getSession(starts[0].sessionId))!
-  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available agents: `claude-code`, `codex`/)
+  assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
   assert.equal(agentSelect.type, "external_select")
@@ -4061,7 +4062,7 @@ test("all opening pickers show the session link and first task instructions in S
 test("an opening !agent mention starts the session on that agent and model directly", async t => {
   const { send, store, starts } = await sharedThread(t)
   assert.match((await send(slackEvent("!agent warp", "channel", "U2", { ts: "1800.200" })))!,
-    /don’t know the agent `warp`/)
+    /don’t know the harness `warp`/)
   assert.equal((await store.listSessions()).length, 1)
   const opened = await send(slackEvent("!agent codex test/model-y", "channel", "U2", { ts: "1800.201" }))
   assert.match(opened!, /Started a session running Codex with model `test\/model-y`/)
@@ -4404,7 +4405,7 @@ test("Slack Haiku shorthand selects the newest concrete model on the current pro
   t.after(() => app.close())
   const sourceId = starts[0].sessionId
   await signedEvent(app, reply("1700.201", "switch to haiku", "U3", "message"))
-  assert.equal(delivered.at(-1)?.text, "Only the session owner can change the agent or model.")
+  assert.equal(delivered.at(-1)?.text, "Only the session owner can change the harness or model.")
   await signedEvent(app, reply("1700.202", "switch to sonnet", "U2"))
   assert.equal(delivered.at(-1)?.text, "I couldn’t find model `sonnet` in your catalog.")
   await signedEvent(app, reply("1700.203", "switch to haiku", "U2"))
