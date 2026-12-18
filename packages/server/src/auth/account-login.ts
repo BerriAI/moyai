@@ -131,9 +131,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
-    const password = await this.passwordAccount(userId, revision)
+    // Validate and dispatch against one gateway snapshot, even if the admin
+    // switches authentication methods while the account is being loaded.
+    const connection = await this.gateway?.current()
+    const password = await this.passwordAccount(userId, revision, "request", connection)
     if (this.gateway) {
-      const connection = await this.gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
       if (connection.method === "personal-key") {
         if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
@@ -207,11 +209,14 @@ export class AccountLogin implements DelegatedGatewayLogin {
     if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
 
-  private async passwordAccount(userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request") {
+  private async passwordAccount(
+    userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request",
+    snapshot?: Awaited<ReturnType<GatewaySettings["current"]>>,
+  ) {
     const user = await this.store.getUser(userId)
     if (!user?.passwordHash) return null
     const accountRevision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
-    const connection = scope === "sender" ? undefined : await this.gateway?.current()
+    const connection = scope === "sender" ? undefined : snapshot !== undefined ? snapshot : await this.gateway?.current()
     const personal = connection?.method === "personal-key" ? await this.gateway?.personal(userId, connection) : null
     const gatewayRevision = personal ? connection!.revision + ":" + personal.revision : connection?.revision
     const revision = gatewayRevision ? `${accountRevision}:${gatewayRevision}` : accountRevision
