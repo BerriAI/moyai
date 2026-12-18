@@ -39,6 +39,7 @@ let mcp, mcpId
 let approval
 let codexModels = []
 let codexProvider
+let geminiAuthenticated = false
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -73,7 +74,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
-    reply({ protocolVersion: 1, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
+    const authMethods = process.env.ACP_TEST_GEMINI === "1" ? [{ id: "gemini-api-key", name: "Gemini API key" }] : undefined
+    reply({ protocolVersion: 1, authMethods, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
@@ -82,6 +84,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
       mcpCapabilities: { http: true },
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
+  } else if (method === "authenticate" && process.env.ACP_TEST_GEMINI === "1") {
+    geminiAuthenticated = params.methodId === "gemini-api-key" && Boolean(process.env.GEMINI_API_KEY)
+    reply({})
   } else if (method === "providers/set") {
     codexProvider = params
     const models = await fetch(params.baseUrl + "/models", { headers: params.headers })
@@ -101,6 +106,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
+    if (process.env.ACP_TEST_GEMINI === "1" && !geminiAuthenticated) {
+      send({ id, error: { code: -32000, message: "Authentication required" } })
+      return
+    }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
@@ -289,6 +298,17 @@ createInterface({ input: process.stdin }).on("line", async line => {
       })
       if (!response.ok) {
         send({ id, error: { code: -32603, message: "Gateway request failed" } })
+        return
+      }
+      await response.text()
+    }
+    if (text === "native Gemini request") {
+      const response = await fetch(process.env.GOOGLE_GEMINI_BASE_URL + "/v1beta/models/native-model:streamGenerateContent?alt=sse", {
+        method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ping" }] }] }),
+      })
+      if (!response.ok || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        send({ id, error: { code: -32603, message: "Native Gemini request failed" } })
         return
       }
       await response.text()
@@ -537,6 +557,36 @@ describe("ACP process reuse", () => {
     }
     assert.fail(`ACP process ${pid} did not exit`)
   }
+
+  it("authenticates Antigravity and relays native Gemini streaming for the selected model", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "antigravity")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const calls: Array<{ url: string | undefined; authorized: boolean; clientKey: boolean }> = []
+    const req = request()
+    const gateway = createServer((request, response) => {
+      calls.push({
+        url: request.url, authorized: request.headers.authorization === "Bearer " + req.gatewayApiKey,
+        clientKey: "x-goog-api-key" in request.headers,
+      })
+      request.resume()
+      response.writeHead(200, { "content-type": "text/event-stream" }).end("data: {}\n\n")
+    })
+    await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
+    t.after(() => { gateway.closeAllConnections(); gateway.close() })
+    await turn(bridge, {
+      ...req, harness, modelId: "gemini-4-neon", prompt: "native Gemini request",
+      gatewayBaseUrl: `http://127.0.0.1:${(gateway.address() as { port: number }).port}/api/internal/gateway/v1`,
+      env: { ...req.env, ACP_TEST_GEMINI: "1" },
+    })
+    assert.deepEqual(calls, [{
+      url: "/api/internal/gateway/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+      authorized: true, clientKey: false,
+    }])
+  })
 
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
@@ -3321,6 +3371,7 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Capture a screenshot or screen recording of the verified surface with Computer capture and attach it to your final reply/)
     assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
     assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
     assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)

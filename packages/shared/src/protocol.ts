@@ -31,6 +31,7 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-session-id": z.string().optional(),
   "x-litellm-tags": z.string().optional(),
   "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
@@ -62,12 +63,15 @@ export const imageFailureReasons = {
   transport: "Moyai could not complete the image request to LiteLLM.",
 } as const
 
+export const MAX_IMAGE_REFERENCES = 16
+const encodedImage = z.string().min(1).max(GATEWAY_REQUEST_BYTES)
+
 export const ImageRequestSchema = z.object({
   prompt: z.string().trim().min(1),
   image_model: z.string().trim().min(1).optional(),
   quality: z.enum(["low", "medium", "high"]).optional(),
   // Only the runner reads workspace paths. The relay never fetches a URL.
-  referenceBase64: z.string().min(1).max(GATEWAY_REQUEST_BYTES).optional(),
+  referenceBase64: z.union([encodedImage, z.array(encodedImage).min(1).max(MAX_IMAGE_REFERENCES)]).optional(),
 }).strict()
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
@@ -102,6 +106,8 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
+  workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),

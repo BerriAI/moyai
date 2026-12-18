@@ -495,6 +495,7 @@ function relaySpawnEnvironment(
 ): NodeJS.ProcessEnv {
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
     gateway.slice(0, -3), "<RUNNER_RELAY>", true)
+  if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
   if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
     env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
   }
@@ -1383,11 +1384,12 @@ export class AcpBridge {
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
         const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
+        const isAntigravity = req.harness.command === "agy"
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
         const isHermes = req.harness.command === "hermes"
-        const useGatewayRelay = Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
+        const useGatewayRelay = isAntigravity || Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
           (moyaiGateway && (!turnScoped || isHermes))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
@@ -1801,6 +1803,7 @@ export class AcpBridge {
                   authorization: `Bearer ${req.gatewayApiKey}`,
                 },
                 codexCatalog: codexGatewayCatalog,
+                ...(isAntigravity && { geminiModel: req.modelId }),
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
               } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
               const refresh = req.gitHubRefresh
@@ -1848,7 +1851,9 @@ export class AcpBridge {
                 if (isCodex && caps.providers && !isOpenAiDirect) {
                   await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {}, useCodexCatalog)
                 } else {
-                  const auth = init?.authMethods?.find(m => ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
+                  const auth = init?.authMethods?.find(m => isAntigravity
+                    ? m.id === "gemini-api-key"
+                    : ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
                   if (auth && modelApiKey) {
                     await withRunnerSpan(
                       "moyai.runner.acp.authenticate",

@@ -1,10 +1,9 @@
-import { randomBytes } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
@@ -26,7 +25,6 @@ const BUILTIN_SKILLS = [
 const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
-  readonly token = randomBytes(32).toString("hex")
   private readonly done = new AbortController()
   private readonly directories = new Set<string>()
   private readonly loaded = new Map<string, Promise<string>>()
@@ -34,7 +32,7 @@ class TurnSkills {
   constructor(
     private readonly endpoint: string | undefined,
     private readonly credential: string | undefined,
-    readonly signal: AbortSignal,
+    private readonly signal: AbortSignal,
   ) {}
 
   private async request(body: object) {
@@ -144,59 +142,30 @@ function skillsMcp(turn: TurnSkills) {
 
 export function registerSkills(app: FastifyInstance, serverUrl?: string) {
   const relay = configuredRelay(serverUrl)
+  const mcp = registerTurnMcp(app, "/skills/mcp")
   let current: TurnSkills | undefined
-  app.post("/skills/mcp", async (request, reply) => {
-    if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
-      return reply.code(403).send()
-    }
-    const server = skillsMcp(current)
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try { await transport.handleRequest(request.raw, reply.raw, request.body) }
-    finally { await server.close() }
-  })
-
   return {
     async begin(req: RunnerTurnRequest, signal: AbortSignal) {
-      if (!req.skills) {
-        if (!req.orchestration) return
-        const turn = new TurnSkills(undefined, undefined, signal)
-        current = turn
-        const address = app.server.address()
-        return {
-          prompt: req.prompt,
-          skillServer: address && typeof address !== "string"
-            ? { url: `http://localhost:${address.port}/skills/mcp`, token: turn.token, instructions } : undefined,
-        }
+      const remote = relay && relay === configuredServer(req.gatewayBaseUrl) ? req.skills : undefined
+      if (!remote && req.skills?.selected.length) {
+        throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
       }
-      if (!relay || relay !== configuredServer(req.gatewayBaseUrl)) {
-        if (req.skills.selected.length) throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
-        if (!req.orchestration) return
-        const turn = new TurnSkills(undefined, undefined, signal)
-        current = turn
-        const address = app.server.address()
-        return {
-          prompt: req.prompt,
-          skillServer: address && typeof address !== "string"
-            ? { url: `http://localhost:${address.port}/skills/mcp`, token: turn.token, instructions } : undefined,
-        }
-      }
-      const turn = new TurnSkills(relay + "/skills", req.skills.token, signal)
+      if (!remote && !req.orchestration) return
+      const turn = new TurnSkills(remote ? relay + "/skills" : undefined, remote?.token, signal)
       current = turn
+      const endpoint = mcp.begin(signal, () => skillsMcp(turn))
       const selected = []
-      for (const skill of req.skills.selected) {
+      for (const skill of remote?.selected ?? []) {
         try { selected.push(await turn.load(skill)) }
         catch { throw new Error(`Couldn’t load /${skill.name}. Select it again or send without it.`) }
       }
-      const address = app.server.address()
       return {
         prompt: selected.length ? `${selected.join("\n\n")}\n\nUser request:\n${req.prompt}` : req.prompt,
-        skillServer: address && typeof address !== "string"
-          ? { url: `http://localhost:${address.port}/skills/mcp`, token: turn.token, instructions } : undefined,
+        skillServer: endpoint && { ...endpoint, instructions },
       }
     },
     async end() {
+      mcp.end()
       const turn = current
       current = undefined
       await turn?.close()

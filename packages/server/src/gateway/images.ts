@@ -150,16 +150,20 @@ export async function generateImage(
   }, access.revision)
   try {
     const { prompt, quality, image_model, referenceBase64 } = input
-    const reference = decodeRaster(referenceBase64)
-    if (referenceBase64 !== undefined && !reference) throw new ImageError(400, "invalid_reference")
-    const direct = await imageModel(request, chat, image_model, Boolean(reference)).catch(error => {
+    const sources = typeof referenceBase64 === "string" ? [referenceBase64] : referenceBase64 ?? []
+    const references = sources.map(base64 => {
+      const image = decodeRaster(base64)
+      if (!image) throw new ImageError(400, "invalid_reference")
+      return { ...image, base64 }
+    })
+    const direct = await imageModel(request, chat, image_model, references.length > 0).catch(error => {
       if (error instanceof SignInRequired || error instanceof ImageError) throw error
       if (error instanceof DOMException && error.name === "TimeoutError") throw new ImageError(504, "catalog_timeout")
       throw new ImageError(502, "catalog")
     })
     // Exactly one generation request. A refusal or timeout must not trigger
     // a second charge, a model switch, or a retry under a different account.
-    if (direct && reference) {
+    if (direct && references.length) {
       const form = new FormData()
       form.set("model", direct.id)
       if (!direct.inlineOnly) {
@@ -168,8 +172,12 @@ export async function generateImage(
       }
       form.set("prompt", prompt)
       if (quality) form.set("quality", quality)
-      const file = new Blob([reference.bytes], { type: "image/" + reference.format })
-      form.set("image", file, "reference." + reference.format)
+      const multiple = references.length > 1
+      for (const [index, reference] of references.entries()) {
+        const file = new Blob([reference.bytes], { type: "image/" + reference.format })
+        const name = multiple ? `reference-${index + 1}` : "reference"
+        form.append(multiple ? "image[]" : "image", file, `${name}.${reference.format}`)
+      }
       return await readImage(await request("/v1/images/edits", { method: "POST", body: form }), true)
     }
     // Some providers default to temporary URLs, while GPT Image always
@@ -177,9 +185,11 @@ export async function generateImage(
     // drops unsupported optional parameters before calling that provider.
     const body = direct ? { model: direct.id, prompt, quality, response_format: "b64_json", drop_params: true } : {
       model: chat, store: false,
-      input: reference ? [{ role: "user", content: [
+      input: references.length ? [{ role: "user", content: [
         { type: "input_text", text: prompt },
-        { type: "input_image", image_url: `data:image/${reference.format};base64,${referenceBase64}` },
+        ...references.map(({ format, base64 }) => ({
+          type: "input_image", image_url: `data:image/${format};base64,${base64}`,
+        })),
       ] }] : prompt,
       tools: [{ type: "image_generation", quality }],
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,

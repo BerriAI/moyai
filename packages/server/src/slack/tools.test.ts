@@ -718,6 +718,7 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /Skip progress updates/)
     assert.match(turn.workspaceInstructions ?? "", /Answer like a teammate/)
     assert.match(turn.prompt, /leave the reply blank/)
+    assert.match(turn.prompt, /attach the screenshot or recording directly with send_file/)
     assert.match(turn.workspaceInstructions ?? "", /Link long work instead of pasting it unless asked/)
     assert.match(turn.prompt, origin === "dm" ? /direct message/ : /shared thread/)
     await complete()
@@ -1499,6 +1500,20 @@ test("shared turns can post locally but cannot redirect to another channel or DM
   assert.equal(sends[0].text, "The @here example")
 })
 
+test("a teammate can select a tagged member channel but never a DM", async t => {
+  const { start, join, call, sends, store } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await join(runId)
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...source, senderId: "U3", ownerId: "U2", ts: "1700.125" }, text: "Cross-post this in <#C5> and DM <@U2>",
+  })
+  assert.ok((await call(1, "send_message", { channel: "U2", text: "Update" })).isError)
+  assert.ok((await call(2, "send_message", { channel: "C6", text: "Update" })).isError)
+  assert.equal((await call(3, "send_message", { channel: "C5", text: "Update" })).isError, undefined)
+  assert.deepEqual(sends.map(s => s.channel), ["C5"])
+})
+
 test("Slack DMs use active workspace user IDs, never another DM conversation ID", async t => {
   const { start, controls, call, sends } = await fixture(t)
   controls.question = "DM <@U3> the results and send me a copy"
@@ -1589,6 +1604,10 @@ for (const change of ["owner correction", "teammate steering"] as const) {
       await store.appendEvent(sessionId, runId, "user_message", { source, text: "Stop posting." })
     } else {
       await join(runId)
+      const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+      await store.appendEvent(sessionId, runId, "user_message", {
+        source: { ...source, senderId: "U3", ownerId: "U2", ts: "1700.125" }, text: "continue",
+      })
     }
     assert.deepEqual(await call(1, "send_message", message), sent)
     assert.ok((await call(1, "send_message", { ...message, text: "Changed." })).isError)
@@ -1673,14 +1692,21 @@ test("new conversations require owner and app membership in local channels", asy
   assert.deepEqual(sends, [])
 })
 
-for (const when of ["before send", "during lookup", "while claiming delivery"]) {
+test("a teammate who already joined does not block an owner-tagged cross-post", async t => {
+  const { start, call, join, controls, sends } = await fixture(t)
+  controls.question = "Post in <#C5>."
+  const { runId } = await start()
+  await join(runId)
+  assert.equal((await call(1, "send_message", { channel: "C5", text: "Update" })).isError, undefined)
+  assert.deepEqual(sends.map(s => s.channel), ["C5"])
+})
+
+for (const when of ["during lookup", "while claiming delivery"]) {
   test(`a teammate joining ${when} cannot redirect the owner's turn`, async t => {
     const { start, call, join, controls, sends, store } = await fixture(t)
     controls.question = "Post in <#C5>."
     const { runId } = await start()
-    if (when === "before send") {
-      await join(runId)
-    } else if (when === "during lookup") {
+    if (when === "during lookup") {
       controls.beforeMembers = async channel => {
         if (channel === "C5" && !controls.teammate) await join(runId)
       }
