@@ -129,6 +129,52 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   assert.equal((await probe(server.token)).statusCode, 403)
 })
 
+it("steers wait files away from /tmp before launch and explains how to recover from a refused path", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-workspace-"))
+  const outside = await mkdtemp(join(tmpdir(), "moyai-wait-tmp-job-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace)
+  const client = new Client({ name: "example", version: "1" })
+  t.after(async () => {
+    await client.close()
+    wait.end()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+    await rm(outside, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  const server = wait.begin(new AbortController().signal)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+
+  await writeFile(join(outside, "job.status"), "0")
+  const refused = await client.callTool({ name: "wait_for_task", arguments: { status_file: join(outside, "job.status") } })
+  assert.equal(refused.isError, true)
+  assert.ok(Array.isArray(refused.content))
+  assert.equal(refused.content[0].type, "text")
+  const message = String(refused.content[0].text)
+  assert.ok(message.includes(workspace), message)
+  assert.match(message, /do not relaunch/i)
+
+  for (const command of ["claude-code-acp", "codex-acp"]) {
+    const instructions = backgroundWaitInstructions(command, workspace)
+    assert.ok(instructions.includes(workspace))
+    assert.match(instructions, /not .*\/tmp/)
+  }
+  const [tool] = (await client.listTools()).tools
+  assert.ok(tool.description)
+  assert.ok(tool.description.includes(workspace))
+  assert.match(tool.description, /not .*\/tmp/)
+
+  await writeFile(join(workspace, "job.status"), "0")
+  const accepted = await client.callTool({ name: "wait_for_task", arguments: { status_file: join(workspace, "job.status") } })
+  assert.notEqual(accepted.isError, true)
+  assert.ok(Array.isArray(accepted.content))
+  assert.equal(accepted.content[0].type, "text")
+  assert.equal(JSON.parse(String(accepted.content[0].text)).exitCode, 0)
+})
+
 it("keeps the Codex launch recipe alive until the status file is written, generic recipe elsewhere", async t => {
   for (const command of ["claude-code-acp", "claude-agent-acp", "hermes", "custom-adapter"]) {
     assert.equal(backgroundWaitInstructions(command), BACKGROUND_WAIT_INSTRUCTIONS)

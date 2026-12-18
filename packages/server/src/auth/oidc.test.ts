@@ -1,11 +1,17 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
+import { SkillsHub } from "../gateway/skills.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SlackTools } from "../slack/access.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
@@ -1227,9 +1233,179 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
   })
 })
 
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-password"] as const) it(
+  mode.startsWith("slack")
+    ? `preserves the sender revision for a queued ${mode} turn`
+    : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
+    : `dispatches a queued ${mode === "first" ? "first browser prompt" : "web follow-up"} after the same OIDC account signs in again${mode === "skill" ? " with a selected skill" : ""}`,
+  { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const settings = new GatewaySettings(config, store)
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: "service-account", revision: "gateway-revision" }))
+  const accountLogin = new AccountLogin(config, store, {
+    startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+  }, settings)
+  const gateway = new LiteLLMGateway(config, accountLogin)
+  const fromSlack = mode.startsWith("slack")
+  const withSkill = mode === "skill" || mode === "skill-slack"
+  const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
+  const installation = "installation"
+  const senderKey = `slack:sender:${installation}:${sender.senderId}`
+  const messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, {} as never, accountLogin.senderLogin)
+  const slack = new SlackTools(store, testSecret, {
+    current: async () => ({ botToken: "test-value", installation, workspaceId: "workspace", botUserId: "bot" }),
+    threadFor: async () => fromSlack ? { ...sender, installation } : undefined,
+    messages,
+  } as never)
+  const sandboxEndpoint = "http://runner.test"
+  const orchestrator = new SessionOrchestrator(config, store, {
+    allocate: async () => ({ sandboxId: "oidc-queued-sandbox", endpoint: sandboxEndpoint, fromWarmPool: true, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }, {} as never, gateway, undefined, slack.forTurn)
+  const key = makeKeyPair("ES256", "queued-turn")
+  let nonce = ""
+  let submitted = false
+  let slackGranted = false
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+    if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+    if (url === `${idpIssuer}/oauth2/token`) {
+      return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+    }
+    if (url === `${gatewayUrl}/skill-hub/skills/example`) {
+      return Response.json({
+        id: "skill-id", name: "example", version: "v1", visibility: "private",
+        content_url: "/skill-content", download_url: "/skill-download",
+      })
+    }
+    if (url === `${sandboxEndpoint}/turns`) {
+      submitted = true
+      slackGranted = Boolean(JSON.parse(String(init?.body)).slackToken)
+      return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+  const signIn = async () => {
+    const flow = await login.begin()
+    const params = new URL(flow.url).searchParams
+    nonce = params.get("nonce")!
+    return login.identify(await login.finish(flow.flow, params.get("state"), "code"))
+  }
+  const passwordUser = "queued-slack-password-user"
+  if (mode === "slack-password") {
+    await store.createUser({
+      id: passwordUser, email: "queued-slack@example.test", name: "Password User", role: "member",
+      teamId: null, passwordHash: "test-hash", disabled: false, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+  }
+  const userId = mode === "slack-password" ? passwordUser : (await signIn()).id
+  const { user, revision } = await accountLogin.account(userId)
+  const senderAccount = await accountLogin.senderLogin.account(userId, undefined, "sender")
+  const senderRevision = senderAccount.senderRevision ?? senderAccount.revision
+  if (mode === "slack-password") assert.notEqual(revision, senderRevision)
+  const session = await orchestrator.createSession({ userId })
+  try {
+    if (fromSlack || withSkill) {
+      const box = new SecretBox(config.sessionSecret)
+      await store.updateGatewayGrant(senderKey, async () => box.seal(senderKey, {
+        linkId: sender.linkId, account: { userId, teamId: user.teamId, revision: senderRevision },
+      }))
+    }
+    const prompt = withSkill ? "/example" : "Follow up"
+    const selection = withSkill ? await new SkillsHub(login).select(userId, prompt, [{
+      kind: "skill", start: 0, skill: { id: "skill-id", name: "example", version: "v1", updatedAt: null },
+    }]) : undefined
+    if (withSkill) assert.equal(selection?.loginRevision, revision)
+    const input = {
+      sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true,
+      mentions: selection?.mentions, loginRevision: selection?.loginRevision,
+    }
+    const started = fromSlack
+      ? await orchestrator.startTurn({ ...input, loginRevision: senderRevision, message: { text: prompt, source: sender } })
+      : mode === "first" ? await orchestrator.startTurn(input) : await orchestrator.startWebTurn(input)
+    assert.ok(started)
+    const { run } = started
+    assert.equal(run.status, "queued")
+    if (!fromSlack && mode !== "skill-slack") {
+      assert.equal((await signIn()).id, userId)
+      const currentRevision = (await login.account(userId)).revision
+      assert.notEqual(currentRevision, revision)
+      if (withSkill) assert.equal((await messages.linkedSender(installation, session))?.loginRevision, currentRevision)
+    }
+    await orchestrator.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+    const completed = await store.getRun(run.id)
+    assert.equal(completed?.status, "completed", completed?.error ?? undefined)
+    assert.equal(submitted, true)
+    assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    if (mode === "skill") {
+      await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
+    }
+  } finally {
+    await store.deleteSession(session.id)
+    await store.updateGatewayGrant(senderKey, async () => null)
+    await store.updateGatewayGrant(userId, async () => null)
+    if (mode === "slack-password") await store.deleteUser(userId)
+  }
+})
+
+it("rejects unusable or different OIDC grants at queued dispatch with bounded diagnostics", async t => {
+  const store = new MemoryStore()
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const userId = "queued-user"
+  const purpose = `oidc-grant:${userId}`
+  const grant = {
+    user: { id: userId, subject: "account-subject", teamId: "team", email: "queued@example.test" },
+    sub: "verified-subject",
+    revision: "original-revision",
+    expires: Date.now() + 60_000,
+    tokens: { renewAt: Date.now() + 60_000 },
+  }
+  await store.updateGatewayGrant(userId, async () => login.seal(purpose, grant))
+  const { queuedRevision } = await login.account(userId, undefined, "queue")
+  assert.ok(queuedRevision)
+  const otherIssuer = new OidcLogin({ ...oidcWithGatewayConfig, issuer: "https://other-idp.example.test" }, store)
+  const replacement = { ...grant, revision: "replacement-revision" }
+  const exporter = new InMemorySpanExporter()
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  t.after(() => tracer.shutdown())
+  const warn = t.mock.method(console, "warn", () => {})
+  let span = tracer.getTracer("test").startSpan("dispatch")
+  t.mock.method(trace, "getActiveSpan", () => span)
+  const cases = [
+    { login, saved: null, reason: "grant_missing" },
+    { login, saved: { ...replacement, sub: "different-subject" }, reason: "revision_mismatch_other_subject" },
+    { login: otherIssuer, saved: replacement, reason: "revision_mismatch_other_subject" },
+    { login, saved: { ...replacement, awaitingSignIn: true, tokens: null }, reason: "grant_needs_sign_in" },
+    { login, saved: { ...replacement, tokens: null }, reason: "grant_unusable" },
+    { login, saved: { ...replacement, tokens: { renewAt: 0 } }, reason: "no_refresh_token" },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    await store.updateGatewayGrant(userId, async () => entry.saved && entry.login.seal(purpose, entry.saved))
+    await assert.rejects(entry.login.account(userId, queuedRevision, "task"), SignInRequired)
+    assert.deepEqual(warn.mock.calls[index]?.arguments, ["OIDC grant rejected", { reason: entry.reason }])
+    span.end()
+    assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, { "moyai.oidc.grant_rejection_reason": entry.reason })
+    if (index + 1 < cases.length) span = tracer.getTracer("test").startSpan("dispatch")
+  }
+  assert.equal(warn.mock.callCount(), cases.length)
+})
+
 describe("OIDC recovery during a running turn", () => {
   for (const mode of [
-    "silent", "expired", "rejected", "opaque", "outage", "new-login",
+    "silent", "expired", "gemini-expired", "pending-approval", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
@@ -1240,6 +1416,9 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
+      const gemini = mode === "gemini-expired"
+      const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+      const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1257,11 +1436,11 @@ describe("OIDC recovery during a running turn", () => {
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
         if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
-        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        assert.equal(url, gatewayUrl + (gemini ? geminiOperation : "/v1/messages"))
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
-        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+        return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
       const server = await serverWithSso(accountsConfig)
       t.after(() => server.close())
@@ -1288,14 +1467,22 @@ describe("OIDC recovery during a running turn", () => {
       const session = await server.orchestrator.createSession({ userId: user.id })
       const run = await store.createRun({
         id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        harnessId: gemini ? "antigravity" : session.harnessId, modelId: gemini ? "gemini-4-neon" : session.modelId,
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
       const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      if (mode === "pending-approval") {
+        await store.createApproval({
+          id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
+          input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+        })
+        assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
+      }
       const post = () => app.inject({
-        method: "POST", url: "/api/internal/gateway/v1/messages",
+        method: "POST", url: "/api/internal/gateway" + (gemini ? geminiOperation : "/v1/messages"),
         headers: { "x-api-key": access.gatewayApiKey },
-        payload: { model: session.modelId, stream: true, messages: [] },
+        payload: gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
       if (mode === "new-login") await signIn(cookie)
       else if (mode !== "upstream-401") now += 601_000
@@ -1308,8 +1495,8 @@ describe("OIDC recovery during a running turn", () => {
         return event
       })
       const result = post().then(response => response)
-      if (["expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
-        await waiting
+      if (["expired", "gemini-expired", "pending-approval", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+        await Promise.race([waiting, result.then(response => assert.fail(`Expected sign-in pause, got HTTP ${response.statusCode}`))])
         assert.equal(requests, 0)
         await assert.rejects(oidc.identify(cookie), SignInRequired)
         if (mode === "logout") await oidc.logout(cookie)
@@ -1339,8 +1526,10 @@ describe("OIDC recovery during a running turn", () => {
         return
       }
       assert.equal(response.statusCode, 200)
-      assert.match(response.body, /data: done/)
+      if (gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+      else assert.match(response.body, /data: done/)
       assert.equal(requests, 1)
+      if (mode === "pending-approval") assert.equal((await store.getApproval("pending-edit"))?.status, "pending")
       if (mode !== "new-login" && mode !== "silent") {
         const events = await store.listEvents(session.id)
         assert.deepEqual(events.map(event => event.payload.code).filter(Boolean),

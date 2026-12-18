@@ -131,10 +131,10 @@ const ConfigSchema = z.object({
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
   openSandboxRequireRunnerSandboxId: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
-  openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
-  openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
-  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
-  openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  openSandboxWarmPoolMin: z.coerce.number().int().min(0).default(2),
+  openSandboxWarmPoolMax: z.coerce.number().int().min(0).default(10),
+  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).default(3),
+  openSandboxReadyReserve: z.coerce.number().int().min(17).optional(),
   // queue keeps a durable caller's overflowing turn parked as queued until a
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
@@ -294,7 +294,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
     openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
-      || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
+      || (!warmPoolMin && legacyWarmPoolSize && (legacyWarmPoolSize === "0" || Number(legacyWarmPoolSize) > 10)
+        ? legacyWarmPoolSize : undefined),
     openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
