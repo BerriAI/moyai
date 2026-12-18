@@ -112,6 +112,10 @@ describe("accounts, roles and settings", () => {
     const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
+    await call("PUT", "/api/me/model-preference", ada, { accountId: adaId, modelId: "openai/gpt-5" })
+    // A page loaded for someone else must not save its pick on this account.
+    assert.equal((await call("PUT", "/api/me/model-preference", ada, { accountId: "other", modelId: "x/y" })).statusCode, 409)
+    assert.equal((await call("GET", "/api/me", ada)).json().preferredModelId, "openai/gpt-5")
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)
@@ -584,6 +588,13 @@ describe("accounts, roles and settings", () => {
     const browserFacing = { MOYAI_PUBLIC_URL: publicUrl, MOYAI_SESSION_SECRET: sessionSecret }
     assert.throws(() => loadConfig({ ...browserFacing, MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: legacyHttpGateway }), /HTTPS URL or HTTP loopback/)
     assert.throws(() => new GatewayLogin({ ...bootstrapped, litellmApiBase: legacyHttpGateway + "/v1" }, new MemoryStore()), /HTTPS URL or HTTP loopback/)
+  })
+
+  it("exposes gateway connector URLs through the account login wrapper", () => {
+    const login = new AccountLogin(config, new MemoryStore(), { startPath: "", callbackPath: "", current: async () => null })
+    assert.equal(login.mcpDashboardUrl, gatewayUrl + "/ui/mcp-servers")
+    assert.equal(login.mcpConnectUrl, gatewayUrl + "/ui/connect")
+    assert.equal(login.gatewayUiRoot, gatewayUrl)
   })
 
   it("keeps password sender links active across gateway changes without accepting stale run credentials", async () => {

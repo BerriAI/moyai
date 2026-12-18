@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { withModelRenewal } from "./model-renewal.js"
+import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
@@ -9,6 +9,7 @@ import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GAT
 import type { AccountLogin } from "../auth/account-login.js"
 import { scriptInput, scriptModels } from "../gateway/script-models.js"
 import { generateImage, ImageError } from "../gateway/images.js"
+import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
@@ -27,69 +28,9 @@ interface RunAccess extends LoginRef {
 
 const imagesPath = "/v1/images/generations"
 const skillsPath = "/v1/skills"
+const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
-const MAX_UPSTREAM_ERROR_BYTES = 4096
-const MAX_ERROR_MESSAGE_CHARS = 300
-
-async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
-  if (!body) return ""
-  const reader = body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (total < limit) {
-      const { value, done } = await reader.read()
-      if (done || !value) break
-      const remaining = limit - total
-      chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value)
-      total += value.byteLength
-    }
-  } catch {
-    // Ignore read errors on upstream error bodies.
-  } finally {
-    await reader.cancel().catch(() => {})
-  }
-  return Buffer.concat(chunks).toString("utf8")
-}
-
-function sanitizeGatewayError(raw: string): { type?: string; message?: string } {
-  let type: string | undefined
-  let message: string | undefined
-  const trimmed = raw.trim()
-  if (!trimmed) return {}
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>
-    const err = parsed.error
-    if (err && typeof err === "object" && !Array.isArray(err)) {
-      const rec = err as Record<string, unknown>
-      if (typeof rec.type === "string" && /^[a-z0-9_.-]{1,64}$/i.test(rec.type)) type = rec.type
-      if (typeof rec.message === "string") message = rec.message
-    } else if (typeof err === "string") {
-      message = err
-    } else if (typeof parsed.message === "string") {
-      message = parsed.message
-    } else if (typeof parsed.detail === "string") {
-      message = parsed.detail
-    }
-  } catch {
-    message = trimmed
-  }
-  if (!message) return { type }
-  const firstLine = message
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean) ?? ""
-  const cleaned = firstLine
-    .replace(/(Bearer\s+\S+|Basic\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:"?(?:api[_-]?key|token|secret|password)"?)\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+))/gi, "[REDACTED]")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .trim()
-  if (!cleaned) return { type }
-  return {
-    type,
-    message: cleaned.length > MAX_ERROR_MESSAGE_CHARS ? `${cleaned.slice(0, MAX_ERROR_MESSAGE_CHARS - 1)}…` : cleaned,
-  }
-}
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
@@ -196,7 +137,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     scripts.addContentTypeParser<Buffer>("multipart/form-data", { parseAs: "buffer" }, (_request, body, done) => done(null, body))
     for (const endpoint of SCRIPT_GATEWAY_PATHS) register(scripts, `/v1/${endpoint}`, true)
   })
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, imagesPath, geminiPath]) {
     register(app, path, false)
   }
 
@@ -204,11 +145,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     const route = script ? `/scripts${path}` : path
     const catalog = path === "/v1/models"
     const mcp = path === "/mcp"
+    const gemini = path === geminiPath
+    const modelRelay = !mcp && route !== skillsPath && route !== imagesPath
     routes.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${route}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
+        if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
+          return reply.code(404).send({ error: "Unknown Gemini operation." })
+        }
         const authorization = request.headers.authorization
         const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
         const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(route), token)
@@ -225,9 +171,21 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const session = run && await store.getSession(run.sessionId)
         // An adapter may close its own MCP session just after the turn completes.
         const closing = mcp && request.method === "DELETE"
-        if (!run || !session || (run.status !== "running" && !closing) || session.userId !== access.userId
-          || run.writerEpoch !== session.writerEpoch || run.sandboxId !== session.sandboxId) {
+        const refuseInactive = (reason: string) => {
+          trace.getActiveSpan()?.setAttribute("moyai.gateway.rejection_reason", reason)
+          console.warn(`[moyai-gateway] inactive run refused run=${access.runId} path=${path} reason=${reason}`)
           return reply.code(403).send({ error: "This run is no longer active." })
+        }
+        if (!run) return refuseInactive("run_missing")
+        if (!session) return refuseInactive("session_missing")
+        if (!closing && !(modelRelay ? isActiveRelayRun(run) : run.status === "running")) {
+          return refuseInactive("run_not_active")
+        }
+        if (session.userId !== access.userId) return refuseInactive("user_mismatch")
+        if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
+        if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")
+        if (gemini && run.harnessId !== "antigravity") {
+          return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
 
         if (script && (access.teamId !== session.teamId || session.status === "archived" ||
@@ -311,7 +269,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {
-          if ((request.body as { stream?: unknown } | undefined)?.stream !== true) return
+          if (!gemini && (request.body as { stream?: unknown } | undefined)?.stream !== true) return
           if (!reply.raw.headersSent) {
             reply.hijack()
             reply.raw.writeHead(200, {
@@ -412,15 +370,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               : await gateway.modelPolicy(modelId, access.userId, revision)
             if (script) await checkOwner() // Discovery can outlast the turn.
             abort.signal.throwIfAborted()
+            const upstream = gemini ? `/v1beta/models/${encodeURIComponent(run.modelId)}:streamGenerateContent?alt=sse` : path
             let body: string | FormData
             if (requested?.input instanceof FormData) {
               body = requested.input
             } else {
               headers.set("content-type", "application/json")
-              body = JSON.stringify(applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
+              body = JSON.stringify(gemini
+                ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
+                : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
-            return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, path, init, revision)
+            return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision)
           })
           let response: Response
           if (mcp) {
@@ -438,7 +399,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
-            const rawError = response.ok ? "" : await readBoundedText(response.body, MAX_UPSTREAM_ERROR_BYTES)
+            const rawError = response.ok ? "" : await readGatewayErrorText(response.body)
             if (response.ok) await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status

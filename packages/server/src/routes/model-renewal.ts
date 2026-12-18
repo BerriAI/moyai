@@ -7,6 +7,10 @@ interface ModelAccess extends LoginRef {
   runRevision?: string
 }
 
+export function isActiveRelayRun(run: Run | null): run is Run {
+  return !!run && !run.finishedAt && (run.status === "running" || run.status === "waiting_approval")
+}
+
 // Only retry failures from the local sign-in check, before forwarding the
 // request. A gateway response, stream failure or network error is final.
 export async function withModelRenewal<T>(
@@ -25,7 +29,7 @@ export async function withModelRenewal<T>(
   const checkOwner = async () => {
     signal.throwIfAborted()
     const [live, owner] = await Promise.all([store.getRun(run.id), store.getSession(session.id)])
-    if (expires <= Date.now() || live?.status !== "running" || live.sessionId !== session.id ||
+    if (expires <= Date.now() || !isActiveRelayRun(live) || live.sessionId !== session.id ||
         owner?.userId !== access.userId || owner.teamId !== session.teamId || owner.status === "archived" ||
         live.writerEpoch !== run.writerEpoch || owner.writerEpoch !== run.writerEpoch ||
         live.sandboxId !== run.sandboxId || owner.sandboxId !== run.sandboxId) {

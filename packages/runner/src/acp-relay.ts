@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto"
+import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -9,7 +10,12 @@ import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
 type Endpoint = { url: string; headers: Record<string, string> }
-type Gateway = Endpoint & { scriptToken?: string; codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
+type Gateway = Endpoint & {
+  scriptToken?: string
+  codexCatalog?: boolean
+  geminiModel?: string
+  modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy }
+}
 type Route = {
   initialize?: string
   initialized?: string
@@ -26,6 +32,7 @@ type ActiveTurn = {
   onActivity?: () => void
   discoveryOnly?: boolean
   lastGatewayError?: GatewayError
+  modelGate?: { holds: number; ready: AbortController }
 }
 
 async function* tapStream(
@@ -143,6 +150,21 @@ export class AcpRelaySession {
     if (this.active) this.active.traceHeaders = headers
   }
 
+  holdModelRequests(): (() => void) | undefined {
+    const turn = this.active
+    if (!turn?.gateway) return
+    const gate = turn.modelGate ??= { holds: 0, ready: new AbortController() }
+    gate.holds++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--gate.holds !== 0) return
+      turn.modelGate = undefined
+      gate.ready.abort()
+    }
+  }
+
   extendDiscovery(servers: HttpMcp[]): boolean {
     const turn = this.active
     if (!turn?.discoveryOnly || turn.signal.aborted || servers.some(server => turn.mcp.has(server.name))) return false
@@ -246,9 +268,11 @@ export class AcpRelaySession {
       return
     }
     const method = request.method ?? ""
-    const model = path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
+    const geminiModel = method === "POST" && /^gateway\/v1beta\/models\/[\w.-]+:streamGenerateContent$/.test(path)
+      ? turn.gateway?.geminiModel : undefined
+    const model = geminiModel ? "gemini/streamGenerateContent" : path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
     const name = path.startsWith("mcp/") ? path.slice("mcp/".length) : ""
-    const endpoint = model && modelPaths.get(model) === method ? turn.gateway : name ? turn.mcp.get(name) : undefined
+    const endpoint = geminiModel || (model && modelPaths.get(model) === method) ? turn.gateway : name ? turn.mcp.get(name) : undefined
     if (!endpoint || (name && !["GET", "POST", "DELETE"].includes(method))) {
       reply.writeHead(404).end()
       return
@@ -299,17 +323,25 @@ export class AcpRelaySession {
       }
     }
     const metadata = model ? turn.gateway?.modelMetadata : undefined
-    if (metadata?.policy && method === "POST" && model !== "messages/count_tokens") {
+    if (geminiModel || (metadata?.policy && method === "POST" && model !== "messages/count_tokens")) {
       data = await requestBody(request)
       try {
         const body = JSON.parse(data) as Record<string, unknown> | null
-        if (body?.model === metadata.selected) data = JSON.stringify(applyModelPolicy(model, body, metadata.policy))
+        if (body && typeof body === "object" && !Array.isArray(body) && (geminiModel || body.model === metadata?.selected)) {
+          data = JSON.stringify(applyModelPolicy(model, body, metadata?.policy))
+        }
       } catch {
         // Let the gateway handle an invalid request as it does without metadata.
       }
     }
+    while (model && method === "POST" && turn.modelGate) {
+      await once(turn.modelGate.ready.signal, "abort", { signal })
+    }
     signal.throwIfAborted()
-    const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
+    const upstream = geminiModel
+      ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
+      : model ? endpoint.url + "/" + model : endpoint.url
+    const response = await fetch(upstream, {
       method, headers, signal, redirect: "error",
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),

@@ -73,6 +73,43 @@ function modelCapabilities(body: unknown) {
   return models
 }
 
+/**
+ * Logo URL from a gateway MCP server's `mcp_info` metadata. The gateway's logo
+ * picker stores well-known logos as gateway-relative paths
+ * ("/ui/assets/logos/slack.svg") and custom ones as absolute URLs, so relative
+ * values resolve against the gateway root. Registry metadata is arbitrary:
+ * anything that does not resolve to http(s) is dropped.
+ */
+function connectorLogoUrl(info: unknown, gatewayRoot?: string): string | undefined {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return
+  const raw = (info as Record<string, unknown>).logo_url
+  if (typeof raw !== "string" || !raw.trim()) return
+  try {
+    // A leading slash is gateway-relative, not host-relative: keep the gateway's
+    // path prefix (e.g. https://host/litellm) instead of resolving to the host root.
+    const url = raw.startsWith("/") && gatewayRoot
+      ? new URL(gatewayRoot + raw)
+      : new URL(raw, gatewayRoot ? gatewayRoot + "/" : undefined)
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Servers whose tools exist only after the user signs in on the gateway's connect page. */
+function requiresUserOAuth(rec: Record<string, unknown>): boolean {
+  return rec.auth_type === "oauth2" && rec.oauth2_flow === "authorization_code"
+}
+
+function userConnectionState(rec: Record<string, unknown>, id: string, connected: ReadonlySet<string> | null): "connected" | "needed" | undefined {
+  if (rec.is_byok === true) {
+    return rec.has_user_credential === true ? "connected" : rec.has_user_credential === false ? "needed" : undefined
+  }
+  // Without the credential list we cannot tell, so claim nothing.
+  if (requiresUserOAuth(rec)) return connected ? (connected.has(id) ? "connected" : "needed") : undefined
+  return undefined
+}
+
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
   if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
   const { chat: _, ...policy } = model
@@ -97,9 +134,22 @@ export class LiteLLMGateway {
   }
 
   async endpoints() {
-    if (!this.settings) return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl }
-    const connection = await this.settings.current()
-    return connection ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers" } : {}
+    if (this.settings) {
+      const connection = await this.settings.current()
+      return connection
+        ? { gatewayBaseUrl: connection.url + "/v1", dashboardUrl: connection.url + "/ui/mcp-servers", connectUrl: connection.url + "/ui/connect" }
+        : {}
+    }
+    // Key-based deployments often point at an in-cluster gateway address the
+    // browser cannot open, so only a sign-in or saved connection yields links.
+    return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl, connectUrl: this.login?.mcpConnectUrl }
+  }
+
+  /** Browser-facing gateway root, used to resolve gateway-relative connector logos. */
+  private async gatewayUiRoot(): Promise<string | undefined> {
+    if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
+    if (this.login) return this.login.gatewayUiRoot
+    return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
   }
 
   async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[]) {
@@ -329,24 +379,34 @@ export class LiteLLMGateway {
                 ? (raw as { data: unknown[] }).data
                 : null
             if (!items) continue
-            const servers = items
+            const parsed = items
               .map((item) => {
                 if (!item || typeof item !== "object" || Array.isArray(item)) return null
                 const rec = item as Record<string, unknown>
                 const id = String(rec.server_id ?? rec.id ?? rec.alias ?? rec.server_name ?? "")
                 const name = String(rec.alias ?? rec.server_name ?? rec.name ?? id)
                 if (!id) return null
-                return {
-                  id,
-                  name,
-                  ...(rec.url ? { url: String(rec.url) } : {}),
-                  ...(rec.transport ? { transport: String(rec.transport) } : {}),
-                  ...(rec.description ? { description: String(rec.description) } : {}),
-                } satisfies GatewayMcpServer
+                return { rec, id, name }
               })
-              .filter((x): x is GatewayMcpServer => x !== null)
-            if (items.length > 0 && servers.length === 0) continue
-            return servers
+              .filter((x): x is { rec: Record<string, unknown>; id: string; name: string } => x !== null)
+            if (items.length > 0 && parsed.length === 0) continue
+            const connected = parsed.some(({ rec }) => requiresUserOAuth(rec))
+              ? await this.connectedServerIds(userId)
+              : null
+            const gatewayRoot = await this.gatewayUiRoot()
+            return parsed.map(({ rec, id, name }) => {
+              const logoUrl = connectorLogoUrl(rec.mcp_info, gatewayRoot)
+              const userConnection = userConnectionState(rec, id, connected)
+              return {
+                id,
+                name,
+                ...(rec.url ? { url: String(rec.url) } : {}),
+                ...(rec.transport ? { transport: String(rec.transport) } : {}),
+                ...(rec.description ? { description: String(rec.description) } : {}),
+                ...(logoUrl ? { logoUrl } : {}),
+                ...(userConnection ? { userConnection } : {}),
+              } satisfies GatewayMcpServer
+            })
           } catch (error) {
             if (error instanceof SignInRequired) throw error
             // Try the alternate endpoint without exposing gateway response details.
@@ -356,6 +416,32 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  /**
+   * Server ids this user has connected on the gateway (stored OAuth credentials).
+   * Null means the answer is unknown — older gateways lack the endpoint — which
+   * callers must treat as "make no claim", not "nothing is connected".
+   */
+  private async connectedServerIds(userId?: string): Promise<ReadonlySet<string> | null> {
+    for (const path of ["/v1/mcp/user-credentials", "/mcp/user-credentials"]) {
+      try {
+        const res = await this.catalog(userId, path)
+        if (!res.ok) continue
+        const raw = (await res.json()) as unknown
+        if (!Array.isArray(raw)) continue
+        const ids = new Set<string>()
+        for (const item of raw) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue
+          const rec = item as Record<string, unknown>
+          if (typeof rec.server_id === "string" && rec.has_credential !== false) ids.add(rec.server_id)
+        }
+        return ids
+      } catch {
+        // Connection status is supplemental; never let it break the listing.
+      }
+    }
+    return null
   }
 
   private fallbackModels(): ModelEntry[] {

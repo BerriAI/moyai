@@ -3,7 +3,7 @@ import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import { WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceMessages } from "../workspace/messages.js"
+import { ownerSignIn, WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceContext, type WorkspaceMessages } from "../workspace/messages.js"
 import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
 import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
@@ -182,13 +182,16 @@ export class SlackSteering {
   private async recordMention(
     request: SlackRequest, current?: Admission["current"],
     grant?: { owner: SenderProfile; sender: SenderProfile; permissionId: string },
-  ) {
+  ): Promise<boolean | "admission_blocked"> {
     const { installation, channel, threadTs, ts, isMention, command } = request
     if (!isMention || !threadTs || threadTs === ts) return true
     const id = key(installation, channel, threadTs)
-    let allowed = false
+    let allowed: boolean | "admission_blocked" = false
     await this.store.updateGatewayGrant(id, async (raw, tx) => {
-      if (await current?.(tx) === false) return raw
+      if (await current?.(tx) === false) {
+        allowed = "admission_blocked"
+        return raw
+      }
       const thread = this.box.open<Thread>(id, raw)
       if (!thread) return raw
       if (grant) {
@@ -206,7 +209,8 @@ export class SlackSteering {
     return allowed
   }
 
-  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"]): Promise<ConversationRoute | string | undefined> {
+  async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"],
+    onDecision?: WorkspaceContext["onDecision"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
     const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
@@ -222,7 +226,7 @@ export class SlackSteering {
       }
       return
     }
-    if (!isMention && ignoresReply(thread, ts)) return
+    if (!isMention && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
     if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
       await this.recordMention(request, current)
@@ -241,7 +245,7 @@ export class SlackSteering {
       if (isMention && (command || chatCommand)) {
         const canSteer = owner && permissionId
           && await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)
-          && await this.recordMention(request, current, { owner, sender, permissionId })
+          && await this.recordMention(request, current, { owner, sender, permissionId }) === true
         if (command?.action === "sleep") return canSteer ? undefined : denied
       }
     } catch (error) {
@@ -265,11 +269,15 @@ export class SlackSteering {
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return
       if (!owner && await this.messages.hasProfileBinding(installation, thread.owner.senderId)) {
-        return "The session owner needs to sign in to Moyai again."
+        onDecision?.("needs_sign_in", "notice_pending")
+        return ownerSignIn
       }
       return "The owner needs to reconnect this session."
     }
-    if (!permissionId) return isMention ? denied : undefined
+    if (!permissionId) {
+      onDecision?.("not_allowed_to_steer", isMention ? "notice_pending" : "ignored")
+      return isMention ? denied : undefined
+    }
     const source = { ownerId: owner.senderId, participantLinkId: sender.linkId, permissionId, threadTs }
     const participant = { ...source, channel, ts, senderId: sender.senderId, linkId: owner.linkId }
     return {

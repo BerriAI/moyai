@@ -24,6 +24,13 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("renders the advertised A2A base URL only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
+  assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
+  assert.match(renderDeployment(["a2a.advertisedBaseUrl=http://moyai.internal:8787"]),
+    /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
+})
+
 it("renders default and operator-configured gateway attribution", () => {
   assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
   assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
@@ -56,6 +63,12 @@ it("renders blueprint idle timeouts including zero", () => {
     renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
     /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
   )
+})
+
+it("makes immediate task sandbox release opt-in", () => {
+  assert.match(renderDeployment([]), /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "false"/)
+  assert.match(renderDeployment(["opensandbox.releaseTaskSandboxesAfterTurn=true"]),
+    /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "true"/)
 })
 
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
