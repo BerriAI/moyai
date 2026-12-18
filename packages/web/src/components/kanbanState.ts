@@ -1,4 +1,5 @@
 import type { Session, SessionFolder } from "@moyai/shared"
+import type { AppRoute } from "../appRoute"
 import { historyRows } from "./SessionHistory"
 
 export type KanbanColumnId = "in_progress" | "needs_approval" | "ready" | "failed" | "archived"
@@ -86,11 +87,17 @@ export function boardTasks(
   }))
 }
 
-export function resolveBoardScope(scope: BoardScope, folders: SessionFolder[]): BoardScope {
+export function resolveBoardScope(scope: BoardScope, folders: readonly Pick<SessionFolder, "id">[]): BoardScope {
   if (scope.kind === "project" && !folders.some(folder => folder.id === scope.folderId)) {
     return { kind: "view", view: "all" }
   }
   return scope
+}
+
+export function resolveBoardRoute(route: AppRoute, folders: readonly Pick<SessionFolder, "id">[] | undefined): AppRoute {
+  if (route.tab !== "board" || !folders) return route
+  const scope = resolveBoardScope(route.scope, folders)
+  return scope === route.scope ? route : { ...route, scope }
 }
 
 export function matchesBoardScope(task: KanbanTask, scope: BoardScope): boolean {

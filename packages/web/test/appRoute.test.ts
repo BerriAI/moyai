@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { appRouteUrl, consumePendingRoute, defaultRoute, parseAppRoute, readAppRoute, savePendingRoute, type AppRoute } from "../src/appRoute"
+import { appRouteUrl, consumePendingRoute, defaultRoute, parseAppRoute, readAppRoute, resolveSettingsSection, savePendingRoute, type AppRoute } from "../src/appRoute"
+import { resolveBoardRoute } from "../src/components/kanbanState"
 
 const base = "https://moyai.example.com"
 
@@ -66,8 +67,10 @@ test("OAuth returns choose settings and strip only consumed parameters", () => {
   for (const [path, isAdmin, canonical] of [
     ["/?github=connected", true, "/settings/github"],
     ["/?github_error=denied", false, "/settings/github"],
+    ["/?github=connected&slack_error=denied", true, "/settings/github"],
     ["/?slack=connected", true, "/settings/slack"],
-    ["/?slack_error=denied", true, "/settings/slack"],
+    ["/?slack_error=", true, "/settings/slack"],
+    ["/?slack_error=denied", true, "/settings/slack?slack_error=denied"],
     ["/?slack_error=denied", false, "/?slack_error=denied"],
     ["/sessions/bot.1/?bot_slack_error=cancelled#top", false, "/sessions/bot.1?bot_slack_error=cancelled#top"],
     ["/?local", true, "/?local="],
@@ -80,6 +83,30 @@ test("OAuth returns choose settings and strip only consumed parameters", () => {
   assert.deepEqual(readAppRoute(new URL("/?github_error=denied", base), false).github, { result: null, error: "denied" })
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), true).slackError, "denied")
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), false).slackError, null)
+})
+
+test("Slack OAuth errors survive a reload until settings handles them", () => {
+  const initial = new URL("/?slack_error=denied", base)
+  const { route, consumed } = readAppRoute(initial, true)
+  const reloaded = new URL(appRouteUrl(route, initial, consumed), base)
+  const restored = readAppRoute(reloaded, true)
+  assert.deepEqual(restored.route, { tab: "settings", section: "slack" })
+  assert.equal(restored.slackError, "denied")
+  assert.equal(appRouteUrl(restored.route, reloaded, ["slack_error"]), "/settings/slack")
+})
+
+test("a missing board project canonicalizes only after folders load and keeps filters", () => {
+  const route = parseAppRoute("/board", "?project=42&q=triage&agent=codex")
+  assert.equal(resolveBoardRoute(route, undefined), route)
+  assert.equal(resolveBoardRoute(route, [{ id: "42" }]), route)
+  assert.equal(appRouteUrl(resolveBoardRoute(route, [])), "/board?q=triage&agent=codex")
+  assert.equal(appRouteUrl(resolveBoardRoute(route, [{ id: "other" }])), "/board?q=triage&agent=codex")
+})
+
+test("known settings sections fall back to profile when hidden for this account", () => {
+  assert.equal(resolveSettingsSection("harnesses", ["profile", "harnesses"]), "harnesses")
+  assert.equal(resolveSettingsSection("harnesses", ["profile", "usage"]), "profile")
+  assert.equal(resolveSettingsSection("harnesses", []), "profile")
 })
 
 test("SSO round-trips the whole app route and consumes it only once", () => {

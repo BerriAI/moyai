@@ -15,7 +15,7 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
-import type { SettingsSection } from "../appRoute"
+import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
@@ -24,7 +24,7 @@ const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -37,6 +37,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   onCollapse: () => void
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
+  onReplaceSection: (section: SettingsSection) => void
   githubReturn: { result: string | null; error: string | null }
   onGitHubReturnHandled: () => void
   slackError: string | null
@@ -66,7 +67,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
-  const active = visible.includes(section) ? section : "profile"
+  const active = resolveSettingsSection(section, visible)
+  React.useLayoutEffect(() => {
+    if (active !== section) onReplaceSection(active)
+  }, [active, onReplaceSection, section])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>

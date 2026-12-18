@@ -10,7 +10,7 @@ import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
-import type { BoardScope } from "./components/kanbanState"
+import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { SkillsPanel } from "./components/Skills"
@@ -30,6 +30,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { appRouteUrl, defaultRoute, readAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./appRoute"
+import { EmptyState, PanelHeader } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -43,6 +44,7 @@ const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 const defaultBoardScope: BoardScope = { kind: "view", view: "all" }
+const emptyFolders: SessionFolder[] = []
 
 function replaceRouteUrl(url: string) {
   if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
@@ -62,7 +64,13 @@ function App({ account, onAccountChange }: {
   const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
   const [githubReturn, setGitHubReturn] = React.useState(initialRoute.github)
   const [slackError, setSlackError] = React.useState(initialRoute.slackError)
-  const clearSlackError = React.useCallback(() => setSlackError(null), [])
+  const clearSlackError = React.useCallback(() => {
+    const current = routeRef.current
+    if (current.tab === "settings" && current.section === "slack") {
+      replaceRouteUrl(appRouteUrl(current, location, ["slack_error"]))
+    }
+    setSlackError(null)
+  }, [])
   const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
@@ -70,7 +78,8 @@ function App({ account, onAccountChange }: {
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
-  const [folders, setFolders] = React.useState<SessionFolder[]>([])
+  const [loadedFolders, setFolders] = React.useState<SessionFolder[]>()
+  const folders = loadedFolders ?? emptyFolders
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -223,8 +232,14 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useLayoutEffect(() => {
-    replaceRouteUrl(appRouteUrl(initialRoute.route, location, initialRoute.consumed))
+    replaceRouteUrl(appRouteUrl(routeRef.current, location, initialRoute.consumed))
   }, [initialRoute])
+
+  React.useLayoutEffect(() => {
+    const current = routeRef.current
+    const resolved = resolveBoardRoute(current, loadedFolders)
+    if (resolved !== current) navigate(resolved, { replace: true })
+  }, [loadedFolders, navigate, route])
 
   React.useEffect(() => {
     const onPopState = () => {
@@ -253,6 +268,9 @@ function App({ account, onAccountChange }: {
   function openSettings(section: SettingsSection) {
     navigate({ tab: "settings", section })
   }
+  const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
+    if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
+  }, [navigate])
   function selectBoardScope(scope: BoardScope) {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
@@ -765,6 +783,12 @@ function App({ account, onAccountChange }: {
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
             onPreviewChange={skillName => navigate({ tab: "skills", skillName, q: skillName ? "" : lastSkillQuery.current })} />
         )}
+        {route.tab === "skills" && !account?.skillsEnabled && (
+          <div className="management-panel skills-panel"><div className="panel-content">
+            <PanelHeader title="Skills" />
+            <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
+          </div></div>
+        )}
         {route.tab === "bots" && (
           <BotsPanel
             accountId={accountId}
@@ -816,6 +840,7 @@ function App({ account, onAccountChange }: {
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
+              onReplaceSection={replaceSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {
