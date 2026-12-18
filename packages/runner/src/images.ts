@@ -4,7 +4,10 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import {
+  GATEWAY_REQUEST_BYTES, GeneratedImageName, imageFailureReasons, ImageRequestSchema, MAX_IMAGE_REFERENCES,
+  type RunnerStreamEvent, type RunnerTurnRequest,
+} from "@moyai/shared"
 import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 
@@ -30,16 +33,29 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
     inputSchema: {
       ...ImageRequestSchema.omit({ referenceBase64: true }).shape,
       reference_image: z.string().min(1).optional().describe("Workspace path to a PNG, JPEG or WebP to edit or use as a visual reference."),
+      reference_images: z.array(z.string().min(1)).min(1).max(MAX_IMAGE_REFERENCES).optional()
+        .describe("Ordered workspace paths to PNG, JPEG or WebP images to use together. Use either reference_images or reference_image."),
       image_model: ImageRequestSchema.shape.image_model.describe("Only if requested, the name of a direct image deployment. Defaults to the current model’s image tool or an available image deployment."),
     },
-  }, async ({ prompt, quality, image_model, reference_image }, extra) => {
+  }, async ({ prompt, quality, image_model, reference_image, reference_images }, extra) => {
+    if (reference_image && reference_images) return failure("Supply either reference_image or reference_images.")
+    const paths = reference_images ?? (reference_image ? [reference_image] : [])
     const active = AbortSignal.any([signal, extra.signal])
     try {
       const input: z.infer<typeof ImageRequestSchema> = { prompt, quality, image_model }
-      if (reference_image) {
-        const budget = GATEWAY_REQUEST_BYTES - Buffer.byteLength(JSON.stringify({ ...input, referenceBase64: "" }))
-        input.referenceBase64 = await readReference(workspace, reference_image, budget).catch(() => undefined)
-        if (!input.referenceBase64) return failure("Choose a readable workspace image that fits in the gateway request.")
+      if (paths.length) {
+        // Reserve the JSON envelope first. Base64 needs no escaping and costs one byte per character.
+        const placeholders = paths.length === 1 ? "" : paths.map(() => "")
+        let remaining = GATEWAY_REQUEST_BYTES - Buffer.byteLength(JSON.stringify({ ...input, referenceBase64: placeholders }))
+        const references: string[] = []
+        for (const path of paths) {
+          active.throwIfAborted()
+          const image = await readReference(workspace, path, remaining).catch(() => undefined)
+          if (!image) return failure("Choose readable workspace images that fit together in the gateway request.")
+          references.push(image)
+          remaining -= image.length
+        }
+        input.referenceBase64 = references.length === 1 ? references[0] : references
       }
       active.throwIfAborted()
       const response = await fetch(endpoint, {
@@ -55,7 +71,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
           if (reason === "no_model") return failure(`${detail} Don’t retry without asking.`)
           return failure(`Image request failed (HTTP ${response.status}). ${detail} Don’t retry without asking.`)
         }
-        if (reference_image && response.status === 400) return failure("Use a PNG, JPEG or WebP reference image.")
+        if (paths.length && response.status === 400) return failure(imageFailureReasons.invalid_reference)
         if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
         if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
         return failure(`Moyai’s image relay returned no image (HTTP ${response.status}). Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.`)

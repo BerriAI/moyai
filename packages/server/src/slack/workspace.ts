@@ -345,7 +345,7 @@ export class SlackWorkspace {
     this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive)
+    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
     this.profiles = new SlackProfiles(store, this.box)
@@ -765,10 +765,23 @@ export class SlackWorkspace {
       slackUserId: data.slackUserId,
       workspace: settings.workspace || data.workspaceId,
     }
-    if (user) return { ...base, resuming }
+    if (user) {
+      this.announceLink(data.installation, data.slackUserId)
+      return { ...base, resuming }
+    }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
     if (!botToken) return base
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
+  }
+
+  // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
+  announceLink(installation: string, slackUserId: string, reason: "link" | "sign-in" = "link") {
+    const text = reason === "sign-in"
+      ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
+      : "✅ You’re successfully connected to Moyai."
+    void this.activeBotToken(installation)
+      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
+      .catch(() => console.warn("Slack link confirmation failed"))
   }
 
   sessionLink(sessionId: string) {
@@ -863,10 +876,10 @@ export class SlackWorkspace {
     }
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick an agent from the dropdown first, then tap Save.")
-      return respond(await this.commands.applyPick(request, click.userId, session, { harnessId: click.harnessId }, sender.account.revision))
+      return respond(await this.commands.applyPick(request, sender, session, { harnessId: click.harnessId }))
     }
     if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")
-    return respond(await this.commands.applyPick(request, click.userId, session, { modelId: click.modelId }, sender.account.revision))
+    return respond(await this.commands.applyPick(request, sender, session, { modelId: click.modelId }))
   }
 
   async handleEvent(payload: unknown, verified?: SlackSettings, managedBotId?: string, telemetry: SlackEventTelemetry = {}): Promise<void> {
