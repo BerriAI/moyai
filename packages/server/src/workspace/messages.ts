@@ -7,7 +7,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
-import { signInNotice } from "./sign-in-notice.js"
+import { signInNotice, signInNoticePrompt } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -111,6 +111,16 @@ export interface WorkspaceReply {
   blocks?: KnownBlock[]
 }
 
+export interface ConfirmedSignIn {
+  senderId: string
+  linkId: string
+  nonce: string
+  channel?: string
+  threadTs?: string
+  managedBotId?: string
+  messageId?: string
+}
+
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
@@ -165,6 +175,7 @@ export interface WorkspaceContext {
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<"linked" | boolean>
+  reserveSignIn?(nonce: string, expiresAt: number): Promise<boolean>
   profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
   onQueued?(store: Store, runId: string, cursor: number, ownerId: string, linkId: string): Promise<void>
@@ -342,18 +353,52 @@ export class WorkspaceMessages {
   }
 
   /** The sign-in prompt, with why the linked account stopped working when that is known. */
-  private async signInNotice(installation: string, senderId: string) {
+  private async signInNotice(
+    installation: string,
+    senderId: string,
+    context: Pick<WorkspaceContext, "source" | "message" | "reserveSignIn">,
+  ): Promise<string | WorkspaceReply> {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
     const status = account && this.login?.grantStatus
       ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
     const linkId = await this.boundLinkId(installation, senderId)
+    const nonce = linkId ? randomUUID() : undefined
+    const expiresAt = Date.now() + 5 * 60_000
+    const resuming = Boolean(nonce && await context.reserveSignIn?.(nonce, expiresAt).catch(() => false))
+    const source = context.source
+    const channel = source?.channel
+    const threadTs = source?.threadTs
+    const managedBotId = source?.managedBotId
     // The token identifies the prompt, never the person signing in. Only the
     // original sender's active account can acknowledge it after the browser returns.
-    const token = linkId && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
-      senderId, linkId, nonce: randomUUID(), expiresAt: Date.now() + 5 * 60_000,
+    const token = linkId && nonce && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce, expiresAt,
+      ...(channel ? { channel } : {}),
+      ...(threadTs ? { threadTs } : {}),
+      ...(managedBotId ? { managedBotId } : {}),
+      ...(resuming ? { messageId: context.message.id } : {}),
     })
-    return signInNotice(this.channel.name, this.publicUrl, status, token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`)
+    const privateLink = token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
+    const text = signInNotice(this.channel.name, this.publicUrl, status, privateLink, resuming)
+    if (this.channel.id !== "slack" || !privateLink || !nonce || managedBotId) return text
+    return {
+      text,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: signInNoticePrompt(this.channel.name, status, resuming) } },
+        {
+          type: "actions",
+          block_id: `moyai_sign_in:${nonce}`,
+          elements: [{
+            type: "button",
+            action_id: "sign_in",
+            text: { type: "plain_text", text: "Sign in to Moyai" },
+            style: "primary",
+            url: privateLink,
+          }],
+        },
+      ],
+    }
   }
 
   async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -492,8 +537,17 @@ export class WorkspaceMessages {
     return Boolean(await this.boundLinkId(installation, senderId))
   }
 
-  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">) {
-    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number }>(
+  async confirmSignIn(installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">): Promise<ConfirmedSignIn | undefined> {
+    const pending = this.box.open<{
+      senderId: string
+      linkId: string
+      nonce: string
+      expiresAt: number
+      channel?: string
+      threadTs?: string
+      managedBotId?: string
+      messageId?: string
+    }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
     if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
@@ -512,9 +566,18 @@ export class WorkspaceMessages {
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
-    // The delivery record is first-wins on every replica, so one prompt sends one DM.
+    // The delivery record is first-wins on every replica, so one prompt sends one confirmation.
     const first = await this.store.recordWebhookDelivery(`${this.channel.id}:sign-in:${pending.nonce}`, this.channel.id)
-    return first ? sender.senderId : undefined
+    if (!first) return undefined
+    return {
+      senderId: sender.senderId,
+      linkId: sender.linkId,
+      nonce: pending.nonce,
+      ...(pending.channel ? { channel: pending.channel } : {}),
+      ...(pending.threadTs ? { threadTs: pending.threadTs } : {}),
+      ...(pending.managedBotId ? { managedBotId: pending.managedBotId } : {}),
+      ...(pending.messageId ? { messageId: pending.messageId } : {}),
+    }
   }
 
   async issueProfileLink(
@@ -731,7 +794,7 @@ export class WorkspaceMessages {
       return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
-    const signIn = () => this.signInNotice(installation, sender.id)
+    const signIn = () => this.signInNotice(installation, sender.id, context)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
     const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`

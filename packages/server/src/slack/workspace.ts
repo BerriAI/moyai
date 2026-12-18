@@ -8,7 +8,7 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, SlackProfiles, type SlackClick, type SlackSignInClick } from "./profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
@@ -16,10 +16,14 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type ConfirmedSignIn, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
+const signInResponsePrefix = "slack:sign-in-response:"
+const signInResponseTtlMs = 10 * 60_000
+const signInConfirmedText = "✅ You’ve successfully signed in to Moyai. Please resend your message where you first sent it."
+const signInResumingText = "✅ You’ve successfully signed in to Moyai. Picking up your message now."
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
@@ -221,14 +225,15 @@ async function deliverEphemeralReply(botToken: string, target: SlackTarget, text
 }
 
 // Confirmation for a button tap. The response URL was vetted by
-// parseProfileClick and posting to it needs no bot credentials.
-async function respondToInteraction(responseUrl: string, text: string) {
-  await fetch(responseUrl, {
+// parseSlackClick / parseSlackSignInClick and posting to it needs no bot credentials.
+async function respondToInteraction(responseUrl: string, text: string, replaceOriginal = false) {
+  const response = await fetch(responseUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ response_type: "ephemeral", replace_original: false, text: formatSlackReply(text) }),
+    body: JSON.stringify({ response_type: "ephemeral", replace_original: replaceOriginal, text: formatSlackReply(text) }),
     signal: AbortSignal.timeout(10_000),
   })
+  if (!response.ok) throw new Error(`Slack interaction response failed (${response.status})`)
 }
 
 function stripBotMention(text: string, botUserId: string): string {
@@ -777,11 +782,110 @@ export class SlackWorkspace {
   // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
   announceLink(installation: string, slackUserId: string, reason: "link" | "sign-in" = "link") {
     const text = reason === "sign-in"
-      ? "✅ You’re signed back in to Moyai. Please resend your message where you first sent it."
+      ? signInConfirmedText
       : "✅ You’re successfully connected to Moyai."
     void this.activeBotToken(installation)
       .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
       .catch(() => console.warn("Slack link confirmation failed"))
+  }
+
+  private signInResponseKey(installation: string, nonce: string) {
+    return `${signInResponsePrefix}${installation}:${nonce}`
+  }
+
+  private async recordSignInResponse(installation: string, click: SlackSignInClick) {
+    const key = this.signInResponseKey(installation, click.nonce)
+    let confirmedText: string | undefined
+    await this.store.updateGatewayGrant(key, async raw => {
+      const existing = this.box.open<{ userId: string; responseUrl?: string; confirmedText?: string; expiresAt: number }>(key, raw)
+      if (existing?.confirmedText && existing.userId === click.userId && existing.expiresAt > Date.now()) {
+        confirmedText = existing.confirmedText
+        return null
+      }
+      return this.box.seal(key, {
+        userId: click.userId,
+        responseUrl: click.responseUrl,
+        expiresAt: Date.now() + signInResponseTtlMs,
+      })
+    })
+    if (confirmedText) {
+      void this.respondInteraction(click.responseUrl, confirmedText, true)
+        .catch(() => console.warn("Slack sign-in confirmation failed"))
+    }
+  }
+
+  async confirmSignIn(token: string, user: Pick<AuthUser, "id" | "teamId">): Promise<{ resuming: boolean }> {
+    const settings = await this.current()
+    if (!settings?.botToken) throw invalidProfileLink()
+    const confirmed = await this.messages.confirmSignIn(settings.installation, token, user)
+    if (!confirmed) return { resuming: false }
+    let resuming = false
+    if (confirmed.messageId) {
+      const afterCommit: (() => void)[] = []
+      const dispatch = await this.inbox.resume(
+        this.store, settings.installation, confirmed.messageId, confirmed.nonce, confirmed.linkId, afterCommit,
+      )
+      for (const callback of afterCommit) callback()
+      if (dispatch) {
+        dispatch()
+        resuming = true
+      }
+    }
+    this.announceSignIn(settings.installation, confirmed, resuming)
+    return { resuming }
+  }
+
+  announceSignIn(installation: string, confirmed: ConfirmedSignIn, resuming = false) {
+    const text = resuming ? signInResumingText : signInConfirmedText
+    void (async () => {
+      const key = this.signInResponseKey(installation, confirmed.nonce)
+      let responseUrl: string | undefined
+      await this.store.updateGatewayGrant(key, async raw => {
+        const saved = this.box.open<{ userId: string; responseUrl?: string; confirmedText?: string; expiresAt: number }>(key, raw)
+        if (saved?.responseUrl && saved.userId === confirmed.senderId && saved.expiresAt > Date.now()) {
+          responseUrl = saved.responseUrl
+          return null
+        }
+        return this.box.seal(key, {
+          userId: confirmed.senderId,
+          confirmedText: text,
+          expiresAt: Date.now() + profileLinkTtlMs,
+        })
+      })
+      if (responseUrl) {
+        try {
+          await this.respondInteraction(responseUrl, text, true)
+          return
+        } catch {
+          // Fall back to posting in the originating thread/channel if response_url fails.
+        }
+      }
+      const target: SlackTarget = confirmed.channel
+        ? { channel: confirmed.channel, threadTs: confirmed.threadTs, senderId: confirmed.senderId }
+        : { channel: confirmed.senderId, senderId: confirmed.senderId }
+      const botToken = confirmed.managedBotId
+        ? (await this.managed.get(installation, confirmed.managedBotId))?.botToken
+        : await this.activeBotToken(installation)
+      if (!botToken) return
+      if (!confirmed.channel || confirmed.channel.startsWith("D")) {
+        await this.deliver(botToken, target, text)
+      } else {
+        await this.deliverEphemeral(botToken, target, text)
+      }
+    })().catch(() => console.warn("Slack sign-in confirmation failed"))
+  }
+
+  private async pruneSignInResponses() {
+    const now = Date.now()
+    for (const { key, encrypted } of await this.store.listGatewayGrants(signInResponsePrefix)) {
+      const saved = this.box.open<{ expiresAt: number }>(key, encrypted)
+      if (!saved || saved.expiresAt <= now) {
+        await this.store.updateGatewayGrant(key, async raw => {
+          const current = this.box.open<{ expiresAt: number }>(key, raw)
+          return !current || current.expiresAt <= now ? null : raw
+        })
+      }
+    }
   }
 
   sessionLink(sessionId: string) {
@@ -832,6 +936,12 @@ export class SlackWorkspace {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return
     if (verified && (verified.installation !== settings.installation || verified.signingSecret !== settings.signingSecret)) return
+    const signInClick = parseSlackSignInClick(payload)
+    if (signInClick) {
+      if (signInClick.teamId !== settings.workspaceId) return
+      await this.recordSignInResponse(settings.installation, signInClick)
+      return
+    }
     const click = parseSlackClick(payload)
     if (!click || click.teamId !== settings.workspaceId) return
     return this.interactions.receive(settings.installation, click)
@@ -1007,6 +1117,25 @@ export class SlackWorkspace {
         slackDecision(event, "handled", "link_offer_fallback", { error })
         throw error
       })
+    let reservedSignInNonce: string | undefined
+    const reserveSignIn = admission && this.commands.canResume(request)
+      ? async (nonce: string, expiresAt: number) => {
+        const afterCommit: (() => void)[] = []
+        const reserved = await admission.reserve(this.store, { nonce, expiresAt }, true, afterCommit)
+        for (const callback of afterCommit) callback()
+        if (reserved) {
+          reservedSignInNonce = nonce
+          slackDecision(event, "stored", "waiting_for_link")
+        }
+        return reserved
+      }
+      : undefined
+    const withdrawSignIn = async (error: unknown) => {
+      if (reservedSignInNonce && error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)) {
+        await admission?.withdrawOffer(reservedSignInNonce)
+      }
+      throw error
+    }
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     const isCurrentInstallation = async () => {
       const current = await this.current()
@@ -1035,7 +1164,7 @@ export class SlackWorkspace {
       }
       const token = app.botToken
       const result = await this.messages.handle(installation, {
-        source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
+        source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId, managedBotId: id },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
         sender: { id: userId }, message, conversation: { id: `${id}/${channel}/${threadTs}` },
         route: async owner => ({ owner, openingSettings: async () => ({
@@ -1047,8 +1176,9 @@ export class SlackWorkspace {
         },
         isCurrentInstallation,
         offerProfileLink: () => offerProfileLink(workspaceId, token),
+        reserveSignIn,
       }, false)
-      await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text))
+      await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text)).catch(withdrawSignIn)
       return
     }
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
@@ -1102,9 +1232,10 @@ export class SlackWorkspace {
         }
         : undefined,
       offerProfileLink: isMention && !direct ? () => offerProfileLink(settings.workspaceId!) : undefined,
+      reserveSignIn,
     }
     try {
-      await complete(await this.messages.handle(settings.installation, context, direct), reply)
+      await complete(await this.messages.handle(settings.installation, context, direct), reply).catch(withdrawSignIn)
     } finally {
       await activity?.finish()
     }
@@ -1114,6 +1245,7 @@ export class SlackWorkspace {
     await this.inbox.recover(request => this.steering.ignoresReply(request))
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
+    await this.pruneSignInResponses()
   }
 
   start() {

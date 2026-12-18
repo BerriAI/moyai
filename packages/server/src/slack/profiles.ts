@@ -13,6 +13,8 @@ export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
+export const signInActionBlock = "moyai_sign_in"
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
@@ -319,6 +321,40 @@ export function parseSlackSuggestion(payload: Record<string, unknown>) {
   return { ...context, query: payload.value }
 }
 
+export interface SlackSignInClick {
+  teamId: string
+  userId: string
+  nonce: string
+  responseUrl: string
+}
+
+function validSlackResponseUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return
+  try {
+    const url = new URL(value)
+    if (url.protocol === "https:" && url.hostname === "hooks.slack.com") return url.toString()
+  } catch {
+    // A malformed response URL only disables the confirmation message.
+  }
+}
+
+export function parseSlackSignInClick(payload: unknown): SlackSignInClick | undefined {
+  if (!isRecord(payload) || payload.type !== "block_actions") return
+  const action = Array.isArray(payload.actions) && payload.actions.length === 1 && isRecord(payload.actions[0])
+    ? payload.actions[0]
+    : undefined
+  if (!action || action.action_id !== "sign_in" || typeof action.block_id !== "string") return
+  const [block, nonce, extra] = action.block_id.split(":")
+  if (block !== signInActionBlock || extra !== undefined || !uuidPattern.test(nonce ?? "")) return
+  const teamId = isRecord(payload.team) ? payload.team.id : undefined
+  const userId = isRecord(payload.user) ? payload.user.id : undefined
+  if (typeof teamId !== "string" || !/^[A-Z0-9]{1,24}$/.test(teamId)
+    || typeof userId !== "string" || !/^[A-Z0-9]{1,24}$/.test(userId)) return
+  const responseUrl = validSlackResponseUrl(payload.response_url)
+  if (!responseUrl) return
+  return { teamId, userId, nonce, responseUrl }
+}
+
 /** Reads a signed Save tap or a one-tap control posted before Save was introduced. */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
@@ -330,15 +366,7 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!context) return
   const { teamId, userId, channel, threadTs, control } = context
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
-  let responseUrl: string | undefined
-  if (typeof payload.response_url === "string") {
-    try {
-      const url = new URL(payload.response_url)
-      if (url.protocol === "https:" && url.hostname === "hooks.slack.com") responseUrl = url.toString()
-    } catch {
-      // A malformed response URL only disables the confirmation message.
-    }
-  }
+  const responseUrl = validSlackResponseUrl(payload.response_url)
   const base: ClickBase = {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,

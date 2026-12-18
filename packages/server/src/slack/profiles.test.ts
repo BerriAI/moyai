@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
+import { agentOptions, agentPickerReply, modelOptions, modelPickerReply, parseSlackClick, parseSlackSignInClick, profileLimit, profileListReply, SlackProfiles } from "./profiles.js"
 
 const box = new SecretBox("test-only-session-secret-32-characters")
 
@@ -207,4 +207,25 @@ test("messages posted before Save still apply their one-tap controls", () => {
   assert.equal(click("moyai_pick_model", pick), undefined)
   assert.equal(click("moyai_pick", { action_id: "pick_agent_2", value: "bad id" }), undefined)
   assert.equal(click("moyai_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
+})
+
+test("parseSlackSignInClick only accepts signed sign-in button clicks with a Slack response URL", () => {
+  const nonce = "123e4567-e89b-12d3-a456-426614174000"
+  const payload = {
+    type: "block_actions",
+    team: { id: "T1" },
+    user: { id: "U2" },
+    response_url: "https://hooks.slack.com/actions/T1/99/abc",
+    actions: [{ type: "button", block_id: `moyai_sign_in:${nonce}`, action_id: "sign_in" }],
+  }
+  assert.deepEqual(parseSlackSignInClick(payload), {
+    teamId: "T1",
+    userId: "U2",
+    nonce,
+    responseUrl: "https://hooks.slack.com/actions/T1/99/abc",
+  })
+  assert.equal(parseSlackSignInClick({ ...payload, actions: [{ block_id: `moyai_sign_in:${nonce}`, action_id: "other" }] }), undefined)
+  assert.equal(parseSlackSignInClick({ ...payload, actions: [{ block_id: "moyai_sign_in:not-a-uuid", action_id: "sign_in" }] }), undefined)
+  assert.equal(parseSlackSignInClick({ ...payload, response_url: "https://evil.example/x" }), undefined)
+  assert.equal(parseSlackSignInClick({ ...payload, response_url: undefined }), undefined)
 })

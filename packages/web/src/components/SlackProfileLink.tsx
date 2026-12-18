@@ -8,13 +8,13 @@ import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
 export function SlackSignIn({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
-  const [confirmed, setConfirmed] = React.useState(false)
+  const [confirmed, setConfirmed] = React.useState<"resuming" | "signed_in">()
   const [error, setError] = React.useState("")
 
   React.useEffect(() => {
-    void api.confirmSlackSignIn(token).then(() => {
+    void api.confirmSlackSignIn(token).then(({ resuming }) => {
       clearSlackReturn()
-      setConfirmed(true)
+      setConfirmed(resuming ? "resuming" : "signed_in")
     }).catch(error => setError(errorMessage(error)))
   }, [token])
 
@@ -30,9 +30,11 @@ export function SlackSignIn({ token, account, onDone }: { token: string; account
         <h1>{confirmed ? "Signed in to Moyai" : "Slack sign-in"}</h1>
         {account && <p className="muted">{account}</p>}
       </div>
-      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed
-        ? "Return to Slack and resend your message where you first sent it."
-        : "Checking your Slack connection…"}</p>}
+      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed === "resuming"
+        ? "Moyai is picking up your message. Check the Slack thread for a reply."
+        : confirmed
+          ? "Return to Slack and resend your message where you first sent it."
+          : "Checking your Slack connection…"}</p>}
       <div className="slack-confirm-actions">
         <Button onClick={dismiss}>Return to Moyai</Button>
       </div>
