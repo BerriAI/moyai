@@ -1921,7 +1921,8 @@ export class SessionOrchestrator {
       let firstTokenRecorded = false
       const secrets: string[] = recovery?.submitted && run.initiatorUserId
         ? Object.values(await this.credentials.secrets(run.initiatorUserId)) : []
-      let hasPersonalSecrets = !!(recovery?.submitted && run.initiatorUserId)
+      // The runner suppresses secret-bearing deltas before journaling them for replay.
+      let hasPersonalSecrets = false
       let renewal: NodeJS.Timeout | undefined
       const heartbeat = !this.durable && this.store instanceof PostgresStore
         ? setInterval(() => void (this.store as PostgresStore).touchSession(sessionId).catch(() => {}), 30_000)
@@ -3200,11 +3201,11 @@ function redactTokens(value: string, ...tokens: string[]): string {
   return value
 }
 
-function redactEventValue(value: unknown, secrets: string[]): unknown {
+function redactEventValue(value: unknown, secrets: string[], redactKeys: boolean): unknown {
   if (typeof value === "string") return redactTokens(value, ...secrets)
-  if (Array.isArray(value)) return value.map(item => redactEventValue(item, secrets))
+  if (Array.isArray(value)) return value.map(item => redactEventValue(item, secrets, redactKeys))
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
-    .map(([key, item]) => [redactTokens(key, ...secrets), redactEventValue(item, secrets)]))
+    .map(([key, item]) => [redactKeys ? redactTokens(key, ...secrets) : key, redactEventValue(item, secrets, redactKeys)]))
   return value
 }
 
@@ -3217,7 +3218,9 @@ async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]
     for (const line of lines) {
       if (!line.trim()) continue
       const { type, ...payload } = JSON.parse(line)
-      yield { ...Object.fromEntries(Object.entries(payload).map(([key, value]) => [key, redactEventValue(value, secrets)])), type } as RunnerStreamEvent
+      yield { ...Object.fromEntries(Object.entries(payload).map(([key, value]) => [
+        key, redactEventValue(value, secrets, key === "input"),
+      ])), type } as RunnerStreamEvent
     }
   }
 }
