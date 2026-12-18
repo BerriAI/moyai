@@ -269,6 +269,12 @@ Outside Helm, set `MOYAI_AUTH_MODE=litellm`, `LITELLM_API_URL`, `MOYAI_PUBLIC_UR
 
 Moyai uses authorization code with S256 PKCE and signs hosted requests with a per-login DPoP key. Runners receive a credential for the active run and selected model, valid for up to one hour. Each team has separate Moyai sessions and automations. Signing out ends the grant immediately in Moyai and requests revocation in LiteLLM. Sign in again after seven days or when LiteLLM rejects renewal. HTTP loopback callbacks are for local development and can receive LiteLLM's CLI bearer grant.
 
+### Calling other models from scripts
+
+In an interactive session with delegated LiteLLM access, the harness keeps its selected chat model. Scripts can use `MOYAI_LITELLM_BASE_URL` (already includes `/v1`) and `MOYAI_LITELLM_API_KEY` as a bearer token. These connect to a runner-local relay that checks the current turn and the user's model list for each request. A shared service account or a password login cannot grant script access.
+
+Use `GET /models` to discover available models. The relay accepts `POST` requests to `/responses`, `/chat/completions`, `/messages`, `/embeddings`, `/images/generations`, `/images/edits` and `/audio/transcriptions`. Use multipart form data for edits and transcriptions. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
+
 ## Slack workspace bot
 
 Open **Settings → Slack → Connect Slack** and follow [Connect Slack](docs/connect-slack.md) to install and test the workspace bot.

@@ -1731,6 +1731,7 @@ export class SessionOrchestrator {
     secrets.push(access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
+    if (access.gatewayScriptToken) secrets.push(access.gatewayScriptToken)
     if (access.skills) secrets.push(access.skills.token)
     const toolBinding = session.sandboxId && userId ? {
       sessionId, runId: run.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
@@ -1786,6 +1787,7 @@ export class SessionOrchestrator {
       workloadIdentity,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
+      gatewayScriptToken: access.gatewayScriptToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {

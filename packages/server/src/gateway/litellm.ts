@@ -177,6 +177,7 @@ export class LiteLLMGateway {
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: personal ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayScriptToken: personal ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
       gatewayMcpToken: personal ? login.seal("run-mcp", access) : undefined,
       skills: personal ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
