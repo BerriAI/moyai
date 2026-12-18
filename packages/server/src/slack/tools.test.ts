@@ -210,6 +210,7 @@ async function fixture(
         sends.push(args)
         if (controls.timeout) throw new Error("network failure")
         return { ok: true, ts: `1800.${sends.length}` }
+      case "reactions.add": return { ok: true }
       default: throw new Error("Unexpected method")
     }
   })

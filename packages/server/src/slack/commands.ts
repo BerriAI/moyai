@@ -28,7 +28,7 @@ export const slackCommandHelp = [
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!flag <what you expected>` — flag this session for admin review",
   "• `!help` — show this list",
-  "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
+  "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
   "No session yet? Mention me with `!model`, `!agent` or `!profile` to start one with that setup.",
 ].join("\n")
 
