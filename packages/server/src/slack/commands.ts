@@ -30,7 +30,7 @@ export const slackCommandHelp = [
   "• `!goal <objective>` — work an objective persistently until its acceptance criteria pass; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!flag <what you expected>` — flag this session for admin review",
   "• `!help` — show this list",
-  "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
+  "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
   "No session yet? Mention me with `!model`, `!agent` or `!profile` to start one with that setup.",
 ].join("\n")
 

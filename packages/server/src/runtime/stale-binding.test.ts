@@ -4,7 +4,7 @@ import { once } from "node:events"
 import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
+import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
@@ -251,6 +251,29 @@ test("the idle reaper forgets a Terminated sandbox without renewing it", async t
   assert.equal(session?.sandboxId, null)
   assert.equal(session?.sandboxEndpoint, null)
   assert.equal(f.renew.mock.callCount(), 0)
+})
+
+test("expiry of an uncheckpointed sandbox does not fail a completed session", async t => {
+  const f = await incidentFixture(t)
+  f.pods.set("http://pod-1.test", f.healthy("sandbox-1"))
+  const run = await f.turn("First turn")
+  assert.equal(run.status, "completed")
+  await f.store.updateSession(f.session.id, { lastActiveAt: new Date(0).toISOString() })
+  t.mock.method(SandboxManager.prototype, "getSandboxInfo", async () => {
+    throw new SandboxApiException({ statusCode: 404 })
+  }, { times: 1 })
+
+  await f.sessions.reapIdleSessions()
+
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.sandboxId, null)
+  assert.equal(session?.status, "idle")
+  assert.equal((await f.store.getRun(run.id))?.status, "completed")
+
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("Follow-up after expiry")).status, "completed")
+  assert.deepEqual(replacement.turns, ["Follow-up after expiry"])
 })
 
 test("the idle reaper clears a legacy sandbox binding without checkpointing, killing, or renewing it", async t => {

@@ -17,7 +17,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -73,6 +73,7 @@ interface SlackProfileLink {
   installation: string
   workspaceId: string
   slackUserId: string
+  interactive?: boolean
   nonce: string
   expiresAt: number
 }
@@ -816,16 +817,19 @@ export class SlackWorkspace {
     if (!pending) return linked && resume ? "linked" as const : false
     const event = slackRequestEvent(request)
     if (resume) slackDecision(event, "stored", "waiting_for_link")
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId }
+    // Separately installed bots have no interactivity endpoint. Older links also used plain text.
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managedToken }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
     const target = { channel, senderId: userId, threadTs: request.managedBotId || threadTs !== ts ? threadTs : undefined }
     const next = resume ? "I’ll pick up your latest request."
       : admission && message.text.trim() ? "Send your command again in Slack." : "Then mention me with a task."
+    const instructions = `Sign in if prompted and confirm the link. ${next} This link expires shortly.`
+    const blocks = data.interactive ? signInBlocks(pending.nonce, url.href, instructions, "Link Slack profile") : undefined
     try {
       await this.deliverEphemeral(botToken, target,
-        `[Link your Slack profile to Moyai](<${url}>). Sign in if prompted and confirm the link. ${next} This link expires shortly.`)
+        `[Link your Slack profile to Moyai](<${url}>). ${instructions}`, undefined, blocks)
     } catch (error) {
       const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
       slackDecision(event, "handled", rejected ? "link_notice_rejected" : "link_notice_uncertain", { error })
@@ -844,14 +848,16 @@ export class SlackWorkspace {
     const settings = await this.current()
     if (!settings?.botToken || data.installation !== settings.installation
       || data.workspaceId !== settings.workspaceId || data.expiresAt <= Date.now()) throw invalidProfileLink()
-    const resuming = await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user, allowTools,
+    const confirmation = await this.messages.confirmProfileLink(data.installation, data.slackUserId, data.nonce, user, allowTools,
       (tx, messageId, linkId, afterCommit) => this.inbox.resume(tx, data.installation, messageId, data.nonce, linkId, afterCommit))
     const base: SlackProfileLinkPreview = {
       slackUserId: data.slackUserId,
       workspace: settings.workspace || data.workspaceId,
     }
-    if (user) {
-      this.announceLink(data.installation, data.slackUserId)
+    if (confirmation) {
+      const { resuming, responseUrl } = confirmation
+      if (responseUrl) this.replaceSignInPrompt(responseUrl, resuming)
+      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId)
       return { ...base, resuming }
     }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
@@ -859,7 +865,11 @@ export class SlackWorkspace {
     return { ...base, ...(await lookupSlackUser(botToken, data.slackUserId)) }
   }
 
-  // A DM persists where an ephemeral is lost on reload. The link is already saved, so Slack never holds or fails it.
+  private replaceSignInPrompt(responseUrl: string, resuming: boolean) {
+    void this.respondInteraction(responseUrl, signedIn(resuming), true)
+      .catch(() => console.warn("Slack sign-in confirmation failed"))
+  }
+
   announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.") {
     void this.activeBotToken(installation)
       .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
@@ -936,8 +946,7 @@ export class SlackWorkspace {
       if (pressed.teamId !== settings.workspaceId) return
       const resumed = await this.messages.signInPressed(settings.installation, pressed.userId, pressed.nonce, pressed.responseUrl)
       // A press that arrives after the browser confirmed is answered at once.
-      if (resumed !== undefined) void this.respondInteraction(pressed.responseUrl, signedIn(resumed), true)
-        .catch(() => console.warn("Slack sign-in confirmation failed"))
+      if (resumed !== undefined) this.replaceSignInPrompt(pressed.responseUrl, resumed)
       return
     }
     const click = parseSlackClick(payload)

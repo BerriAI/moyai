@@ -9,6 +9,7 @@ import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
+  type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
@@ -171,13 +172,17 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
-  app.addHook("onRequest", async request => {
+  app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url
     const target = request.headers[RUNNER_SANDBOX_ID_HEADER]
     if (!sandboxId || route === "/health" || target === sandboxId) return
     if (target === undefined && !requireSandboxId) return
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
+    if (route === "/git/push") {
+      return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
+        reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
+    }
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
@@ -484,14 +489,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    if (pushing) throw new StaleWriterError("A branch push is already in progress.")
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
+      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
-    if (!ownsGitWorkspace(sessionId, writerEpoch)) throw new StaleWriterError("The workspace changed. Try again.")
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
     if (runId !== undefined && !activity.isRunActive(runId)) {
-      throw new StaleWriterError("This run is no longer active.")
+      return conflict("run_inactive", "This run is no longer active.")
     }
     if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
-      throw new StaleWriterError("A person is using the desktop. Wait for them to finish and try again.")
+      return conflict("desktop_in_use", "A person is using the desktop. Wait for them to finish and try again.")
     }
     pushing = true
     const operation = "git-push"
@@ -500,7 +507,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await pushWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message })
+      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
       pushing = false

@@ -7,7 +7,7 @@
 3. If the app is already installed in your GitHub organization, Moyai detects it when you save credentials or refresh GitHub access. Otherwise, choose **Install GitHub App**. On GitHub, select the organization and choose **All repositories** or **Only select repositories**. Authorize the app if prompted so Moyai can verify the installation. If GitHub offers **Request** instead of **Install**, an organization owner must approve it.
 4. Moyai returns you to **Settings > GitHub** and shows the connected organization. Choose **Connect another organization** to repeat the installation for another organization. Use **Update credentials** if you rotate the client secret or private key for the same app.
 
-Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if agents need to push and open pull requests. Moyai does not use the app's webhooks. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
+Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if agents need to push and open pull requests. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
 
 Use the deployment's existing database, secure browser authentication, and public URL. Credentials are encrypted using the existing deployment session secret (or the existing proxy secret in proxy mode). In development with an in-memory store, connections last only as long as the server process. Use a GitHub organization owner or an account allowed by that organization's GitHub App installation policy.
 
@@ -22,6 +22,10 @@ After committing changes on a task branch, choose **Open PR** and review the pro
 The server and runner need network access to `api.github.com` and `github.com`. The Moyai image includes Git, Claude Code, and Codex. Opening a pull request from the session does not require the GitHub CLI (`gh`); a custom sandbox image can include it for agents that need the CLI.
 
 Select **Disconnect** to remove the GitHub account link from Moyai. To revoke authorization on GitHub as well, use your GitHub account's application settings. To change the organization's repository grant or uninstall the app, use **Manage access** or the organization's **Settings → GitHub Apps**. Removing a grant does not erase source already cloned into a sandbox or retained in a checkpoint.
+
+## Receive GitHub webhooks
+
+To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Enter the same signing secret in both places. Moyai encrypts it and never displays it after saving. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
 
 ## Optional deployment overrides
 
@@ -39,4 +43,5 @@ Restrict access to Moyai and grant the app only the repositories and permissions
 Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
 
 - The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Settings → Slack**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
+- GitHub App deliveries use `/hooks/github`. Moyai verifies the original body against GitHub's signature using the signing secret saved in **Settings → Organization → GitHub**.
 - The generic `/hooks/webhook` automation trigger uses `MOYAI_WEBHOOK_SECRET`. Pass the secret as a bearer credential, not in a URL or browser code.
