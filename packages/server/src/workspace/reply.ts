@@ -23,6 +23,7 @@ export function workspaceReply(source: unknown) {
       ...(kind === "slack" ? [
         ...(delivery === "thread" ? [
           `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,
+          "If a follow-up adds an issue or changes the task while you work, say what you'll do differently in one short sentence before your next tool call. Address the change in the final answer. Ignore reactions, thanks and side conversations silently.",
           "A bare @Moyai or a lone mention of your Slack ID is a greeting. Always acknowledge it briefly and ask how you can help. Never act on quoted history alone.",
         ] : []),
         "Write like an engineer replying in Slack. Use 1 or 2 short, plain sentences for the answer, result, or blocker, even for how or why questions.",
