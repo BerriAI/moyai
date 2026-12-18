@@ -360,17 +360,10 @@ export async function refreshSessionSnapshot<D>(
   applied: { current: number },
   isCurrent: () => boolean,
   apply: (detail: D, revision: number) => void,
-  onLoadError?: () => void,
 ) {
   if (!isCurrent()) return
   const revision = ++issued.current
-  let detail: D
-  try {
-    detail = await load()
-  } catch (error) {
-    if (isCurrent() && revision > applied.current) onLoadError?.()
-    throw error
-  }
+  const detail = await load()
   if (isCurrent()) applySessionRevision(revision, applied, () => apply(detail, revision))
 }
 

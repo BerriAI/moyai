@@ -569,13 +569,12 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
-  const refreshAfterSessionChange = (sessionId: string, onLoadError?: () => void) => refreshSessionSnapshot(
+  const refreshAfterSessionChange = (sessionId: string) => refreshSessionSnapshot(
     () => api.getSession(sessionId, true),
     sessionRefreshRef,
     appliedSessionRevision,
     () => activeSessionIdRef.current === sessionId,
     applySessionState,
-    onLoadError,
   ).catch(() => {
     if (activeSessionIdRef.current === sessionId) setSessionError("Couldn’t refresh this session.")
   })
@@ -588,11 +587,13 @@ function App({ account, onAccountChange }: {
       : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
     if (activeSessionIdRef.current === activeSessionId) {
       if (session.id === activeSessionId) {
-        await refreshAfterSessionChange(session.id, () => {
-          const choice = { harnessId: session.harnessId, modelId: session.modelId }
-          setActiveSession(current => current?.id === session.id ? { ...current, ...choice } : current)
-          setSessionChoice(choice)
-        })
+        await refreshSessionSnapshot(
+          () => api.getSession(session.id, true),
+          sessionRefreshRef,
+          appliedSessionRevision,
+          () => activeSessionIdRef.current === session.id,
+          applySessionState,
+        )
       } else {
         navigateSession(session.id)
       }
