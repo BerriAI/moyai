@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArgu
 import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
-import { postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
+import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
@@ -419,8 +419,7 @@ export class SlackWorkspace {
       const channels = await syncChannels(bot, workspaceId, senderId).catch(() => null)
       return { state: "ready", workspace: settings.workspace ?? workspaceId, title, allowOrganization, channels }
     }
-    // The picker's own list decides which channels can be chosen.
-    if (input.channel !== "dm" && !(await syncChannels(bot, workspaceId, senderId)).some(room => room.id === input.channel)) {
+    if (input.channel !== "dm" && !await canSyncTo(bot, workspaceId, senderId, input.channel)) {
       throw new WorkspaceError("Choose a channel you and Moyai both belong to.", 403)
     }
     const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id))

@@ -1,29 +1,35 @@
 import type { UsersConversationsResponse, WebClient } from "@slack/web-api"
 import { slackMessageUrl } from "@moyai/shared"
-import { localRoom } from "./access.js"
+import { WorkspaceError } from "../workspace/messages.js"
+import { localRoom, memberRoom } from "./access.js"
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
   if (threadTs) return slackMessageUrl(channel, threadTs)
   return `https://slack.com/app_redirect?${new URLSearchParams({ team: workspaceId, channel })}`
 }
 
-// Intersect the two membership lists rather than making one API call per channel.
-export async function syncChannels(bot: WebClient, workspaceId: string, senderId: string) {
-  async function memberships(user?: string) {
-    const channels = new Map<string, string>()
-    const pages: AsyncIterable<UsersConversationsResponse> = bot.paginate("users.conversations", {
-      user, types: "public_channel,private_channel", exclude_archived: true, limit: 200,
-    })
-    for await (const page of pages) {
-      for (const room of page.channels ?? []) {
-        if (room.id && room.name && localRoom(room, workspaceId)) channels.set(room.id, room.name)
-      }
-    }
-    return channels
+// The Slack tools' room check on the full channel: the bot and the user are members and the channel is local.
+export async function canSyncTo(bot: WebClient, workspaceId: string, senderId: string, channel: string) {
+  try {
+    return localRoom(await memberRoom(bot, channel, [senderId]), workspaceId)
+  } catch (error) {
+    if (error instanceof WorkspaceError && error.statusCode === 403) return false
+    throw error
   }
-  const [mine, joined] = await Promise.all([memberships(senderId), memberships()])
-  return [...mine].filter(([id]) => joined.has(id)).map(([id, name]) => ({ id, name }))
-    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+// Check each channel the bot is in, as the Slack tools list channels. The picker and the confirm step then agree.
+export async function syncChannels(bot: WebClient, workspaceId: string, senderId: string) {
+  const channels: { id: string; name: string }[] = []
+  const pages: AsyncIterable<UsersConversationsResponse> = bot.paginate("users.conversations", {
+    types: "public_channel,private_channel", exclude_archived: true, limit: 200,
+  })
+  for await (const page of pages) {
+    for (const { id, name } of page.channels ?? []) {
+      if (id && name && await canSyncTo(bot, workspaceId, senderId, id)) channels.push({ id, name })
+    }
+  }
+  return channels.sort((a, b) => a.name.localeCompare(b.name))
 }
 
 export async function postSessionThread(bot: WebClient, channel: string, senderId: string, title: string, link?: string) {

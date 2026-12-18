@@ -267,8 +267,14 @@ async function webChat(t: import("node:test").TestContext) {
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "users.conversations") {
       if (controls.offline) throw new Error("channel list unavailable")
-      return { ok: true, channels: [room, { ...room, id: body.user ? "C2" : "C3" }, { ...room, id: "C4", is_ext_shared: true }] }
+      // The list call returns limited channel objects. The room check reads the full one.
+      return { ok: true, channels: ["C1", "C3", "C4"].map(id => ({ id, name: room.name })) }
     }
+    // Only the user is in C2, only the bot is in C3, and C4 is shared with another organization.
+    if (method === "conversations.info") {
+      return { ok: true, channel: { ...room, id: body.channel, is_member: body.channel !== "C2", is_ext_shared: body.channel === "C4" } }
+    }
+    if (method === "conversations.members") return { ok: true, members: body.channel === "C3" ? [] : ["U2"] }
     assert.equal(method, "chat.postMessage")
     posts.push(body)
     return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
@@ -293,8 +299,7 @@ for (const channel of ["dm", "C1"]) {
     assert.equal(state, "ready")
     assert.deepEqual(channels, dm ? null : [{ id: "C1", name: "release" }])
     for (const id of ["U3", "D2"]) assert.equal((await sync(id)).statusCode, 400)
-    // Only the user is in C2, only the bot is in C3, and C4 is shared with another organization.
-    if (!dm) for (const id of ["C2", "C3", "C4"]) assert.equal((await sync(id)).statusCode, 403)
+    for (const id of ["C2", "C3", "C4"]) assert.equal((await sync(id)).statusCode, 403)
     const result = { state: "synced", url: `https://slack.com/archives/${dm ? "D1" : channel}/p1700101` }
     assert.deepEqual((await sync(channel)).json(), result)
     // A second click, or another tab, gets the thread that already exists.
