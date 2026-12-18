@@ -547,13 +547,15 @@ export class WorkspaceMessages {
     // One transaction: a failure leaves the held message for a retry, and the
     // delivery record is first-wins on every replica, so one prompt confirms once.
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const current = this.sender(key, raw)
+      // A relink since the check above makes this prompt stale: its message must not start under another account.
+      if (current?.linkId !== linkId) throw invalidProfileLink()
       first = !await tx.hasWebhookDelivery(receipt)
       if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
       if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
       if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
       resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
-      const current = this.sender(key, raw)
-      if (current?.signInPrompt?.nonce !== pending.nonce) return raw
+      if (current.signInPrompt?.nonce !== pending.nonce) return raw
       responseUrl = current.signInPrompt.responseUrl
       return this.box.seal(key, { ...current, signInPrompt: undefined })
     })

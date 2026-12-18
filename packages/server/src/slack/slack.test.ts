@@ -1498,6 +1498,20 @@ test("signing back in rewrites the private prompt in place and starts the held m
   await late.press()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(responses, [rewritten, { ...rewritten, url: late.responseUrl }])
+
+  // The profile is linked again just after the confirmation checked it: the held message stays put.
+  const relinked = await mention("relinked meanwhile", "1700.999")
+  await signIn("fourth")
+  const write = store.updateGatewayGrant.bind(store)
+  const writes = t.mock.method(store, "updateGatewayGrant", async (...args: Parameters<typeof write>) => {
+    if (args[0].includes(":sender:")) {
+      writes.mock.restore()
+      await link((await send(slackEvent("link")))!.split("`")[1], true)
+    }
+    return write(...args)
+  })
+  assert.equal((await relinked.confirm()).statusCode, 400)
+  assert.equal(starts.length, 2)
 })
 
 test("a rewritten prompt is posted to Slack only and replaces the button with the text", async t => {
