@@ -173,13 +173,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
     const login = await this.login()
     await this.assertActive((await login.account(userId, revision)).user)
-    return login.request(userId, path, init, revision)
+    return login.request(userId, path, init, revision, onUpstreamRequest)
   }
 
   private async assertActive(identity: AuthUser) {
