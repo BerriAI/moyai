@@ -145,18 +145,25 @@ describe("Moyai Helm chart image wiring", () => {
     assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
   })
 
-  it("references registry pull secrets for the server image only when configured", () => {
-    assert.doesNotMatch(renderDeployment([]), /imagePullSecrets:/)
-    assert.match(renderDeployment(["imagePullSecrets[0].name=registry-credentials"]),
-      /imagePullSecrets:\n\s+- name: registry-credentials/)
-  })
-
   it("renders per-blueprint sandbox image overrides only when configured", () => {
     assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IMAGES/)
     assert.match(
       renderDeployment(["opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64"]),
       /name: MOYAI_BLUEPRINT_IMAGES\n\s+value: "\{\\"portable-default\\":\\"registry\.example\.test\/runner:amd64\\"\}"/,
     )
+  })
+
+  it("mirrors unqualified blueprint images without changing qualified overrides", () => {
+    const deployment = renderDeployment([
+      "global.imageRegistry=mirror.example.test/cache",
+      "opensandbox.blueprintImages.fast-sandbox-kvm=team/runner:kvm",
+      "opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64",
+    ])
+    const value = deployment.match(/name: MOYAI_BLUEPRINT_IMAGES\n\s+value: ("[^\n]+")/)?.[1]
+    assert.deepEqual(JSON.parse(JSON.parse(value)), {
+      "fast-sandbox-kvm": "mirror.example.test/cache/team/runner:kvm",
+      "portable-default": "registry.example.test/runner:amd64",
+    })
   })
 })
 
@@ -423,6 +430,20 @@ describe("Moyai Helm chart sandbox image pre-pull pools", () => {
     assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
   })
 
+  it("uses the global mirror for unqualified pool images and preserves qualified overrides", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "global.imageRegistry=mirror.example.test/cache",
+      "sandboxImagePrepull.pools[1].images[1]=team/runner:next",
+      "sandboxImagePrepull.pools[1].startupTaintKey=example.com/arm64-prepull",
+    ])
+    assert.deepEqual([...rendered.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1]), [
+      "mirror.example.test/cache/berriai/moyai:2.0.0", "mirror.example.test/cache/pause:3.10.1",
+      "registry.example.test/runner:arm64", "mirror.example.test/cache/team/runner:next",
+      "mirror.example.test/cache/team/runner:next", "mirror.example.test/cache/pause:3.10.1",
+    ])
+  })
+
   it("defaults a pool without placement to the reference sandbox NodePool", () => {
     const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=default"])
     assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
@@ -437,6 +458,33 @@ describe("Moyai Helm chart sandbox image pre-pull pools", () => {
     ])
     assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: registry-credentials/g)].length, 2)
     assert.ok([...rendered.matchAll(/cpu: 10m/g)].length >= 4)
+  })
+
+  it("lets a pool override the shared pull secrets and resources", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "imagePullSecrets[0].name=chart-credentials",
+      "sandboxImagePrepull.imagePullSecrets[0].name=shared-credentials",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+      "sandboxImagePrepull.pools[1].imagePullSecrets[0].name=arm64-credentials",
+      "sandboxImagePrepull.pools[1].resources.requests.cpu=20m",
+    ])
+    // The first pool keeps the shared values; the second uses its own.
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: shared-credentials/g)].length, 1)
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: arm64-credentials/g)].length, 1)
+    assert.doesNotMatch(rendered, /chart-credentials/)
+    assert.equal([...rendered.matchAll(/cpu: 10m/g)].length, 2)
+    assert.equal([...rendered.matchAll(/cpu: 20m/g)].length, 2)
+  })
+
+  it("defaults pools to the chart-wide pull secrets unless explicitly overridden", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools, "imagePullSecrets[0].name=chart-credentials",
+    ], ["--set-json", 'sandboxImagePrepull.pools[1].imagePullSecrets=[]'])
+    const daemons = rendered.split(/^---$/m).filter(doc => doc.includes("kind: DaemonSet"))
+    assert.equal(daemons.length, 2)
+    assert.match(daemons[0], /imagePullSecrets:\n\s+- name: chart-credentials/)
+    assert.doesNotMatch(daemons[1], /imagePullSecrets:/)
   })
 
   it("rejects pools combined with the single-pool placement fields", () => {
