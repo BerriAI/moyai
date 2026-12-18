@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import { BASELINE_PERMISSIONS, PERMISSIONS, isBuiltInRole, type FeedbackStatus, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
+import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type FeedbackStatus, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -28,6 +28,25 @@ function roleLabel(role: string, roles?: RoleView[]): string {
 }
 
 const loadRoles = () => api.listRoles().then(({ roles }) => roles)
+
+interface RoleStarter {
+  name: string
+  description: string
+  permissions: Permission[]
+}
+
+const ROLE_STARTERS: readonly RoleStarter[] = [
+  { name: "Support engineer", description: "Reviews flagged feedback and workspace usage.", permissions: ["usage.view-all", "feedback.review"] },
+  { name: "IT administrator", description: "Manages users, teams, SSO, Slack, and GitHub.", permissions: ["users.manage", "teams.manage", "sso.manage", "slack.manage", "github.manage"] },
+  { name: "Platform operator", description: "Configures harnesses, defaults, gateway, and cloud access.", permissions: ["harnesses.manage", "defaults.manage", "gateway.manage", "cloud.manage"] },
+]
+
+function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: readonly Permission[], isAdmin: boolean): boolean {
+  if (roleId === "admin") return isAdmin
+  const role = roles?.find(entry => entry.id === roleId)
+  if (!role) return isAdmin || roleId === "member"
+  return role.permissions.every(permission => held.includes(permission))
+}
 
 export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
@@ -84,6 +103,19 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(organization.length ? [{ label: "Organization", items: organization }] : []),
   ]
+  const [usersRoleFilter, setUsersRoleFilter] = React.useState("")
+  const refreshSignedInAccount = React.useCallback(async () => {
+    try {
+      const response = await fetch("/api/me")
+      if (!response.ok) return
+      const { user } = await response.json() as { user?: { role?: UserRole; permissions?: Permission[] } }
+      if (user?.role) onAccountChange({ role: user.role, permissions: user.permissions })
+    } catch { /* Keep current state if refresh fails. */ }
+  }, [onAccountChange])
+  const openUsersForRole = React.useCallback((roleId: string) => {
+    setUsersRoleFilter(roleId)
+    onSelectSection("members")
+  }, [onSelectSection])
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
   React.useLayoutEffect(() => {
@@ -93,13 +125,16 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
         {groups.length > 1 && <h3>{group.label}</h3>}
-        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => onSelectSection(id)}>
+        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
+          if (id === "members") setUsersRoleFilter("")
+          onSelectSection(id)
+        }}>
           <Icon size={16} />{label}
         </button>)}
       </div>)}
     </SidebarPane>
     <div className="management-panel" key={active}>
-      <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+      <div className={active === "usage" || active === "roles" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
@@ -107,9 +142,12 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           </React.Suspense>
         )}
         {active === "team" && <TeamSettings />}
-        {active === "roles" && <RolesSettings canManage={canDo("roles.manage")} held={held} />}
+        {active === "roles" && <RolesSettings canManage={canDo("roles.manage")} canSeeUsers={canSeeUsers} held={held}
+          onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
         {active === "members" && canSeeUsers && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id}
-          passwordAccounts={passwordAccounts} canManageUsers={canDo("users.manage")} canManageRoles={canDo("roles.manage")} isAdmin={admin} />}
+          passwordAccounts={passwordAccounts} canManageUsers={canDo("users.manage")} canManageRoles={canDo("roles.manage")}
+          isAdmin={admin} held={held} roleFilter={usersRoleFilter} onRoleFilterChange={setUsersRoleFilter}
+          onPermissionsChanged={refreshSignedInAccount} />}
         {active === "teams" && canDo("teams.manage") && <TeamsSettings onAliasSaved={({ id, alias }) => {
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
@@ -271,93 +309,209 @@ function TeamSettings() {
   </section>
 }
 
-type RoleDialog = { kind: "new" } | { kind: "edit"; role: RoleView } | { kind: "remove"; role: RoleView }
+type RoleDialog =
+  | { kind: "new"; initial?: { name: string; description: string; permissions: Permission[] } }
+  | { kind: "edit"; role: RoleView }
+  | { kind: "remove"; role: RoleView }
 
-function RolesSettings({ canManage, held }: { canManage: boolean; held: Permission[] }) {
+function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPermissionsChanged }: {
+  canManage: boolean
+  canSeeUsers: boolean
+  held: Permission[]
+  onOpenUsersForRole: (roleId: string) => void
+  onPermissionsChanged: () => Promise<void>
+}) {
   const { data: roles, error, refresh } = useLoad(loadRoles)
   const [dialog, setDialog] = React.useState<RoleDialog | null>(null)
+  const duplicateRole = (role: RoleView) => setDialog({
+    kind: "new",
+    initial: {
+      name: `${role.name} copy`,
+      description: role.description,
+      permissions: role.permissions.filter(id => !BASELINE_PERMISSIONS.includes(id) && held.includes(id)),
+    },
+  })
+  const handleSaved = () => {
+    setDialog(null)
+    void refresh()
+    void onPermissionsChanged()
+  }
   return <section className="settings-section">
-    <PanelHeader title="Roles & permissions" description="New SSO users join as members. If there’s no admin, the first user becomes one.">
+    <PanelHeader title="Roles & permissions" description="New SSO users join as members. Built-in roles stay fixed; custom roles grant any subset of admin permissions.">
       {canManage && <Button onClick={() => setDialog({ kind: "new" })}><Plus size={14} /> New role</Button>}
     </PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {!roles && !error && <p role="status">Loading roles…</p>}
-    {roles && <div className="settings-card">
+    {roles && <div className="settings-card settings-matrix-scroll">
       <table className="settings-table settings-permissions">
-        <thead><tr><th>Permission</th>{roles.map(role => <th key={role.id} title={role.description || undefined}>
-          <span className="settings-role-head">
-            {role.name}
-            {canManage && !role.builtIn && <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
-                  <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", role })}>Edit role</DropdownMenu.Item>
-                  <DropdownMenu.Separator className="settings-menu-separator" />
-                  <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", role })}>Remove role</DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>}
-          </span>
-        </th>)}</tr></thead>
-        <tbody>{PERMISSIONS.map(definition => <tr key={definition.id}>
-          <td>{definition.label}</td>
-          {roles.map(role => <td key={role.id}>{role.permissions.includes(definition.id)
-            ? <Check size={15} aria-label="Allowed" className="settings-allowed" />
-            : <Minus size={15} aria-label="Not allowed" className="settings-denied" />}</td>)}
-        </tr>)}</tbody>
+        <thead><tr>
+          <th className="settings-matrix-sticky">Permission</th>
+          {roles.map(role => <th key={role.id} className="settings-role-col">
+            <div className="settings-role-col-inner">
+              <span className="settings-role-head">
+                <span className="settings-role-name">{role.name}</span>
+                {canManage && <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
+                      {!role.builtIn && <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", role })}>Edit role</DropdownMenu.Item>}
+                      <DropdownMenu.Item className="settings-menu-item" onSelect={() => duplicateRole(role)}>Duplicate role</DropdownMenu.Item>
+                      {!role.builtIn && <>
+                        <DropdownMenu.Separator className="settings-menu-separator" />
+                        <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", role })}>Remove role</DropdownMenu.Item>
+                      </>}
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>}
+              </span>
+              <span className="settings-role-meta">
+                {canSeeUsers && role.memberCount > 0
+                  ? <button type="button" className="settings-role-count-link" onClick={() => onOpenUsersForRole(role.id)}>
+                      {role.memberCount} {role.memberCount === 1 ? "member" : "members"}
+                    </button>
+                  : <span>{role.memberCount} {role.memberCount === 1 ? "member" : "members"}</span>}
+                {role.builtIn && <span className="settings-role-badge">Built-in</span>}
+              </span>
+              {role.description && <span className="settings-role-desc" title={role.description}>{role.description}</span>}
+            </div>
+          </th>)}
+        </tr></thead>
+        <tbody>
+          {PERMISSION_GROUPS.map(group => {
+            const items = PERMISSIONS.filter(definition => definition.group === group.id)
+            return <React.Fragment key={group.id}>
+              <tr className="settings-matrix-group-row">
+                <th scope="colgroup" colSpan={roles.length + 1} className="settings-matrix-group-cell">
+                  <span>{group.label}</span>
+                  <small>{group.description}</small>
+                </th>
+              </tr>
+              {items.map(definition => <tr key={definition.id}>
+                <td className="settings-matrix-sticky">{definition.label}</td>
+                {roles.map(role => <td key={role.id}>{role.permissions.includes(definition.id)
+                  ? <Check size={15} aria-label="Allowed" className="settings-allowed" />
+                  : <Minus size={15} aria-label="Not allowed" className="settings-denied" />}</td>)}
+              </tr>)}
+            </React.Fragment>
+          })}
+        </tbody>
       </table>
     </div>}
-    {(dialog?.kind === "new" || dialog?.kind === "edit") && <RoleEditor role={dialog.kind === "edit" ? dialog.role : undefined}
-      held={held} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
-    {dialog?.kind === "remove" && <RemoveRole role={dialog.role} onClose={() => setDialog(null)}
-      onRemoved={() => { setDialog(null); void refresh() }} />}
+    {dialog?.kind === "new" && <RoleEditor initial={dialog.initial} held={held} onClose={() => setDialog(null)} onSaved={handleSaved} />}
+    {dialog?.kind === "edit" && <RoleEditor role={dialog.role} held={held} onClose={() => setDialog(null)} onSaved={handleSaved} />}
+    {dialog?.kind === "remove" && <RemoveRole role={dialog.role} canSeeUsers={canSeeUsers}
+      onViewMembers={() => { const id = dialog.role.id; setDialog(null); onOpenUsersForRole(id) }}
+      onClose={() => setDialog(null)} onRemoved={handleSaved} />}
   </section>
 }
 
-function RoleEditor({ role, held, onClose, onSaved }: { role?: RoleView; held: Permission[]; onClose: () => void; onSaved: () => void }) {
+function RoleEditor({ role, initial, held, onClose, onSaved }: {
+  role?: RoleView
+  initial?: { name: string; description: string; permissions: Permission[] }
+  held: Permission[]
+  onClose: () => void
+  onSaved: () => void
+}) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  const [granted, setGranted] = React.useState<Permission[]>(role?.permissions.filter(id => !BASELINE_PERMISSIONS.includes(id)) ?? [])
+  const [name, setName] = React.useState(role?.name ?? initial?.name ?? "")
+  const [description, setDescription] = React.useState(role?.description ?? initial?.description ?? "")
+  const [granted, setGranted] = React.useState<Permission[]>(
+    role?.permissions.filter(id => !BASELINE_PERMISSIONS.includes(id)) ?? initial?.permissions ?? [],
+  )
+  const starters = React.useMemo(
+    () => ROLE_STARTERS.filter(starter => starter.permissions.every(permission => held.includes(permission))),
+    [held],
+  )
+  const grantableGroups = React.useMemo(
+    () => PERMISSION_GROUPS.filter(group => group.id !== "baseline"),
+    [],
+  )
+  const toggleGroup = (groupId: string) => {
+    const groupGrantable = PERMISSIONS
+      .filter(definition => definition.group === groupId && !definition.baseline && held.includes(definition.id))
+      .map(definition => definition.id)
+    if (!groupGrantable.length) return
+    const allSelected = groupGrantable.every(id => granted.includes(id))
+    setGranted(current => allSelected
+      ? current.filter(id => !groupGrantable.includes(id))
+      : [...new Set([...current, ...groupGrantable])])
+  }
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const body = { name: String(form.get("name") ?? "").trim(), description: String(form.get("description") ?? "").trim(), permissions: granted }
+    const body = { name: name.trim(), description: description.trim(), permissions: granted }
     setBusy(true); setError("")
     try {
       await (role ? api.updateRole(role.id, body) : api.createRole(body))
       onSaved()
     } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
-  return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }}
-    title={role ? `Edit ${role.name}` : "New role"}
-    description="Everyone with this role gets the member baseline plus the permissions you pick."
-    footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button type="submit" form="role-editor" disabled={busy}>{busy ? "Saving…" : role ? "Save changes" : "Create role"}</Button></>}>
+  return <ManagementDialog wide open onOpenChange={open => { if (!open && !busy) onClose() }}
+    title={role ? `Edit ${role.name}` : initial ? "Duplicate role" : "New role"}
+    description="Everyone with this role keeps the 4 member baseline permissions plus the admin permissions you pick below."
+    footer={<>
+      <span className="settings-role-grant-summary">{granted.length} of {GRANTABLE_PERMISSIONS.length} admin permissions selected</span>
+      <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+      <Button type="submit" form="role-editor" disabled={busy}>{busy ? "Saving…" : role ? "Save changes" : "Create role"}</Button>
+    </>}>
     <form id="role-editor" className="management-form" onSubmit={submit}>
-      <Field label="Name"><input name="name" defaultValue={role?.name} required maxLength={60} autoFocus /></Field>
-      <Field label="Description" hint="Optional. Shown when hovering the role on this page.">
-        <input name="description" defaultValue={role?.description} maxLength={200} />
-      </Field>
-      <Field label="Permissions">
-        <div className="settings-permission-picker">
-          {PERMISSIONS.map(definition => {
-            const grantable = !definition.baseline && held.includes(definition.id)
-            return <label key={definition.id} className="management-check"
-              title={definition.baseline ? "Every role includes this." : grantable ? undefined : "You can only grant permissions you hold yourself."}>
-              <input type="checkbox" checked={definition.baseline || granted.includes(definition.id)} disabled={busy || !grantable}
-                onChange={event => setGranted(current => event.target.checked
-                  ? [...current, definition.id]
-                  : current.filter(id => id !== definition.id))} />
-              {definition.label}
-            </label>
-          })}
+      {!role && !initial && starters.length > 0 && <div className="settings-role-starters">
+        <span className="settings-role-starters-label">Start from a preset</span>
+        <div className="settings-role-starter-list">
+          {starters.map(starter => <button key={starter.name} type="button"
+            className={`settings-role-starter${name.trim() === starter.name ? " active" : ""}`}
+            disabled={busy} onClick={() => { setName(starter.name); setDescription(starter.description); setGranted(starter.permissions) }}>
+            <strong>{starter.name}</strong>
+            <small>{starter.permissions.length} permissions</small>
+          </button>)}
         </div>
-      </Field>
+      </div>}
+      <div className="settings-form-grid">
+        <Field label="Name"><input name="name" value={name} onChange={event => setName(event.target.value)} required maxLength={60} autoFocus placeholder="e.g. Support engineer" /></Field>
+        <Field label="Description" hint="Optional. Shown under the role name in the matrix.">
+          <input name="description" value={description} onChange={event => setDescription(event.target.value)} maxLength={200} placeholder="e.g. Reviews flagged feedback and workspace usage" />
+        </Field>
+      </div>
+      <div className="settings-permission-groups">
+        {grantableGroups.map(group => {
+          const items = PERMISSIONS.filter(definition => definition.group === group.id)
+          const grantableInGroup = items.filter(definition => held.includes(definition.id))
+          const allSelected = grantableInGroup.length > 0 && grantableInGroup.every(definition => granted.includes(definition.id))
+          return <fieldset key={group.id} className="settings-permission-group">
+            <div className="settings-permission-group-head">
+              <div>
+                <legend>{group.label}</legend>
+                <small>{group.description}</small>
+              </div>
+              {grantableInGroup.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => toggleGroup(group.id)}>
+                {allSelected ? "Clear" : "Select all"}
+              </Button>}
+            </div>
+            <div className="settings-permission-picker">
+              {items.map(definition => {
+                const grantable = held.includes(definition.id)
+                return <label key={definition.id} className={`management-check${grantable ? "" : " settings-permission-locked"}`}
+                  title={grantable ? undefined : "You can only grant permissions you hold yourself."}>
+                  <input type="checkbox" checked={granted.includes(definition.id)} disabled={busy || !grantable}
+                    onChange={event => setGranted(current => event.target.checked
+                      ? [...current, definition.id]
+                      : current.filter(id => id !== definition.id))} />
+                  <span>{definition.label}{!grantable && <small className="settings-permission-lock-note"> (not in your role)</small>}</span>
+                </label>
+              })}
+            </div>
+          </fieldset>
+        })}
+      </div>
+      <p className="settings-baseline-note">Always included: Start sessions and chat with bots, use team LiteLLM models and MCP tools, create bots and automations, and view team members.</p>
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>
   </ManagementDialog>
 }
 
-function RemoveRole({ role, onClose, onRemoved }: { role: RoleView; onClose: () => void; onRemoved: () => void }) {
+function RemoveRole({ role, canSeeUsers, onViewMembers, onClose, onRemoved }: {
+  role: RoleView; canSeeUsers: boolean; onViewMembers: () => void; onClose: () => void; onRemoved: () => void
+}) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   async function remove() {
@@ -366,29 +520,42 @@ function RemoveRole({ role, onClose, onRemoved }: { role: RoleView; onClose: () 
   }
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }} title={`Remove ${role.name}?`}
     description={role.memberCount
-      ? `${role.memberCount} ${role.memberCount === 1 ? "person holds" : "people hold"} this role. Move them to another role first.`
+      ? `${role.memberCount} ${role.memberCount === 1 ? "person holds" : "people hold"} this role. Reassign them to another role before removing it.`
       : "Nobody holds this role. Removing it cannot be undone."}
-    footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={busy || role.memberCount > 0} onClick={() => void remove()}>{busy ? "Removing…" : "Remove role"}</Button></>}>
+    footer={<>
+      <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+      {role.memberCount > 0 && canSeeUsers && <Button variant="outline" disabled={busy} onClick={onViewMembers}>View assigned users</Button>}
+      <Button variant="destructive" disabled={busy || role.memberCount > 0} onClick={() => void remove()}>{busy ? "Removing…" : "Remove role"}</Button>
+    </>}>
     {error && <ErrorNotice>{error}</ErrorNotice>}
   </ManagementDialog>
 }
 
 type UserDialog = { kind: "add" } | { kind: "edit"; user: MoyaiUser } | { kind: "remove"; user: MoyaiUser }
 
-function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canManageRoles, isAdmin }: {
+function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canManageRoles, isAdmin, held, roleFilter, onRoleFilterChange, onPermissionsChanged }: {
   currentUserId?: string; passwordAccounts: boolean; canManageUsers: boolean; canManageRoles: boolean; isAdmin: boolean
+  held: Permission[]; roleFilter: string; onRoleFilterChange: (roleId: string) => void; onPermissionsChanged: () => Promise<void>
 }) {
   const { data, setData, error, refresh } = useLoad(api.listUsers)
   const { data: roleList } = useLoad(loadRoles)
-  const roleOptions = (roleList ?? []).filter(role => role.id !== "admin" || isAdmin)
+  const roleOptions = (roleList ?? [])
+    .filter(role => canAuthorizeRole(role.id, roleList, held, isAdmin))
     .map(role => ({ value: role.id as UserRole, label: role.name }))
+  const roleFilterOptions = [
+    { value: "", label: "All roles" },
+    ...(roleList ?? []).map(role => ({ value: role.id, label: role.name })),
+  ]
   const [search, setSearch] = React.useState("")
   const [dialog, setDialog] = React.useState<UserDialog | null>(null)
   const [actionError, setActionError] = React.useState("")
   const users = data?.users ?? []
   const teamAliases = data?.teamAliases ?? {}
   const query = search.trim().toLowerCase()
-  const shown = users.filter(user => userSearchText(user, teamAliases).includes(query))
+  const shown = users.filter(user =>
+    (!roleFilter || user.role === roleFilter)
+    && userSearchText(user, teamAliases).includes(query),
+  )
   const teams = [...new Set(users.map(user => user.teamId).filter((team): team is string => Boolean(team)))].sort()
 
   async function change(user: MoyaiUser, update: Parameters<typeof api.updateUser>[1]) {
@@ -396,6 +563,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
     try {
       const { user: next } = await api.updateUser(user.id, update)
       setData(current => current && { ...current, users: current.users.map(row => row.id === next.id ? next : row) })
+      if (user.id === currentUserId && update.role !== undefined) void onPermissionsChanged()
     } catch (err) { setActionError(errorMessage(err)) }
   }
 
@@ -406,19 +574,23 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
     <div className="management-toolbar">
       <SearchField value={search} onChange={setSearch} placeholder="Search by name, email, or team" />
+      {roleList && roleList.length > 0 && <SearchSelect<string> compact label="Filter by role" value={roleFilter}
+        options={roleFilterOptions} onChange={onRoleFilterChange} />}
       <span className="management-count">{shown.length} {shown.length === 1 ? "user" : "users"}</span>
     </div>
     {data && (shown.length ? <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Name</th><th>Team</th><th>Role</th><th>Sign-in</th><th>Last active</th><th><span className="sr-only">Actions</span></th></tr></thead>
-        <tbody>{shown.map(user => <tr key={user.id} className={user.disabled ? "settings-disabled" : undefined}>
+        <tbody>{shown.map(user => {
+          const manageable = canAuthorizeRole(user.role, roleList, held, isAdmin)
+          return <tr key={user.id} className={user.disabled ? "settings-disabled" : undefined}>
           <td><Person user={user} you={user.id === currentUserId} /></td>
           <td>{user.teamId
             ? <span className="settings-team">{teamLabel(user.teamId, teamAliases)}
                 {teamAliasFor(user.teamId, teamAliases) && <small className="settings-team-id">{user.teamId}</small>}</span>
             : <span className="settings-muted-cell">None</span>}</td>
           <td>
-            {canManageRoles && (user.role !== "admin" || isAdmin)
+            {canManageRoles && manageable
               ? <SearchSelect<UserRole> compact label={`Role for ${user.name}`} value={user.role}
                   options={roleOptions} onChange={role => void change(user, { role })} />
               : <span className={`settings-role settings-role-${user.role}`}>{roleLabel(user.role, roleList)}</span>}
@@ -426,7 +598,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
           <td><SignInLabel user={user} /></td>
           <td className="settings-muted-cell">{user.disabled ? <span className="settings-tag settings-tag-danger">Disabled</span> : lastActive(user)}</td>
           <td className="settings-actions-cell">
-            {canManageUsers && <DropdownMenu.Root>
+            {canManageUsers && manageable && <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></DropdownMenu.Trigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
@@ -440,15 +612,21 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
               </DropdownMenu.Portal>
             </DropdownMenu.Root>}
           </td>
-        </tr>)}</tbody>
+        </tr>
+        })}</tbody>
       </table>
-    </div> : <EmptyState icon={UsersRound} title="No matching users" description="Try another name, email, or team." />)}
+    </div> : <EmptyState icon={UsersRound} title="No matching users" description={roleFilter ? "Nobody currently holds this role. Clear the role filter or try another search." : "Try another name, email, or team."} />)}
     <datalist id="settings-teams">{teams.map(team => <option key={team} value={team} label={teamAliasFor(team, teamAliases)} />)}</datalist>
     {dialog?.kind === "add" && <UserEditor passwordAccounts={passwordAccounts} roleOptions={roleOptions} canEditRole={canManageRoles}
       onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
     {dialog?.kind === "edit" && <UserEditor user={dialog.user} teamAlias={teamAliasFor(dialog.user.teamId, teamAliases)} passwordAccounts={passwordAccounts}
-      roleOptions={roleOptions} canEditRole={canManageRoles && (dialog.user.role !== "admin" || isAdmin)}
-      onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh() }} />}
+      roleOptions={roleOptions} canEditRole={canManageRoles && canAuthorizeRole(dialog.user.role, roleList, held, isAdmin)}
+      onClose={() => setDialog(null)} onSaved={() => {
+        const editedSelf = dialog.user.id === currentUserId
+        setDialog(null)
+        void refresh()
+        if (editedSelf) void onPermissionsChanged()
+      }} />}
     {dialog?.kind === "remove" && <RemoveUser user={dialog.user} onClose={() => setDialog(null)} onRemoved={() => { setDialog(null); void refresh() }} />}
   </section>
 }

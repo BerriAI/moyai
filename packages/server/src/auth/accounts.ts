@@ -240,14 +240,22 @@ export class Accounts {
     }
   }
 
-  async createUser(input: NewUser): Promise<MoyaiUser> {
-    return publicUser(await this.store.createUser(await this.newUser(input)))
+  async createUser(
+    input: NewUser,
+    /** Runs under the directory lock so caller authority and duplicate-email checks cannot race. */
+    authorize?: (store: Store) => Promise<void> | void,
+  ): Promise<MoyaiUser> {
+    const user = await this.newUser(input)
+    return publicUser(await this.store.withDirectoryLock(async store => {
+      await authorize?.(store)
+      return store.createUser(user)
+    }))
   }
 
   async updateUser(
     id: string, change: UserChange,
     /** Runs under the directory lock with the stored user, so authority checks cannot race a role change. */
-    authorize?: (current: DirectoryUser) => Promise<void> | void,
+    authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
   ): Promise<MoyaiUser> {
     const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change, authorize))
     if (change.disabled) await this.revokeGrants(updated)
@@ -255,11 +263,11 @@ export class Accounts {
   }
 
   private async applyChange(
-    store: Store, id: string, change: UserChange, authorize?: (current: DirectoryUser) => Promise<void> | void,
+    store: Store, id: string, change: UserChange, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
   ): Promise<DirectoryUser> {
     const current = await store.getUser(id)
     if (!current) throw new AccountError("User not found.", 404)
-    await authorize?.(current)
+    await authorize?.(current, store)
     const removesAdmin = change.role !== undefined && change.role !== "admin"
     if (isActiveAdmin(current) && (removesAdmin || change.disabled === true)) await this.keepReachableAdmin(store, id)
     if (!current.passwordHash && (change.password !== undefined || change.teamId !== undefined)) {
@@ -278,11 +286,11 @@ export class Accounts {
     return updated
   }
 
-  async deleteUser(id: string, authorize?: (current: DirectoryUser) => Promise<void> | void): Promise<void> {
+  async deleteUser(id: string, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void): Promise<void> {
     const removed = await this.store.withDirectoryLock(async store => {
       const current = await store.getUser(id)
       if (!current) throw new AccountError("User not found.", 404)
-      await authorize?.(current)
+      await authorize?.(current, store)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
       return current

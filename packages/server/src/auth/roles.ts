@@ -68,12 +68,22 @@ async function writeCustomRoles(store: Store, roles: Map<string, CustomRole>): P
 }
 
 function slugify(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40)
+  const replaced = name.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+  let start = 0
+  let end = replaced.length
+  while (start < end && replaced[start] === "-") start++
+  while (end > start && replaced[end - 1] === "-") end--
+  const slug = replaced.slice(start, end).slice(0, 40)
   return slug || "custom"
 }
 
-export async function createCustomRole(store: Store, input: z.infer<typeof RoleInput>): Promise<CustomRole> {
+export async function createCustomRole(
+  store: Store, input: z.infer<typeof RoleInput>,
+  /** Runs under the directory lock so caller permissions cannot go stale before the write. */
+  authorize?: (tx: Store) => Promise<void> | void,
+): Promise<CustomRole> {
   return store.withDirectoryLock(async tx => {
+    await authorize?.(tx)
     const roles = await readCustomRoles(tx)
     requireUniqueName(roles, input.name)
     let id = `role-${slugify(input.name)}`
@@ -88,13 +98,13 @@ export async function createCustomRole(store: Store, input: z.infer<typeof RoleI
 export async function updateCustomRole(
   store: Store, id: string, input: z.infer<typeof RoleInput>,
   /** Runs under the directory lock with the stored role, so authority checks cannot race an edit. */
-  authorize?: (current: CustomRole) => void,
+  authorize?: (current: CustomRole, tx: Store) => Promise<void> | void,
 ): Promise<CustomRole> {
   return store.withDirectoryLock(async tx => {
     const roles = await readCustomRoles(tx)
     const current = roles.get(id)
     if (!current) throw new RoleError("Role not found. Built-in roles cannot be edited.", 404)
-    authorize?.(current)
+    await authorize?.(current, tx)
     requireUniqueName(roles, input.name, id)
     const role: CustomRole = { id, name: input.name, description: input.description, permissions: dedupe(input.permissions) }
     roles.set(id, role)
@@ -106,13 +116,13 @@ export async function updateCustomRole(
 export async function deleteCustomRole(
   store: Store, id: string,
   /** Runs under the directory lock with the stored role, so authority checks cannot race an edit. */
-  authorize?: (current: CustomRole) => void,
+  authorize?: (current: CustomRole, tx: Store) => Promise<void> | void,
 ): Promise<void> {
   await store.withDirectoryLock(async tx => {
     const roles = await readCustomRoles(tx)
     const current = roles.get(id)
     if (!current) throw new RoleError("Role not found. Built-in roles cannot be removed.", 404)
-    authorize?.(current)
+    await authorize?.(current, tx)
     if ((await tx.listUsers()).some(user => user.role === id)) {
       throw new RoleError("Move everyone with this role to another role first.", 409)
     }
@@ -159,8 +169,8 @@ export function can(user: Pick<AuthUser, "role" | "permissions">, permission: Pe
 /** Role definitions as the settings API presents them: built-ins first, then custom roles. */
 export function roleViews(custom: Map<string, CustomRole>, countFor: (roleId: string) => number): RoleView[] {
   return [
-    { id: "admin", name: "Admin", description: "Everything, including this list.", permissions: [...ALL_PERMISSIONS], builtIn: true, memberCount: countFor("admin") },
-    { id: "member", name: "Member", description: "Sessions, models, bots, and their own team.", permissions: [...BASELINE_PERMISSIONS], builtIn: true, memberCount: countFor("member") },
+    { id: "admin", name: "Admin", description: "Full workspace administration.", permissions: [...ALL_PERMISSIONS], builtIn: true, memberCount: countFor("admin") },
+    { id: "member", name: "Member", description: "Standard workspace member.", permissions: [...BASELINE_PERMISSIONS], builtIn: true, memberCount: countFor("member") },
     ...[...custom.values()].map(role => ({ ...role, builtIn: false, memberCount: countFor(role.id) })),
   ]
 }

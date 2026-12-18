@@ -19,7 +19,8 @@ const adminPassword = "correct horse battery"
 const memberPassword = "member password 42"
 
 async function moyai(t: TestContext) {
-  const server = await createServer({ config, store: new MemoryStore() })
+  const store = new MemoryStore()
+  const server = await createServer({ config, store })
   t.after(() => server.close())
   const { app } = server
   const call = async (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, cookies: Record<string, string> = {}, payload?: object) =>
@@ -38,7 +39,7 @@ async function moyai(t: TestContext) {
     assert.equal(created.statusCode, 201, created.body)
     return created.json().user
   }
-  return { call, cookieFrom, signIn, admin, addUser }
+  return { call, cookieFrom, signIn, admin, addUser, store }
 }
 
 describe("roles and permissions", () => {
@@ -201,5 +202,73 @@ describe("roles and permissions", () => {
     assert.equal(updated.statusCode, 200, updated.body)
     assert.equal(updated.json().role.memberCount, 1)
     assert.equal((await call("GET", "/api/admin/settings/session-defaults", grace)).statusCode, 200)
+  })
+
+  it("blocks user managers from creating a password account for an existing SSO admin or higher-privilege user", async (t) => {
+    const { call, signIn, admin, addUser, store } = await moyai(t)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "IT", description: "", permissions: ["users.manage"] })).statusCode, 201)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "Executive", description: "", permissions: ["sso.manage"] })).statusCode, 201)
+    await addUser("Ines", "role-it")
+    const ines = await signIn("ines@example.test", memberPassword)
+
+    // Provision SSO-only users (passwordHash: null) directly in the directory.
+    await store.ensureUser({
+      id: "sso-admin-sub", email: "sso-admin@example.test", name: "SSO Admin", emailVerified: true,
+      role: "admin", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0,
+      grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await store.ensureUser({
+      id: "sso-exec-sub", email: "sso-exec@example.test", name: "SSO Exec", emailVerified: true,
+      role: "role-executive", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0,
+      grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+
+    // User manager cannot create a password account matching an SSO Admin's email (even case-insensitively).
+    assert.equal((await call("POST", "/api/admin/users", ines,
+      { name: "Attacker", email: "SSO-ADMIN@example.test", role: "member", password: memberPassword })).statusCode, 403)
+    // Nor an SSO user whose custom role grants permissions the caller lacks.
+    assert.equal((await call("POST", "/api/admin/users", ines,
+      { name: "Attacker", email: "sso-exec@example.test", role: "member", password: memberPassword })).statusCode, 403)
+  })
+
+  it("rechecks caller permissions inside the directory lock so queued role edits cannot restore revoked grants", async (t) => {
+    const { call, signIn, admin, addUser, store } = await moyai(t)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "Role manager", description: "", permissions: ["roles.manage", "gateway.manage"] })).statusCode, 201)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "Target", description: "", permissions: [] })).statusCode, 201)
+    await addUser("Rita", "role-role-manager")
+    const rita = await signIn("rita@example.test", memberPassword)
+
+    // Hold the directory lock while Rita's PATCH is authenticated (before the lock) and queued.
+    let releaseLock!: () => void
+    let lockHeld!: () => void
+    const held = new Promise<void>(resolve => { lockHeld = resolve })
+    const holding = store.withDirectoryLock(async tx => {
+      lockHeld()
+      await new Promise<void>(resolve => { releaseLock = resolve })
+      // Before releasing the lock, revoke gateway.manage from Rita's role.
+      const existing = await tx.getSetting("custom_roles")
+      const roles = (existing?.value.roles as Array<{ id: string; permissions: string[] }>) ?? []
+      await tx.putSetting("custom_roles", {
+        roles: roles.map(r => r.id === "role-role-manager"
+          ? { ...r, permissions: r.permissions.filter(p => p !== "gateway.manage") }
+          : r),
+      })
+    })
+    await held
+
+    // Start Rita's PATCH while she still appeared to hold gateway.manage at auth time.
+    const queuedPatch = call("PATCH", "/api/admin/roles/role-target", rita,
+      { name: "Target", description: "", permissions: ["gateway.manage"] })
+    // Yield so Fastify finishes auth and queues on withDirectoryLock.
+    await new Promise(resolve => setTimeout(resolve, 25))
+    releaseLock()
+    await holding
+
+    const res = await queuedPatch
+    assert.equal(res.statusCode, 403, `Expected 403 after grant revocation, got ${res.statusCode}: ${res.body}`)
   })
 })

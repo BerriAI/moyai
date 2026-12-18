@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
-import type { Accounts, UserChange } from "../auth/accounts.js"
+import { directoryId, findDirectoryUser, type Accounts, type UserChange } from "../auth/accounts.js"
 import {
   allowsAdminRoute, can, createCustomRole, deleteCustomRole, readCustomRoles,
   resolveRolePermissions, RoleError, RoleInput, roleExists, roleViews, updateCustomRole,
@@ -46,6 +46,19 @@ export function registerSettingsRoutes(
 
     const caller = (request: FastifyRequest) => getRequestUser(request, config)!
 
+    /**
+     * Reloads the caller inside the directory lock so queued mutations cannot act on
+     * permissions that were revoked while waiting for the lock.
+     */
+    const resolveCallerInLock = async (tx: Store, requestUser: AuthUser): Promise<AuthUser> => {
+      const row = await findDirectoryUser(tx, directoryId(requestUser))
+      if (row) {
+        if (row.disabled) throw new RoleError("Your Commit account is disabled. Ask an admin to restore access.", 403)
+        return { ...requestUser, role: row.role, permissions: await resolveRolePermissions(tx, row.role) }
+      }
+      return { ...requestUser, permissions: await resolveRolePermissions(tx, requestUser.role) }
+    }
+
     /** A change may only touch permissions its author holds, so roles never escalate anyone. */
     const requireGrantable = (user: AuthUser, permissions: Iterable<Permission>) => {
       const missing = [...permissions].filter(permission => !can(user, permission))
@@ -57,15 +70,15 @@ export function registerSettingsRoutes(
      * reserved to admins, and any other role must grant nothing the caller lacks —
      * otherwise `users.manage` could capture (or hand out) a more privileged account.
      */
-    const requireRoleAuthority = async (user: AuthUser, role: string, action: "assign" | "manage") => {
+    const requireRoleAuthority = async (tx: Store, user: AuthUser, role: string, action: "assign" | "manage") => {
       if (role === "admin") {
         if (user.role !== "admin") throw new RoleError("Only an admin can manage the Admin role.", 403)
         return
       }
-      if (action === "assign" && !(await roleExists(store, role))) {
+      if (action === "assign" && !(await roleExists(tx, role))) {
         throw new RoleError("This role does not exist.", 400)
       }
-      requireGrantable(user, await resolveRolePermissions(store, role))
+      requireGrantable(user, await resolveRolePermissions(tx, role))
     }
 
     const defaultsPath = "/api/admin/settings/session-defaults"
@@ -109,8 +122,12 @@ export function registerSettingsRoutes(
 
     routes.post("/api/admin/roles", async (request, reply) => {
       const input = RoleInput.parse(request.body)
-      requireGrantable(caller(request), input.permissions)
-      const role = await createCustomRole(store, input)
+      const user = caller(request)
+      const role = await createCustomRole(store, input, async tx => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (!can(fresh, "roles.manage")) throw new RoleError("Creating roles needs the manage-roles permission.", 403)
+        requireGrantable(fresh, input.permissions)
+      })
       return reply.code(201).send({ role: { ...role, builtIn: false, memberCount: 0 } })
     })
 
@@ -118,10 +135,12 @@ export function registerSettingsRoutes(
       const input = RoleInput.parse(request.body)
       const user = caller(request)
       // Only the permissions this edit changes need to be the caller's to give or take.
-      const role = await updateCustomRole(store, request.params.id, input, current => {
+      const role = await updateCustomRole(store, request.params.id, input, async (current, tx) => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (!can(fresh, "roles.manage")) throw new RoleError("Editing roles needs the manage-roles permission.", 403)
         const before = new Set(current.permissions)
         const after = new Set(input.permissions)
-        requireGrantable(user, new Set([
+        requireGrantable(fresh, new Set([
           ...input.permissions.filter(permission => !before.has(permission)),
           ...[...before].filter(permission => !after.has(permission) && !BASELINE_PERMISSIONS.includes(permission)),
         ]))
@@ -133,7 +152,11 @@ export function registerSettingsRoutes(
     routes.delete<{ Params: { id: string } }>("/api/admin/roles/:id", async request => {
       const user = caller(request)
       // Deleting a role is revoking its grants, so it follows the same authority rule as editing them.
-      await deleteCustomRole(store, request.params.id, current => requireGrantable(user, current.permissions))
+      await deleteCustomRole(store, request.params.id, async (current, tx) => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (!can(fresh, "roles.manage")) throw new RoleError("Removing roles needs the manage-roles permission.", 403)
+        requireGrantable(fresh, current.permissions)
+      })
       return { ok: true }
     })
 
@@ -171,14 +194,22 @@ export function registerSettingsRoutes(
     routes.post("/api/admin/users", async (request, reply) => {
       const input = NewUser.parse(request.body)
       const user = caller(request)
-      if (!can(user, "users.manage")) throw new RoleError("Adding users needs the manage-users permission.", 403)
-      if (input.role !== "member" && !can(user, "roles.manage")) {
-        throw new RoleError("Assigning roles needs the manage-roles permission.", 403)
-      }
-      // Validate the assigned role under the directory lock so it cannot race a role edit or removal.
-      const created = await store.withDirectoryLock(async () => {
-        if (input.role !== "member") await requireRoleAuthority(user, input.role, "assign")
-        return accounts.createUser(input)
+      // Validate caller permissions, role assignment, and email collision under the directory lock.
+      const created = await accounts.createUser(input, async tx => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (!can(fresh, "users.manage")) throw new RoleError("Adding users needs the manage-users permission.", 403)
+        if (input.role !== "member") {
+          if (!can(fresh, "roles.manage")) throw new RoleError("Assigning roles needs the manage-roles permission.", 403)
+          await requireRoleAuthority(tx, fresh, input.role, "assign")
+        }
+        // An SSO account with the same email merges into a password account on next sign-in;
+        // block creating a password account for an existing user the caller cannot manage.
+        const normalizedEmail = input.email.trim().toLowerCase()
+        for (const existing of await tx.listUsers()) {
+          if (existing.email.trim().toLowerCase() === normalizedEmail) {
+            await requireRoleAuthority(tx, fresh, existing.role, "manage")
+          }
+        }
       })
       return reply.code(201).send({ user: created })
     })
@@ -186,25 +217,29 @@ export function registerSettingsRoutes(
     routes.patch<{ Params: { id: string } }>("/api/admin/users/:id", async request => {
       const change: UserChange = UserChangeInput.parse(request.body)
       const user = caller(request)
-      if (change.role !== undefined && !can(user, "roles.manage")) {
-        throw new RoleError("Changing roles needs the manage-roles permission.", 403)
-      }
       const { role: assigned, ...edits } = change
-      if (Object.keys(edits).length && !can(user, "users.manage")) {
-        throw new RoleError("Editing users needs the manage-users permission.", 403)
-      }
-      // Both authority checks run under the directory lock, so they cannot race a role change.
-      const updated = await accounts.updateUser(request.params.id, change, async current => {
-        await requireRoleAuthority(user, current.role, "manage")
-        if (assigned !== undefined) await requireRoleAuthority(user, assigned, "assign")
+      // Reload caller and check authority under the directory lock so checks cannot race a role edit.
+      const updated = await accounts.updateUser(request.params.id, change, async (current, tx) => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (assigned !== undefined && !can(fresh, "roles.manage")) {
+          throw new RoleError("Changing roles needs the manage-roles permission.", 403)
+        }
+        if (Object.keys(edits).length && !can(fresh, "users.manage")) {
+          throw new RoleError("Editing users needs the manage-users permission.", 403)
+        }
+        await requireRoleAuthority(tx, fresh, current.role, "manage")
+        if (assigned !== undefined) await requireRoleAuthority(tx, fresh, assigned, "assign")
       })
       return { user: updated }
     })
 
     routes.delete<{ Params: { id: string } }>("/api/admin/users/:id", async request => {
       const user = caller(request)
-      if (!can(user, "users.manage")) throw new RoleError("Removing users needs the manage-users permission.", 403)
-      await accounts.deleteUser(request.params.id, current => requireRoleAuthority(user, current.role, "manage"))
+      await accounts.deleteUser(request.params.id, async (current, tx) => {
+        const fresh = await resolveCallerInLock(tx, user)
+        if (!can(fresh, "users.manage")) throw new RoleError("Removing users needs the manage-users permission.", 403)
+        await requireRoleAuthority(tx, fresh, current.role, "manage")
+      })
       return { ok: true }
     })
 
