@@ -327,6 +327,34 @@ describe("automation management", () => {
     assert.equal(context.calls.length, 0)
   })
 
+  it("keeps the app signed in and clears stale session links on gateway sign-in failure", async t => {
+    const context = setup(async () => { throw new SignInRequired() })
+    t.after(context.close)
+    const auto = automation({ lastRunStatus: "succeeded", lastRunSessionId: "old", lastRunAt: timestamp })
+    await context.store.upsertAutomation(auto)
+    const response = await context.app.inject({ method: "POST", url: `/api/automations/${auto.id}/run` })
+    assert.equal(response.statusCode, 409)
+    assert.match(response.json().error, /Sign in/)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+    assert.equal(saved?.lastRunSessionId, null)
+    assert.notEqual(saved?.lastRunAt, timestamp)
+  })
+
+  it("keeps a newer completed run when an earlier start fails late", async t => {
+    const auto = automation()
+    const context = setup(async () => {
+      await context.store.recordAutomationOutcome(auto.id, { lastRunSessionId: "new", lastRunStatus: "succeeded" })
+      throw new Error("Delayed failure")
+    })
+    t.after(context.close)
+    await context.store.upsertAutomation(auto)
+    await assert.rejects(context.scheduler.trigger(auto), /Delayed failure/)
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "succeeded")
+    assert.equal(saved?.lastRunSessionId, "new")
+  })
+
   it("records auth_required, skipped_concurrency, and failed run outcomes without swallowing failures", async () => {
     const store = new MemoryStore()
     let mode: "auth" | "skip" | "fail" = "auth"

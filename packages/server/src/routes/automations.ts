@@ -64,24 +64,30 @@ export class AutomationScheduler {
   }
 
   async trigger(auto: Automation, extraContext?: string, operationKey?: string, scheduled = false, background = scheduled): Promise<string | null> {
+    // Local cron callbacks reuse their original settings. Snapshot the latest
+    // outcome separately so a late failure cannot replace a newer attempt.
+    const before = { ...await this.store.getAutomation(auto.id) }
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
-    if (auto.botId && !bot?.enabled) {
-      const message = "The selected bot is unavailable. Edit this automation to choose another bot."
-      const botId = auto.botId
-      await this.store.withTaskLock(botId, auto.id, async store => {
+    const recordFailure = async (status: "failed" | "auth_required", message: string) => {
+      await this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
         const current = await store.getAutomation(auto.id)
-        if (!current || current.updatedAt !== auto.updatedAt || current.botId !== botId
-          || (background && !current.enabled) || (await store.getBot(botId))?.enabled) return
-        // A failed admission must not detach a live session from its eventual
-        // completion, even if an intervening attempt recorded a skip.
-        if (current.lastRunStatus === "running" || await store.countTasks({ automationId: auto.id })) return
+        if (!current || current.updatedAt !== auto.updatedAt || current.botId !== auto.botId
+          || (background && !current.enabled)) return
+        if (auto.botId && !bot?.enabled && (await store.getBot(auto.botId))?.enabled) return
+        if (current.lastRunAt !== before.lastRunAt || current.lastRunSessionId !== before.lastRunSessionId
+          || current.lastRunStatus !== before.lastRunStatus || current.lastRunStatus === "running"
+          || await store.countTasks({ automationId: auto.id })) return
         await store.recordAutomationOutcome(auto.id, {
           lastRunAt: new Date().toISOString(),
           lastRunSessionId: null,
-          lastRunStatus: "failed",
+          lastRunStatus: status,
           lastRunError: message,
         })
       })
+    }
+    if (auto.botId && !bot?.enabled) {
+      const message = "The selected bot is unavailable. Edit this automation to choose another bot."
+      await recordFailure("failed", message)
       if (background) return null
       throw taskError(400, message)
     }
@@ -107,17 +113,11 @@ export class AutomationScheduler {
       )
     } catch (error) {
       if (error instanceof SignInRequired) {
-        await this.store.recordAutomationOutcome(auto.id, {
-          lastRunStatus: "auth_required",
-          lastRunError: "Sign in to LiteLLM Gateway to resume this automation.",
-        })
+        await recordFailure("auth_required", "Sign in to LiteLLM Gateway to resume this automation.")
         if (background) return null
         throw error
       }
-      await this.store.recordAutomationOutcome(auto.id, {
-        lastRunStatus: "failed",
-        lastRunError: (error instanceof Error ? error.message : String(error)).slice(0, 500),
-      })
+      await recordFailure("failed", (error instanceof Error ? error.message : String(error)).slice(0, 500))
       throw error
     }
   }
@@ -132,6 +132,10 @@ async function handleService<T>(reply: FastifyReply, action: () => Promise<T>): 
   try {
     return await action()
   } catch (error) {
+    // The browser reserves 401 for expiry of the application session.
+    if (error instanceof SignInRequired) {
+      return reply.status(409).send({ error: "Sign in to LiteLLM Gateway to resume this automation." })
+    }
     const statusCode = error instanceof Error ? (error as Error & { statusCode?: unknown }).statusCode : undefined
     if (error instanceof Error && typeof statusCode === "number") {
       return reply.status(statusCode).send({ error: error.message })
