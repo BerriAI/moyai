@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { signInNotice, signInNoticePrompt } from "./sign-in-notice.js"
+import { signInNotice } from "./sign-in-notice.js"
 
 const publicUrl = "https://moyai.example.test"
 
@@ -38,16 +38,13 @@ describe("sign-in notice", () => {
         + " [Sign in to Moyai](<https://moyai.example.test/#slack_sign_in=example>) with the same account,"
         + " then send your message again. This link expires in five minutes.",
     )
+  })
+
+  it("promises to pick up a held message and leaves the link to the button", () => {
     assert.equal(
-      signInNotice("Slack", publicUrl, { active: false, reason: "expired" }, publicUrl + "/#slack_sign_in=example", true),
-      "Your Slack profile is still linked. Your sign-in stopped working because it expired."
-        + " [Sign in to Moyai](<https://moyai.example.test/#slack_sign_in=example>) with the same account,"
+      signInNotice("Slack", publicUrl, undefined, publicUrl + "/#slack_sign_in=example", true, true),
+      "Your Slack profile is still linked. Sign in to Moyai with the same account,"
         + " and I’ll pick up your message. This link expires in five minutes.",
-    )
-    assert.equal(
-      signInNoticePrompt("Slack", { active: false, reason: "expired" }, true),
-      "Your Slack profile is still linked. Your sign-in stopped working because it expired."
-        + " Sign in to Moyai with the same account, and I’ll pick up your message. This link expires in five minutes.",
     )
   })
 })

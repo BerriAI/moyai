@@ -209,23 +209,15 @@ test("messages posted before Save still apply their one-tap controls", () => {
   assert.equal(click("moyai_profile", { action_id: "pick_agent_2", value: "codex" }), undefined)
 })
 
-test("parseSlackSignInClick only accepts signed sign-in button clicks with a Slack response URL", () => {
-  const nonce = "123e4567-e89b-12d3-a456-426614174000"
-  const payload = {
-    type: "block_actions",
-    team: { id: "T1" },
-    user: { id: "U2" },
-    response_url: "https://hooks.slack.com/actions/T1/99/abc",
-    actions: [{ type: "button", block_id: `moyai_sign_in:${nonce}`, action_id: "sign_in" }],
-  }
-  assert.deepEqual(parseSlackSignInClick(payload), {
-    teamId: "T1",
-    userId: "U2",
-    nonce,
-    responseUrl: "https://hooks.slack.com/actions/T1/99/abc",
+test("a sign-in button press is read only with its prompt and a Slack response URL", () => {
+  const responseUrl = "https://hooks.slack.com/actions/T1/99/abc"
+  const press = (changes: object) => parseSlackSignInClick({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, response_url: responseUrl,
+    actions: [{ type: "button", block_id: "moyai_sign_in:prompt-1", action_id: "sign_in" }], ...changes,
   })
-  assert.equal(parseSlackSignInClick({ ...payload, actions: [{ block_id: `moyai_sign_in:${nonce}`, action_id: "other" }] }), undefined)
-  assert.equal(parseSlackSignInClick({ ...payload, actions: [{ block_id: "moyai_sign_in:not-a-uuid", action_id: "sign_in" }] }), undefined)
-  assert.equal(parseSlackSignInClick({ ...payload, response_url: "https://evil.example/x" }), undefined)
-  assert.equal(parseSlackSignInClick({ ...payload, response_url: undefined }), undefined)
+  assert.deepEqual(press({}), { teamId: "T1", userId: "U2", nonce: "prompt-1", responseUrl })
+  assert.equal(press({ actions: [{ block_id: "moyai_profile:prompt-1" }] }), undefined)
+  assert.equal(press({ actions: [{ block_id: "moyai_sign_in" }] }), undefined)
+  assert.equal(press({ response_url: "https://evil.example/actions/T1/99/abc" }), undefined)
+  assert.equal(press({ user: undefined }), undefined)
 })

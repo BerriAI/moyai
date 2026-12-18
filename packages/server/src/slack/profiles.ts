@@ -1,6 +1,6 @@
 import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock } from "@slack/web-api"
 import type { Store } from "../db/store.js"
-import type { SecretBox, WorkspaceReply } from "../workspace/messages.js"
+import { signInBlock, type SecretBox, type WorkspaceReply } from "../workspace/messages.js"
 
 /** A saved harness × model pair the owner can re-apply in one command or tap. */
 export interface SessionProfile {
@@ -13,8 +13,6 @@ export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
-export const signInActionBlock = "moyai_sign_in"
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
@@ -321,37 +319,24 @@ export function parseSlackSuggestion(payload: Record<string, unknown>) {
   return { ...context, query: payload.value }
 }
 
-export interface SlackSignInClick {
-  teamId: string
-  userId: string
-  nonce: string
-  responseUrl: string
-}
-
-function validSlackResponseUrl(value: unknown): string | undefined {
-  if (typeof value !== "string") return
+function slackResponseUrl(value: unknown) {
   try {
-    const url = new URL(value)
+    const url = new URL(typeof value === "string" ? value : "")
     if (url.protocol === "https:" && url.hostname === "hooks.slack.com") return url.toString()
   } catch {
     // A malformed response URL only disables the confirmation message.
   }
 }
 
-export function parseSlackSignInClick(payload: unknown): SlackSignInClick | undefined {
-  if (!isRecord(payload) || payload.type !== "block_actions") return
-  const action = Array.isArray(payload.actions) && payload.actions.length === 1 && isRecord(payload.actions[0])
-    ? payload.actions[0]
-    : undefined
-  if (!action || action.action_id !== "sign_in" || typeof action.block_id !== "string") return
-  const [block, nonce, extra] = action.block_id.split(":")
-  if (block !== signInActionBlock || extra !== undefined || !uuidPattern.test(nonce ?? "")) return
+/** A press on the sign-in prompt's button. Slack opens the link itself and says where the prompt can be rewritten. */
+export function parseSlackSignInClick(payload: unknown) {
+  if (!isRecord(payload) || payload.type !== "block_actions" || !Array.isArray(payload.actions)) return
+  const blockId: unknown = isRecord(payload.actions[0]) ? payload.actions[0].block_id : undefined
+  const [block, nonce] = typeof blockId === "string" ? blockId.split(":") : []
   const teamId = isRecord(payload.team) ? payload.team.id : undefined
   const userId = isRecord(payload.user) ? payload.user.id : undefined
-  if (typeof teamId !== "string" || !/^[A-Z0-9]{1,24}$/.test(teamId)
-    || typeof userId !== "string" || !/^[A-Z0-9]{1,24}$/.test(userId)) return
-  const responseUrl = validSlackResponseUrl(payload.response_url)
-  if (!responseUrl) return
+  const responseUrl = slackResponseUrl(payload.response_url)
+  if (block !== signInBlock || !nonce || typeof teamId !== "string" || typeof userId !== "string" || !responseUrl) return
   return { teamId, userId, nonce, responseUrl }
 }
 
@@ -366,7 +351,7 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!context) return
   const { teamId, userId, channel, threadTs, control } = context
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
-  const responseUrl = validSlackResponseUrl(payload.response_url)
+  const responseUrl = slackResponseUrl(payload.response_url)
   const base: ClickBase = {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,

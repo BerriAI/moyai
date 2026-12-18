@@ -7,7 +7,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
-import { signInNotice, signInNoticePrompt } from "./sign-in-notice.js"
+import { signInNotice } from "./sign-in-notice.js"
 
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
@@ -24,6 +24,7 @@ export class WorkspaceAccessRevoked extends Error {
 }
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
+export const signInBlock = "moyai_sign_in"
 
 export function invalidProfileLink() {
   return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
@@ -111,18 +112,6 @@ export interface WorkspaceReply {
   blocks?: KnownBlock[]
 }
 
-export interface ConfirmedSignIn {
-  senderId: string
-  linkId: string
-  nonce: string
-  first: boolean
-  resuming: boolean
-  channel?: string
-  threadTs?: string
-  managedBotId?: string
-  messageId?: string
-}
-
 export interface ConversationRoute {
   owner: SenderProfile
   source?: Record<string, string>
@@ -177,6 +166,7 @@ export interface WorkspaceContext {
   progress?(phase: WorkspaceProgress, detail?: string): void
   isCurrentInstallation?(): Promise<boolean>
   offerProfileLink?(): Promise<"linked" | boolean>
+  /** Holds this message under a sign-in prompt, so it starts once the sender signs back in. */
   reserveSignIn?(nonce: string, expiresAt: number): Promise<boolean>
   profileLinkRefresh?: "unlinked" | "resumed"
   loadThreadContext?(): Promise<string | undefined>
@@ -210,6 +200,8 @@ interface SenderLink {
   allowOrganization?: boolean
   policyId?: string
   profileLink?: ProfileLink
+  /** Where Slack lets the sign-in prompt whose button was pressed last be rewritten. */
+  signInPrompt?: { nonce: string; responseUrl: string }
 }
 
 // Carry over the steering choice only for the same Slack sender and Moyai
@@ -356,49 +348,32 @@ export class WorkspaceMessages {
 
   /** The sign-in prompt, with why the linked account stopped working when that is known. */
   private async signInNotice(
-    installation: string,
-    senderId: string,
-    context: Pick<WorkspaceContext, "source" | "message" | "reserveSignIn">,
+    installation: string, senderId: string, context: Pick<WorkspaceContext, "message" | "reserveSignIn">,
   ): Promise<string | WorkspaceReply> {
     const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const account = this.sender(key, await this.store.getGatewayGrant(key))?.account
     const status = account && this.login?.grantStatus
       ? await this.login.grantStatus(account.userId).catch(() => undefined) : undefined
     const linkId = await this.boundLinkId(installation, senderId)
-    const nonce = linkId ? randomUUID() : undefined
+    if (!linkId) return signInNotice(this.channel.name, this.publicUrl, status)
+    const nonce = randomUUID()
     const expiresAt = Date.now() + 5 * 60_000
-    const resuming = Boolean(nonce && await context.reserveSignIn?.(nonce, expiresAt).catch(() => false))
-    const source = context.source
-    const channel = source?.channel
-    const threadTs = source?.threadTs
-    const managedBotId = source?.managedBotId
+    const resuming = await context.reserveSignIn?.(nonce, expiresAt).catch(() => false) === true
     // The token identifies the prompt, never the person signing in. Only the
     // original sender's active account can acknowledge it after the browser returns.
-    const token = linkId && nonce && this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
-      senderId, linkId, nonce, expiresAt,
-      ...(channel ? { channel } : {}),
-      ...(threadTs ? { threadTs } : {}),
-      ...(managedBotId ? { managedBotId } : {}),
-      ...(resuming ? { messageId: context.message.id } : {}),
+    const token = this.box.seal(`${this.channel.id}:sign-in:${installation}`, {
+      senderId, linkId, nonce, expiresAt, messageId: resuming ? context.message.id : undefined,
     })
-    const privateLink = token && `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
-    const text = signInNotice(this.channel.name, this.publicUrl, status, privateLink, resuming)
-    if (this.channel.id !== "slack" || !privateLink || !nonce || managedBotId) return text
+    const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
+    const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
+    // Slack rewrites a private message only in answer to a press on its own button, so the link is one.
     return {
-      text,
+      text: notice(),
       blocks: [
-        { type: "section", text: { type: "mrkdwn", text: signInNoticePrompt(this.channel.name, status, resuming) } },
-        {
-          type: "actions",
-          block_id: `moyai_sign_in:${nonce}`,
-          elements: [{
-            type: "button",
-            action_id: "sign_in",
-            text: { type: "plain_text", text: "Sign in to Moyai" },
-            style: "primary",
-            url: privateLink,
-          }],
-        },
+        { type: "section", text: { type: "mrkdwn", text: notice(true) } },
+        { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
+          type: "button", action_id: "sign_in", style: "primary", url: link, text: { type: "plain_text", text: "Sign in to Moyai" },
+        }] },
       ],
     }
   }
@@ -540,21 +515,10 @@ export class WorkspaceMessages {
   }
 
   async confirmSignIn(
-    installation: string,
-    token: string,
-    user: Pick<AuthUser, "id" | "teamId">,
+    installation: string, token: string, user: Pick<AuthUser, "id" | "teamId">,
     resume?: (tx: Store, messageId: string, nonce: string, linkId: string, afterCommit: (() => void)[]) => Promise<(() => void) | undefined>,
-  ): Promise<ConfirmedSignIn> {
-    const pending = this.box.open<{
-      senderId: string
-      linkId: string
-      nonce: string
-      expiresAt: number
-      channel?: string
-      threadTs?: string
-      managedBotId?: string
-      messageId?: string
-    }>(
+  ) {
+    const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number; messageId?: string }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
     if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
@@ -573,53 +537,48 @@ export class WorkspaceMessages {
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
-    // Record the sign-in completion receipt and resume any held ticket in one
-    // transaction so a failure cannot strand the ticket and duplicate opens see
-    // the original resume outcome.
-    const receiptKey = `${this.channel.id}:sign-in:${pending.nonce}`
+    const { senderId, linkId } = sender
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const receipt = `${this.channel.id}:sign-in:${pending.nonce}`
     let first = false
     let resuming = false
+    let responseUrl: string | undefined
     let dispatch: (() => void) | undefined
     const afterCommit: (() => void)[] = []
-    await this.store.updateGatewayGrant(receiptKey, async (raw, tx) => {
-      if (raw) {
-        const existing = this.box.open<{ resuming?: boolean }>(receiptKey, raw)
-        resuming = Boolean(existing?.resuming)
-        return raw
-      }
-      first = true
-      if (pending.messageId && resume) {
-        dispatch = await resume(tx, pending.messageId, pending.nonce, sender.linkId, afterCommit)
-        resuming = Boolean(dispatch)
-      }
-      return this.box.seal(receiptKey, { resuming, expiresAt: pending.expiresAt + 60_000 })
+    // One transaction: a failure leaves the held message for a retry, and the
+    // delivery record is first-wins on every replica, so one prompt confirms once.
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      first = !await tx.hasWebhookDelivery(receipt)
+      if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
+      if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
+      if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
+      resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
+      const link = this.sender(key, raw)
+      if (!first || link?.signInPrompt?.nonce !== pending.nonce) return raw
+      responseUrl = link.signInPrompt.responseUrl
+      return this.box.seal(key, { ...link, signInPrompt: undefined })
     })
     for (const callback of afterCommit) callback()
     dispatch?.()
-    return {
-      senderId: sender.senderId,
-      linkId: sender.linkId,
-      nonce: pending.nonce,
-      first,
-      resuming,
-      ...(pending.channel ? { channel: pending.channel } : {}),
-      ...(pending.threadTs ? { threadTs: pending.threadTs } : {}),
-      ...(pending.managedBotId ? { managedBotId: pending.managedBotId } : {}),
-      ...(pending.messageId ? { messageId: pending.messageId } : {}),
-    }
+    return { senderId, first, resuming, responseUrl }
   }
 
-  async pruneSignInReceipts() {
-    const now = Date.now()
-    for (const { key, encrypted } of await this.store.listGatewayGrants(`${this.channel.id}:sign-in:`)) {
-      const saved = this.box.open<{ expiresAt?: number }>(key, encrypted)
-      if (!saved || !saved.expiresAt || saved.expiresAt <= now) {
-        await this.store.updateGatewayGrant(key, async raw => {
-          const current = this.box.open<{ expiresAt?: number }>(key, raw)
-          return !current || !current.expiresAt || current.expiresAt <= now ? null : raw
-        })
-      }
-    }
+  /**
+   * Keeps where Slack lets a pressed sign-in prompt be rewritten. When that
+   * sign-in is already confirmed, returns whether its message resumed instead.
+   */
+  async signInPressed(installation: string, senderId: string, nonce: string, responseUrl: string) {
+    const key = `${this.channel.id}:sender:${installation}:${senderId}`
+    const receipt = `${this.channel.id}:sign-in:${nonce}`
+    let resumed: boolean | undefined
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      const link = this.sender(key, raw)
+      if (!link) return raw
+      if (!await tx.hasWebhookDelivery(receipt)) return this.box.seal(key, { ...link, signInPrompt: { nonce, responseUrl } })
+      resumed = await tx.hasWebhookDelivery(`${receipt}:resumed`)
+      return raw
+    })
+    return resumed
   }
 
   async issueProfileLink(
