@@ -117,7 +117,7 @@ export function SessionView({
   onSendNow,
 }: SessionViewProps) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
-    `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`)
+    `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)

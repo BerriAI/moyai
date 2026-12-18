@@ -1026,7 +1026,7 @@ describe("delegated LiteLLM sign-in", () => {
     const login = new GatewayLogin(config, store)
     const gateway = new LiteLLMGateway(config, delegated(login, store))
     const read = { name: "files-read", inputSchema: { type: "object" } }
-    const listed = { id: 1, jsonrpc: "2.0", result: { nextCursor: "next", tools: [read, { name: "files-write" }] } }
+    const listed = { id: 1, jsonrpc: "2.0", result: { nextCursor: "next", tools: [read, { ...read, name: "files-write" }] } }
     const scopes: (string | null)[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
@@ -1062,6 +1062,12 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await relay("tools/call", "files-write")).statusCode, 403)
     assert.equal((await relay("resources/read")).statusCode, 403)
     assert.equal((await relay("tools/call", read.name)).statusCode, 200)
+    for (const payload of [{ tools: [{ type: "mcp", server_url: "litellm_proxy" }] }, { mcp_servers: [{ name: "files" }] }]) {
+      const inline = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/responses", headers: { authorization: `Bearer ${access.gatewayApiKey}` }, payload,
+      })
+      assert.equal(inline.statusCode, 403)
+    }
     await store.upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await relay("tools/call", read.name)).statusCode, 403)
     assert.equal((await relay("tools/list")).statusCode, 403)

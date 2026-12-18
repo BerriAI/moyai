@@ -11,10 +11,11 @@ import { ContentEditable } from "@lexical/react/LexicalContentEditable"
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin"
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
-import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $readDraft, MentionNode } from "./MentionNode"
+import { useMcpCatalog } from "./useMcpCatalog"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -36,23 +37,6 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   const after = trigger?.node.getTextContent().slice(trigger.end)
   const suffix = after && /^[\s,.;!?)\]]/.test(after) ? [] : [$createTextNode(" ")]
   range.insertNodes([...(prefix ? [$createTextNode(" ")] : []), new MentionNode(item), ...suffix])
-}
-
-function useConnectors(open: boolean, botId?: string) {
-  const [servers, setServers] = React.useState<GatewayMcpServer[]>()
-  const [error, setError] = React.useState(false)
-  React.useEffect(() => {
-    if (!open) return
-    const controller = new AbortController()
-    const { signal } = controller
-    setServers(undefined)
-    setError(false)
-    void api.listGatewayMcps(signal, botId)
-      .then(({ mcps }) => { if (!signal.aborted) setServers(mcps) })
-      .catch(() => { if (!signal.aborted) setError(true) })
-    return () => controller.abort()
-  }, [open, botId])
-  return { servers, error }
 }
 
 export interface PromptEditor {
@@ -104,10 +88,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useConnectors(open && !slash, botId)
+  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash)
   const query = match?.query.toLowerCase() ?? ""
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
-    : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
+    : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined

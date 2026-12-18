@@ -2,7 +2,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
-import { botMcpServers, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -190,10 +190,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
 
-        if (script && (access.teamId !== session.teamId || session.status === "archived" ||
-            (session.botId && !(await botContext(store, session))?.personal))) {
+        // Recheck each MCP request, including gateway-managed tools requested during inference.
+        const inlineMcp = modelRelay && !!session.botId && hasInlineMcp(request.body)
+        const usesMcp = (mcp && !closing) || inlineMcp
+        const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
+        if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
+        if (usesMcp && session.botId && !bot?.personal) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -224,18 +228,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           : mcp
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
-        const mcpMethod =
-          mcp && request.body && typeof request.body === "object" && !Array.isArray(request.body)
-            && typeof (request.body as { method?: unknown }).method === "string"
-            ? (request.body as { method: string }).method
-            : undefined
-        // Recheck each request so an open chat or a cached tool name cannot
-        // bypass a change to the bot's access.
-        const bot = mcp && !closing && session.botId ? await botContext(store, session) : undefined
-        if (mcp && !closing && session.botId && !bot?.personal) return refuseInactive("bot_access")
+        const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
         const selection = bot?.bot.mcpAccess
-        const manual = Array.isArray(selection) ? selection : undefined
-        const servers = manual && botMcpServers(manual, mcpMethod, request.body)
+        const manual = usesMcp && Array.isArray(selection) ? selection : undefined
+        const servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
         const relaySpan = getTracer().startSpan(
           spanName,
@@ -251,7 +247,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               "http.request.method": request.method,
               "url.path": path,
               "moyai.gateway.kind": script ? "script" : catalog ? "catalog" : mcp ? "mcp" : "model",
-              ...(mcpMethod ? { "mcp.method": mcpMethod } : {}),
+              ...(rpc ? { "mcp.method": rpc.method } : {}),
             },
           },
           parentCtx,
@@ -453,8 +449,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             return reply.send()
           }
-          if (manual && mcpMethod === "tools/list") {
-            const message = await selectedToolList(response, manual, (request.body as { id: unknown }).id)
+          if (manual && rpc?.method === "tools/list") {
+            const message = await selectedToolList(response, manual, rpc.id)
             endSpan()
             return reply.send(message)
           }

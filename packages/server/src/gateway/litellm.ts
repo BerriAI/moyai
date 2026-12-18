@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, looksLikeAutoRouterModel } from "@moyai/shared"
+import { AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -459,15 +460,23 @@ export class LiteLLMGateway {
     try {
       await client.connect(transport, { signal: timeout })
       const tools = []
+      const seen = new Set<string>()
       let cursor: string | undefined
       do {
-        const page = await client.listTools({ cursor }, { signal: timeout })
+        const page = await client.request({ method: "tools/list", params: { cursor } }, ListToolsResultSchema, { signal: timeout })
+        if (tools.length + page.tools.length > MAX_MCP_TOOLS_PER_SERVER || (page.nextCursor && seen.has(page.nextCursor))) {
+          throw new Error("Invalid gateway tool catalog.")
+        }
         for (const { name, description } of page.tools) {
           if (BotMcpToolName.safeParse(name).success) tools.push({ name, description })
         }
         cursor = page.nextCursor
+        if (cursor) seen.add(cursor)
       } while (cursor)
       return tools
+    } catch (error) {
+      if (error instanceof StreamableHTTPError && error.code === 401) throw new SignInRequired()
+      throw error
     } finally {
       await transport.terminateSession().catch(() => {})
       await client.close()

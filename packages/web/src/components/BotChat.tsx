@@ -3,7 +3,7 @@ import { useLocation } from "react-router"
 import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
 import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
@@ -19,7 +19,7 @@ function returningFromSlack(search: string) {
   return query.has("bot_slack") || query.has("bot_slack_error")
 }
 
-export function useBotChatView(botId: string | undefined, revision: string) {
+export function useBotChatView(botId: string | undefined, revision: string, toolsEnabled: boolean) {
   const { search } = useLocation()
   const [bot, setBot] = React.useState<Bot>()
   const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
@@ -83,7 +83,7 @@ export function useBotChatView(botId: string | undefined, revision: string) {
     const timer = window.setInterval(() => { void refresh() }, 10000)
     return () => { window.clearInterval(timer); request.current++ }
   }, [botId, revision, refresh])
-  return { bot, setBot, canShareWithTeam, activity, view, select, refresh, loadBot, error, botError, loadingMore }
+  return { bot, setBot, canShareWithTeam, toolsEnabled, activity, view, select, refresh, loadBot, error, botError, loadingMore }
 }
 
 type BotChatView = ReturnType<typeof useBotChatView>
@@ -166,9 +166,12 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
       saved((await api.updateBot(bot, settings)).bot)
       if (settings.mcpAccess !== undefined) setToolDraft(undefined)
       setConfirm(false)
-    }
-    catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(false) }
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409 && settings.mcpAccess !== undefined) {
+        await model.loadBot()
+        setError("This bot changed. Review your selection and save again.")
+      } else setError(errorMessage(cause))
+    } finally { setBusy(false) }
   }
   return <>
     <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
@@ -178,7 +181,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
           onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
       </>}>
       {owner && <div className="management-filters" role="group" aria-label="Bot settings">
-        {settingsTabs.map(label => <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
+        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label =>
+          <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
       </div>}
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>

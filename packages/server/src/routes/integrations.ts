@@ -151,7 +151,7 @@ export function registerIntegrationRoutes(
         const server = await connectorFlow.visibleServer(user.id, serverId)
         if (!server) return reply.status(404).send({ error: "Connector unavailable." })
         await connectorFlow.decorateAuthStatus(user.id, [server])
-        if (server.userConnection === "needed" || (server.authStatus && server.authStatus !== "connected")) {
+        if (server.userConnection === "needed") {
           return reply.status(403).send({ error: "Connect this account in Integrations first." })
         }
         return { tools: await gateway.listMcpTools(user.id, serverId) }

@@ -433,6 +433,28 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
 })
 
+test("a failed MCP lookup preserves saved tools until the owner clears Manual", async t => {
+  const { bot, chat } = botChat()
+  const mcpAccess = [{ serverId: "files", tools: ["Files-read"] }, { serverId: "mail", tools: ["Mail-search"] }]
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, mcpAccess }] })
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }, { id: "mail", name: "Mail" }] })
+    if (path.endsWith("/tools")) return Response.json({ error: "Connection failed" }, { status: 502 })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId), [], undefined, [], { mentionsEnabled: true })
+  await clickButton(container, "Settings")
+  await clickButton(document, "Tools")
+  const dialog = document.querySelector('[role="dialog"]')!
+  await act(async () => dialog.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click())
+  assert.match(dialog.textContent, /Connection failed/)
+  assert.doesNotMatch(dialog.textContent, /Unavailable/)
+  assert.match(dialog.textContent, /2 tools selected/)
+  await clickButton(dialog, "Clear all")
+  assert.match(dialog.textContent, /No MCP tools selected/)
+})
+
 test("General settings offer only distinct visibility choices, and only to the owner", async t => {
   const { bot, chat } = botChat()
   let canShareWithTeam = false

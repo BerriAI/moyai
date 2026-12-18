@@ -84,19 +84,22 @@ export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
 export const BotVisibility = z.enum(["private", "team", "organization"])
 
-// Manual access is a snapshot of exact gateway tool names. An empty selection
-// grants nothing. Older bots inherit the owner's connected tools.
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
-export const McpServerId = z.string().min(1).max(256).regex(/^[!-~]+$/).refine(id => !id.includes(","))
+export function isMcpHeaderId(id: string) {
+  return id.length > 0 && id.trim() === id && !id.includes(",") && !/[^ -~]/.test(id)
+}
+export const McpServerId = z.string().max(256).refine(isMcpHeaderId)
+export const MAX_MCP_TOOLS_PER_SERVER = 5000
 // Gateway dispatchers accept another tool name as input, so selecting one
 // would bypass an individual tool selection.
 const dispatchers = new Set(["mcp_tool_call", "call_tool"])
 export const BotMcpToolName = z.string().min(1).max(512).refine(name => name === name.trim() && !dispatchers.has(name))
+// Manual access is a snapshot of exact gateway tool names. An empty selection grants nothing.
 export const BotMcpAccessSchema = z.union([
   z.literal("all"),
   z.array(z.object({
     serverId: McpServerId,
-    tools: z.array(BotMcpToolName).min(1).max(5000),
+    tools: z.array(BotMcpToolName).min(1).max(MAX_MCP_TOOLS_PER_SERVER),
   }).strict()).max(500).refine(entries => {
     const names = entries.flatMap(entry => entry.tools)
     return new Set(entries.map(entry => entry.serverId)).size === entries.length && new Set(names).size === names.length
