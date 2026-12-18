@@ -42,15 +42,17 @@ export function useGatewayActions() {
 }
 
 export function useGatewayTask() {
+  const running = React.useRef(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   async function run(task: () => Promise<void>) {
-    if (busy) return
+    if (running.current) return
+    running.current = true
     setBusy(true)
     setError("")
     try { await task() }
     catch (e) { setError(e instanceof Error ? e.message : "Something went wrong. Try again.") }
-    finally { setBusy(false) }
+    finally { running.current = false; setBusy(false) }
   }
   return { busy, error, run }
 }

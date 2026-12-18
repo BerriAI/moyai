@@ -527,7 +527,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     let nonce = ""
     let bearer = ""
     let role = "internal_user"
-    let connected = false
+    let connected: boolean | undefined = false
     const selectors: string[] = []
     const writes: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -551,6 +551,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         ])
       }
       if (url === gatewayUrl + "/v1/mcp/user-env-vars/status") return Response.json([{ server_id: "missing", missing_count: 1 }])
+      if (url.endsWith("/mcp/user-credentials") && connected === undefined) return new Response(null, { status: 404 })
       if (url === gatewayUrl + "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "notes", has_credential: true }] : [])
       if (url === gatewayUrl + "/mcp") {
         const selected = new Headers(init?.headers).get("x-mcp-servers")!
@@ -630,10 +631,13 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       method: "POST", url: "/api/internal/gateway/mcp", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
       headers: { authorization: "Bearer " + access.gatewayMcpToken },
     })
-    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }])
+    const native = [{ name: "artifacts" }, { name: "lens" }]
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, ...native])
     connected = true
-    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }])
-    assert.deepEqual(selectors, ["docs", "docs,notes"])
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    connected = undefined
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    assert.deepEqual(selectors, ["docs,artifacts,lens", "docs,notes,artifacts,lens", "docs,notes,artifacts,lens"])
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
