@@ -54,7 +54,8 @@ int main(int argc, char **argv) {
     if (getuid() != RUNNER_UID || geteuid() != 0 || argc < 2) return 1;
     int reset = argc == 2 && strcmp(argv[1], "reset") == 0;
     int signal_group = argc == 4 && strcmp(argv[1], "signal") == 0;
-    if (!reset && !signal_group && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
+    int git = argc >= 3 && strcmp(argv[1], "workspace-git") == 0;
+    if (!reset && !signal_group && !git && (argc < 3 || strcmp(argv[1], "exec") != 0 || argv[2][0] != '/')) return 1;
     gid_t groups[] = { WORKSPACE_GID };
     if (setgroups(1, groups) || setresgid(AGENT_GID, AGENT_GID, AGENT_GID) ||
         setresuid(AGENT_UID, AGENT_UID, AGENT_UID) ||
@@ -88,6 +89,15 @@ int main(int argc, char **argv) {
         setenv("XDG_DATA_HOME", AGENT_HOME "/.local/share", 1) || setenv("XDG_CACHE_HOME", AGENT_HOME "/.cache", 1) ||
         setenv("XDG_STATE_HOME", AGENT_HOME "/.local/state", 1)) return 1;
     unsetenv("XDG_RUNTIME_DIR");
+    if (git) {
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd || setenv("GIT_CONFIG_COUNT", "1", 1) ||
+            setenv("GIT_CONFIG_KEY_0", "safe.directory", 1) || setenv("GIT_CONFIG_VALUE_0", cwd, 1)) return 1;
+        free(cwd);
+        argv[1] = "/usr/bin/git";
+        execv(argv[1], argv + 1);
+        return 1;
+    }
     execv(argv[2], argv + 2);
     return 1;
 }

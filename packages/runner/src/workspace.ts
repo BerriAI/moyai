@@ -11,7 +11,7 @@ import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
-import { agentIsolation, isolatedHarness } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
 
@@ -77,14 +77,8 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
     cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
     env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
-  const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
-  if (agentIsolation && !handle) config.push("-c", `safe.directory=${cwd}`)
-  const git = (args: string[]) => {
-    const command = agentIsolation && handle
-      ? isolatedHarness("/bin/sh", ["-c", 'exec git -c "safe.directory=$PWD" "$@"', "sh", ...config, ...args])
-      : isolatedHarness("git", [...config, ...args])
-    return execFileAsync(command.executable, command.args, options)
-  }
+  const config = [...(agentIsolation ? ["workspace-git"] : []), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  const git = (args: string[]) => execFileAsync(workspaceGitExecutable, [...config, ...args], options)
   try {
     let files: Buffer
     try {

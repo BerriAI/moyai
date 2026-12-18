@@ -9,6 +9,8 @@ export const agentIsolation = process.env.MOYAI_ISOLATE_HARNESS === "true"
 export const agentFileMode = agentIsolation ? 0o640 : 0o600
 export const agentDirectoryMode = agentIsolation ? 0o750 : 0o700
 
+export const workspaceGitExecutable = agentIsolation ? control : "git"
+
 export async function resetAgent() {
   if (!agentIsolation) return
   try {
