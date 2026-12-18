@@ -1883,12 +1883,21 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
         const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
         assert.equal(switched.statusCode, 200, switched.body)
-        await send(session.id, "Continue from the switch")
+        const first = await send(session.id, "Continue from the switch")
         const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
         assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const prompt = await server.store.turnStart(session.id, first.id)
+        assert.ok(prompt)
+        assert.equal(await server.store.pendingBotChatHandoff(session.id, prompt.seq + 1), undefined)
         await send(session.id, "Continue on the same harness")
         assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const blueprintSwitch = await post(`/api/sessions/${session.id}/switch-harness`, {
+          harnessId: "codex", blueprintId: "fast-sandbox-kvm",
+        })
+        assert.equal(blueprintSwitch.statusCode, 200, blueprintSwitch.body)
+        await send(session.id, "Continue on the new blueprint")
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
       })
     }
   })

@@ -3055,7 +3055,7 @@ export class SessionOrchestrator {
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
       message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
-      ...(current.harnessId !== harness.id && { botChatPreviousHarness: current.harnessId }),
+      botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
       const patch = patchFor(await authorize(this.store, source))

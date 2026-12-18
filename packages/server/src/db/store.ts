@@ -1354,8 +1354,8 @@ export class PostgresStore implements Store {
   async pendingBotChatHandoff(sessionId: string, before: number) {
     const result = await this.db.execute<{ source_harness: string | null }>(sql`
       SELECT payload->>'botChatPreviousHarness' AS source_harness FROM session_events
-      WHERE session_id = ${sessionId} AND seq < ${before}
-        AND (kind = 'assistant_message' OR (kind = 'status' AND payload ? 'botChatPreviousHarness'))
+      WHERE session_id = ${sessionId}
+        AND (kind = 'assistant_message' OR (seq < ${before} AND kind = 'status' AND payload ? 'botChatPreviousHarness'))
       ORDER BY seq DESC LIMIT 1
     `)
     return result.rows[0]?.source_harness ?? undefined
@@ -2457,8 +2457,8 @@ export class MemoryStore implements Store {
     return false
   }
   async pendingBotChatHandoff(sessionId: string, before: number) {
-    const marker = this.events.get(sessionId)?.findLast(event => event.seq < before &&
-      (event.kind === "assistant_message" || (event.kind === "status" && typeof event.payload.botChatPreviousHarness === "string")))
+    const marker = this.events.get(sessionId)?.findLast(event => event.kind === "assistant_message" ||
+      (event.seq < before && event.kind === "status" && typeof event.payload.botChatPreviousHarness === "string"))
     return typeof marker?.payload.botChatPreviousHarness === "string" ? marker.payload.botChatPreviousHarness : undefined
   }
   async hasUnfinishedRun(sessionId: string) {
