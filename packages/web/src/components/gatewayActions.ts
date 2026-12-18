@@ -54,5 +54,5 @@ export function useGatewayTask() {
     catch (e) { setError(e instanceof Error ? e.message : "Something went wrong. Try again.") }
     finally { running.current = false; setBusy(false) }
   }
-  return { busy, error, run }
+  return { busy, error, run, clearError: () => setError("") }
 }
