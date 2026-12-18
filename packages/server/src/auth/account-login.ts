@@ -28,6 +28,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly callbackPath: string
   readonly skillsHubUrl?: string
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  readonly gatewayUiRoot?: string
   private readonly key: Buffer
   private readonly gatewayRoot?: string
 
@@ -46,6 +48,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
+      this.mcpConnectUrl = `${this.gatewayRoot}/ui/connect`
+      this.gatewayUiRoot = this.gatewayRoot
     }
   }
 
