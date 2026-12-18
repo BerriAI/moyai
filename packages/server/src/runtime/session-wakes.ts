@@ -163,7 +163,15 @@ export class SessionWakes {
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
           !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
             (trigger.delaySeconds && trigger.delaySeconds === w.delaySeconds && w.originRunId === run.id))))
-      if (existing) return summary(existing)
+      if (existing) {
+        // Re-requesting a timer first minted by a background turn upgrades it to
+        // the owner's authority; a background duplicate never downgrades one.
+        if (authorized && !existing.authorized) {
+          existing.authorized = true
+          await tx.saveWake(existing)
+        }
+        return summary(existing)
+      }
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
         originRunId: run.id, slack, prompt, ...trigger, ...(authorized && { authorized }),

@@ -116,6 +116,23 @@ it("lets the owner manage Slack tasks on web without exposing private tasks to S
   assert.deepEqual((await wakes.list(session, web)).tasks.map(t => t.id), [personal.id])
 })
 
+it("upgrades a duplicate schedule to the owner's authority without ever downgrading it", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const { wakes } = sessions
+  const background = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await store.appendEvent(session.id, background.id, "user_message", { automatic: true, background: true, text: "wake" })
+  const owner = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await store.appendEvent(session.id, owner.id, "user_message", { userId: session.userId, text: "schedule" })
+  const repeat = { cron: "0 9 * * *" }
+  const first = await wakes.schedule(session, background, "Check", repeat)
+  assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, undefined)
+  assert.equal((await wakes.schedule(session, owner, "Check", repeat)).id, first.id)
+  assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
+  assert.equal((await wakes.schedule(session, background, "Check", repeat)).id, first.id)
+  assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
+})
+
 it("retires inaccessible PRs and backs off on transient failures without blocking local cleanup", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
