@@ -40,8 +40,10 @@ describe("bot customization and delegation", () => {
     const call = (user: typeof owner, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) =>
       app.inject({ method, url, headers: { authorization: `Bearer ${signSessionToken(user, config.sessionSecret)}` }, payload })
     assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
-    await addUser(other)
     await addUser(unteamed)
+    assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, true)
+    assert.equal((await call(unteamed, "GET", "/api/bots")).json().canShareWithTeam, true)
+    await addUser(other)
     const created = await call(owner, "POST", "/api/bots", { name: "Scout", systemPrompt: "Owner instructions" })
     assert.equal(created.statusCode, 201)
     const { bot } = created.json()
