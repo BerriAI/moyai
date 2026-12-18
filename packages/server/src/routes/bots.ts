@@ -34,7 +34,7 @@ async function botActivity(store: Store, userId: string, botId: string, offset: 
   const sessions = await store.listSessions(userId)
   const children = new Map<string, Session[]>()
   const roots = sessions.filter(session => session.botId === botId &&
-    (session.isBotChat || (session.taskKey && session.automationId)))
+    (session.isBotChat || session.taskKey))
   for (const session of sessions) {
     if (!session.taskKey || !session.parentSessionId) continue
     const siblings = children.get(session.parentSessionId) ?? []
