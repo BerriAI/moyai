@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
@@ -156,8 +157,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
-        return reply.code(403).send({ error: "Only admins can manage the Slack workspace." })
+      if (request.routeOptions.url?.startsWith("/api/admin/") && !can(user, "slack.manage")) {
+        return reply.code(403).send({ error: "Your role does not include managing the Slack workspace." })
       }
     })
     routes.get("/api/integrations/slack/threads", async request => ({

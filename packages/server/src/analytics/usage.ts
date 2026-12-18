@@ -18,6 +18,7 @@ import {
   type UsageSessionSizeCounts,
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
 import type { GatewaySpendFetcher, GatewaySpendLogEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
@@ -146,7 +147,7 @@ export class UsageAnalyticsService {
   ) {}
 
   async getUsage(user: AuthUser, query: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse> {
-    const canViewAll = user.role === "admin"
+    const canViewAll = can(user, "usage.view-all")
     const effectiveScope: UsageAnalyticsScope = canViewAll && query.scope === "all" ? "all" : "mine"
     const window = buildDateWindow(query.days, this.now())
 

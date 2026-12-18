@@ -42,6 +42,11 @@ import { ErrorBoundary } from "./components/ErrorBoundary"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 
+/** Whether this account may open the workspace Slack settings. */
+function canManageSlack(account?: GatewayAccount): boolean {
+  return account?.permissions?.includes("slack.manage") ?? account?.role === "admin"
+}
+
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -50,7 +55,6 @@ const defaultBoardScope: BoardScope = { kind: "all" }
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  const isAdmin = account?.role === "admin"
   const {
     route,
     githubReturn,
@@ -58,7 +62,7 @@ function App({ account, onAccountChange }: {
     slackError,
     clearSlackError,
     navigate: navigateRoute,
-  } = useAppRoute(isAdmin)
+  } = useAppRoute(canManageSlack(account))
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
@@ -276,7 +280,7 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
+  const openSlackSettings = canManageSlack(account) ? () => openSettings("slack") : undefined
   const openGitHubSettings = () => openSettings("github")
 
   const lastAppliedSessionsGeneration = React.useRef(0)
