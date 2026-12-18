@@ -1,3 +1,4 @@
+import { publishedArtifact } from "./artifacts.js"
 import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -496,6 +497,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
+          }
+          if (access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
+            (rpc.params?.name === "litellm_publish_artifact" || rpc.params?.name === "litellm_publish_files")) {
+            const message = await publishedArtifact(response, rpc.id, login.publicUrl, async artifactId => {
+              await store.appendEvent(session.id, run.id, "gateway_artifact", { artifactId })
+            })
+            endSpan()
+            return reply.send(message)
           }
           if (manual && rpc?.method === "tools/list") {
             const message = await selectedToolList(response, manual, rpc.id)

@@ -4,6 +4,7 @@ import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { ArtifactViewer } from "./Artifacts"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
@@ -124,7 +125,21 @@ export function SessionView({
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
+  const [artifact, setArtifact] = React.useState<string>()
+  const latest = timeline.artifacts[0]
+  const latestEvent = latest?.[1]
+  const autoOpened = React.useRef<string | undefined>(undefined)
   const [filesOpen, setFilesOpen] = React.useState(false)
+  React.useEffect(() => {
+    if (!latestEvent || !session || computer.open || filesOpen || botChat.view === "settings") {
+      setArtifact(undefined)
+      return
+    }
+    if (latestEvent !== autoOpened.current) {
+      autoOpened.current = latestEvent
+      setArtifact(latest[0])
+    }
+  }, [session?.id, latestEvent, computer.open, filesOpen, botChat.view])
   const [filesExpanded, setFilesExpanded] = React.useState(false)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
@@ -420,6 +435,11 @@ export function SessionView({
               setFilesExpanded(false)
               setFilesOpen(!filesOpen)
             }} />}
+          {latest && <Button size="sm" variant="ghost" aria-pressed={!!artifact} onClick={() => {
+            if (computer.open) computer.show(false)
+            setFilesOpen(false)
+            setArtifact(artifact ? undefined : latest[0])
+          }}>Artifacts ({timeline.artifacts.length})</Button>}
           <ComputerButton computer={computer} />
           {session.sandboxId && session.status === "idle" &&
             <Button variant="ghost" size="sm" disabled={desktopBusy || busy}
@@ -458,7 +478,10 @@ export function SessionView({
             {composer}
           </div>
         </div>
-        {session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
+        {artifact && !computer.open && !filesOpen && timeline.artifacts.some(([id]) => id === artifact) &&
+          <ArtifactViewer key={artifact + latestEvent} id={artifact} items={timeline.artifacts.map(([id]) => id)}
+            select={setArtifact} close={() => setArtifact(undefined)} />}
+        {!artifact && session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
           onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}

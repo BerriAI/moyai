@@ -14,6 +14,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
+import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
@@ -879,6 +880,9 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
+        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
+          open={artifactId => navigate({ ...route, artifactId })}
+          search={q => navigate({ ...route, q }, { replace: true })} />}
         {route.tab === "skills" && account?.skillsEnabled && (
           <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}

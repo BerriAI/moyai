@@ -163,6 +163,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const turns = new Map<string | null, Turn>()
   const cards = new Map<string, { turn: Turn; callId: string }>()
   const paths = new Set<string>()
+  const artifacts = new Map<string, string>()
   let filesTruncated = false
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
@@ -247,7 +248,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -265,6 +266,16 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (!turn || (turnId === null && kind === "user_message")) {
       turn = { activities: [], messages: [], segmentStart: 0, tools: new Map() }
       turns.set(turnId, turn)
+    }
+    if (kind === "gateway_artifact" && typeof payload.artifactId === "string") {
+      artifacts.delete(payload.artifactId)
+      artifacts.set(payload.artifactId, event.id)
+      return true
+    }
+    if (kind === "assistant_message" && typeof payload.text === "string") {
+      for (const match of payload.text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
+        if (!artifacts.has(match[1])) artifacts.set(match[1], event.id)
+      }
     }
     if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name)
@@ -414,7 +425,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    return { items: visible, artifacts: [...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
