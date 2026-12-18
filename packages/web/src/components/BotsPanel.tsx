@@ -39,6 +39,7 @@ export function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onCl
       {templates.map(([template, summary]) => {
         const name = template.name || "Custom bot"
         return <article className="bot-template" key={name} aria-label={name}>
+          <BotAvatar bot={template} />
           <h3>{name}</h3>
           <p>{summary}</p>
           <Button variant="outline" onClick={() => setDraft(template)}>
