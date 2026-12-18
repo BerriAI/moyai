@@ -258,7 +258,9 @@ async function webChat(t: import("node:test").TestContext) {
   }, config.sessionSecret)}` }
   const url = `/api/integrations/slack/threads/${session.id}/sync`
   const preview = async () => (await app.inject({ method: "GET", url, headers })).json()
-  const sync = async (channel: string, revision: string) => app.inject({ method: "POST", url, headers, payload: { channel, revision } })
+  // One key stands for one open dialog. A reopened dialog sends another.
+  const sync = async (channel: string, revision: string, operationKey = "op-dialog") =>
+    app.inject({ method: "POST", url, headers, payload: { channel, revision, operationKey } })
   const submit = (content: string, operationKey = content) => app.inject({
     method: "POST", url: `/api/sessions/${session.id}/messages`, headers, payload: { content, operationKey },
   })
@@ -267,7 +269,7 @@ async function webChat(t: import("node:test").TestContext) {
   const room = { id: "C1", name: "release", is_member: true, is_channel: true, is_archived: false,
     is_private: false, context_team_id: "T1", is_ext_shared: false, is_shared: false }
   const posts: Record<string, unknown>[] = []
-  const controls = { member: true, offline: false, transient: false, limited: false }
+  const controls = { member: true, offline: false, transient: false, limited: false, lost: false }
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
     if (method === "users.conversations") {
       if (controls.offline) throw new Error("channel list unavailable")
@@ -281,8 +283,8 @@ async function webChat(t: import("node:test").TestContext) {
     assert.equal(method, "chat.postMessage")
     if (controls.limited) throw new WebAPIRateLimitedError(0)
     posts.push(body)
-    if (String(body.text).endsWith("unknown")) throw new Error("Lost acknowledgement")
-    return { ok: true, channel: body.channel === "U2" ? "D1" : body.channel, ts: `1700.10${posts.length}` }
+    if (controls.lost || String(body.text).endsWith("unknown")) throw new Error("Lost acknowledgement")
+    return { ok: true, channel: body.channel === "U2" ? "D1" : String(body.channel).replace(/^U/, "D"), ts: `1700.10${posts.length}` }
   })
   const { installation } = (await workspace.current())!
   async function queue(text: string, id = session.id) {
@@ -396,23 +398,57 @@ test("web delivery recovers transient failures, respects membership and never re
   assert.equal(events.filter(e => e.payload.code === "reply_refused").length, 2)
 })
 
-test("reopening after a failed bind or changed profile restores sharing only in the original thread", async t => {
+test("a retry after a failed bind reuses its Slack post, and a changed profile renews sharing in the same thread", async t => {
   const { workspace, send, installation, sync, preview, posts } = await webChat(t)
   const binding = t.mock.method(workspace.messages, "rebindConversation", async () => { throw new Error("store unavailable") })
   assert.equal((await sync("C1", (await preview()).revision)).statusCode, 500)
   binding.mock.restore()
-  const retry = await preview()
-  assert.equal(retry.resume, "C1")
-  assert.equal((await sync("dm", retry.revision)).statusCode, 409)
-  assert.equal((await sync(retry.resume, retry.revision)).json().webMessages, true)
+  assert.equal((await sync("C1", (await preview()).revision)).json().webMessages, true)
   await workspace.messages.setPreferences(installation, user, { allowChannelTools: true })
-  assert.equal((await sync("C1", retry.revision)).statusCode, 409)
   const renew = await preview()
   assert.equal(renew.resume, "C1")
-  assert.equal((await sync(renew.resume, renew.revision)).json().webMessages, true)
+  assert.equal((await sync("dm", renew.revision, "op-reopened")).statusCode, 409)
+  assert.equal((await sync(renew.resume, renew.revision, "op-reopened")).json().webMessages, true)
   await send(slackEvent("unlink"))
   assert.equal((await sync("C1", renew.revision)).statusCode, 409)
   assert.equal(posts.length, 1)
+})
+
+test("a session syncs again after a lost Slack acknowledgement, a moved thread or another linked profile", async t => {
+  const { workspace, sessions, send, link, installation, session, sync, preview, posts, controls } = await webChat(t)
+  controls.lost = true
+  assert.equal((await sync("dm", (await preview()).revision)).statusCode, 409)
+  controls.lost = false
+  assert.equal((await sync("dm", (await preview()).revision)).statusCode, 409)
+  assert.equal((await sync("dm", (await preview()).revision, "op-reopened")).json().url, "https://slack.com/archives/D1/p1700102")
+
+  const linked = await sessions.createSession({ title: "linked", userId: user.id, teamId: user.teamId })
+  assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, "D1:1700.102", session.id, linked.id))
+  const moved = await preview()
+  assert.equal(moved.resume, undefined)
+  assert.equal((await sync("C1", moved.revision, "op-moved")).json().url, "https://slack.com/archives/C1/p1700103")
+
+  await send(slackEvent("unlink"))
+  await link((await send(slackEvent("link", "im", "U9")))!.split("`")[1], false)
+  const relinked = await preview()
+  assert.equal(relinked.resume, undefined)
+  assert.equal((await sync("dm", relinked.revision, "op-relinked")).json().url, "https://slack.com/archives/D9/p1700104")
+  assert.equal(posts.length, 4)
+})
+
+test("two dialogs syncing one session at once bind a single Slack thread", async t => {
+  const { workspace, installation, session, sync, preview, posts } = await webChat(t)
+  const { revision } = await preview()
+  const bind = workspace.messages.rebindConversation.bind(workspace.messages)
+  t.mock.method(workspace.messages, "rebindConversation", async (...args: Parameters<typeof bind>) => {
+    while (posts.length < 2) await new Promise(resolve => setImmediate(resolve))
+    return bind(...args)
+  })
+  const results = await Promise.all([sync("dm", revision, "op-tab-1"), sync("C1", revision, "op-tab-2")])
+  assert.deepEqual(results.map(res => res.statusCode).sort(), [200, 409])
+  const bound = (await workspace.messages.conversations(installation, user)).filter(b => b.sessionId === session.id)
+  assert.equal(bound.length, 1)
+  assert.equal((await preview()).url, results.find(res => res.statusCode === 200)!.json().url)
 })
 
 test("a paused Slack thread keeps web messages in Moyai, tells the owner and shares again after a mention", async t => {

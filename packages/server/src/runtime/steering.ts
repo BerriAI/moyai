@@ -15,6 +15,7 @@ export interface Direction {
   message: { text: string; source?: Record<string, string>; files?: { id: string; name?: string }[] }
   /** Web follow-ups may steer turns without a workspace source. */
   webFollowup?: boolean
+  /** Runs with a web follow-up's event. A workspace turn's own watch already covers its corrections. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
   expectedRunId?: string
   /** Limit the running turn's tools before its harness can act on new input. */
@@ -135,7 +136,7 @@ export async function steer(
         userId: input.userId,
         steered: box.seal("steer:prompt", { prompt }),
       }, { userAuthored: input.userAuthored })
-      await input.onQueued?.(tx, active.id, event.seq)
+      if (input.webFollowup) await input.onQueued?.(tx, active.id, event.seq)
     }
     const prior = box.open<Attempt>(id, raw)
     if (prior?.runId !== active.id) return raw

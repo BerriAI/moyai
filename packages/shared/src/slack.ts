@@ -152,6 +152,7 @@ export function canSyncToSlack(session: Session) {
 export const SlackSyncRequest = z.object({
   channel: z.union([z.literal("dm"), z.string().regex(/^[CG][A-Z0-9]{1,31}$/)]),
   revision: z.string().length(64),
+  operationKey: z.string().regex(/^[\w-]{1,64}$/),
 }).strict()
 export type SlackSyncRequest = z.infer<typeof SlackSyncRequest>
 export type SlackSync =

@@ -1,7 +1,7 @@
 import React from "react"
 import { ExternalLink, MessageSquare, Slack } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { ApiError, api } from "../v2-api"
 import { ErrorNotice, ManagementDialog, errorMessage, useLoad } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 
@@ -12,6 +12,8 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
   const [selected, setChannel] = React.useState("dm")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  // Retrying a failed request repeats one attempt, so it cannot post twice.
+  const attempts = React.useRef<Record<string, string>>({})
   const channel = sync?.state === "ready" ? sync.resume ?? selected : selected
 
   async function submit() {
@@ -19,8 +21,11 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
     setBusy(true)
     setError("")
     try {
-      setSync(await api.syncToSlack(sessionId, { channel, revision: sync.revision }))
+      const operationKey = attempts.current[channel] ??= `op-${crypto.randomUUID()}`
+      setSync(await api.syncToSlack(sessionId, { channel, revision: sync.revision, operationKey }))
     } catch (err) {
+      // The server ended this attempt. The next click is a new one.
+      if (err instanceof ApiError && err.status === 409) delete attempts.current[channel]
       setError(errorMessage(err))
     } finally {
       setBusy(false)

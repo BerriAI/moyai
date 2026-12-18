@@ -454,6 +454,26 @@ test("a live correction gets its own reply, skipping narration already in flight
   assert.deepEqual(notices, ["Checking.", "I’m checking the order of events.", "Fixed."])
 })
 
+test("a correction sent in the Slack thread keeps the running turn's delivery position", async t => {
+  const { store, start, workspace, notices } = await fixture(t)
+  const { runId, sessionId } = await start()
+  const emit = (kind: "assistant_delta" | "assistant_segment", text: string) => store.appendEvent(sessionId, runId, kind, { text })
+  await emit("assistant_segment", "Checking.")
+  await workspace.recover()
+  await emit("assistant_delta", "Reading files.")
+  t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", event_id: "E2", event: {
+    type: "message", channel_type: "channel", channel: "C1", user: "U2", ts: "1700.124", thread_ts: "1700.123",
+    text: "What are you doing?",
+  } })
+  assert.equal((await store.listEvents(sessionId)).filter(e => e.payload.steered).length, 1)
+  await emit("assistant_segment", "Reading files.")
+  await emit("assistant_delta", "I’m checking the order of events.")
+  await emit("assistant_segment", "I’m checking the order of events.")
+  await workspace.recover()
+  assert.deepEqual(notices, ["Checking.", "I’m checking the order of events."])
+})
+
 for (const during of ["opening", "whitespace"] as const) {
   test(`an interruption during ${during} does not hide the response after recovery`, async t => {
     const { store, start, workspace, sessions, notices, complete, controls } = await fixture(t)
