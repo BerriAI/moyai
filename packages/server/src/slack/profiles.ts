@@ -1,3 +1,4 @@
+import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import type { SecretBox, WorkspaceReply } from "../workspace/messages.js"
 
@@ -46,7 +47,7 @@ export class SlackProfiles {
     await this.store.updateGatewayGrant(key, async raw => {
       const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
       if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
-        refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
+        refusal = `You already have ${profileLimit} profiles. Delete one first with \`!profile delete <name>\`.`
         return raw
       }
       profiles[name] = profile
@@ -74,32 +75,27 @@ export function profileLine(name: string, profile: SessionProfile, harnessName: 
     (name ? ` (\`${name}\`)` : "")
 }
 
-export interface SelectOption {
-  text: { type: "plain_text"; text: string }
-  value: string
-}
-
 function plainText(text: string) {
   return { type: "plain_text" as const, text: text.length > selectTextMax ? `…${text.slice(-selectTextMax + 1)}` : text }
 }
 
-function nowRunning(current: SessionProfile, harnessName: (id: string) => string) {
+function nowRunning(current: SessionProfile, harnessName: (id: string) => string): SectionBlock {
   return {
     type: "section",
     text: { type: "mrkdwn", text: `Now running *${harnessName(current.harnessId)}* · \`${current.modelId}\`` },
   }
 }
 
-const saveButton = {
+const saveButton: Button = {
   type: "button",
   action_id: "save",
   style: "primary",
   text: { type: "plain_text", text: "Save" },
 }
 
-function picker(block: keyof typeof pickers, threadTs: string, active: SelectOption | undefined, hint: string): unknown[] {
+function picker(block: keyof typeof pickers, threadTs: string, active: PlainTextOption | undefined, hint: string): KnownBlock[] {
   const { select, kind } = pickers[block]
-  const menu = {
+  const menu: ExternalSelect = {
     type: "external_select",
     action_id: select,
     min_query_length: 0,
@@ -112,7 +108,7 @@ function picker(block: keyof typeof pickers, threadTs: string, active: SelectOpt
   ]
 }
 
-function option(value: string, label = value): SelectOption {
+function option(value: string, label = value): PlainTextOption {
   return { text: plainText(label), value }
 }
 
@@ -175,7 +171,7 @@ export function modelOptions(models: ReadonlyMap<string, string>, query: string)
     catalog.sort((a, b) => ranks.get(a)! - ranks.get(b)!)
   }
   const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1), providerOf(id), models.get(id) ?? ""])
-  const groups = new Map<string, SelectOption[]>()
+  const groups = new Map<string, PlainTextOption[]>()
   for (const id of ids) {
     const provider = providerOf(id)
     if (!groups.has(provider)) groups.set(provider, [])
@@ -195,7 +191,7 @@ export function profileListReply(
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
     ? "Search by profile, agent or model. Tap Save to apply both settings on the next turn."
-    : "Save the current setup with `/profile save <name>`, then bring it back from this list."
+    : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
@@ -211,7 +207,7 @@ export function profileListReply(
     profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
   const blocks = [
     nowRunning(current, harnessName),
-    ...names.map(name => ({
+    ...names.map((name): ContextBlock => ({
       type: "context",
       elements: [
         { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },

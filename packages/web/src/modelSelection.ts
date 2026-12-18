@@ -60,6 +60,15 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   return undefined
 }
 
+/** A draft's choices, with a model the gateway offers: its own pick, else its chosen agent's model, else the person's last pick. */
+export function resolveDraftChoice<T extends { id: string; isAutoRouter?: boolean }>(
+  models: readonly T[], choice?: Partial<SessionDefaults>, preferredModelId?: string,
+): Partial<SessionDefaults> {
+  const offered = (id?: string) => models.find(model => model.id === id)?.id
+  const agentModel = choice?.harnessId ? modelForHarness(models, choice.harnessId) : undefined
+  return { ...choice, modelId: offered(choice?.modelId) ?? agentModel ?? offered(preferredModelId) }
+}
+
 export function selectDraftDefaults(
   models: readonly { id: string }[], defaults: SessionDefaults, choice?: Partial<SessionDefaults>,
 ): SessionDefaults {

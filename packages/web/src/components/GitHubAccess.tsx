@@ -34,7 +34,9 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
     finally { if (id === requestId.current) setLoading(false) }
   }, [])
   React.useEffect(() => {
-    if (returnError) onReturnHandled?.()
+    if (!returnError) return
+    setActionError(returnError)
+    onReturnHandled?.()
   }, [onReturnHandled, returnError])
   React.useEffect(() => {
     void refresh()
@@ -91,10 +93,10 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
   const description = loading ? "Checking access…" : error ? "Couldn’t check repository access."
     : status?.suspended ? "Installation suspended in GitHub."
     : needsCodeAccess ? "Requires repository Contents permission."
-    : available ? [status.linkedAccount ? `@${status.linkedAccount}` : "Moyai GitHub App", orgs,
+    : available ? [status.linkedAccount ? `@${status.linkedAccount}` : "Commit GitHub App", orgs,
         `${repos.length} ${repos.length === 1 ? "repository" : "repositories"}`].filter(Boolean).join(" · ")
     : admin && !status?.configured ? "Connect an existing GitHub App to choose repositories."
-    : installLink ? "Choose the repositories Moyai can access."
+    : installLink ? "Choose the repositories Commit can access."
     : status?.configured ? "Awaiting authorization." : "Ask an admin to connect GitHub."
 
   return <section aria-label="GitHub repository access">
@@ -155,13 +157,13 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
         description={search ? "Try another name." : "Ask your organization admin to grant access in GitHub."} />}
     </ManagementDialog>
     <ManagementDialog open={confirm} onOpenChange={value => { if (!busy) setConfirm(value) }} title="Disconnect GitHub?"
-      description={`Moyai will lose access through @${status?.linkedAccount}.`}
+      description={`Commit will lose access through @${status?.linkedAccount}.`}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</Button></>}>
       {actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     </ManagementDialog>
     <ManagementDialog open={configuring} onOpenChange={configure} title="Configure existing GitHub App"
-      description="Moyai encrypts the credentials you save."
+      description="Commit encrypts the credentials you save."
       footer={<>
         <Button variant="ghost" disabled={busy} onClick={() => configure(false)}>Cancel</Button>
         <Button type="submit" form="github-app-credentials" disabled={busy}>{busy ? "Saving…" : "Save credentials"}</Button>

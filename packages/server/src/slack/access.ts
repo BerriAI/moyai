@@ -19,6 +19,7 @@ export interface SlackBinding {
   userId: string
   teamId: string | null
   loginRevision?: string
+  senderRevision?: string
   linkId: string
 }
 
@@ -121,6 +122,7 @@ export class SlackTools {
       grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
+      "When you have a screenshot, recording, or artifact that proves a UI change or PR, upload it with send_file instead of only describing it.",
     ].filter(Boolean).join(" ")
     return { slackToken: this.box.seal(purpose, grant), instructions }
   }
@@ -155,7 +157,7 @@ export class SlackToolAccess {
 
   async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
-    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
+    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision, senderRevision } = this.binding
     const [run, session, current] = await Promise.all([
       this.store.getRun(this.runId), this.store.getSession(sessionId), this.workspace.current(),
     ])
@@ -166,7 +168,9 @@ export class SlackToolAccess {
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
-    if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
+    if (!profile || profile.linkId !== linkId || (senderRevision === undefined
+      ? profile.loginRevision !== loginRevision
+      : profile.senderRevision !== senderRevision)) throw denied()
     if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
       const speakers = await this.workspace.steering.participants(this.runId)
       if (this.grant.participant) speakers.push(this.grant.participant)

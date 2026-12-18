@@ -14,7 +14,7 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
-import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
@@ -23,12 +23,16 @@ import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
-import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerComputerRoutes } from "./routes/computer.js"
+import { registerUploads } from "./routes/uploads.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
@@ -38,6 +42,7 @@ import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerA2ARoutes } from "./routes/a2a.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -85,6 +90,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     max: config.databasePoolMax,
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -179,7 +185,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
   }
 
-  const app = Fastify({ logger: false, return503OnClosing: false })
+  const app = Fastify({
+    logger: false, return503OnClosing: false,
+    rewriteUrl: gatewayLogin ? request => rewriteArtifactUploadUrl(request.url ?? "/") : undefined,
+  })
   app.get("/readyz", async (_request, reply) => {
     const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
@@ -237,6 +246,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerUploads(app, config, store)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
@@ -245,6 +257,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerOrchestration(app, config, store, orchestrator, scheduler)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler)
+  registerA2ARoutes(app, config, store, orchestrator)
   registerIntegrationRoutes(app, config, store, scheduler, gateway)
   registerSlackRoutes(app, config, slack)
   if (slack) {

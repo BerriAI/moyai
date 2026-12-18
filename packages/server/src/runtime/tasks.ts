@@ -3,6 +3,7 @@ import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 
 export interface TaskRequest {
+  uploads?: string[]
   userId: string
   teamId?: string | null
   parentSessionId?: string

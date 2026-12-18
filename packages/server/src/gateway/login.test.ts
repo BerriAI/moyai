@@ -213,6 +213,8 @@ describe("delegated LiteLLM sign-in", () => {
       disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
     })
     const { revision, user } = await sessions.account("user-pat")
+    const gateway = new LiteLLMGateway(config, sessions)
+    assert.equal((await gateway.runnerAccess(user.id, "password-run", "trace", true)).gatewayScriptToken, undefined)
     assert.equal(user.teamId, "team-a")
     assert.deepEqual([await sessions.hasActiveGrant("user-pat", revision), await sessions.hasActiveGrant("user-pat", "stale")], [true, false])
     await store.updateUser("user-pat", { teamId: "team-b" })
@@ -494,6 +496,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.deepEqual(result?.payload.usage, { thoughtTokens: 18 })
       assert.equal(result?.payload.text, options.interactive && !options.botId ? "[REDACTED]" : "done")
     }
+    assert.ok(turns[0].gatewayScriptToken)
     assert.ok(turns[0].gatewayImageToken)
     assert.notEqual(turns[0].gatewayImageToken, turns[0].gatewayMcpToken)
     assert.equal(turns[1].gatewayImageToken, undefined)
@@ -505,6 +508,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.notEqual(turns[0].skills.token, turns[0].gatewayMcpToken)
     assert.notEqual(turns[0].gatewayMcpToken, turns[0].gatewayApiKey)
     for (const turn of turns.slice(1)) {
+      assert.equal(turn.gatewayScriptToken, undefined)
       assert.equal(turn.gatewayMcpToken, undefined)
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
@@ -545,6 +549,94 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(saved, revision)
     assert.notEqual((await signIn()).revision, revision)
     await assert.rejects(gateway.runnerAccess(actor, command.runId, "trace", interactive, saved), SignInRequired)
+  })
+
+  it("keeps the harness pinned and checks each script call against the current delegated model list", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const sessions = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, sessions)
+    const calls: Array<{ url: string; body: unknown }> = []
+    let allowed = true
+    let interrupt = false
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === issuer + "/token") return Response.json(token)
+      checkProof(init, url, token.access_token)
+      if (interrupt && url === issuer + "/v1/models") await store.updateRun("script-run", { status: "interrupted" })
+      if (url === issuer + "/model/info") return Response.json({ data: [
+        { model_name: "vision", model_info: { mode: "responses", max_output_tokens: 512 } },
+      ] })
+      if (url === issuer + "/v1/models") return Response.json({ data: [
+        { id: "chat" }, { id: "*" }, { id: "blocked", blocked: true }, { id: "default" },
+        { id: "edit", mode: "image_generation", private: "omit" }, { id: "embed", mode: "embedding" },
+        ...(allowed ? [{ id: "vision" }] : []),
+      ] })
+      const headers = new Headers(init.headers)
+      assert.equal(headers.get("x-moyai-run-id"), "script-run")
+      assert.equal(headers.get("x-moyai-team-id"), token.team_id)
+      calls.push({ url, body: init.body instanceof FormData ? init.body : JSON.parse(String(init.body)) })
+      return Response.json({ ok: true })
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId, modelId: "chat" })
+    const run = await store.createRun({
+      id: "script-run", sessionId: session.id, operationKey: "script", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    const settings = new GatewaySettings(config, store)
+    await settings.save({ url: issuer, method: "service-account", token: "deployment-key" })
+    const shared = new LiteLLMGateway(config, sessions, settings)
+    assert.equal((await shared.runnerAccess(user.id, run.id, "trace", true)).gatewayScriptToken, undefined)
+    const key = access.gatewayScriptToken!
+    const prefix = "/api/internal/gateway/scripts/v1/"
+    const headers = (credential: string) => ({ authorization: "Bearer " + credential, "x-moyai-team-id": "spoofed" })
+    const post = (payload: object, credential = key, url = prefix + "responses") =>
+      app.inject({ method: "POST", url, headers: headers(credential), payload })
+    const catalog = await app.inject({ url: prefix + "models", headers: headers(key) })
+    assert.equal(catalog.statusCode, 200)
+    assert.deepEqual(catalog.json().data.map((m: { id: string }) => m.id), ["chat", "edit", "embed", "vision"])
+    assert.doesNotMatch(catalog.body, /omit/)
+    const primary = "/api/internal/gateway/v1/responses"
+    for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, access.gatewayImageToken!, sessions.seal("run-scripts", { expires: 0 })]) {
+      assert.equal((await post({ model: "vision" }, other)).statusCode, 401)
+    }
+    assert.equal((await post({ model: "vision" }, key, primary)).statusCode, 401)
+    assert.equal((await post({ model: "vision", api_base: "https://example.test" })).statusCode, 400)
+    assert.equal((await post({})).statusCode, 400)
+    assert.equal((await post({ model: "blocked" })).statusCode, 403)
+    assert.equal(calls.length, 0)
+    const input = [{ role: "user", content: ["one", "two"].map(image_url => ({ type: "input_image", image_url })) }]
+    assert.equal((await post({ model: "vision", input, max_output_tokens: 900 })).statusCode, 200)
+    assert.deepEqual(calls.pop(), { url: issuer + "/v1/responses", body: { model: "vision", input, max_output_tokens: 512 } })
+    assert.equal((await post({ model: "vision" }, access.gatewayApiKey, primary)).statusCode, 200)
+    assert.deepEqual(calls.pop()?.body, { model: "chat" })
+
+    const form = new FormData()
+    form.set("model", "edit")
+    for (const name of ["a.png", "b.png"]) form.append("image[]", new Blob([name]), name)
+    const edit = async () => {
+      const encoded = new Response(form)
+      return app.inject({ method: "POST", url: prefix + "images/edits", payload: Buffer.from(await encoded.arrayBuffer()),
+        headers: { ...headers(key), "content-type": encoded.headers.get("content-type")! } })
+    }
+    assert.equal((await edit()).statusCode, 200)
+    const sent = calls.pop()?.body
+    assert.ok(sent instanceof FormData)
+    assert.deepEqual(sent.getAll("image[]").map(file => (file as File).name), ["a.png", "b.png"])
+    form.append("model", "second")
+    assert.equal((await edit()).statusCode, 400)
+    allowed = false
+    assert.equal((await post({ model: "vision" })).statusCode, 403)
+    interrupt = true
+    assert.equal((await post({ model: "chat" })).statusCode, 403)
+    assert.equal((await app.inject({ url: prefix + "models", headers: headers(key) })).statusCode, 403)
+    assert.equal(calls.length, 0)
   })
 
   it("generates a private image using the pinned model or an authorized direct deployment", async t => {
@@ -800,9 +892,40 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(refusedEdit.statusCode, 403)
     assert.equal(refusedEdit.headers["x-moyai-image-error"], "denied")
     assert.equal(calls.length, 14, "no retry after an upstream refusal")
+
+    refused = false
+    const webp = "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ0f/+ByKi/wEA"
+    const pair = { referenceBase64: [webp, png] }
+    for (const referenceBase64 of [[], [png, "invalid"], Array(17).fill(png)]) {
+      assert.equal((await relay({ referenceBase64 })).statusCode, 400)
+    }
+    assert.equal(calls.length, 14)
+    assert.equal((await relay(pair)).statusCode, 200)
+    const multiEdit = calls.at(-1)!
+    assert.equal(multiEdit.path, "/v1/images/edits")
+    assert.ok(multiEdit.body instanceof FormData)
+    assert.equal(multiEdit.body.has("image"), false)
+    const files = multiEdit.body.getAll("image[]")
+    assert.deepEqual(await Promise.all(files.map(async file => {
+      assert.ok(file instanceof File)
+      return [file.type, Buffer.from(await file.arrayBuffer()).toString("base64")]
+    })), [["image/webp", webp], ["image/png", png]])
+    listOnly = false
+    hosted = true
+    assert.equal((await relay(pair)).statusCode, 200)
+    assert.equal(calls.at(-1)?.path, "/v1/responses")
+    assert.deepEqual(calls.at(-1)?.body, {
+      model: "chat", input: [{ role: "user", content: [
+        { type: "input_text", text: "A paper boat" },
+        { type: "input_image", image_url: "data:image/webp;base64," + webp },
+        { type: "input_image", image_url: "data:image/png;base64," + png },
+      ] }], store: false, tools: [{ type: "image_generation" }],
+      tool_choice: { type: "image_generation" }, max_tool_calls: 1,
+    })
+    assert.equal(calls.length, 16)
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 14)
+    assert.equal(calls.length, 16)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
@@ -951,11 +1074,11 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
       headers: { "x-api-key": access.gatewayApiKey },
     })
-    assert.equal((await relay()).statusCode, 403)
+    assert.equal((await relay()).statusCode, 200)
     await assert.rejects(orchestrator.decideApproval("write", true, user.id), /503/)
     assert.equal((await store.getApproval("write"))?.status, "pending")
     assert.equal((await store.getSession(session.id))?.status, "waiting_approval")
-    assert.equal((await relay()).statusCode, 403)
+    assert.equal((await relay()).statusCode, 200)
 
     rejectDecision = false
     const decisions = await Promise.allSettled([

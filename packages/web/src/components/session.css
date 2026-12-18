@@ -57,39 +57,19 @@
 }
 .jump-to-latest:hover { background: var(--ui-secondary); }
 .message { font-size: 15px; line-height: 1.68; min-width: 0; }
-.slack-message { white-space: pre-wrap; }
-.slack-message a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
-.slack-message a:hover { color: var(--ui-accent); }
-.slack-message a strong { font-weight: 550; }
-.slack-message a svg { flex: none; }
+.slack-message > a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
+.slack-message > a:hover { color: var(--ui-accent); }
+.slack-message > a strong { font-weight: 550; }
+.slack-message > a svg { flex: none; }
 .user-message {
   position: relative;
   align-self: flex-end; max-width: 82%; white-space: pre-wrap; padding: 11px 17px;
   background: var(--ui-secondary); border-radius: 17px; line-height: 1.55;
 }
 .task-message button { display: inline-flex; align-items: center; gap: 7px; font-weight: 510; color: var(--ui-accent); }
-.message-content { display: flow-root; }
-.message-content > * { margin-block: .8em; }
-.message-content > :first-child { margin-top: 0; }
-.message-content > :last-child { margin-bottom: 0; }
-.message-content :is(h1, h2, h3, h4) { font-size: 1.07em; line-height: 1.45; margin-bottom: .35em; font-weight: 600; letter-spacing: -.02em; }
-.message-content :is(h1, h2) { font-size: 1.18em; }
-.message-content strong { font-weight: 600; }
-.message-content :is(ul, ol) { padding-inline-start: 1.5em; }
-.message-content li + li { margin-top: .3em; }
-.message-content a { color: var(--ui-accent); text-underline-offset: 3px; text-decoration: underline; }
-.message-content img, .generated-image img { max-width: 100%; height: auto; border-radius: 8px; }
+/* Markdown body styles live in markdown.css (Markdown.tsx primitives). */
 .generated-image { margin: 0; width: fit-content; max-width: 100%; }
-.generated-image img { display: block; max-height: min(40vh, 380px); object-fit: contain; }
-.message-content pre { padding: 16px; border-radius: 12px; background: var(--ui-secondary); overflow-x: auto; white-space: pre; }
-.message-content :not(pre) > code { padding: .08em .25em; border-radius: 4px; background: var(--ui-secondary); }
-.message-content blockquote { margin-inline: 0; color: var(--ui-muted); padding-left: 16px; border-left: 2px solid var(--ui-border); }
-.message-content table { display: block; width: fit-content; overflow-x: auto; max-width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
-.message-content th, .message-content td { vertical-align: top; padding: 8px 16px 8px 0; min-width: 6em; word-break: normal; overflow-wrap: normal; }
-.message-content th { font-weight: 560; color: var(--ui-muted); }
-.message-content th:not([align]) { text-align: left; }
-.message-content td { border-top: 1px solid var(--ui-border); }
-.message-content hr { border-top: 1px solid var(--ui-border); }
+.generated-image img { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
 .copy-response {
   display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 8px;
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
@@ -176,6 +156,16 @@
 .chat .composer-wrap { width: calc(100% - 2 * var(--ui-gutter)); padding: 8px 0 24px; }
 :is(.composer-wrap, .home-prompt) > .management-error { margin-bottom: 12px; }
 .composer-hint { margin: 0 0 12px; color: var(--ui-muted); font-size: 13px; }
+.backlog-draft {
+  margin-bottom: 12px; padding: 12px 14px; border: 1px solid var(--ui-border);
+  border-radius: 12px; background: var(--ui-secondary); color: var(--ui-foreground);
+}
+.backlog-draft-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.backlog-draft h2 { font-size: 13px; font-weight: 600; }
+.backlog-draft p {
+  margin-top: 8px; max-height: min(240px, 28dvh); overflow-y: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
+}
 .composer {
   --input-min: 46px; --input-size: 16px; --inset: 12px;
   position: relative; container: composer / inline-size; background: var(--ui-secondary);

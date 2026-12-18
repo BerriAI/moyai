@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -21,6 +21,7 @@ import type {
   SessionEventKind,
   SessionFeedback,
   SessionFeedbackSummary,
+  SessionPullRequestSummary,
 } from "@moyai/shared"
 import {
   approvalsTable,
@@ -88,7 +89,7 @@ export interface SessionPullRequest {
   /** A wake the owning session could not take while busy, delivered once its turn finishes. */
   pendingPrompt: string | null
   pendingOperationKey: string | null
-  status: "open" | "clean" | "closed"
+  status: "open" | "clean" | "merged" | "closed"
   updatedAt: string
 }
 
@@ -183,6 +184,7 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listFolders(userId: string): Promise<SessionFolder[]>
+  setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
@@ -211,6 +213,7 @@ export interface Store {
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
+  countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   hasCompletedRun(sessionId: string): Promise<boolean>
   updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
 
@@ -233,7 +236,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
@@ -281,7 +284,9 @@ export interface Store {
   markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null>
   compareAndSetPullRequestTrigger(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer,
     expected: string | null, next: string | null): Promise<boolean>
-  /** Rows with a queued wake still to deliver (any status but closed), e.g. to resume after a restart. */
+  /** List tracked pull requests, optionally filtered to a set of session IDs. */
+  listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
+  /** Rows with a queued wake still to deliver (any status but closed/merged), e.g. to resume after a restart. */
   listPendingPullRequestWakes(): Promise<SessionPullRequest[]>
   /** Open rows whose current head still has at least one reviewer trigger not yet posted. */
   listPendingPullRequestTriggers(): Promise<SessionPullRequest[]>
@@ -381,7 +386,7 @@ export class PostgresStore implements Store {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
-    this.attachments = new PostgresAttachments(this.pool)
+    this.attachments = new PostgresAttachments(this.pool, this.db)
   }
 
   warmSlots(pool: string) {
@@ -431,9 +436,10 @@ export class PostgresStore implements Store {
     traceparent: string | null = null,
     tracestate: string | null = null,
     loginRevision?: string,
+    queuedLoginRevision?: string,
   ) {
-    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision)
-      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null})
+    await this.db.execute(sql`INSERT INTO session_commands (id, session_id, run_id, kind, user_id, team_id, interactive, traceparent, tracestate, login_revision, queued_login_revision)
+      VALUES (${command.id}, ${command.sessionId}, ${command.runId}, ${command.kind}, ${userId}, ${teamId}, ${interactive}, ${traceparent}, ${tracestate}, ${loginRevision ?? null}, ${queuedLoginRevision ?? null})
       ON CONFLICT (id) DO NOTHING RETURNING pg_notify(${SESSION_COMMANDS_CHANNEL}, '')`)
   }
 
@@ -695,7 +701,7 @@ export class PostgresStore implements Store {
   async claimTurn(runId: string, workerId: string, relayExpiresAt?: number) {
     const result = await this.db.execute(sql`UPDATE session_commands SET worker_id = ${workerId}
       WHERE id = ${runId} AND kind = 'turn'
-      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision",
+      RETURNING user_id AS "userId", team_id AS "teamId", interactive, login_revision AS "loginRevision", queued_login_revision AS "queuedLoginRevision",
         submitted, restore, turn_admission_scope AS "turnAdmissionScope", runner_cursor AS cursor, traceparent, tracestate`)
     if (result.rows.length && relayExpiresAt !== undefined) {
       await this.db.execute(sql`UPDATE runs SET relay_activity_expires_at = ${new Date(relayExpiresAt).toISOString()} WHERE id = ${runId}`)
@@ -705,6 +711,7 @@ export class PostgresStore implements Store {
       teamId: string | null
       interactive: boolean
       loginRevision: string | null
+      queuedLoginRevision: string | null
       submitted: boolean
       restore: boolean
       turnAdmissionScope: string | null
@@ -1051,14 +1058,30 @@ export class PostgresStore implements Store {
   }
 
   async listFolders(userId: string) {
-    return (await this.db.execute<SessionFolder>(sql`SELECT id, name FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault"
+      FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+  }
+
+  async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
+    return this.db.transaction(async tx => {
+      const { rows } = await tx.execute<{ id: string; is_default: boolean }>(sql`SELECT id, is_default
+        FROM session_folders WHERE user_id = ${userId} ORDER BY id FOR UPDATE`)
+      const targetId = folderId ?? scopedId
+      const target = rows.find(row => row.id === targetId)
+      if (targetId && !target) return false
+      if (folderId === null && scopedId && !target?.is_default) return true
+      await tx.execute(sql`UPDATE session_folders SET is_default = COALESCE(id = ${folderId}, FALSE)
+        WHERE user_id = ${userId}`)
+      await this.notifyUserSessions(tx, userId)
+      return true
+    })
   }
 
   async saveFolder(userId: string, name: string, id?: string) {
     try {
       const { rows } = await this.db.execute<SessionFolder>(id
-        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name`
-        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name`)
+        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name, is_default AS "isDefault"`
+        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name, is_default AS "isDefault"`)
       if (rows.length) await this.notifyUserSessions(this.db, userId)
       return rows[0] ?? null
     } catch (error) {
@@ -1095,8 +1118,14 @@ export class PostgresStore implements Store {
         lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
       }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
         .orderBy(desc(sessionsTable.updatedAt))
+      const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
+        SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
+        FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+        ORDER BY updated_at DESC, repository, pr_number`)
+      const bySession = groupPullRequestSummaries(pullRequests.rows)
       return rows.map(({ lastUserMessage, ...row }) => ({
         ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+        pullRequests: bySession.get(row.id) ?? [],
       }))
     }
     const rows = userId
@@ -1164,8 +1193,12 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const res = await this.db.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId })
+    const [files, res] = await this.db.transaction(async tx => [
+      await this.attachments.held(tx, id),
+      await tx.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId }),
+    ] as const)
     if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
+    await this.attachments.sweep(files)
     return res.length > 0
   }
 
@@ -1248,6 +1281,16 @@ export class PostgresStore implements Store {
       .where(and(eq(runsTable.sessionId, sessionId), unfinishedOnly ? isNull(runsTable.finishedAt) : undefined))
       .orderBy(desc(runsTable.startedAt))
     return rows.map(mapRun)
+  }
+
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const rows = await this.db
+      .select({ sessionId: runsTable.sessionId, count: sql<number>`count(*)::int` })
+      .from(runsTable)
+      .where(inArray(runsTable.sessionId, sessionIds))
+      .groupBy(runsTable.sessionId)
+    return Object.fromEntries(rows.map(row => [row.sessionId, Number(row.count)]))
   }
 
   async hasCompletedRun(sessionId: string) {
@@ -1349,6 +1392,15 @@ export class PostgresStore implements Store {
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
+    if (copied.rowCount && kinds.includes("user_message")) {
+      await this.db.execute(sql`WITH copies AS (
+        INSERT INTO web_uploads (id, session_id, owner_id, team_id, name, size, chunks)
+        SELECT id, ${targetId}, owner_id, team_id, name, size, chunks FROM web_uploads WHERE session_id = ${source.id}
+        RETURNING id, storage_id
+      ) INSERT INTO web_upload_chunks (storage_id, seq, data)
+        SELECT copies.storage_id, c.seq, c.data FROM copies JOIN web_uploads u USING (id)
+        JOIN web_upload_chunks c ON c.storage_id = u.storage_id WHERE u.session_id = ${source.id}`)
+    }
     // Images are deleted with their session. Keep the new transcript self-contained.
     if (copied.rowCount && kinds.includes("generated_image")) {
       await this.db.execute(sql`
@@ -1372,9 +1424,9 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
-        payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
+        payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -1579,7 +1631,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           enabled: b.enabled,
-          updatedAt: new Date(),
+          updatedAt: new Date(b.updatedAt),
         },
       })
     return b
@@ -1756,6 +1808,8 @@ export class PostgresStore implements Store {
         },
       })
       .returning()
+    const session = await this.getSession(row.sessionId)
+    if (session) await this.notifyUserSessions(this.db, session.userId)
     return mapSessionPullRequest(row)
   }
 
@@ -1772,6 +1826,10 @@ export class PostgresStore implements Store {
         expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
         expected && eq(sessionPullRequestsTable.status, expected.status)))
       .returning()
+    if (row && patch.status !== undefined) {
+      const session = await this.getSession(row.sessionId)
+      if (session) await this.notifyUserSessions(this.db, session.userId)
+    }
     return row ? mapSessionPullRequest(row) : null
   }
 
@@ -1810,9 +1868,18 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const query = this.db.select().from(sessionPullRequestsTable)
+    const rows = sessionIds
+      ? await query.where(inArray(sessionPullRequestsTable.sessionId, sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
+      : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
+    return rows.map(mapSessionPullRequest)
+  }
+
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     const rows = await this.db.select().from(sessionPullRequestsTable)
-      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), ne(sessionPullRequestsTable.status, "closed")))
+      .where(and(isNotNull(sessionPullRequestsTable.pendingPrompt), notInArray(sessionPullRequestsTable.status, ["closed", "merged"])))
     return rows.map(mapSessionPullRequest)
   }
 
@@ -1961,7 +2028,19 @@ export class MemoryStore implements Store {
 
   async listFolders(userId: string) {
     return [...this.folders.values()].filter(folder => folder.userId === userId)
-      .map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name))
+      .map(({ id, name, isDefault }) => ({ id, name, isDefault: Boolean(isDefault) })).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
+    const targetId = folderId ?? scopedId
+    const target = targetId ? this.folders.get(targetId) : undefined
+    if (targetId && target?.userId !== userId) return false
+    if (folderId === null && scopedId && !target?.isDefault) return true
+    for (const folder of this.folders.values()) {
+      if (folder.userId === userId) folder.isDefault = folder.id === folderId
+    }
+    this.notifyUserSessions(userId)
+    return true
   }
 
   async saveFolder(userId: string, name: string, id?: string) {
@@ -1969,7 +2048,7 @@ export class MemoryStore implements Store {
     for (const folder of this.folders.values()) {
       if (folder.userId === userId && folder.name === name && folder.id !== id) return null
     }
-    const folder = { id: id ?? randomUUID(), name }
+    const folder = { id: id ?? randomUUID(), name, isDefault: Boolean(id && this.folders.get(id)?.isDefault) }
     this.folders.set(folder.id, { ...folder, userId })
     this.notifyUserSessions(userId)
     return folder
@@ -2139,9 +2218,14 @@ export class MemoryStore implements Store {
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     if (!userId || !options?.sidebar) return sessions
+    const bySession = groupPullRequestSummaries(await this.listSessionPullRequests(sessions.map(session => session.id)))
     return sessions.map(session => {
       const message = this.sidebarMessages.get(session.id)
-      return message ? { ...session, lastUserMessage: { at: message.at, text: message.text } } : session
+      return {
+        ...session,
+        ...(message && { lastUserMessage: { at: message.at, text: message.text } }),
+        pullRequests: bySession.get(session.id) ?? [],
+      }
     })
   }
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
@@ -2183,7 +2267,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
-    this.attachments.delete(id)
+    this.attachments.delete(id, !existing?.latestEventSeq)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
     return deleted
@@ -2234,6 +2318,15 @@ export class MemoryStore implements Store {
     const messages = new Map(this.events.get(sessionId)?.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
       .map(e => [e.runId, String(e.payload.text)]))
     return runs.map(run => ({ ...run, prompt: messages.get(run.id) ?? run.prompt }))
+  }
+  async countRunsBySession(sessionIds: string[]): Promise<Record<string, number>> {
+    if (sessionIds.length === 0) return {}
+    const wanted = new Set(sessionIds)
+    const counts: Record<string, number> = {}
+    for (const run of this.runs.values()) {
+      if (wanted.has(run.sessionId)) counts[run.sessionId] = (counts[run.sessionId] ?? 0) + 1
+    }
+    return counts
   }
   async hasCompletedRun(sessionId: string) {
     for (const run of this.runs.values()) {
@@ -2303,6 +2396,7 @@ export class MemoryStore implements Store {
     const target = this.sessions.get(targetId)!
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
+    if (visible.has("user_message")) this.attachments.copyUploads(source.id, targetId)
     const events = this.events.get(source.id) ?? []
     const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
     for (const event of events) {
@@ -2333,7 +2427,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -2557,6 +2651,8 @@ export class MemoryStore implements Store {
       updatedAt: new Date().toISOString(),
     }
     this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
+    const owner = this.sessions.get(saved.sessionId)?.userId
+    if (owner) this.notifyUserSessions(owner)
     return { ...saved }
   }
   async getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null> {
@@ -2569,6 +2665,8 @@ export class MemoryStore implements Store {
     if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status))) return null
     const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
     this.pullRequests.set(key, next)
+    const owner = this.sessions.get(next.sessionId)?.userId
+    if (owner && patch.status !== undefined) this.notifyUserSessions(owner)
     return { ...next }
   }
   async markPullRequestReviewerClean(repository: string, prNumber: number, headSha: string, reviewer: PullRequestReviewer): Promise<SessionPullRequest | null> {
@@ -2595,9 +2693,17 @@ export class MemoryStore implements Store {
     this.pullRequests.set(key, { ...existing, [field]: next, updatedAt: new Date().toISOString() })
     return true
   }
+  async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
+    if (sessionIds && sessionIds.length === 0) return []
+    const wanted = sessionIds ? new Set(sessionIds) : null
+    return [...this.pullRequests.values()]
+      .filter(pr => !wanted || wanted.has(pr.sessionId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(pr => ({ ...pr }))
+  }
   async listPendingPullRequestWakes(): Promise<SessionPullRequest[]> {
     return [...this.pullRequests.values()]
-      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed")
+      .filter(pr => pr.pendingPrompt !== null && pr.status !== "closed" && pr.status !== "merged")
       .map(pr => ({ ...pr }))
   }
   async listPendingPullRequestTriggers(): Promise<SessionPullRequest[]> {
@@ -2716,6 +2822,16 @@ export class MemoryStore implements Store {
     }
     return (await this.getSetting(key))!
   }
+}
+
+function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionId: string })[]) {
+  const bySession = new Map<string, SessionPullRequestSummary[]>()
+  for (const { sessionId, repository, prNumber, branch, status } of rows) {
+    const summaries = bySession.get(sessionId) ?? []
+    summaries.push({ repository, prNumber, branch, status: status === "clean" ? "open" : status })
+    bySession.set(sessionId, summaries)
+  }
+  return bySession
 }
 
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {

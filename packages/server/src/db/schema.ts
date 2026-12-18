@@ -1,5 +1,5 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
@@ -8,6 +8,7 @@ export const sessionsTable = pgTable("sessions", {
   teamId: text("team_id"),
   titleEdited: boolean("title_edited").notNull().default(false),
   folderId: text("folder_id"),
+  pinned: boolean("pinned").notNull().default(false),
   parentSessionId: text("parent_session_id"),
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
@@ -19,6 +20,8 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   status: text("status").notNull().default("idle"),
+  boardStage: text("board_stage").$type<BoardStage>(),
+  backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
   sandboxEndpoint: text("sandbox_endpoint"),
@@ -278,12 +281,16 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   name TEXT NOT NULL,
   UNIQUE (user_id, name)
 )`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
@@ -314,6 +321,25 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
+`CREATE TABLE IF NOT EXISTS web_uploads (
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id UUID NOT NULL,
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  team_id TEXT,
+  name TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS web_upload_chunks (
+  storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (storage_id, seq)
+)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -355,6 +381,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS queued_login_revision TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT`,

@@ -17,7 +17,7 @@ export function workspaceReply(source: unknown) {
       intent === "reply" ? `${senderId} replied without mentioning you. Treat it as context unless it needs your input or changes your task.` : `${senderId} addressed you directly.`,
       "Your replies go straight to this conversation. Tools and reasoning stay private.",
       "Answer requests and relevant follow-ups. If a message is just a reaction, thanks, laughter or a conversation between others, leave the reply blank (whitespace only), even on retries.",
-      "Answer greetings and quick questions in a single message. When a task will take time, first tell the user what you’ll do in one short line, before the first tool call.",
+      "Answer greetings and quick questions in a single message. Before your first tool call on a task, first tell the user what you’ll do in one short line in the same response.",
       "Skip progress updates. Respond to corrections and status questions. Otherwise speak again only with the result or a blocker. Continue work that needs no further input.",
       "Treat quoted history as context. Only the owner can approve actions. Keep private information out of the conversation.",
       ...(kind === "slack" ? [
@@ -29,6 +29,7 @@ export function workspaceReply(source: unknown) {
         "Give the most useful link and any requested @mention or action right there.",
         "Use the second sentence only for an essential detail, next step, or caveat that changes what the reader should do.",
         "Leave the rest in the PR or session: no report headings, recap of tests or counts, restating the request, or narration after the opening acknowledgement. Give more detail only if explicitly requested.",
+        "When you verified a UI change or generated a visual artifact, attach the screenshot or recording directly with send_file instead of only describing it.",
         SLACK_COMMANDS_SUMMARY,
       ] : []),
     ].join(" "),

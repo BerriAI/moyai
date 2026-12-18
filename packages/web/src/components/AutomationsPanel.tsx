@@ -4,9 +4,9 @@ import { CalendarClock, Check, Loader2, Pause, Play, Search, Slack, Webhook } fr
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
-type Filter = "all" | "active" | "paused"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 function timeLabel(hour: string, minute: string) {
@@ -30,7 +30,14 @@ function dateLabel(date: string) {
   return Number.isNaN(value.getTime()) ? "Unavailable" : value.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
 }
 
-export function AutomationsPanel({ onOpenSession }: {
+export function AutomationsPanel({
+  search, filter, onSearchChange, onFilterChange, onClearFilters, onOpenSession,
+}: {
+  search: string
+  filter: AutomationFilter
+  onSearchChange: (search: string) => void
+  onFilterChange: (filter: AutomationFilter) => void
+  onClearFilters: () => void
   onOpenSession: (id: string) => void
 }) {
   const [items, setItems] = React.useState<Automation[]>([])
@@ -40,8 +47,6 @@ export function AutomationsPanel({ onOpenSession }: {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
-  const [search, setSearch] = React.useState("")
-  const [filter, setFilter] = React.useState<Filter>("all")
   const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
 
   React.useEffect(() => {
@@ -108,14 +113,14 @@ export function AutomationsPanel({ onOpenSession }: {
   return <div className="management-panel">
     <div className="panel-content">
       <PanelHeader title="Automations"
-        description="Your live scheduled and event-triggered tasks. To create or change one, ask Moyai in any session or Slack thread." />
+        description="Your live scheduled and event-triggered tasks. To create or change one, ask Commit in any session or Slack thread." />
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
-        <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
+        <SearchField value={search} onChange={onSearchChange} placeholder="Search automations" />
         <div className="management-filters" role="group" aria-label="Filter automations">
           {(["all", "active", "paused"] as const).map(value =>
-            <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+            <button key={value} aria-pressed={filter === value} onClick={() => onFilterChange(value)}>
               {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}
               <span>{value === "all" ? items.length : value === "active" ? activeCount : items.length - activeCount}</span>
             </button>)}
@@ -123,9 +128,9 @@ export function AutomationsPanel({ onOpenSession }: {
       </div>}
       {loading ? <p className="management-muted" role="status">Loading automations…</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No automations yet"
-          description="Ask Moyai in any session or Slack thread to run a task on a schedule, Slack mention, or webhook. It appears here live." />
+          description="Ask Commit in any session or Slack thread to run a task on a schedule, Slack mention, or webhook. It appears here live." />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
-            <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>Clear filters</Button>
+            <Button variant="outline" onClick={onClearFilters}>Clear filters</Button>
           </EmptyState>
         : <div>{shown.map(item => {
           const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
