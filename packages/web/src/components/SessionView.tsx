@@ -487,7 +487,7 @@ export function SessionView({
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
           onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
         {artifactsOpen && !computer.open && !filesOpen && <ArtifactsPanel key={`artifacts-${session.id}`}
-          media={computer.state?.media ?? []} sessionId={session.id}
+          media={computer.state?.media ?? []} session={session}
           expanded={artifactsExpanded} onExpand={setArtifactsExpanded}
           onClose={() => { setArtifactsOpen(false); setArtifactsExpanded(false) }} />}
       </div>

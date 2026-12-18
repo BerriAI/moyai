@@ -122,20 +122,39 @@
   border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .changed-files li { padding-block: 4px; }
-.artifacts-title { margin-right: auto; font-weight: 550; padding-left: 2px; }
-.artifacts-list { display: grid; grid-auto-rows: max-content; gap: 14px; align-content: start; margin: 0; padding-top: 6px; list-style: none; }
-.artifact-card { flex: none; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-background); overflow: hidden; }
+/* The artifacts panel mirrors the overview side panel aesthetic: a plain
+   background, quiet section headers and floating document-style cards. */
+.artifacts-panel { background: var(--ui-background); border-left: 1px solid var(--ui-border); }
+.artifacts-toolbar { justify-content: flex-end; padding-bottom: 0; }
+.artifacts-body { display: grid; grid-auto-rows: max-content; gap: 26px; align-content: start; padding: 2px 22px 28px; }
+.artifacts-body h2 { margin: 0 0 12px; font-size: 15px; font-weight: 550; letter-spacing: -.01em; }
+.artifacts-body section > ul { margin: 0; padding: 0; list-style: none; }
+.artifact-prs { display: grid; grid-auto-rows: max-content; gap: 2px; }
+.artifact-prs a {
+  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 8px; margin: 0 -8px;
+  border-radius: 8px; font-size: 14px; color: var(--ui-foreground);
+}
+.artifact-prs a:hover { background: var(--ui-hover); }
+.artifact-prs svg { flex: none; color: var(--ui-muted); }
+.artifact-pr-name { font-weight: 500; white-space: nowrap; }
+.artifact-prs small { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--ui-font-mono); font-size: 12px; color: var(--ui-muted); }
+.artifact-pr-status { flex: none; font-size: 12px; color: var(--ui-muted); text-transform: capitalize; }
+.artifact-pr-status[data-status="open"] { color: var(--ui-success); }
+.artifacts-list { display: grid; grid-auto-rows: max-content; gap: 20px; }
+.artifact-item { flex: none; }
+.artifact-card {
+  border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-background); overflow: hidden;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 6px 18px rgb(0 0 0 / 5%);
+}
 .artifact-card > button { display: block; width: 100%; padding: 0; cursor: zoom-in; }
 .artifact-card :is(img, video) { display: block; width: 100%; height: auto; background: var(--ui-secondary); }
-.artifact-card-meta { display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-size: 13px; }
-.artifact-card-meta svg { flex: none; color: var(--ui-muted); }
-.artifact-card-meta .artifact-name { font-weight: 500; }
-.artifact-card-meta small { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-muted); }
-.artifact-card-meta a {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; border-radius: 7px; color: var(--ui-muted);
+.artifact-file {
+  display: inline-flex; align-items: center; gap: 8px; margin-top: 9px; max-width: 100%;
+  font-size: 13px; font-weight: 450; color: var(--ui-foreground); overflow-wrap: anywhere;
 }
-.artifact-card-meta a:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.artifact-file:hover { color: var(--ui-accent); }
+.artifact-file svg { flex: none; color: var(--ui-muted); }
+.artifact-file:hover svg { color: inherit; }
 .artifacts-panel dialog {
   margin: auto; color: inherit; background: var(--ui-subtle);
   border: 1px solid var(--ui-border); border-radius: 12px; max-width: 94vw;

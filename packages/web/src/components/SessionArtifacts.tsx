@@ -1,6 +1,6 @@
 import React from "react"
-import { Download, Film, Image, Package, PanelRight, X } from "lucide-react"
-import type { ComputerMedia } from "@moyai/shared"
+import { Download, GitPullRequestArrow, Package, PanelRight, X } from "lucide-react"
+import type { ComputerMedia, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { mediaName, mediaUrl } from "./computerMedia"
 
@@ -14,56 +14,83 @@ export function ArtifactsButton({ media, open, onToggle }: { media: ComputerMedi
   )
 }
 
+function fileLabel(item: ComputerMedia) {
+  const at = new Date(item.createdAt)
+  const stamp = `${at.getHours()}`.padStart(2, "0") + "." + `${at.getMinutes()}`.padStart(2, "0") + "." + `${at.getSeconds()}`.padStart(2, "0")
+  return `${item.kind}-${stamp}${item.kind === "recording" ? ".mp4" : ".png"}`
+}
+
 /**
- * Side panel listing the captures saved in this session (screenshots and
- * recordings), available for every session — including ones whose current
- * harness has no computer-use tools.
+ * Side panel with the session's deliverables: open pull requests and the
+ * captures saved in this session (screenshots and recordings). Available for
+ * every session — including ones whose current harness has no computer-use
+ * tools.
  */
-export function ArtifactsPanel({ media, sessionId, expanded, onExpand, onClose }: {
+export function ArtifactsPanel({ media, session, expanded, onExpand, onClose }: {
   media: ComputerMedia[]
-  sessionId: string
+  session: Session
   expanded: boolean
   onExpand: (expanded: boolean) => void
   onClose: () => void
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [selected, setSelected] = React.useState<ComputerMedia>()
-  const url = selected && mediaUrl(sessionId, selected)
+  const url = selected && mediaUrl(session.id, selected)
+  const pullRequests = session.pullRequests ?? []
   return (
     <aside className="workspace-panel artifacts-panel" aria-label="Artifacts">
-      <div className="workspace-toolbar">
-        <span className="artifacts-title">Artifacts</span>
+      <div className="workspace-toolbar artifacts-toolbar">
         <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand artifacts"} className="workspace-expand"
           aria-label={expanded ? "Show chat" : "Expand artifacts"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
         <Button size="icon" variant="ghost" aria-label="Close artifacts" title="Close artifacts" onClick={onClose}><X /></Button>
       </div>
-      <ul className="workspace-body artifacts-list">
-        {media.slice().reverse().map(item => {
-          const src = mediaUrl(sessionId, item)
-          const recording = item.kind === "recording"
-          return (
-            <li key={item.id} className="artifact-card">
-              {recording
-                ? <video controls preload="metadata" src={src} />
-                : <button type="button" title="View full size" onClick={() => {
-                    setSelected(item)
-                    dialog.current?.showModal()
-                  }}><img alt={`Screenshot from ${new Date(item.createdAt).toLocaleString()}`} src={src} loading="lazy" /></button>}
-              <div className="artifact-card-meta">
-                {recording ? <Film size={14} aria-hidden /> : <Image size={14} aria-hidden />}
-                <span className="artifact-name">{recording ? "Recording" : "Screenshot"}</span>
-                <small>{new Date(item.createdAt).toLocaleString()}</small>
-                <a href={src} download={"moyai-" + mediaName(item)}
-                  aria-label={`Download ${mediaName(item)}`} title="Download"><Download size={15} /></a>
-              </div>
-            </li>
-          )
-        })}
-      </ul>
+      <div className="workspace-body artifacts-body">
+        {pullRequests.length > 0 && <section aria-label="Pull requests">
+          <h2>Pull requests</h2>
+          <ul className="artifact-prs">
+            {pullRequests.map(pr => {
+              const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
+              return <li key={`${pr.repository}#${pr.prNumber}`}>
+                <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">
+                  <GitPullRequestArrow size={15} aria-hidden />
+                  <span className="artifact-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
+                  <small>{pr.branch}</small>
+                  <span className="artifact-pr-status" data-status={pr.status}>{pr.status}</span>
+                </a>
+              </li>
+            })}
+          </ul>
+        </section>}
+        <section aria-label="Saved captures">
+          <h2>Artifacts</h2>
+          <ul className="artifacts-list">
+            {media.slice().reverse().map(item => {
+              const src = mediaUrl(session.id, item)
+              const recording = item.kind === "recording"
+              return (
+                <li key={item.id} className="artifact-item">
+                  <div className="artifact-card">
+                    {recording
+                      ? <video controls preload="metadata" src={src} />
+                      : <button type="button" title="View full size" onClick={() => {
+                          setSelected(item)
+                          dialog.current?.showModal()
+                        }}><img alt={`Screenshot from ${new Date(item.createdAt).toLocaleString()}`} src={src} loading="lazy" /></button>}
+                  </div>
+                  <a className="artifact-file" href={src} download={"moyai-" + mediaName(item)}
+                    title={`Download ${mediaName(item)}`}>
+                    <Download size={14} aria-hidden />{fileLabel(item)}
+                  </a>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      </div>
       <dialog ref={dialog} aria-label="Saved artifact" onClose={() => setSelected(undefined)}>
         {selected && <>
           <div className="artifact-preview-bar">
-            <span>Screenshot at {new Date(selected.createdAt).toLocaleTimeString()}</span>
+            <span>{fileLabel(selected)}</span>
             <Button variant="outline" asChild><a href={url} download={"moyai-" + mediaName(selected)}><Download /> Download</a></Button>
             <Button variant="ghost" size="icon" aria-label="Close preview" onClick={() => dialog.current?.close()}><X /></Button>
           </div>
