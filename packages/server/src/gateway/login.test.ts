@@ -656,7 +656,22 @@ describe("delegated LiteLLM sign-in", () => {
     assert.ok(resumed.skills?.token)
     assert.ok(resumed.computerKey)
     assert.ok(resumed.sessionLookup)
+    // A timer minted by the background wake turn itself carries no owner authority.
+    const chained = await orchestrator.wakes.schedule(
+      (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
+    assert.ok(chained.dueAt)
     resumed.finish()
+    for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    await orchestrator.wakes.tick(new Date(chained.dueAt))
+    const restricted = await next(3)
+    assert.ok(restricted.prompt.includes("not new authorization"))
+    assert.equal(restricted.gatewayMcpToken, undefined)
+    assert.equal(restricted.skills, undefined)
+    assert.equal(restricted.computerKey, undefined)
+    assert.equal(restricted.sessionLookup, undefined)
+    restricted.finish()
   })
 
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {

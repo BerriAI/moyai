@@ -677,12 +677,19 @@ export class PostgresStore implements Store {
   }
 
   async abandonedQueuedTaskFollowups() {
-    const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
+    const rows = await this.db.select({
+      run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId,
+      // An interactive wake recorded its grant on its queued message; recovery
+      // must redispatch it with the same access it was admitted with.
+      interactive: sql<boolean>`EXISTS (SELECT 1 FROM session_events e
+        WHERE e.session_id = runs.session_id AND e.run_id = runs.id
+          AND e.kind = 'user_message' AND e.payload->>'interactive' = 'true')`,
+    })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
       .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
-    return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
+    return rows.map(({ run, userId, teamId, interactive }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: interactive === true } }))
   }
 
   async claimQueuedTaskFollowup(run: Run, traceId: string) {

@@ -497,6 +497,8 @@ describe("session scheduling tools", () => {
           payload: { name: "Reviewer", systemPrompt: "Look for regressions." } })).json().bot.id + "/chat",
       })).json().session : await orchestrator.createSession({ userId, parentSessionId: kind === "child" ? other.id : undefined })
       await activeRun(store, session.id, "owner")
+      // Timers keep owner access only when scheduled from an owner-authored turn.
+      await store.appendEvent(session.id, "owner", "user_message", { userId, text: "orchestrate" })
       await activeRun(store, other.id, "other")
       const invoke = (name: string, args: Record<string, unknown>) => call("owner", undefined, name, args)
       const turns: RunnerTurnRequest[] = []

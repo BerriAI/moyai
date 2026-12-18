@@ -33,6 +33,8 @@ export type SessionWake = {
   timezone?: string
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
+  /** The scheduling turn carried the owner's authority, so the timer may keep the conversation's access. */
+  authorized?: boolean
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
@@ -90,7 +92,10 @@ export class SessionWakes {
     await this.checks
   }
 
-  private async edit<T>(caller: Session, run: Run, fn: (tx: Store, rows: SessionWake[], slack: SessionWake["slack"]) => Promise<T>) {
+  private async edit<T>(
+    caller: Session, run: Run,
+    fn: (tx: Store, rows: SessionWake[], slack: SessionWake["slack"], authorized: boolean) => Promise<T>,
+  ) {
     return this.store.withSession(caller.id, async (tx, current) => {
       const live = await tx.getRun(run.id)
       if (!live || live.sessionId !== current.id || live.finishedAt || current.status === "archived" ||
@@ -106,13 +111,16 @@ export class SessionWakes {
       // a Slack turn nor an unattended turn may reach across destinations.
       const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
       const slack = source ? { linkId: source.linkId, senderId: source.senderId } : false
+      // Background wakes and delegated followups may schedule timers, but only a
+      // turn the owner started can mint a timer that keeps the owner's access.
+      const authorized = !!turn && !turn.background && !turn.taskOrigin
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
         if (ownerChat) return true
         if (!slack || !w.slack) return !slack && !w.slack
         return w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
       })
-      return fn(tx, visible, slack)
+      return fn(tx, visible, slack, authorized)
     })
   }
 
@@ -149,7 +157,7 @@ export class SessionWakes {
   }
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
-    return this.edit(session, run, async (tx, rows, slack) => {
+    return this.edit(session, run, async (tx, rows, slack, authorized) => {
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
@@ -158,7 +166,7 @@ export class SessionWakes {
       if (existing) return summary(existing)
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
-        originRunId: run.id, slack, prompt, ...trigger,
+        originRunId: run.id, slack, prompt, ...trigger, ...(authorized && { authorized }),
       }
       await tx.saveWake(wake)
       return summary(wake)
