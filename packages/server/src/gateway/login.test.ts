@@ -152,6 +152,36 @@ describe("delegated LiteLLM sign-in", () => {
     await assert.rejects(gateway.runnerAccess(user.id, "run-b", "trace"), SignInRequired)
   })
 
+  it("keeps other browsers signed in across a new LiteLLM sign-in until logout", async (t) => {
+    const store = new MemoryStore()
+    const login = new GatewayLogin(config, store)
+    t.mock.method(globalThis, "fetch", async (destination: string) => {
+      if (destination === `${issuer}/revoke`) return new Response()
+      assert.equal(destination, `${issuer}/token`)
+      return Response.json(token)
+    })
+    const signIn = async () => {
+      const { url, flow } = await login.begin()
+      return login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    }
+
+    // A second browser signs in without ending the first browser's session.
+    const laptop = await signIn()
+    const user = await login.identify(laptop)
+    const phone = await signIn()
+    assert.equal((await login.identify(laptop)).id, user.id)
+    assert.equal((await login.identify(phone)).id, user.id)
+
+    // Logging out of any browser ends every session, and a later sign-in does not revive them.
+    await login.logout(laptop)
+    await assert.rejects(login.identify(laptop), SignInRequired)
+    await assert.rejects(login.identify(phone), SignInRequired)
+    const fresh = await signIn()
+    assert.equal((await login.identify(fresh)).id, user.id)
+    await assert.rejects(login.identify(laptop), SignInRequired)
+    await assert.rejects(login.identify(phone), SignInRequired)
+  })
+
   it("lets the first person signed in through LiteLLM claim the admin role, which follows them across teams", async (t) => {
     const server = await createServer({ config })
     t.after(() => server.close())

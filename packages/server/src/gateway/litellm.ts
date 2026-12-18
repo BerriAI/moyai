@@ -199,6 +199,7 @@ export class LiteLLMGateway {
       "x-moyai-session-id": params.sessionId,
       "x-moyai-run-id": params.runId,
       "x-moyai-harness-id": params.harnessId,
+      "x-litellm-session-id": params.sessionId,
       ...this.identityHeaders(params.harnessId),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
       ...(params.tracestate ? { tracestate: params.tracestate } : {}),

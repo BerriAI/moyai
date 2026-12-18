@@ -1,0 +1,39 @@
+/* Markdown primitives (Markdown.tsx): typography, code blocks, tables, task lists. */
+.markdown { display: flow-root; white-space: normal; }
+.markdown > * { margin-block: .8em; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown :is(h1, h2, h3, h4, h5, h6) { font-size: 1.07em; line-height: 1.45; margin-bottom: .35em; font-weight: 600; letter-spacing: -.02em; }
+.markdown :is(h1, h2) { font-size: 1.18em; }
+.markdown strong { font-weight: 600; }
+.markdown :is(ul, ol) { padding-inline-start: 1.5em; }
+.markdown li + li, .markdown li > :is(ul, ol) { margin-top: .3em; }
+.markdown li > p { margin-block: .3em; }
+.markdown a { color: var(--ui-accent); text-underline-offset: 3px; text-decoration: underline; }
+.markdown img { max-width: 100%; height: auto; border-radius: 8px; }
+.markdown :not(pre) > code { padding: .08em .25em; border-radius: 4px; background: var(--ui-secondary); overflow-wrap: anywhere; }
+.markdown blockquote { margin-inline: 0; color: var(--ui-muted); padding-left: 16px; border-left: 2px solid var(--ui-border); }
+.markdown hr { border-top: 1px solid var(--ui-border); }
+
+/* Fenced code: header with language and copy action, scrollable body. */
+.code-block { margin-inline: 0; border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-secondary); }
+.code-block-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px;
+  padding: 2px 5px 2px 14px; border-bottom: 1px solid var(--ui-border);
+  color: var(--ui-muted); font-size: 12px; font-family: var(--ui-font-mono);
+}
+.code-block pre { margin: 0; padding: 13px 16px; overflow-x: auto; white-space: pre; font-size: 13px; line-height: 1.6; }
+.code-copy { display: inline-flex; align-items: center; padding: 6px; border-radius: 6px; color: var(--ui-muted); }
+.code-copy:hover { background: var(--ui-background); color: var(--ui-foreground); }
+
+/* Tables scroll inside the bubble instead of stretching it. */
+.table-scroll { max-width: 100%; overflow-x: auto; }
+.markdown table { width: fit-content; max-width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.markdown th, .markdown td { vertical-align: top; padding: 8px 16px 8px 0; min-width: 6em; word-break: normal; overflow-wrap: normal; }
+.markdown th { font-weight: 560; color: var(--ui-muted); }
+.markdown :is(th, td):not([align]) { text-align: left; }
+.markdown td { border-top: 1px solid var(--ui-border); }
+
+/* GFM task lists. */
+.markdown li:has(> input[type="checkbox"]), .markdown li:has(> p > input[type="checkbox"]) { list-style: none; }
+.markdown li input[type="checkbox"] { margin: 0 .5em 0 -1.3em; vertical-align: -.1em; }

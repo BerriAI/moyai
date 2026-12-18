@@ -116,11 +116,16 @@ export function registerSessionRoutes(
     const input = z.union([
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
+      z.object({ pinned: z.boolean() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
+    } else if ("pinned" in input) {
+      const session = await store.updateSession(id, { pinned: input.pinned })
+      if (!session) return reply.code(404).send({ error: "Session not found" })
+      return { ok: true, session: { ...session, sandboxEndpoint: null } }
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
       return reply.code(404).send({ error: "Session or folder not found" })
     }

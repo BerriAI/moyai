@@ -56,11 +56,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async begin() { return (await this.login()).begin() }
-  async finish(cookie: string | undefined, state: unknown, code: unknown) { return (await this.login()).finish(cookie, state, code) }
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string) {
+    return (await this.login()).finish(cookie, state, code, previousSession)
+  }
   async identify(cookie?: string) { return (await this.login()).identify(cookie) }
 
-  async logout(cookie?: string) {
-    await (await this.provider.current())?.logout(cookie)
+  async logout(cookie?: string, exceptSession?: string) {
+    await (await this.provider.current())?.logout(cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {
@@ -88,9 +90,15 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
   }
 
-  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
+  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant" | "grantStatus" | "accountForSubject"> = {
     account: (userId, revision, scope) => this.account(userId, revision, scope, "sender"),
     hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, scope, "sender"),
+    grantStatus: async (userId) => (await this.provider.current())?.grantStatus?.(userId),
+    accountForSubject: async (subject) => {
+      const account = await (await this.provider.current())?.accountForSubject?.(subject)
+      if (account) await this.assertActive(account.user)
+      return account
+    },
   }
 
   async account(userId: string, expectedRevision?: string, providerScope?: AccountScope, scope: "account" | "sender" = "account") {
