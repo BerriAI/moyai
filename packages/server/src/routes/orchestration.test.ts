@@ -204,6 +204,25 @@ describe("control plane orchestration MCP", () => {
       configured: false, url: "https://moyai.example.test/hooks/github",
     })
 
+    assert.equal((await app.inject({ method: "POST", url: settings })).statusCode, 401)
+    assert.equal((await app.inject({ method: "POST", url: settings, headers: member })).statusCode, 403)
+    const generated = await app.inject({ method: "POST", url: settings, headers: admin })
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.headers["cache-control"], "no-store")
+    const generatedSecret = generated.json().secret
+    assert.ok(typeof generatedSecret === "string" && /^[a-f0-9]{64}$/.test(generatedSecret))
+    const generatedSetting = await store.getGatewayGrant("workspace:github:webhook")
+    assert.ok(generatedSetting && !generatedSetting.includes(generatedSecret))
+    assert.deepEqual((await app.inject({ url: settings, headers: admin })).json(), updated.json())
+    assert.equal(await hasWatch(), true)
+    assert.equal((await deliver(generatedSecret)).statusCode, 200)
+    const regenerated = await app.inject({ method: "POST", url: settings, headers: admin })
+    assert.equal(regenerated.statusCode, 200)
+    const regeneratedSecret = regenerated.json().secret
+    assert.ok(typeof regeneratedSecret === "string" && regeneratedSecret !== generatedSecret)
+    assert.equal((await deliver(generatedSecret)).statusCode, 401)
+    assert.equal((await deliver(regeneratedSecret)).statusCode, 200)
+
     const rotated = randomBytes(32).toString("hex")
     assert.equal((await save(rotated)).statusCode, 200)
     await assertCatalogWatch(true)

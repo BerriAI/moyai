@@ -25,7 +25,7 @@ Select **Disconnect** to remove the GitHub account link from Moyai. To revoke au
 
 ## Receive GitHub webhooks
 
-To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Enter the same signing secret in both places. Moyai encrypts it and never displays it after saving. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
+To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Choose **Generate secret**, then copy the new secret into your GitHub App before closing the dialog. Moyai encrypts it and won't show it again. If your GitHub App already has a signing secret, choose **Use an existing secret** instead. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
 
 ## Optional deployment overrides
 

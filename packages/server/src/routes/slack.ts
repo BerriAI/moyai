@@ -7,7 +7,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
-import { managerCallback, SlackSyncRequest } from "@moyai/shared"
+import { managerCallback, slackEventsPath, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
@@ -50,12 +50,20 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       done(null, Object.fromEntries(new URLSearchParams(body.toString())))
     })
     const interactive = "/hooks/slack/interactive"
-    hooks.post("/hooks/slack/events", { bodyLimit: 131_072 }, receive)
+    const events = slackEventsPath
+    hooks.get<{ Params: { id: string }; Querystring: { sig?: unknown } }>(
+      events + "/avatar/:id.png", async (request, reply) => {
+        const png = await slack?.managed.avatar(request.params.id, request.query.sig)
+        if (!png) return reply.code(404).send()
+        return reply.header("cache-control", "no-store").type("image/png").send(png)
+      },
+    )
+    hooks.post(events, { bodyLimit: 131_072 }, receive)
     hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
     // Actions echo the entire picker, including all dropdown options.
     hooks.post(interactive, { bodyLimit: 1_048_576 }, receive)
 
-    async function receive(request: FastifyRequest<{ Params: { id?: string } }>, reply: FastifyReply) {
+    async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
       const telemetry: SlackEventTelemetry = {}
       const retry = request.headers["x-slack-retry-num"]
@@ -65,8 +73,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
           if (!isInteraction) slackDecision(telemetry, "rejected", "not_configured")
           return reply.code(401).send({ error: "Slack integration is not configured." })
         }
-        const { id } = request.params
-        if (id !== undefined && !/^bot-[a-f0-9-]+$/.test(id)) {
+        const id = request.routeOptions.url === events ? request.query.bot : request.params.id
+        if (id !== undefined && (typeof id !== "string" || !/^bot-[a-f0-9-]+$/.test(id))) {
           slackDecision(telemetry, "rejected", "not_configured")
           return reply.code(401).send()
         }
@@ -178,9 +186,9 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return slack.sessionSync(getRequestUser(request, config)!, request.params.id, parsed.data)
     })
     const managerCookie = "moyai_bot_slack_state"
-    routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
+    routes.get<{ Params: { id: string }; Querystring: { checkOnly?: string } }>("/api/bots/:id/slack", async request => {
       const user = getRequestUser(request, config)!
-      if (slack) return slack.managed.status(user, request.params.id)
+      if (slack) return slack.managed.status(user, request.params.id, request.query.checkOnly === "true")
       if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
       return { available: false }
     })
@@ -193,7 +201,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       }
       const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
       const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
-      if (!("cookie" in result)) return result
+      if (!("url" in result) || !result.cookie) return result
       reply.setCookie(managerCookie, result.cookie, {
         httpOnly: true, sameSite: "lax", secure: secureCookie, path: managerCallback, maxAge: 600,
       })
@@ -206,8 +214,9 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       const back = session ? baseUrl + "/sessions/" + encodeURIComponent(session) : baseUrl + "/"
       if (!slack || !query.success) return reply.redirect(back + "?bot_slack_error=Slack+authorization+cancelled")
       try {
-        const id = await slack.managed.complete(getRequestUser(request, config)!, query.data.code, query.data.state, request.cookies[managerCookie])
-        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id) + "?bot_slack=connected")
+        const result = await slack.managed.complete(getRequestUser(request, config)!, query.data.code, query.data.state, request.cookies[managerCookie])
+        if ("url" in result) return reply.redirect(result.url)
+        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(result.sessionId) + "?bot_slack=connected")
       } catch (error) {
         const message = error instanceof WorkspaceError ? error.message : "Could not add this bot to Slack."
         return reply.redirect(back + "?bot_slack_error=" + encodeURIComponent(message))

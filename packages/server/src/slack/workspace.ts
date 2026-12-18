@@ -1,10 +1,11 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
+import type { SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
@@ -200,27 +201,43 @@ export function formatSlackReply(text: string, link?: string) {
   return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
+async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
+  try {
+    return await send(author)
+  } catch (error) {
+    if (!author || !(error instanceof WebAPIPlatformError)
+      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== slackCustomizeScope) throw error
+    return send()
+  }
+}
+
 export async function deliverSlackReply(
-  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[],
+  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
 ): Promise<string | void> {
-  const sent = await new WebClient(botToken, slackClientOptions).chat.postMessage({
+  const client = new WebClient(botToken, slackClientOptions)
+  const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
     ...(blocks && { blocks }),
+    ...identity,
     unfurl_links: false, unfurl_media: false,
-  })
+  }))
   return sent.ts
 }
 
-async function deliverEphemeralReply(botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[]) {
-  await new WebClient(botToken, slackClientOptions).chat.postEphemeral({
+async function deliverEphemeralReply(
+  botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
+) {
+  const client = new WebClient(botToken, slackClientOptions)
+  await withSlackAuthorship(author, identity => client.chat.postEphemeral({
     channel: target.channel,
     user: target.senderId,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: formatSlackReply(text, link),
     ...(blocks && { blocks }),
-  })
+    ...identity,
+  }))
 }
 
 const signedIn = (resuming: boolean) => `✅ You’ve successfully signed in to Moyai. ${resuming
@@ -354,8 +371,8 @@ export class SlackWorkspace {
     this.providedApp = config.slackApp
     this.box = new SecretBox(config.sessionSecret)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
-    this.managed = new ManagedApps(store, this.box, this, this.publicUrl)
-    this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
+    this.managed = new ManagedApps(store, this.box, this, this.publicUrl, this.sessionSecret)
+    this.eventsUrl = `${this.publicUrl}${slackEventsPath}`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
@@ -804,9 +821,11 @@ export class SlackWorkspace {
     return createHmac("sha256", this.sessionSecret).update(`slack-profile-link:${payload}`).digest("base64url")
   }
 
-  private async offerProfileLink(workspaceId: string, request: SlackRequest, admission?: Admission, managedToken?: string) {
+  private async offerProfileLink(
+    workspaceId: string, request: SlackRequest, admission?: Admission, managed?: { token: string; author?: SlackAuthorship },
+  ) {
     const { installation, channel, userId, threadTs, ts, message } = request
-    const botToken = managedToken ?? await this.activeBotToken(installation)
+    const botToken = managed?.token ?? await this.activeBotToken(installation)
     if (!botToken) throw new WorkspaceError("Slack is not connected.")
     const resume = !!admission && this.commands.canResume(request)
     let linked = false
@@ -819,7 +838,7 @@ export class SlackWorkspace {
     const event = slackRequestEvent(request)
     if (resume) slackDecision(event, "stored", "waiting_for_link")
     // Separately installed bots have no interactivity endpoint. Older links also used plain text.
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managedToken }
+    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
@@ -830,7 +849,7 @@ export class SlackWorkspace {
     const blocks = data.interactive ? signInBlocks(pending.nonce, url.href, instructions, "Link Slack profile") : undefined
     try {
       await this.deliverEphemeral(botToken, target,
-        `[Link your Slack profile to Moyai](<${url}>). ${instructions}`, undefined, blocks)
+        `[Link your Slack profile to Moyai](<${url}>). ${instructions}`, undefined, blocks, managed?.author)
     } catch (error) {
       const rejected = error instanceof WebAPIPlatformError && error.data.ok === false && definitelyRejected(error)
       slackDecision(event, "handled", rejected ? "link_notice_rejected" : "link_notice_uncertain", { error })
@@ -900,26 +919,26 @@ export class SlackWorkspace {
     return `<${url.origin}/sessions/${encodeURIComponent(sessionId)}|[↗︎]>`
   }
 
-  private async replyToken(installation: string, managedBotId?: string) {
-    const token = managedBotId
-      ? (await this.managed.get(installation, managedBotId))?.botToken
-      : await this.activeBotToken(installation)
-    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
-    return token
+  private async replyIdentity(installation: string, managedBotId?: string) {
+    const identity = managedBotId
+      ? await this.managed.delivery(installation, managedBotId)
+      : { token: await this.activeBotToken(installation), author: undefined }
+    if (!identity?.token) throw new WorkspaceError("Slack is disconnected.", 409)
+    return { token: identity.token, author: identity.author }
   }
 
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
-    const token = await this.replyToken(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId))
+    const { token, author } = await this.replyIdentity(installation, managedBotId)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author)
   }
 
   private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
-    const token = await this.replyToken(installation, managedBotId)
+    const { token, author } = await this.replyIdentity(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks)
-    else await this.deliverEphemeral(token, target, text, link, blocks)
+    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author)
+    else await this.deliverEphemeral(token, target, text, link, blocks, author)
   }
 
   /**
@@ -1120,8 +1139,8 @@ export class SlackWorkspace {
         }
       }
     }
-    const offerProfileLink = (workspaceId: string, token?: string) =>
-      this.offerProfileLink(workspaceId, request, admission, token).catch(error => {
+    const offerProfileLink = (workspaceId: string, managed?: { token: string; author?: SlackAuthorship }) =>
+      this.offerProfileLink(workspaceId, request, admission, managed).catch(error => {
         slackDecision(event, "handled", "link_offer_fallback", { error })
         throw error
       })
@@ -1161,6 +1180,7 @@ export class SlackWorkspace {
         return slackDecision(event, "ignored", "managed_app_unavailable")
       }
       const token = app.botToken
+      const author = this.managed.authorship(installation, bot)
       const result = await this.messages.handle(installation, {
         source: { kind: "slack", channel, ts, threadTs, senderId: userId, delivery: "thread", botUserId: app.botUserId },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
@@ -1173,10 +1193,13 @@ export class SlackWorkspace {
           if (notice !== "started") await this.notices.notify(runId, notice)
         },
         isCurrentInstallation,
-        offerProfileLink: () => offerProfileLink(workspaceId, token),
+        offerProfileLink: () => offerProfileLink(workspaceId, { token, author }),
         reserveSignIn,
       }, false)
-      await complete(result, response => this.deliverEphemeral(token, target, typeof response === "string" ? response : response.text))
+      await complete(result, response => this.deliverEphemeral(
+        token, target, typeof response === "string" ? response : response.text, undefined, undefined,
+        author,
+      ))
       return
     }
     const conversationId = threadTs ? `${channel}:${threadTs}` : channel
