@@ -190,6 +190,9 @@ export const api = {
     method: "PUT", body: JSON.stringify(credentials),
   }),
   githubWebhookSettings: () => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook"),
+  generateGitHubWebhookSecret: () => req<{ configured: true; url: string; secret: string }>("/api/admin/integrations/github/webhook", {
+    method: "POST",
+  }),
   saveGitHubWebhookSecret: (secret: string | null) => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook", {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
