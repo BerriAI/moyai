@@ -363,7 +363,7 @@ export function SessionView({
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
           <div className="composer-wrap">{composer}</div>
         </div>
-        {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
+        {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
           onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}

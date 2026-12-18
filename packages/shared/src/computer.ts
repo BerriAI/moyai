@@ -19,6 +19,7 @@ export interface ComputerMedia {
 }
 
 export interface ComputerState {
+  subscriptions?: boolean
   available: boolean
   running: boolean
   controlled: boolean
@@ -30,6 +31,6 @@ export interface ComputerState {
 
 export const ComputerStreamSchema = z.object({
   clientId: z.string().uuid(),
-  mode: z.enum(["view", "control"]),
+  mode: z.enum(["view", "control", "claude", "codex"]),
   epoch: z.coerce.number().int().positive(),
 })

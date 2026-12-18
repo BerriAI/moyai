@@ -102,7 +102,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
-      xdotool xclip mousepad
+      xdotool xclip mousepad xterm xfonts-base xdg-utils
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
@@ -110,6 +110,7 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
 
 WORKDIR /app
 RUN mkdir -p /workspace && chown 1000:1000 /workspace
+COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/

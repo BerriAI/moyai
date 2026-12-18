@@ -25,6 +25,9 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   const [clientId] = React.useState(() => crypto.randomUUID())
   const [mode, setMode] = React.useState<"view" | "connecting" | "control">("view")
   const control = mode !== "view"
+  const [subscription, setSubscription] = React.useState<"claude" | "codex">()
+  const [launchFailed, setLaunchFailed] = React.useState(false)
+  const release = React.useRef<{ disconnected: boolean } | null>(null)
   const connecting = mode === "connecting"
   const [fullscreen, setFullscreen] = React.useState(false)
   const panel = React.useRef<HTMLElement>(null)
@@ -40,15 +43,38 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
   }, [])
 
   const connection = React.useCallback((connected: boolean) => {
+    // Keep the current mode until the release response refreshes state.controlled.
+    if (!connected && release.current) {
+      release.current.disconnected = true
+      return
+    }
     setMode(connected ? "control" : "view")
-    if (!connected) void sync()
-  }, [sync])
+    if (!connected) {
+      setLaunchFailed(!!subscription)
+      setSubscription(undefined)
+      void sync()
+    }
+  }, [sync, subscription])
+
+  const start = (provider?: "claude" | "codex") => {
+    setLaunchFailed(false)
+    setSubscription(provider)
+    setMode("connecting")
+  }
 
   const finish = async (action: "release" | "confirm" | "cancel") => {
+    if (release.current) return
+    const pending = { disconnected: false }
+    release.current = pending
     const done = action === "release"
       ? await sync({ action, clientId })
       : request && await sync({ action, clientId, requestId: request.id })
-    if (done) setMode("view")
+    release.current = null
+    if (done || pending.disconnected) {
+      setSubscription(undefined)
+      setMode("view")
+      if (!done) void sync()
+    }
   }
 
   return (
@@ -56,8 +82,8 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
       <div className="computer-toolbar">
         <span role="status">{taken ? "In use in another tab" : connecting ? "Connecting…" : control ? "You have control" : "View only"}</span>
         <Button size="sm" variant={control ? "outline" : "default"} title={control ? "Release control (Ctrl+Shift+Esc)" : undefined} disabled={busy || taken || connecting || !state?.running}
-          onClick={() => control ? void finish("release") : setMode("connecting")}>
-          <MousePointer2 /> {control ? "Release control" : "Take control"}
+          onClick={() => control ? void finish("release") : start()}>
+          <MousePointer2 /> {subscription ? "End session" : control ? "Release control" : "Take control"}
         </Button>
         {!fullscreen && <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand computer"}
           aria-label={expanded ? "Show chat" : "Expand computer"} className="computer-expand"
@@ -72,7 +98,21 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
         <Button size="icon" variant="ghost" aria-label="Close computer" title="Close computer" onClick={() => show(false)}><X /></Button>
       </div>
 
-      {request && !taken && (
+      {state?.subscriptions && state.running && !taken && !request && !control && (
+        <section className="computer-request" aria-label="Personal subscriptions">
+          <strong>Use your subscription</strong>
+          <p>Sign in inside the CLI to work in this sandbox. Only use trusted workspaces. Disconnecting closes the CLI and clears its profile. Chat still uses the gateway.</p>
+          <div>
+            {(["claude", "codex"] as const).map(provider => (
+              <Button key={provider} size="sm" variant="outline" disabled={busy} onClick={() => start(provider)}>
+                {provider === "claude" ? "Claude via Claude Code" : "ChatGPT via Codex"}
+              </Button>
+            ))}
+          </div>
+          {launchFailed && <p role="alert">Subscription session disconnected. Start a new session to sign in again.</p>}
+        </section>
+      )}
+      {request && !taken && !subscription && (
         <section className="computer-request" aria-label="Handoff request">
           <strong>{request.signIn ? "Sign in to continue" : "Your help is needed"}</strong>
           <p>{request.reason}</p>
@@ -96,7 +136,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           </div>
         </div>
       ) : (
-        <DesktopStream sessionId={session.id} epoch={session.writerEpoch} clientId={clientId} control={control}
+        <DesktopStream sessionId={session.id} epoch={session.writerEpoch} clientId={clientId} control={control} subscription={subscription}
           onControlChange={connection} onRelease={() => void finish("release")}
           onPaste={text => void sync({ action: "paste", clientId, text })} />
       )}
