@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -115,6 +116,14 @@ export const AutomationTriggerFilterSchema = z.object({
   textContains: z.string().trim().min(1).optional(),
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
+export interface BotActivity {
+  work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
+    status: RunStatus | "not_started"
+  }>
+  workCount: number
+  pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
+}
 
 export const AutomationSchema = z.object({
   id: z.string(),
