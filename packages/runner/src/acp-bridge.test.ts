@@ -52,6 +52,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     managedDir: process.env.HERMES_MANAGED_DIR,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
+    claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
@@ -566,7 +567,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
   }
 
   function request() {
@@ -1725,6 +1726,40 @@ describe("ACP process reuse", () => {
     const active = (await messages()).slice(idle.length)
     assert.deepEqual(active.map(line => line.method), ["moyai/health", "session/prompt"])
     assert.ok(active.every(line => line.pid === prepared.pid))
+  })
+
+  it("defaults Claude effort on prewarm and claim without overriding caller or runner settings", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL
+    process.env.ACP_TEST_LOG = log
+    delete process.env.CLAUDE_CODE_EFFORT_LEVEL
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldEffort === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL
+      else process.env.CLAUDE_CODE_EFFORT_LEVEL = oldEffort
+    })
+
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const idle = (await messages()).slice(before)
+    const prepared = idle.find(line => line.command === claude.command && line.method === "session/new")!
+    assert.equal(prepared.claudeEffort, "medium")
+    assert.equal(idle.find(line => line.command === codex.command && line.method === "session/new")?.claudeEffort, undefined)
+    const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    await turn(bridge, req)
+    const claimed = (await messages()).at(-1)!
+    assert.equal(claimed.pid, prepared.pid)
+    assert.equal(claimed.claudeEffort, "medium")
+
+    process.env.CLAUDE_CODE_EFFORT_LEVEL = "low"
+    await turn(bridge, request())
+    assert.equal((await messages()).at(-1)?.claudeEffort, "low")
+    const explicit = request()
+    await turn(bridge, { ...explicit, env: { ...explicit.env, CLAUDE_CODE_EFFORT_LEVEL: "high" } })
+    assert.equal((await messages()).at(-1)?.claudeEffort, "high")
   })
 
   it("adopts prepared adapter for a no-grant turn under the uniform 900 s Claude default", async t => {
