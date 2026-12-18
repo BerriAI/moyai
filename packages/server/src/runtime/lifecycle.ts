@@ -69,6 +69,8 @@ interface NewSession {
   blueprintId?: string
   modelId?: string
   folderId?: string | null
+  boardStage?: Session["boardStage"]
+  backlogDraft?: Session["backlogDraft"]
   parentSessionId?: string | null
   linkedFromSessionId?: string | null
   botId?: string | null
@@ -850,6 +852,8 @@ export class SessionOrchestrator {
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
       folderId: params.folderId ?? null,
+      ...(params.boardStage !== undefined && { boardStage: params.boardStage }),
+      ...(params.backlogDraft && { backlogDraft: params.backlogDraft }),
       parentSessionId: params.parentSessionId ?? null,
       linkedFromSessionId: params.linkedFromSessionId ?? null,
       botId: params.botId ?? null,
@@ -1003,7 +1007,14 @@ export class SessionOrchestrator {
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
-    if (modelId !== session.modelId) await store.updateSession(session.id, { modelId })
+    const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
+    if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+      await store.updateSession(session.id, {
+        modelId,
+        ...(clearStage && { boardStage: null }),
+        ...(session.backlogDraft && { backlogDraft: null }),
+      })
+    }
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,

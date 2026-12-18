@@ -9,10 +9,9 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   const routes: Array<[string, AppRoute]> = [
     ["/", { tab: "sessions", sessionId: null }],
     ["/sessions/sess.1%2Fwith%20space", { tab: "sessions", sessionId: "sess.1/with space" }],
-    ["/board", { tab: "board", scope: { kind: "view", view: "all" }, q: "", agent: null }],
-    ["/board?view=active", { tab: "board", scope: { kind: "view", view: "active" }, q: "", agent: null }],
-    ["/board?view=attention&q=fix+%26+ship&agent=claude-code", {
-      tab: "board", scope: { kind: "view", view: "attention" }, q: "fix & ship", agent: "claude-code",
+    ["/board", { tab: "board", scope: { kind: "all" }, q: "", agent: null }],
+    ["/board?q=fix+%26+ship&agent=claude-code", {
+      tab: "board", scope: { kind: "all" }, q: "fix & ship", agent: "claude-code",
     }],
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, q: "", agent: null }],
     ["/board?project=folder%2F1", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, q: "", agent: null }],

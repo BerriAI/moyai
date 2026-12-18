@@ -43,7 +43,7 @@ import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, t
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
-const defaultBoardScope: BoardScope = { kind: "view", view: "all" }
+const defaultBoardScope: BoardScope = { kind: "all" }
 
 function replaceRouteUrl(url: string) {
   if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
@@ -79,6 +79,10 @@ function App({ account, onAccountChange }: {
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
+  const [homeProject, setHomeProject] = React.useState<string | null>()
+  const defaultProject = folders.find(folder => folder.isDefault)?.id
+  const homeFolderId = homeProject === null ? null
+    : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
@@ -553,6 +557,7 @@ function App({ account, onAccountChange }: {
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
+        folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }), () => activeSessionIdRef.current, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
@@ -564,6 +569,7 @@ function App({ account, onAccountChange }: {
           setApprovals([])
         }
         setDraftChoice(undefined)
+        setHomeProject(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
       }, creationGeneration)
@@ -703,6 +709,9 @@ function App({ account, onAccountChange }: {
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
+            homeFolders={folders}
+            homeFolderId={homeFolderId ?? null}
+            onChangeHomeFolder={setHomeProject}
             onSubmitPrompt={handleSubmitPrompt}
             onInterrupt={async () => {
               const sessionId = activeSessionId

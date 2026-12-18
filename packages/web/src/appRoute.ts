@@ -23,7 +23,7 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "view", view: "all" }, q: "", agent: null }
+    case "board": return { tab, scope: { kind: "all" }, q: "", agent: null }
     case "bots": return { tab, q: "" }
     case "automations": return { tab, filter: "all", q: "" }
     case "skills": return { tab, skillName: null, q: "" }
@@ -68,7 +68,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const view = params.get("view")
       const scope: BoardScope = folderId ? { kind: "project", folderId }
         : view === "unassigned" ? { kind: "unassigned" }
-        : { kind: "view", view: view === "active" || view === "attention" ? view : "all" }
+        : { kind: "all" }
       return { tab: page, scope, q, agent: params.get("agent") || null }
     }
     case "bots": return { tab: page, q }
@@ -98,7 +98,6 @@ export function appRouteUrl(
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      else if (route.scope.view !== "all") params.set("view", route.scope.view)
       break
     case "automations": if (route.filter !== "all") params.set("filter", route.filter); break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
