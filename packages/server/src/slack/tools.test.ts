@@ -2304,8 +2304,9 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
-test("a Slack timer waits for its destination and sends no personal Slack tools", async t => {
-  const { store, sessions, turns, complete, start, controls } = await fixture(t)
+test("a Slack channel timer waits for its destination and grants only origin-scoped Slack tools", async t => {
+  const { app, store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t)
+  controls.channels.set("C2", { id: "C2", name: "other" })
   controls.stream = [{ type: "complete", text: "Checked." }]
   const first = await start()
   const session = (await store.getSession(first.sessionId))!
@@ -2318,12 +2319,91 @@ test("a Slack timer waits for its destination and sends no personal Slack tools"
   assert.equal((await store.sessionWakes({ sessionId: first.sessionId })).length, 1)
   assert.equal(turns.length, 1)
   await store.updateGatewayGrant("slack:workspace", async () => settings)
+  let released = false
+  let release!: () => void
+  controls.body = new ReadableStream({
+    start(controller) {
+      release = () => {
+        if (released) return
+        released = true
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Checked." }) + "\n"))
+        controller.close()
+      }
+    },
+  })
+  t.after(() => release())
   await sessions.wakes.tick(due)
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wakeTurn = turns[1]
+  assert.equal(wakeTurn.sessionId, session.id)
+  assert.ok(wakeTurn.slackToken)
+  assert.equal(wakeTurn.slackScope, "wake")
+  assert.ok(wakeTurn.prompt.includes("shared thread"))
+  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+  const headers = { authorization: "Bearer " + wakeTurn.slackToken, accept: "application/json, text/event-stream" }
+  const listed = await app.inject({
+    method: "POST", url: "/api/internal/slack", headers,
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+  })
+  assert.equal(listed.statusCode, 200)
+  assert.deepEqual(
+    (listed.json().result.tools as { name: string }[]).map(tool => tool.name).sort(),
+    ["read_thread", "send_message"],
+  )
+  // Can read the originating thread, but not another channel or thread.
+  const ownThread = await rpc(2, "read_thread", {}, wakeTurn.slackToken)
+  assert.equal(ownThread.statusCode, 200)
+  assert.equal(ownThread.json().result.isError, undefined)
+  assert.match(ownThread.json().result.content[0].text, /Thread context/)
+  const otherThread = await rpc(3, "read_thread", { channel: "C1", threadTs: "9999.1" }, wakeTurn.slackToken)
+  assert.equal(otherThread.json().result.isError, true)
+  const otherChannel = await rpc(4, "read_thread", { channel: "C2", threadTs: "1700.123" }, wakeTurn.slackToken)
+  assert.equal(otherChannel.json().result.isError, true)
+  // Can post a top-level message in the originating channel (without @here broadcast),
+  // but not to another channel or DM.
+  const before = sends.length
+  const posted = await rpc(5, "send_message", { channel: "C1", text: "@here Roundup ready." }, wakeTurn.slackToken)
+  assert.equal(posted.statusCode, 200)
+  assert.equal(posted.json().result.isError, undefined)
+  assert.equal(sends[before]?.channel, "C1")
+  assert.equal(sends[before]?.thread_ts, undefined)
+  assert.equal(sends[before]?.text, "@here Roundup ready.")
+  const tagged = await rpc(8, "send_message", {
+    channel: "C1", text: "<!here> Roundup for <!channel>, <!everyone> and <!subteam^S123|@oncall> in <#C1>.",
+  }, wakeTurn.slackToken)
+  assert.equal(tagged.json().result.isError, undefined)
+  assert.equal(sends[before + 1]?.text,
+    "&lt;!here&gt; Roundup for &lt;!channel&gt;, &lt;!everyone&gt; and &lt;!subteam^S123|@oncall&gt; in <#C1>.")
+  const crossChannel = await rpc(6, "send_message", { channel: "C2", text: "Nope" }, wakeTurn.slackToken)
+  assert.equal(crossChannel.json().result.isError, true)
+  const dm = await rpc(7, "send_message", { channel: "U2", text: "Nope" }, wakeTurn.slackToken)
+  assert.equal(dm.json().result.isError, true)
+  // File and avatar endpoints stay closed on wake turns.
+  const endpoints: [string, Record<string, string>][] = [
+    ["/api/internal/slack/download", { fileId: "F1" }],
+    ["/api/internal/slack/avatar", { user: "U2" }],
+    ["/api/internal/slack/attachments", { messageId: "1700.123", fileId: "F1" }],
+  ]
+  for (const [url, body] of endpoints) {
+    assert.equal(
+      (await app.inject({ method: "POST", url, headers: { authorization: "Bearer " + wakeTurn.slackToken }, payload: body })).statusCode,
+      403, url,
+    )
+  }
+})
+
+test("a Slack DM timer keeps slackToken unset", async t => {
+  const { store, sessions, turns, complete, start, controls } = await fixture(t, undefined, "dm")
+  controls.stream = [{ type: "complete", text: "Checked." }]
+  const first = await start()
+  const session = (await store.getSession(first.sessionId))!
+  await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Check later", { delaySeconds: 30 })
+  await complete()
+  await sessions.wakes.tick(new Date(Date.now() + 60_000))
   for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
   assert.equal(turns[1].sessionId, session.id)
   assert.equal(turns[1].slackToken, undefined)
-  assert.ok(turns[1].prompt.includes("shared thread"))
-  assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
+  assert.equal(turns[1].slackScope, undefined)
 })
 
 test("older managed Slack installs can still post without the customization scope", async t => {

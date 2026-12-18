@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
-import { SpanKind, SpanStatusCode } from "@opentelemetry/api"
+import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import {
@@ -10,6 +10,7 @@ import {
   DEFAULT_HARNESSES,
   joinTextSegments,
   RunnerStreamEventSchema,
+  RunnerGitPushConflictReason,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -293,7 +294,7 @@ class SessionHasUnfinishedRun extends SessionBusy {}
 
 export type WorkspaceTools = (
   session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; instructions: string } | undefined>
+) => Promise<{ slackToken?: string; slackScope?: "wake"; instructions: string } | undefined>
 
 const WATCH_EVENTS_PAGE_SIZE = 100
 
@@ -1414,7 +1415,9 @@ export class SessionOrchestrator {
     return this.sandboxes.connect?.(session.sandboxId) ?? { endpoint: session.sandboxEndpoint }
   }
 
-  private async gitRequest(session: Session, path: string, init?: RequestInit) {
+  private async gitRequest(
+    session: Session, path: string, init?: RequestInit, onPushConflict?: (reason: RunnerGitPushConflictReason) => void,
+  ) {
     let response: Response
     try {
       const { endpoint, headers } = await this.runner(session)
@@ -1427,12 +1430,17 @@ export class SessionOrchestrator {
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
     }
-    const body = await response.json().catch(() => null) as { error?: unknown } | null
+    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
-    throw new GitHubAccessError(
-      typeof body?.error === "string" ? body.error : "Could not read the session workspace.",
-      response.status === 401 ? 502 : response.status,
-    )
+    const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
+    if (onPushConflict && path === "/git/push" && response.status === 409) {
+      const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
+      if (reason.success) {
+        onPushConflict(reason.data)
+        throw new GitHubAccessError(`${message} (${reason.data})`, 409)
+      }
+    }
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -1527,6 +1535,8 @@ export class SessionOrchestrator {
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
   async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string }> {
+    const span = trace.getActiveSpan()
+    span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
       throw new GitHubAccessError("Session workspace is not active.", 409)
@@ -1535,6 +1545,7 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
     }
     const opened = await this.github.openSessionPullRequest(session.userId, { ...input, updateExisting: true }, async token => {
+      span?.setAttribute("moyai.pull_request.stage", "push")
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
@@ -1546,7 +1557,8 @@ export class SessionOrchestrator {
           repository: input.repository, branch: input.branch, commit: input.commit, token,
           runId: run.id,
         }),
-      })
+      }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      span?.setAttribute("moyai.pull_request.stage", "publish")
     })
     await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
@@ -1850,7 +1862,7 @@ export class SessionOrchestrator {
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
-      slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
+      slackToken: workspace?.slackToken, slackScope: workspace?.slackScope, steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       gatewayBaseUrl: access.gatewayBaseUrl, gatewayApiKey: access.gatewayApiKey,
@@ -2735,7 +2747,7 @@ export class SessionOrchestrator {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
-        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
+        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching harnesses.")
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
@@ -2805,12 +2817,12 @@ export class SessionOrchestrator {
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
-          if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
+          if (fork) throw new Error("Could not switch harnesses: the runner did not complete the workspace checkpoint.", { cause: err })
           throw err
         })
         if (!res.ok) {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
-          throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
+          throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
         moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
@@ -2970,7 +2982,7 @@ export class SessionOrchestrator {
       }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
-        message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+        message: `Switched harness from ${sourceHarnessName} to ${targetHarnessName}`,
       })
       await store.appendEvent(source.id, null, "harness_switched", {
         linkedSessionId: linked.id,
@@ -2984,7 +2996,7 @@ export class SessionOrchestrator {
       if (existing?.linkedFromSessionId !== source.id) return
       if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
           existing.blueprintId === linked.blueprintId) return existing
-      throw taskError(409, "This session already switched agents. Continue from the linked session.")
+      throw taskError(409, "This session already switched harnesses. Continue from the linked session.")
     }
     if (source.sandboxId) {
       const existing = await existingSwitch(this.store)
@@ -2998,7 +3010,7 @@ export class SessionOrchestrator {
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-          throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+          throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
         }
         await publish(store, current, current.latestCheckpointKey)
       }
@@ -3108,7 +3120,7 @@ export class SessionOrchestrator {
         case "error":
         case "harness_switched":
           if (text) entries.push(text + "\n")
-          else if (kind === "harness_switched") entries.push("Agent switched\n")
+          else if (kind === "harness_switched") entries.push("Harness switched\n")
           break
       }
     }
@@ -3173,7 +3185,7 @@ export class SessionOrchestrator {
         : (await store.listRuns(current.id)).some(run => !run.finishedAt)) return false
       await store.updateSession(current.id, {
         ...lostWorkspace(current),
-        status: current.latestCheckpointKey ? "paused" : "failed",
+        status: current.latestCheckpointKey ? "paused" : current.status,
       })
       return true
     }
