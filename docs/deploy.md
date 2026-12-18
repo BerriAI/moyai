@@ -124,6 +124,8 @@ EOF
 
 Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Temporal namespace `moyai`. Keep the frontend on a trusted network; Moyai connects over plain gRPC. If your PostgreSQL requires TLS, configure it in [both Temporal datastores](https://github.com/temporalio/helm-charts/blob/temporal-1.9.0/charts/temporal/values.yaml).
 
+> **Temporal is required for queueing.** The chart's `temporal.address` value defaults to empty, which disables Temporal and with it all turn queueing: prompts sent while a session is mid-turn are rejected with `SessionBusy` instead of queueing, and turns that overflow the warm sandbox pool fail instead of parking until capacity frees up. Leave `temporal.address` empty only for single-process development. For any shared or production deployment, install Temporal as above and set `temporal.address` (and `temporal.namespace`) in your Moyai values, as the example in [Install Moyai](#install-moyai) does.
+
 ### Install OpenSandbox
 
 Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
