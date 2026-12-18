@@ -234,6 +234,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    folderId?: string | null
     operationKey?: string
   }) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify(body) }),
   computer: (id: string, command?: ComputerAction) =>
@@ -303,8 +304,10 @@ export const api = {
   listBots: () => req<{ bots: Bot[] }>("/api/bots"),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (id: string, body: Partial<Bot>) =>
-    req<{ bot: Bot }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  updateBot: (bot: Bot, body: Partial<Bot>) =>
+    req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
+    }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
   delegateBot: (botId: string, prompt: string, operationKey: string, parentSessionId?: string, mentions?: Mention[]) =>

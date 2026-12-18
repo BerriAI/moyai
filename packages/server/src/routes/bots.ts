@@ -6,7 +6,7 @@ import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { chatSettings } from "../runtime/tasks.js"
+import { chatSettings, taskError } from "../runtime/tasks.js"
 import { getRequestUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
@@ -21,7 +21,7 @@ const BotUpdateSchema = BotSchema.pick({
   modelId: true,
   maxChildSessions: true,
   enabled: true,
-}).partial().strict()
+}).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
 
 const DelegationSchema = z.object({
   mentions: Mentions.optional(),
@@ -92,7 +92,12 @@ export function registerBotRoutes(
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || existing.ownerId !== user.id) return null
-      return tx.upsertBot(BotSchema.parse({ ...existing, ...parsed.data, updatedAt: new Date().toISOString() }))
+      const { expectedUpdatedAt, ...patch } = parsed.data
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
+        throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
+      }
+      const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
+      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
     return { bot }
