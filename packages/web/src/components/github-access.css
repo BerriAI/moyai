@@ -10,3 +10,8 @@
 .github-webhook-events p { margin: 4px 0 10px; color: var(--ui-muted); font-size: 13px; line-height: 1.5; }
 .github-webhook-events ul { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .github-webhook-events li { padding: 4px 8px; border-radius: 6px; background: var(--ui-secondary); font-size: 12px; }
+.github-webhook-signing { padding: 14px; border: 1px solid var(--ui-border); border-radius: 8px; }
+.github-webhook-signing h3 { font-weight: 550; }
+.github-webhook-signing p { margin: 4px 0 12px; color: var(--ui-muted); font-size: 13px; line-height: 1.5; }
+.github-webhook-manual summary { cursor: pointer; font-size: 13px; }
+.github-webhook-manual form { margin-top: 12px; }
