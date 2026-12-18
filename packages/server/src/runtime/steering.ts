@@ -15,6 +15,8 @@ export interface Direction {
   message: { text: string; source?: Record<string, string>; files?: { id: string; name?: string }[] }
   /** Web follow-ups may steer turns without a workspace source. */
   webFollowup?: boolean
+  /** Runs with a web follow-up's event. A workspace turn's own watch already covers its corrections. */
+  onQueued?(store: Store, runId: string, cursor: number): Promise<void>
   expectedRunId?: string
   /** Limit the running turn's tools before its harness can act on new input. */
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
@@ -127,13 +129,14 @@ export async function steer(
     if (outcome === "injected" && await tx.recordWebhookDelivery(id, "steering")) {
       // Keep the exact accepted input (including attachment references) with
       // the event across harness switches. Only the authored text is public.
-      await tx.appendEvent(sessionId, active.id, "user_message", {
+      const event = await tx.appendEvent(sessionId, active.id, "user_message", {
         text: message.text,
         ...(message.source && { source: message.source }),
         ...(message.files && { files: message.files }),
         userId: input.userId,
         steered: box.seal("steer:prompt", { prompt }),
       }, { userAuthored: input.userAuthored })
+      if (input.webFollowup) await input.onQueued?.(tx, active.id, event.seq)
     }
     const prior = box.open<Attempt>(id, raw)
     if (prior?.runId !== active.id) return raw

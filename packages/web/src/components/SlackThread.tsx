@@ -86,7 +86,9 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   const project = React.useCallback((events: SessionEvent[]) =>
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
-  return { project, changed, failed: current?.failed, retry }
+  const destination = current?.page?.webMessages
+    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the synced Slack channel" : undefined
+  return { project, changed, failed: current?.failed, retry, destination }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {
