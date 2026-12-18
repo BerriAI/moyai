@@ -81,8 +81,8 @@ export function registerBotRoutes(
   const visibleBot = (bot: Bot, userId: string) =>
     bot.ownerId === userId ? bot : { ...bot, systemPrompt: "" }
   const canShareWithTeam = async (user: AuthUser) =>
-    !!user.teamId && config.authMode !== "proxy" &&
-      (await store.listUsers()).some(account => !account.disabled && account.teamId && account.teamId !== user.teamId)
+    config.authMode !== "proxy" && (!user.teamId ||
+      (await store.listUsers()).some(account => !account.disabled && account.teamId !== user.teamId))
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
