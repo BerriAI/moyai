@@ -122,6 +122,28 @@
   border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .changed-files li { padding-block: 4px; }
+.session-artifacts ul { padding: 6px; }
+.session-artifacts li { display: flex; align-items: center; gap: 2px; padding-block: 0; }
+.session-artifacts li button {
+  display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; min-height: 32px; padding: 0 8px;
+  border-radius: 7px; text-align: left; font-size: 13px; color: var(--ui-foreground);
+}
+.session-artifacts li button svg { flex: none; color: var(--ui-muted); }
+.session-artifacts li :is(button:hover, a:hover) { background: var(--ui-hover); }
+.session-artifacts .artifact-name { flex: 1; max-width: 32ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.session-artifacts li small { flex: none; font-size: 12px; color: var(--ui-muted); }
+.session-artifacts li a {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: 7px; color: var(--ui-muted);
+}
+.session-artifacts dialog {
+  margin: auto; color: inherit; background: var(--ui-subtle);
+  border: 1px solid var(--ui-border); border-radius: 12px; max-width: 94vw;
+}
+.session-artifacts dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.session-artifacts dialog :is(img, video) { max-height: 78dvh; max-width: 92vw; }
+.artifact-preview-bar { display: flex; align-items: center; gap: 4px; padding: 10px 12px; }
+.artifact-preview-bar > span { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
 .child-sessions ul { padding: 6px; }
 .child-sessions li { padding-block: 0; }
 .child-sessions li button {

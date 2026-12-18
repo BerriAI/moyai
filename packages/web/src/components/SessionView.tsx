@@ -14,6 +14,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
+import { SessionArtifacts } from "./SessionArtifacts"
 import { SessionGit } from "./SessionGit"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
@@ -123,7 +124,10 @@ export function SessionView({
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
-  const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
+  // Poll computer state for every eligible session so saved artifacts stay
+  // visible after an agent switch; the desktop itself needs harness support.
+  const computer = useComputer(!session?.botId || session.botPersonalTools ? session : null,
+    Boolean(harness?.capabilities.supportsComputerUse))
   const [filesOpen, setFilesOpen] = React.useState(false)
   const [filesExpanded, setFilesExpanded] = React.useState(false)
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
@@ -404,6 +408,8 @@ export function SessionView({
               </li>)}
             </ul>
           </details>}
+          {!!computer.state?.media?.length &&
+            <SessionArtifacts key={`artifacts-${session.id}`} media={computer.state.media} sessionId={session.id} />}
           {files.length > 0 && <details key={session.id} className="changed-files session-activity">
             <summary><FileCode size={15} aria-hidden />{files.length}{filesTruncated && "+"} changed {files.length === 1 && !filesTruncated ? "file" : "files"}</summary>
             <ul aria-label="Changed files">
