@@ -137,11 +137,20 @@ export class GatewaySettings {
     const active = saved?.gateway === connection.revision ? saved : null
     const changed = () => new AccountError("Gateway or key changed. Reload before saving.", 409)
     if (revision !== (active?.revision ?? connection.revision)) throw changed()
-    if (!token) {
-      await this.store.updateGatewayGrant(id, async current => {
-        if (!active || current !== previous) throw changed()
-        return null
+    // Serialize the final write with gateway changes, never the upstream validation.
+    const commit = (entry: string | null) => this.store.withDirectoryLock(async store => {
+      const latest = this.read((await store.getSetting(key))?.value)
+      if (latest?.method !== "personal-key" || latest.revision !== connection.revision) throw changed()
+      const user = await store.getUser(userId)
+      if (!user?.passwordHash || user.disabled) throw new AccountError("Sign in again.", 403)
+      await store.updateGatewayGrant(id, async current => {
+        if (current !== previous) throw changed()
+        return entry
       })
+    })
+    if (!token) {
+      if (!active) throw changed()
+      await commit(null)
       return { connected: false }
     }
     let modelCount: number
@@ -156,12 +165,7 @@ export class GatewaySettings {
       throw new AccountError("Couldn’t list models. Check your virtual key and gateway access.", 400)
     }
     const entry = this.box.seal(id, { gateway: connection.revision, revision: randomUUID(), token })
-    await this.store.updateGatewayGrant(id, async (current, store) => {
-      const user = await store.getUser(userId)
-      if (!user?.passwordHash || user.disabled) throw new AccountError("Sign in again.", 403)
-      if (current !== previous) throw changed()
-      return entry
-    })
+    await commit(entry)
     return { connected: true, modelCount }
   }
 
@@ -222,7 +226,7 @@ export class GatewaySettings {
   private resolve(input: GatewayInput, previous: Connection | null): Connection {
     let url: string
     try {
-      url = input.method === "personal-key" ? gatewayRoot(input.url, "AI gateway URL") : this.normalizeRoot(input.url)
+      url = this.normalizeRoot(input.url)
     } catch {
       throw new AccountError("Enter an HTTP or HTTPS AI gateway URL without credentials, a query, or a fragment.", 400)
     }

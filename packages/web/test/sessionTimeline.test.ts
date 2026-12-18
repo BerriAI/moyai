@@ -26,6 +26,16 @@ test("shows gateway pages from older replies and promotes republished pages with
   assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id], [linked, reply.id]])
 })
 
+test("keeps links from visible streamed text after interruption or failure", () => {
+  for (const end of [event("status", { status: "interrupted" }), event("error", { message: "Stopped" })]) {
+    const id = crypto.randomUUID()
+    const timeline = createSessionTimeline([
+      event("assistant_delta", { text: "/artifacts/" }), event("assistant_delta", { text: id }), end,
+    ])
+    assert.deepEqual(timeline.snapshot().artifacts, [[id, end.id]])
+  }
+})
+
 test("a generated image appears once between activity and the final response", () => {
   const name = `image-${crypto.randomUUID()}.png`
   const image = event("generated_image", { name })

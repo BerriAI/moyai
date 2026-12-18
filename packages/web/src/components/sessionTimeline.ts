@@ -207,6 +207,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     items.set(activityKey(activityId), { ...entry, tools: entry.tools.map(old => old.id === step.id ? step : old) })
   }
 
+  function collectLinks(parts: string[], event: SessionEvent) {
+    // Older sessions only have links. Use the same completed segments as the transcript.
+    for (const text of parts) {
+      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
+        if (!artifacts.has(match[1]) && !mentioned.has(match[1])) mentioned.set(match[1], event.id)
+      }
+    }
+  }
+
   function finishMessages(turn: Turn, event: SessionEvent, reasoningTokens?: number) {
     const messages = turn.messages.filter(message => {
       if (message.text.trim()) return true
@@ -218,12 +227,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
-    // Older sessions only have links. Use the same completed segments as the transcript.
-    for (const text of parts) {
-      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        if (!artifacts.has(match[1]) && !mentioned.has(match[1])) mentioned.set(match[1], event.id)
-      }
-    }
+    collectLinks(parts, event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
@@ -411,6 +415,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         finishMessages(turn, event, turn.activities.length ? undefined : count)
         return true
       }
+      collectLinks(turn.messages.map(message => message.text), event)
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)

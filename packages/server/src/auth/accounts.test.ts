@@ -397,6 +397,7 @@ describe("accounts, roles and settings", () => {
     await call("POST", "/api/admin/users", admin, { name: "Bob", email: "bob@example.test", password: memberPassword, role: "member" })
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "bob@example.test", password: memberPassword }), "__Host-moyai_account")
     const configure = (url: string) => call("PUT", settings, admin, { url, method: "personal-key" })
+    assert.equal((await configure("http://gateway.example.test")).statusCode, 200)
     assert.equal((await configure(gatewayUrl)).statusCode, 200)
     const currentRevision = async () => (await call("GET", path, member)).json().revision
     let revision = await currentRevision()
@@ -415,6 +416,13 @@ describe("accounts, roles and settings", () => {
     const gateway = new GatewaySettings(config, store)
     const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, gateway)
     const turn = await login.account(user.id)
+    const snapshot = await gateway.current()
+    let reads = 0
+    const current = t.mock.method(gateway, "current", async () =>
+      ++reads === 1 ? snapshot : { ...snapshot!, method: "service-account" as const, token: second })
+    await login.request(user.id, "/v1/models", {}, turn.revision)
+    assert.ok(last === "Bearer " + first)
+    current.mock.restore()
     const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
@@ -442,8 +450,12 @@ describe("accounts, roles and settings", () => {
     revision = await currentRevision()
     assert.equal((await save(first)).statusCode, 200)
     revision = await currentRevision()
-    await configure(nextGatewayUrl)
+    beforeValidation = async () => {
+      beforeValidation = undefined
+      await configure(nextGatewayUrl)
+    }
     assert.equal((await save(second)).statusCode, 409)
+    assert.equal((await save(first)).statusCode, 409)
     assert.equal((await call("GET", path, member)).json().connected, false)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
     assert.equal((await call("DELETE", "/api/admin/users/" + user.id, admin)).statusCode, 200)

@@ -726,7 +726,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         </Field>}
       </div>
       {method === "personal-key" && <p className="management-muted">
-        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Save the gateway first.
+        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
       </p>}
       {method === "token-exchange" && <p className="management-muted">
         Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
