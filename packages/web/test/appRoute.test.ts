@@ -111,7 +111,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?view=attention&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
+    "/board?project=project-123&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
     "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
   ]) {
     savePendingRoute(path, storage)
@@ -119,7 +119,7 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
     assert.equal(consumePendingRoute("/", storage), null)
   }
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
-  assert.equal(consumePendingRoute("/", storage), "/board?view=active")
+  assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)
   assert.equal(consumePendingRoute("/sessions/sess-123", storage), null)
   assert.equal(consumePendingRoute("/", storage), null)
