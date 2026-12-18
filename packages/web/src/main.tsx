@@ -1,5 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
+import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
@@ -29,7 +30,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { appRouteUrl, defaultRoute, readAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./appRoute"
+import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
 import { EmptyState, PanelHeader } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
@@ -46,32 +47,32 @@ const emptyTimeline = createSessionTimeline().snapshot()
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 const defaultBoardScope: BoardScope = { kind: "all" }
 
-function replaceRouteUrl(url: string) {
-  if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url)
-}
-
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
   const isAdmin = account?.role === "admin"
-  const [initialRoute] = React.useState(() => readAppRoute(location, isAdmin))
-  const [route, setRoute] = React.useState(initialRoute.route)
+  const {
+    route,
+    githubReturn,
+    setGitHubReturn,
+    slackError,
+    clearSlackError,
+    navigate: navigateRoute,
+  } = useAppRoute(isAdmin)
   const routeRef = React.useRef(route)
+  routeRef.current = route
   const activeTab = route.tab
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsSection = React.useRef<SettingsSection>(route.tab === "settings" ? route.section : "profile")
   const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
-  const [githubReturn, setGitHubReturn] = React.useState(initialRoute.github)
-  const [slackError, setSlackError] = React.useState(initialRoute.slackError)
-  const clearSlackError = React.useCallback(() => {
-    const current = routeRef.current
-    if (current.tab === "settings" && current.section === "slack") {
-      replaceRouteUrl(appRouteUrl(current, location, ["slack_error"]))
-    }
-    setSlackError(null)
-  }, [])
+  if (route.tab === "board") {
+    lastBoardScope.current = route.scope
+    lastBoardLayout.current = route.layout
+  }
+  if (route.tab === "settings") lastSettingsSection.current = route.section
+  if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
@@ -86,54 +87,59 @@ function App({ account, onAccountChange }: {
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
   // Navigating away also discards any skill waiting for this chat's editor.
-  const [{ id: activeSessionId, pendingSkill }, setChatState] = React.useState<{
-    id: string | null
-    pendingSkill?: SkillRef
-  }>(() => ({ id: route.tab === "sessions" ? route.sessionId : null }))
+  const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
+    () => (route.tab === "sessions" ? route.sessionId : null),
+  )
+  const [pendingSkillState, setPendingSkillState] = React.useState<{
+    sessionId: string | null
+    skill: SkillRef
+  } | null>(null)
+  const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   const activeSessionIdRef = React.useRef(activeSessionId)
   const creationGeneration = React.useRef(0)
-  const setChat = React.useCallback((chat: { id: string | null; pendingSkill?: SkillRef }) => {
-    if (activeSessionIdRef.current !== chat.id) creationGeneration.current++
-    activeSessionIdRef.current = chat.id
-    setChatState(chat)
-  }, [])
+  const prevTabRef = React.useRef(route.tab)
+  if (activeSessionIdRef.current !== activeSessionId) {
+    creationGeneration.current++
+    activeSessionIdRef.current = activeSessionId
+  }
+  if (prevTabRef.current === "sessions" && route.tab !== "sessions") {
+    creationGeneration.current++
+  }
+  prevTabRef.current = route.tab
+  React.useLayoutEffect(() => {
+    if (route.tab === "sessions") {
+      setRetainedSessionId(route.sessionId)
+    } else {
+      setPendingSkillState(null)
+    }
+    setMobileOpen(false)
+  }, [route])
+  const pendingSkill = route.tab === "sessions" && pendingSkillState && pendingSkillState.sessionId === activeSessionId
+    ? pendingSkillState.skill
+    : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
-  const applyRoute = React.useCallback((next: AppRoute, pendingSkill?: SkillRef) => {
-    if (next.tab === "sessions") {
-      setChat({ id: next.sessionId, pendingSkill })
-    } else if (routeRef.current.tab === "sessions") {
-      creationGeneration.current++
-      setChat({ id: activeSessionIdRef.current })
-    }
-    if (next.tab === "board") {
-      lastBoardScope.current = next.scope
-      lastBoardLayout.current = next.layout
-    }
-    if (next.tab === "settings") lastSettingsSection.current = next.section
-    if (next.tab === "skills" && !next.skillName) lastSkillQuery.current = next.q
-    routeRef.current = next
-    setRoute(next)
-    setMobileOpen(false)
-  }, [setChat])
   const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef }) => {
-    const url = appRouteUrl(next)
-    if (url !== appRouteUrl(routeRef.current)) {
-      if (options?.replace) replaceRouteUrl(url)
-      else history.pushState(null, "", url)
+    if (next.tab === "sessions") {
+      setRetainedSessionId(next.sessionId)
+      setPendingSkillState(options?.pendingSkill ? { sessionId: next.sessionId, skill: options.pendingSkill } : null)
+    } else {
+      setPendingSkillState(null)
     }
-    applyRoute(next, options?.pendingSkill)
-  }, [applyRoute])
+    setMobileOpen(false)
+    navigateRoute(next, { replace: options?.replace })
+  }, [navigateRoute])
   const navigateSession = React.useCallback((
     id: string | null,
     options?: { replace?: boolean; pendingSkill?: SkillRef },
   ) => {
     if (options?.replace && routeRef.current.tab !== "sessions") {
-      setChat({ id })
+      setRetainedSessionId(id)
+      setPendingSkillState(null)
       return
     }
     navigate({ tab: "sessions", sessionId: id }, options)
-  }, [navigate, setChat])
+  }, [navigate])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
@@ -239,26 +245,10 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useLayoutEffect(() => {
-    replaceRouteUrl(appRouteUrl(routeRef.current, location, initialRoute.consumed))
-  }, [initialRoute])
-
-  React.useLayoutEffect(() => {
     const current = routeRef.current
     const resolved = resolveBoardRoute(current, foldersLoaded ? folders : undefined)
     if (resolved !== current) navigate(resolved, { replace: true })
   }, [folders, foldersLoaded, navigate, route])
-
-  React.useEffect(() => {
-    const onPopState = () => {
-      const { route: restored, consumed, github, slackError } = readAppRoute(location, isAdmin)
-      if (github.result !== null || github.error !== null) setGitHubReturn(github)
-      setSlackError(slackError)
-      replaceRouteUrl(appRouteUrl(restored, location, consumed))
-      applyRoute(restored)
-    }
-    window.addEventListener("popstate", onPopState)
-    return () => window.removeEventListener("popstate", onPopState)
-  }, [applyRoute, isAdmin])
 
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
@@ -787,7 +777,7 @@ function App({ account, onAccountChange }: {
             onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
             pendingSkill={pendingSkill}
-            onSkillInserted={() => setChatState(current => current.pendingSkill ? { id: current.id } : current)}
+            onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
@@ -1001,6 +991,8 @@ if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", loc
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
-    <Root initialSlack={slackReturn} />
+    <BrowserRouter>
+      <Root initialSlack={slackReturn} />
+    </BrowserRouter>
   </ErrorBoundary>,
 )
