@@ -180,9 +180,6 @@ export class AutomationService {
   async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
     const auto = await this.store.getAutomation(id)
     if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    if (auto.botId && !(await this.store.getBot(auto.botId))?.enabled) {
-      throw serviceError(400, "The selected bot is unavailable. Edit this automation to choose another bot.")
-    }
     const sessionId = await this.scheduler.trigger(auto)
     return { ok: Boolean(sessionId), sessionId }
   }

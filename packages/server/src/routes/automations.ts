@@ -8,6 +8,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SignInRequired } from "../gateway/login.js"
 import { getRequestUser } from "../auth/auth.js"
 import { withSpan } from "../telemetry.js"
+import { taskError } from "../runtime/tasks.js"
 import { AutomationService } from "../runtime/automation-service.js"
 
 export class AutomationScheduler {
@@ -66,14 +67,23 @@ export class AutomationScheduler {
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     if (auto.botId && !bot?.enabled) {
       const message = "The selected bot is unavailable. Edit this automation to choose another bot."
-      await this.store.recordAutomationOutcome(auto.id, {
-        lastRunAt: new Date().toISOString(),
-        lastRunSessionId: null,
-        lastRunStatus: "failed",
-        lastRunError: message,
+      const botId = auto.botId
+      await this.store.withTaskLock(botId, auto.id, async store => {
+        const current = await store.getAutomation(auto.id)
+        if (!current || current.updatedAt !== auto.updatedAt || current.botId !== botId
+          || (background && !current.enabled) || (await store.getBot(botId))?.enabled) return
+        // A failed admission must not detach a live session from its eventual
+        // completion, even if an intervening attempt recorded a skip.
+        if (current.lastRunStatus === "running" || await store.countTasks({ automationId: auto.id })) return
+        await store.recordAutomationOutcome(auto.id, {
+          lastRunAt: new Date().toISOString(),
+          lastRunSessionId: null,
+          lastRunStatus: "failed",
+          lastRunError: message,
+        })
       })
       if (background) return null
-      throw new Error(message)
+      throw taskError(400, message)
     }
     try {
       return await withSpan(
