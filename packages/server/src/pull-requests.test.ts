@@ -139,6 +139,10 @@ it("credits Moyai on published pull requests whichever harness wrote the descrip
     withMoyaiPrAttribution("Fix the bug.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"),
     `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
   )
+  assert.equal(
+    withMoyaiPrAttribution("Fix the bug.\n\nGenerated with [Claude Code](https://github.com/anthropics/claude-code/commit/abc)"),
+    `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
+  )
   assert.equal(withMoyaiPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
   // An existing Moyai footer is kept as-is, and prose mentioning a harness is not a footer.
   assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
