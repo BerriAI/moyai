@@ -128,5 +128,6 @@ export async function reportTask(store: Store, task: Session, parent: Session, r
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {
     taskId: task.id, title: task.title, status, text, ...(followup && { followup }),
+    ...(task.automationId && { automationId: task.automationId }),
   })
 }

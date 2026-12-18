@@ -74,7 +74,8 @@ export function BotTaskDialog({ bot, onClose, onOpenSession }: { bot: Bot | null
     if (!bot || !prompt.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const session = await delegate(bot.id, prompt.trim())
+      const { session: chat } = await api.openBotChat(bot.id)
+      const session = await delegate(bot.id, prompt.trim(), chat.id)
       onClose()
       onOpenSession(session.id)
     }
