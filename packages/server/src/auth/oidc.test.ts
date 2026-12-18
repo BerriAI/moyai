@@ -1233,6 +1233,7 @@ describe("OIDC recovery during a running turn", () => {
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
     "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
     "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
+    "gateway-gemini-expired",
   ] as const) {
     it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
@@ -1242,14 +1243,14 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
-      const gemini = mode === "gemini-expired"
+      const gemini = mode === "gemini-expired" || mode === "gateway-gemini-expired"
       const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
       const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const gatewayExpires = mode.startsWith("gateway-")
       const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
       const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
       const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
-        "gateway-outage"].includes(mode) || gatewayReauthentication
+        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication
       let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -1359,9 +1360,10 @@ describe("OIDC recovery during a running turn", () => {
           return
         }
         const response = await post()
-        const recovered = mode === "gateway-expired" || mode === "gateway-outage"
+        const recovered = mode === "gateway-expired" || mode === "gateway-outage" || mode === "gateway-gemini-expired"
         assert.equal(response.statusCode, recovered ? 200 : 401)
-        if (recovered) assert.match(response.body, /data: done/)
+        if (recovered && gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+        else if (recovered) assert.match(response.body, /data: done/)
         else assert.equal(response.json().error.message, "Token Expired")
         if (mode === "gateway-outage") {
           const codes = (await store.listEvents(session.id)).map(event => event.payload.code).filter(Boolean)

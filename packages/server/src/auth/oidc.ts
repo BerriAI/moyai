@@ -23,6 +23,7 @@ const DISCOVERY_TTL_MS = 300_000
 const JWKS_TTL_MS = 300_000
 const JWKS_MIN_REFRESH_MS = 10_000
 const modelRequestPaths = new Set(["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"])
+const geminiModelRequestPath = /^\/v1beta\/models\/[^/:?#]+:streamGenerateContent$/
 
 const random = () => randomBytes(32).toString("base64url")
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
@@ -790,7 +791,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     }
     const response = await send(grant.tokens.bearerToken)
     if (response.status !== 401 || !grant.tokens.refreshToken ||
-        init.method !== "POST" || typeof init.body !== "string" || !modelRequestPaths.has(path)) return response
+        init.method !== "POST" || typeof init.body !== "string" ||
+        !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
 
     const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
     if (error.message !== "Token Expired") return response
