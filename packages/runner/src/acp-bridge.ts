@@ -112,13 +112,23 @@ function integerField(value: unknown, key: string) {
   if (typeof candidate === "number" && Number.isSafeInteger(candidate)) return candidate
 }
 
+const FAILURE_SIGNAL_WINDOW = 4096
+
 export class ToolActivityOutput {
   private buffer?: Buffer
   private length = 0
   private truncated = false
   private streamedDelta = false
+  private tail?: string
+
+  constructor(retainTail = false) {
+    if (retainTail) this.tail = ""
+  }
+
+  get failureTail() { return this.tail }
 
   append(data: string) {
+    if (this.tail !== undefined) this.tail = (this.tail + data.slice(-FAILURE_SIGNAL_WINDOW)).slice(-FAILURE_SIGNAL_WINDOW)
     if (this.truncated || !data) return
     const limit = TOOL_ACTIVITY_LIMITS.output
     this.buffer ??= Buffer.alloc(limit)
@@ -143,6 +153,7 @@ export class ToolActivityOutput {
     if (final || this.streamedDelta || (previous && data.startsWith(previous)) || (completedLines && data.startsWith(completedLines))) {
       this.length = 0
       this.truncated = false
+      if (this.tail !== undefined) this.tail = ""
     }
     this.append(data)
   }
@@ -246,6 +257,46 @@ function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   }
   const reason = textField(response, "decisionReason") ?? textField(response, "message") ?? textField(meta, "userFeedback")
   if (reason) return activityText(reason, TOOL_ACTIVITY_LIMITS.output)
+}
+
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}, permissionDenial?: string) {
+  if (permissionDenial) return "permission denied"
+  const raw = update.rawOutput
+  const error = field(raw, "error")
+  const signals = [
+    typeof raw === "string" ? raw : undefined,
+    typeof error === "string" ? error : textField(error, "message"),
+    textField(raw, "message"),
+    textField(raw, "stderr"),
+  ]
+  const blocks = Array.isArray(update.content) ? update.content : []
+  for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+    if (block?.type === "content" && block.content?.type === "text") signals.push(textField(block.content, "text"))
+  }
+  const rawContent = field(raw, "content")
+  if (Array.isArray(rawContent)) {
+    for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      if (field(block, "type") === "text") signals.push(textField(block, "text"))
+    }
+  }
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
+  for (const signal of signals) {
+    const text = signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+    if (!text) continue
+    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
+    if (httpStatus) return `HTTP ${httpStatus}`
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return "permission denied"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "request timed out"
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return "request cancelled"
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return "invalid arguments"
+    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return "not found"
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return "rate or quota limit exceeded"
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "network error"
+  }
+  return "tool call failed"
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -1624,7 +1675,7 @@ export class AcpBridge {
                   activeTools.delete(oldest)
                 }
                 const terminal = computerName ? undefined : new ToolActivityOutput()
-                const stderrBuffer = computerName ? undefined : new ToolActivityOutput()
+                const stderrBuffer = computerName ? undefined : new ToolActivityOutput(true)
                 const inlineOutput = computerName ? undefined : new ToolActivityOutput()
                 const details = computerName ? undefined : normalizeToolActivity(update, undefined, terminal, stderrBuffer, inlineOutput)
                 const name = computerName ?? activityText(
@@ -1695,18 +1746,24 @@ export class AcpBridge {
                 return
               }
               const isError = update.status === "failed"
+              const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
+                ? claudePermissionDenial(update) : undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
                   tool.progressTimer = undefined
                 }
                 activeTools.delete(callId)
-                tool.span.setStatus({ code: isError ? SpanStatusCode.ERROR : SpanStatusCode.OK })
+                if (isError) {
+                  const reason = toolCallFailureReason(update, tool, denial)
+                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                  tool.span.recordException({ message: reason })
+                } else {
+                  tool.span.setStatus({ code: SpanStatusCode.OK })
+                }
                 tool.span.end()
               }
-              const denial = req.harness.id === "claude-code" && tool && !tool.computer && !tool.details?.output
-                ? claudePermissionDenial(update) : undefined
-              const details = denial ? { ...tool?.details, output: denial } : tool?.details
+              const details = denial && !tool?.details?.output ? { ...tool?.details, output: denial } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
