@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
+import type { KnownBlock } from "@slack/web-api"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -105,7 +106,7 @@ export interface SenderProfile {
 /** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
 export interface WorkspaceReply {
   text: string
-  blocks?: unknown[]
+  blocks?: KnownBlock[]
 }
 
 export interface ConversationRoute {

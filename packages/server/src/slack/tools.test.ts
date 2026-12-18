@@ -276,6 +276,7 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
   }
   assert.equal(await send(callback(mention), undefined, false), 401)
   assert.equal(await send({ type: "url_verification", challenge: privateText }), 200)
+  assert.equal(await send({ type: "app_uninstalled", event_id: "Ev9" }), 200)
   assert.equal(await send(callback({ ...mention, type: "reaction_added" }, "Ev2")), 200)
   assert.equal(await send(callback({ ...mention, type: "message" }, "Ev3")), 200)
   assert.equal(await send(callback({ ...mention, bot_id: "B1" }, "Ev4")), 200)
@@ -311,6 +312,8 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
     ["notice_sent", "sender_unlinked"], ["ignored", "sender_unlinked"], ["cancelled", "edit_or_delete"],
   ]) expectDecision(disposition, reason)
   assert.equal(expectDecision("deduped", "duplicate_message")["slack.retry_num"], 1)
+  assert.ok(attrs.some(a => a["slack.event.id"] === "Ev9"
+    && a["slack.disposition"] === "filtered" && a["slack.reason"] === "unsupported_event_type"))
   const admitted = expectDecision("admitted", "turn_queued")
   assert.equal(admitted["moyai.run_id"], turns[0].runId)
   assert.equal(admitted["moyai.session_id"], turns[0].sessionId)

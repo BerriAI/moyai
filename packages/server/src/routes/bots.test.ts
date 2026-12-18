@@ -73,6 +73,20 @@ describe("bot customization and delegation", () => {
     assert.deepEqual((await app.inject({ method: "GET", url: "/api/bots" })).json().bots, [updated])
   })
 
+  it("rejects stale setup answers without overwriting newer bot instructions", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const { bot } = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout" } })).json()
+    const save = (systemPrompt: string, expectedUpdatedAt: string) => app.inject({
+      method: "PATCH", url: `/api/bots/${bot.id}`, payload: { systemPrompt, expectedUpdatedAt },
+    })
+    const saved = await save("Review pull requests.", bot.updatedAt)
+    assert.equal(saved.statusCode, 200)
+    assert.equal((await save("Fix failing checks.", bot.updatedAt)).statusCode, 409)
+    assert.equal((await store.getBot(bot.id))?.systemPrompt, "Review pull requests.")
+    assert.equal((await save("Review billing changes.", saved.json().bot.updatedAt)).statusCode, 200)
+  })
+
   it("persists illustrated presets without changing other bot settings", async t => {
     const { app, close } = await fixture()
     t.after(close)

@@ -1592,7 +1592,7 @@ export class PostgresStore implements Store {
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
           enabled: b.enabled,
-          updatedAt: new Date(),
+          updatedAt: new Date(b.updatedAt),
         },
       })
     return b
