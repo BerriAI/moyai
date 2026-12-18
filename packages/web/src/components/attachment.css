@@ -6,3 +6,33 @@
 .attachment-file > a:hover { color: var(--ui-accent); }
 .attachment-file button { display: grid; place-items: center; padding: 5px; color: var(--ui-muted); }
 .attachment-file button:hover { color: var(--ui-accent); }
+
+:is(.home, .chat)[data-file-drag] { position: relative; }
+:is(.home, .chat)[data-file-drag]::after {
+  content: "Drop files to attach"; position: absolute; inset: 12px; z-index: 5; pointer-events: none;
+  display: grid; place-items: center; color: var(--ui-foreground); font-size: 18px; font-weight: 550;
+  background: color-mix(in srgb, var(--ui-background) 90%, transparent);
+  border: 2px dashed var(--ui-accent); border-radius: 16px;
+}
+.user-message .attachment-file a {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 8px;
+  font-size: 13px; background: var(--ui-background); border: 1px solid var(--ui-border);
+}
+.user-message .attachment-file a:hover { color: var(--ui-accent); }
+.user-message .attachment-file a svg { flex: none; }
+.user-message .attachment-preview { width: auto; border-radius: 9px; }
+.draft-files { display: flex; flex-wrap: wrap; gap: 8px; max-height: 26dvh; overflow: auto; margin-bottom: 8px; padding: 2px; }
+.draft-file {
+  display: flex; align-items: center; gap: 7px; max-width: 100%; padding: 5px 6px 5px 10px;
+  background: var(--ui-background); color: var(--ui-muted); border: 1px solid var(--ui-border); border-radius: 11px;
+}
+.draft-file:has(.draft-thumbnail) { padding-left: 5px; }
+.draft-file button { flex: none; display: grid; place-items: center; width: 28px; height: 32px; border-radius: 6px; }
+.draft-file button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.draft-file .draft-thumbnail { width: 66px; height: 48px; cursor: zoom-in; overflow: hidden; }
+.draft-thumbnail img { width: 100%; height: 100%; object-fit: contain; }
+.draft-info { min-width: 0; max-width: 158px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.draft-info strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-foreground); font-size: 13px; font-weight: 510; }
+.draft-info progress { display: block; width: 100%; min-width: 96px; height: 4px; margin-top: 5px; accent-color: var(--ui-accent); }
+.draft-file[data-failed=true] { border-color: var(--ui-danger); color: var(--ui-danger); }
+.draft-enlarged { margin: auto; max-width: 100%; max-height: 72dvh; object-fit: contain; }

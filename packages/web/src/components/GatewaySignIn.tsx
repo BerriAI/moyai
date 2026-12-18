@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
-import { buildSessionUrl, consumePendingSessionId, savePendingSessionId } from "../sessionRoute"
+import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionRecovery, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
@@ -40,10 +40,14 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
+  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
+
+function saveCurrentRoute() {
+  savePendingRoute(location.pathname + location.search + location.hash)
+}
 
 export function GatewaySignIn({ children }: {
   children: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
@@ -66,7 +70,7 @@ export function GatewaySignIn({ children }: {
       if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
       if (straightToSso(config, location.search)) {
         try {
-          savePendingSessionId(location.pathname)
+          saveCurrentRoute()
           return location.replace((await api.startOidcLogin()).url)
         } catch (err) {
           setError(errorMessage(err))
@@ -87,11 +91,8 @@ export function GatewaySignIn({ children }: {
       setStatus("setup")
       return
     }
-    const pendingSession = consumePendingSessionId(location.pathname)
-    if (pendingSession) {
-      const nextUrl = buildSessionUrl(location.href, pendingSession)
-      if (nextUrl) history.replaceState(history.state, "", nextUrl)
-    }
+    const pendingRoute = consumePendingRoute(location.pathname)
+    if (pendingRoute) history.replaceState(history.state, "", pendingRoute)
     setStatus("ready")
   }, [])
 
@@ -109,7 +110,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
-        savePendingSessionId: () => savePendingSessionId(location.pathname),
+        savePendingRoute: saveCurrentRoute,
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
       })
@@ -128,7 +129,10 @@ export function GatewaySignIn({ children }: {
     setError("")
     try {
       await action()
-      history.replaceState({}, "", location.pathname)
+      const url = new URL(location.href)
+      url.searchParams.delete("local")
+      url.searchParams.delete("signin")
+      history.replaceState(history.state, "", url)
       await load()
     } catch (err) {
       setError(errorMessage(err))
@@ -143,7 +147,7 @@ export function GatewaySignIn({ children }: {
     try {
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
       const isRetry = new URLSearchParams(location.search).has("signin")
-      if (!isRetry || location.pathname !== "/") savePendingSessionId(location.pathname)
+      if (!isRetry || location.pathname !== "/") saveCurrentRoute()
       location.assign(url)
     } catch (err) {
       setError(errorMessage(err))
@@ -162,7 +166,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
-      <h1>Set up Moyai</h1>
+      <h1>Set up Commit</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>

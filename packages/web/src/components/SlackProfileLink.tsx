@@ -107,12 +107,12 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
         ? <p role="status">{linked === "resuming"
-          ? "Moyai is picking up your latest request. Check the Slack thread for a reply."
-          : "Mention Moyai in Slack to start a task. If you sent a command, send it again."}</p>
+          ? "Commit is picking up your latest request. Check the Slack thread for a reply."
+          : "Mention Commit in Slack to start a task. If you sent a command, send it again."}</p>
         : profile
           ? <>
             <SlackIdentity profile={profile} />
-            <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
+            <p>Link this profile to {account ? <strong>{account}</strong> : "your Commit account"}?</p>
             {allowToolChoice && <label className="management-check">
               <input type="checkbox" checked={tools} disabled={busy} onChange={e => setTools(e.target.checked)} />
               Use my tools and skills for my DMs and channel requests
@@ -122,7 +122,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="slack-confirm-actions">
         <Button variant={linked ? "default" : "ghost"} onClick={dismiss} disabled={busy}>
-          {linked ? "Return to Moyai" : "Cancel"}
+          {linked ? "Return to Commit" : "Cancel"}
         </Button>
         {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link profile"}</Button>}
       </div>

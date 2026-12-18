@@ -334,7 +334,10 @@ export class WorkspaceMessages {
     let updated = false
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.sender(key, raw)
-      if (!current || current.linkId !== link.linkId || current.account?.userId !== account.userId) return raw
+      if (!current || current.linkId !== link.linkId) return raw
+      // Another request may have moved it to this sign-in already.
+      updated = current.account?.userId === next.userId
+      if (updated || current.account?.userId !== account.userId) return raw
       updated = true
       return this.box.seal(key, { ...current, account: next })
     })
@@ -522,23 +525,19 @@ export class WorkspaceMessages {
       `${this.channel.id}:sign-in:${installation}`, token,
     )
     if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
-    const owner = { userId: user.id, teamId: user.teamId }
-    let sender = await this.linkedSender(installation, owner, pending.senderId)
-    if (!sender) {
-      // The same person may have signed back in under another team. Move the
-      // stopped link to that sign-in, as their next mention would. A working link never moves.
-      const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
-      const link = this.sender(key, await this.store.getGatewayGrant(key))
-      if (link && !await this.activeProfile(pending.senderId, link)
-        && await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)) {
-        sender = await this.linkedSender(installation, owner, pending.senderId)
-      }
+    // The same person may have signed back in under another team. Move the stopped
+    // link to that sign-in first, as their next mention would. A working link never
+    // moves. Whichever request moves it, the answer comes from the one read after.
+    const key = `${this.channel.id}:sender:${installation}:${pending.senderId}`
+    const link = this.sender(key, await this.store.getGatewayGrant(key))
+    if (link && !await this.activeProfile(pending.senderId, link)) {
+      await this.healSenderLink(installation, pending.senderId, link).catch(() => undefined)
     }
+    const sender = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId }, pending.senderId)
     if (!sender || sender.linkId !== pending.linkId) {
       throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
     }
     const { senderId, linkId } = sender
-    const key = `${this.channel.id}:sender:${installation}:${senderId}`
     const receipt = `${this.channel.id}:sign-in:${pending.nonce}`
     let first = false
     let resuming = false
@@ -553,10 +552,10 @@ export class WorkspaceMessages {
       if (first) await tx.recordWebhookDelivery(receipt, this.channel.id)
       if (dispatch) await tx.recordWebhookDelivery(`${receipt}:resumed`, this.channel.id)
       resuming = !!dispatch || await tx.hasWebhookDelivery(`${receipt}:resumed`)
-      const link = this.sender(key, raw)
-      if (!first || link?.signInPrompt?.nonce !== pending.nonce) return raw
-      responseUrl = link.signInPrompt.responseUrl
-      return this.box.seal(key, { ...link, signInPrompt: undefined })
+      const current = this.sender(key, raw)
+      if (!first || current?.signInPrompt?.nonce !== pending.nonce) return raw
+      responseUrl = current.signInPrompt.responseUrl
+      return this.box.seal(key, { ...current, signInPrompt: undefined })
     })
     for (const callback of afterCommit) callback()
     dispatch?.()
