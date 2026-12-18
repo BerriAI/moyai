@@ -110,6 +110,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     mcp = params.mcpServers.find(server => server.name === "litellm")?.url
+    if (mcp && fs.existsSync(join(process.cwd(), "reject-gateway-mcp"))) {
+      const response = await fetch(mcp, { method: "POST", body: JSON.stringify({ method: "initialize" }) })
+      await response.arrayBuffer()
+      if (!response.ok) mcp = undefined
+    }
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
     const report = basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_MODEL
@@ -127,6 +132,15 @@ createInterface({ input: process.stdin }).on("line", async line => {
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
+    if (fs.existsSync(join(process.cwd(), "reject-gateway-mcp"))) {
+      const gateway = params.mcpServers.find(server => server.name === "litellm")
+      const response = await fetch(gateway.url, { method: "POST", body: JSON.stringify({ method: "initialize" }) })
+      await response.arrayBuffer()
+      if (!response.ok) {
+        send({ id, error: { code: -32603, message: "Could not attach the authorized MCP servers" } })
+        return
+      }
+    }
     if (mode === "refuse") { reply({ attached: false }); return }
     if (mode === "refuse-delegation" && params.mcpServers.some(server => server.name === "moyai")) {
       reply({ attached: false })
@@ -189,6 +203,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (fs.existsSync(toolProbe)) {
       const withDelegation = fs.readFileSync(toolProbe, "utf8") === "slack-and-delegation"
       if (!slackFiles) process.exit(1)
+      if (fs.existsSync(join(process.cwd(), "reject-gateway-mcp")) && mcp) process.exit(1)
       const response = await fetch(slackFiles, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -908,6 +923,57 @@ describe("ACP process reuse", () => {
     assert.ok(!active.some(line => ["initialize", "session/load", "session/new"].includes(line.method)))
     assert.equal(active.some(line => line.method === "session/resume"), mode === "refuse")
     assert.equal(active.some(line => line.method === "session/prompt"), mode !== "partial")
+  })
+
+  it("starts a fresh Claude session when the delegated gateway rejects MCP initialize", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "gateway-mcp-"))
+    await writeFile(join(workspace, "attach-mcp"), "attach")
+    await writeFile(join(workspace, "reject-gateway-mcp"), "")
+    await writeFile(join(workspace, "list-attached-tools"), "slack-files")
+    let initializations = 0
+    const upstream = createServer(async (request, response) => {
+      assert.equal(request.method, "POST")
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id, method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (request.url === "/slack/files") {
+        assert.equal(method, "tools/list")
+        response.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "send_file" }] } }))
+        return
+      }
+      assert.equal(request.url, "/api/internal/gateway/mcp")
+      assert.equal(method, "initialize")
+      initializations++
+      response.writeHead(403).end()
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    t.after(() => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+    })
+    const start = (await messages()).length
+    assert.equal(await bridge.prewarm(workspace, false, AbortSignal.timeout(3000)), true)
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const req = { ...request(), modelId: "anthropic/claude-fable-5",
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1", gatewayMcpToken: randomUUID(),
+      additionalServers: { slack_files: { url: origin + "/slack/files", token: randomUUID() } } }
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn(req, workspace, AbortSignal.timeout(5000), event => events.push(event))
+    assert.equal(initializations, 2)
+    assert.ok(events.some(event => event.type === "status" && /MCP/.test(event.message)))
+    assert.deepEqual(events.at(-1), { type: "complete", text: "send_file", usage: undefined })
+    const active = (await messages()).slice(start)
+    const attach = active.find(line => line.method === "_moyai/attach_prepared_mcp")!
+    const prompt = active.find(line => line.method === "session/prompt")!
+    assert.notEqual(prompt.pid, attach.pid)
+    assert.deepEqual(active.find(line => line.pid === prompt.pid && line.method === "session/new")?.mcpNames, ["litellm", "slack_files"])
+    await waitForExit(attach.pid)
   })
 
   it("skips the in-turn _moyai/attach_prepared_mcp when earlyAttachPreparedMcp matched the same runId", async t => {
