@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { WebClient } from "@slack/web-api"
-import { managerCallback, slackManagerScopes, type Session } from "@moyai/shared"
+import { managerCallback, slackManagerScopes, type Bot, type Session } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
+import { avatarPng, avatarSignature, validAvatarSignature, type SlackAuthorship } from "./avatar.js"
 import type { SlackWorkspace } from "./workspace.js"
 
 type Owner = Pick<AuthUser, "id" | "teamId">
@@ -28,6 +29,7 @@ const purpose = "slack:manager-oauth"
 export class ManagedApps {
   constructor(
     private store: Store, private box: SecretBox, private workspace: SlackWorkspace, private publicUrl: string,
+    private sessionSecret: string,
   ) {}
 
   private key(installation: string, botId: string) {
@@ -38,6 +40,31 @@ export class ManagedApps {
     const key = this.key(installation, botId)
     const state = this.box.open<ManagedApp | Installation>(key, await this.store.getGatewayGrant(key))
     return state && "claim" in state ? state.app : state
+  }
+
+  authorship(installation: string, bot?: Bot | null): SlackAuthorship | undefined {
+    if (!bot?.enabled) return
+    const signature = avatarSignature(this.sessionSecret, installation, bot)
+    return { username: bot.name, icon_url: `${this.publicUrl}/hooks/slack/events/avatar/${encodeURIComponent(bot.id)}.png?sig=${signature}` }
+  }
+
+  async delivery(installation: string, botId: string) {
+    const app = await this.get(installation, botId)
+    if (!app?.botToken) return
+    const bot = await this.store.getBot(botId)
+    return { token: app.botToken, author: this.authorship(installation, bot) }
+  }
+
+  async avatar(botId: string, signature: unknown) {
+    if (!/^bot-[a-f0-9-]+$/.test(botId) || typeof signature !== "string" || !/^[a-f0-9]{64}$/.test(signature)) return
+    const settings = await this.workspace.current()
+    if (!settings?.botToken) return
+    const { installation } = settings
+    const bot = await this.store.getBot(botId)
+    if (!bot?.enabled || !validAvatarSignature(signature, avatarSignature(this.sessionSecret, installation, bot))) return
+    const app = await this.get(installation, botId)
+    if (!app?.botToken) return
+    return avatarPng(bot)
   }
 
   // Managed apps reuse the workspace's account link. Only this sender's
@@ -160,7 +187,7 @@ export class ManagedApps {
         const created = await client.apps.manifest.create({ manifest: {
           display_information: { name },
           features: { bot_user: { display_name: name, always_online: false } },
-          oauth_config: { scopes: { bot: ["app_mentions:read", "chat:write", "channels:read", "groups:read"] } },
+          oauth_config: { scopes: { bot: ["app_mentions:read", "chat:write", "channels:read", "groups:read", "chat:write.customize"] } },
           settings: { event_subscriptions: {
             request_url: this.publicUrl + "/hooks/slack/events?bot=" + encodeURIComponent(bot.id), bot_events: ["app_mention"],
           } },

@@ -51,6 +51,13 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     })
     const interactive = "/hooks/slack/interactive"
     const events = "/hooks/slack/events"
+    hooks.get<{ Params: { id: string }; Querystring: { sig?: unknown } }>(
+      events + "/avatar/:id.png", async (request, reply) => {
+        const png = await slack?.managed.avatar(request.params.id, request.query.sig)
+        if (!png) return reply.code(404).send()
+        return reply.header("cache-control", "no-store").type("image/png").send(png)
+      },
+    )
     hooks.post(events, { bodyLimit: 131_072 }, receive)
     hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
     // Actions echo the entire picker, including all dropdown options.

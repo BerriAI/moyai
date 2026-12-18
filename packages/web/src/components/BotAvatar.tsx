@@ -1,23 +1,14 @@
-import { botAvatarColors, botAvatarPresets, type Bot, type BotAvatarPreset } from "@moyai/shared"
+import { botAvatarColors, botAvatarPreset, botAvatarPresets, type Bot } from "@moyai/shared"
 import { Check } from "lucide-react"
-import { portraits } from "./botPortraits"
 
 type Appearance = Pick<Bot, "avatarIcon" | "avatarColor">
 
-// Display the original template icons as portraits without rewriting saved bots.
-function presetFor(icon: Bot["avatarIcon"]): BotAvatarPreset {
-  switch (icon) {
-    case "code": return "fox"
-    case "shield": return "owl"
-    case "terminal": return "frog"
-    case "sparkles": return "rabbit"
-    case "workflow": return "penguin"
-    default: return icon
-  }
+function portraitSrc(bot: Appearance) {
+  return `/bot-avatars/${botAvatarPreset(bot.avatarIcon)}.webp`
 }
 
 export function BotAvatar({ bot }: { bot: Appearance }) {
-  const src = portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai
+  const src = portraitSrc(bot)
   return <span className="bot-avatar" data-bot-color={bot.avatarColor} aria-hidden="true">
     <img src={src} alt="" draggable={false} decoding="async" />
   </span>
@@ -25,7 +16,7 @@ export function BotAvatar({ bot }: { bot: Appearance }) {
 
 export async function downloadBotAvatar(bot: Appearance, tint: string) {
   const image = new Image()
-  image.src = portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai
+  image.src = portraitSrc(bot)
   await image.decode()
   const canvas = document.createElement("canvas")
   const size = 512
@@ -52,7 +43,7 @@ function label(value: string) {
 }
 
 export function BotAvatarPicker({ bot, onChange }: { bot: Appearance; onChange: (next: Appearance) => void }) {
-  const selected = presetFor(bot.avatarIcon)
+  const selected = botAvatarPreset(bot.avatarIcon)
   return <div className="bot-appearance">
     <div className="bot-portraits" role="radiogroup" aria-label="Avatar">
       {botAvatarPresets.map(icon => (

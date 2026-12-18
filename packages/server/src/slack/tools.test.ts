@@ -24,7 +24,7 @@ import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
-import { SlackWorkspace } from "./workspace.js"
+import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -45,6 +45,8 @@ async function fixture(
   }))
   const sends: Record<string, unknown>[] = []
   const controls = {
+    authors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
+    ephemeralAuthors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
     manifests: [] as unknown[],
     managedApproval: false,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
@@ -87,8 +89,13 @@ async function fixture(
     store, config, sessions, login,
     async () => ({ workspaceId: "T1", botUserId: "U1", workspace: "Workspace", bot: "Moyai" }),
     async () => ({ botToken: "example-bot" }), undefined,
-    async (_token, _target, text) => { notices.push(text); return "1800.100" },
-    async () => {}, async () => {},
+    async (token, target, text, link, blocks, author) => {
+      notices.push(text)
+      controls.authors.push(author)
+      if (token === "example-managed") return deliverSlackReply(token, target, text, link, blocks, author)
+      return "1800.100"
+    },
+    async (_token, _target, _text, _link, _blocks, author) => { controls.ephemeralAuthors.push(author) }, async () => {},
   )
   const tools: SlackTools = new SlackTools(store, config.sessionSecret, workspace)
   const app = Fastify()
@@ -2317,12 +2324,31 @@ test("a Slack timer waits for its destination and sends no personal Slack tools"
   assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
 })
 
+test("older managed Slack installs can still post without the customization scope", async t => {
+  const sent: Record<string, unknown>[] = []
+  const missingScope = { ok: false, error: "missing_scope", needed: "chat:write.customize" }
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown>) => {
+    assert.equal(method, "chat.postMessage")
+    sent.push(args)
+    if (args.icon_url) throw new WebAPIPlatformError(missingScope)
+    return { ok: true, ts: "1800.100" }
+  })
+  const author = { username: "Docs Bot", icon_url: "https://moyai.example/avatar.png" }
+  const target = { channel: "C1", senderId: "U2", threadTs: "1700.123" }
+  assert.equal(await deliverSlackReply("example-managed", target, "Done.", undefined, undefined, author), "1800.100")
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].icon_url, author.icon_url)
+  assert.equal(sent[1].icon_url, undefined)
+  assert.equal(sent[1].username, undefined)
+})
+
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {
-  const { app, store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
+  const { app, store, workspace, sessions, turns, complete, controls, notices, sends } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, harnessId: "codex",
+    avatarIcon: "fox", avatarColor: "violet",
     systemPrompt: "Check spelling carefully.", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -2348,7 +2374,7 @@ test("managed bot installation and signed mentions keep public threads separate 
     settings: { event_subscriptions: { bot_events: string[]; request_url: string } }
     oauth_config: { scopes: { bot: string[] } }
   }
-  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read"])
+  assert.deepEqual(manifest.oauth_config.scopes.bot, ["app_mentions:read", "chat:write", "channels:read", "groups:read", "chat:write.customize"])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention"])
   const events = new URL(manifest.settings.event_subscriptions.request_url)
   assert.equal(events.pathname, "/hooks/slack/events")
@@ -2369,10 +2395,10 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal((await inject(webhook + "&bot=" + bot.id, challenge, "example-bot-signing")).statusCode, 401)
   assert.equal((await inject("/hooks/slack/events?bot=", challenge, appCredentials.signingSecret)).statusCode, 401)
   assert.equal((await inject(legacyWebhook, challenge, "example-bot-signing")).statusCode, 200)
-  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs") => {
+  const send = async (type: string, key = "example-bot-signing", appId = "A42", ts = "1700.123", text = "<@U42> Check the docs", user = "U2") => {
     const res = await inject(webhook, {
       type: "event_callback", api_app_id: appId, team_id: "T1",
-      event: { type, channel_type: "channel", user: "U2", channel: "C1", ts, thread_ts: "1700.123", text },
+      event: { type, channel_type: "channel", user, channel: "C1", ts, thread_ts: "1700.123", text },
     }, key)
     return res.statusCode
   }
@@ -2424,6 +2450,31 @@ test("managed bot installation and signed mentions keep public threads separate 
   await workspace.recover()
   await workspace.recover()
   assert.deepEqual(notices, ["Done.", "Done."])
+  const firstAuthor = controls.authors.find(Boolean)
+  assert.equal(firstAuthor?.username, bot.name)
+  assert.ok(firstAuthor?.icon_url)
+  assert.deepEqual(controls.authors.slice(-2), [firstAuthor, firstAuthor])
+  assert.deepEqual(sends.map(({ username, icon_url }) => ({ username, icon_url })), [firstAuthor, firstAuthor])
+  assert.equal(await send("app_mention", undefined, undefined, "1700.125", "<@U42> Check the docs", "U3"), 200)
+  for (let i = 0; i < 100 && !controls.ephemeralAuthors.length; i++) await delay(5)
+  assert.deepEqual(controls.ephemeralAuthors, [firstAuthor])
+  const image = new URL(firstAuthor.icon_url)
+  assert.equal(image.origin, new URL(config.publicUrl).origin)
+  assert.match(image.pathname, /^\/hooks\/slack\/events\/avatar\//)
+  const avatar = await app.inject({ method: "GET", url: image.pathname + image.search })
+  assert.equal(avatar.statusCode, 200)
+  assert.equal(avatar.headers["content-type"], "image/png")
+  assert.deepEqual(avatar.rawPayload.subarray(0, 8), Buffer.from("89504e470d0a1a0a", "hex"))
+  assert.equal(avatar.rawPayload.readUInt32BE(16), 512)
+  assert.equal(avatar.rawPayload.readUInt32BE(20), 512)
+  const forged = new URL(image)
+  forged.searchParams.set("sig", "0".repeat(64))
+  assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
+  forged.searchParams.delete("sig")
+  assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
+  await store.upsertBot({ ...bot, enabled: false })
+  assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
+  await store.upsertBot(bot)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({
