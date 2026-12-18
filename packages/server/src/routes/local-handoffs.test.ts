@@ -10,7 +10,7 @@ import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 
 for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-requested local commit and downloads it without a runner after pause`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL
@@ -64,10 +64,13 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
   const run = await server.store.createRun({
     id: `run-${randomUUID()}`, sessionId: session.id, operationKey: "handoff", status: "running",
     prompt: "Commit locally and export a patch, without pushing.", harnessId: session.harnessId, modelId: session.modelId,
+    initiatorUserId: ownerId, initiatorSource: "web",
     sandboxId: "sandbox", writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
   })
   await server.store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
-  const { token, url } = delegationAccess(config, run.id)
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: session.id, userId: ownerId, sandboxId: "sandbox", writerEpoch: 1,
+  })
   const input = { path: ".", repository: "example/project", branch, base, commit: head }
   const call = async (changes: Partial<typeof input> = {}) => {
     const response = await server.app.inject({

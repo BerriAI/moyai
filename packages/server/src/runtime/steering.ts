@@ -7,6 +7,7 @@ import type { RunnerEndpoint } from "./opensandbox.js"
 
 export interface Direction {
   userAuthored?: boolean
+  initiatorUserId?: string | null
   userId: string
   teamId: string | null
   sessionId: string
@@ -57,6 +58,7 @@ export async function steer(
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
   if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
+  if (!input.initiatorUserId || active.initiatorUserId !== input.initiatorUserId) return previous ? "uncertain" : "promptRequired"
   if (active.status !== "running" || (input.expectedRunId && active.id !== input.expectedRunId)) {
     return previous ? "uncertain" : "pending"
   }
