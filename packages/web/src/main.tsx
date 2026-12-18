@@ -893,6 +893,7 @@ function App({ account, onAccountChange }: {
         {route.tab === "bots" && (
           <BotsPanel
             accountId={accountId}
+            toolsEnabled={account?.skillsEnabled}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onOpenSession={(id) => {

@@ -637,6 +637,7 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           bot,
+          delegateMcp: !!turn && !restricted && !source,
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,

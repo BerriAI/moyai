@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { AUTO_ROUTER_MODEL_PREFIX, looksLikeAutoRouterModel } from "@moyai/shared"
+import { AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel } from "@moyai/shared"
 import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -171,7 +174,10 @@ export class LiteLLMGateway {
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
   }
 
-  async runnerAccess(userId: string, runId: string, traceparent: string, allowMcp = false, loginRevision?: string, skills?: SkillRef[], connectorId?: string) {
+  async runnerAccess(
+    userId: string, runId: string, traceparent: string, interactive = false,
+    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | { connectorId: string },
+  ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
       throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
@@ -183,18 +189,22 @@ export class LiteLLMGateway {
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
+    let gatewayMcpToken: string | undefined
+    if (interactive || mcp === "task") {
+      gatewayMcpToken = login.seal("run-mcp", { ...access, task: mcp === "task" })
+    } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
+      gatewayMcpToken = login.seal("run-mcp", { ...access, connectorId: mcp.connectorId })
+    }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", { ...access, runRevision }),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: allowMcp && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayScriptToken: allowMcp && user.subject && connection?.method !== "service-account"
+      gatewayImageToken: interactive && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayScriptToken: interactive && user.subject && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
-      gatewayMcpToken: allowMcp ? login.seal("run-mcp", access)
-        : connectorId && user.subject && connection?.method !== "service-account"
-          ? login.seal("run-mcp", { ...access, connectorId }) : undefined,
-      skills: allowMcp ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
+      gatewayMcpToken,
+      skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
   }
@@ -438,6 +448,46 @@ export class LiteLLMGateway {
       },
       { kind: SpanKind.CLIENT },
     )
+  }
+
+  // Ask the same MCP endpoint as the runner. The REST catalog uses native
+  // names, which can differ from the gateway's prefixed or renamed tools.
+  async listMcpTools(userId: string, serverId: string) {
+    const login = this.login
+    if (!login) throw new SignInRequired()
+    const { revision } = await login.account(userId)
+    const client = new Client({ name: "moyai-tool-picker", version: "1" })
+    const timeout = AbortSignal.timeout(15000)
+    const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {
+      requestInit: { headers: { ...this.identityHeaders(), "x-mcp-servers": serverId } },
+      fetch: (_url, init) => login.request(userId, "/mcp", {
+        ...init, signal: init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
+      }, revision),
+    })
+    try {
+      await client.connect(transport, { signal: timeout })
+      const tools = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await client.request({ method: "tools/list", params: { cursor } }, ListToolsResultSchema, { signal: timeout })
+        if (tools.length + page.tools.length > MAX_MCP_TOOLS_PER_SERVER || (page.nextCursor && seen.has(page.nextCursor))) {
+          throw new Error("Invalid gateway tool catalog.")
+        }
+        for (const { name, description } of page.tools) {
+          if (BotMcpToolName.safeParse(name).success) tools.push({ name, description })
+        }
+        cursor = page.nextCursor
+        if (cursor) seen.add(cursor)
+      } while (cursor)
+      return tools
+    } catch (error) {
+      if (error instanceof StreamableHTTPError && error.code === 401) throw new SignInRequired()
+      throw error
+    } finally {
+      await transport.terminateSession().catch(() => {})
+      await client.close()
+    }
   }
 
   /** Never fall back to a shared credential for a personal connector. */

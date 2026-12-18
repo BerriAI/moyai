@@ -11,10 +11,11 @@ import { ContentEditable } from "@lexical/react/LexicalContentEditable"
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin"
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
-import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $readDraft, MentionNode } from "./MentionNode"
+import { useMcpCatalog } from "./useMcpCatalog"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -55,29 +56,13 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   range.insertNodes([...(prefix ? [$createTextNode(" ")] : []), new MentionNode(item), ...suffix])
 }
 
-function useConnectors(open: boolean) {
-  const [servers, setServers] = React.useState<GatewayMcpServer[]>()
-  const [error, setError] = React.useState(false)
-  React.useEffect(() => {
-    if (!open) return
-    const controller = new AbortController()
-    const { signal } = controller
-    setServers(undefined)
-    setError(false)
-    void api.listGatewayMcps(signal)
-      .then(({ mcps }) => { if (!signal.aborted) setServers(mcps) })
-      .catch(() => { if (!signal.aborted) setError(true) })
-    return () => controller.abort()
-  }, [open])
-  return { servers, error }
-}
-
 export interface PromptEditor {
   focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
 }
 
 interface PromptInputProps {
+  botId?: string
   ref?: React.Ref<PromptEditor>
   placement: "top" | "bottom"
   value: string
@@ -100,7 +85,7 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
@@ -120,12 +105,12 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useConnectors(open && !slash)
+  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash)
   const query = match?.query.toLowerCase() ?? ""
   const commands = slash ? SLASH_COMMANDS.filter(c => c.command.slice(1).includes(query) || c.command.includes(query)) : []
   const skillItems = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query)) : undefined
   const items = slash ? [...commands, ...(skillItems ?? [])]
-    : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
+    : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   const title = slash ? "Commands & skills" : "Connectors"
   const more = slash ? page?.more : undefined

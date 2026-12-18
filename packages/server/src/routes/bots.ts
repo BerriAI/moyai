@@ -23,6 +23,7 @@ const BotUpdateSchema = BotSchema.pick({
   maxChildSessions: true,
   enabled: true,
   visibility: true,
+  mcpAccess: true,
 }).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
 
 const DelegationSchema = z.object({
@@ -80,7 +81,7 @@ export function registerBotRoutes(
   skills: SkillsHub,
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
-    bot.ownerId === userId ? bot : { ...bot, systemPrompt: "" }
+    bot.ownerId === userId ? bot : { ...bot, systemPrompt: "", mcpAccess: undefined }
   const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
     if (config.authMode === "proxy" || !user.teamId) return false
     const owner = await findDirectoryUser(directory, user.id)
@@ -132,6 +133,7 @@ export function registerBotRoutes(
       avatarColor: body.avatarColor,
       ownerId: user.id,
       visibility: "private",
+      mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       modelId: body.modelId ?? defaults?.modelId,
@@ -190,7 +192,9 @@ export function registerBotRoutes(
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
     const { mentions, uploadIds: uploads, ...task } = parsed.data
     const selection = await skills.select(user.id, task.prompt, mentions)
-    const result = await orchestrator.startTask({ ...task, ...selection, uploads, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
+    const result = await orchestrator.startTask({
+      ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,
+    })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
   })

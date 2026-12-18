@@ -2,6 +2,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { botContext } from "../runtime/tasks.js"
+import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
@@ -20,6 +21,7 @@ import { observeAnthropicSse } from "./sse-timing.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
+  task?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -189,10 +191,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })
         }
 
-        if (script && (access.teamId !== session.teamId || session.status === "archived" ||
-            (session.botId && !(await botContext(store, session))?.personal))) {
+        // Recheck each MCP request, including gateway-managed tools requested during inference.
+        const inlineMcp = modelRelay && !!session.botId && hasInlineMcp(request.body)
+        const usesMcp = (mcp && !closing) || inlineMcp
+        const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
+        if (script && (access.teamId !== session.teamId || session.status === "archived" || (session.botId && !bot?.personal))) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
+        // Only a run-scoped MCP credential can exercise a bot task's tools.
+        // Inline MCP declarations use the model credential and bypass tool filtering.
+        const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === session.userId
+        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -223,11 +232,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           : mcp
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
-        const mcpMethod =
-          mcp && request.body && typeof request.body === "object" && !Array.isArray(request.body)
-            && typeof (request.body as { method?: unknown }).method === "string"
-            ? (request.body as { method: string }).method
-            : undefined
+        const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
+        const selection = bot?.bot.mcpAccess
+        const manual = usesMcp && Array.isArray(selection) ? selection : undefined
+        const servers = manual && botMcpServers(manual, rpc)
+        if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
         const relaySpan = getTracer().startSpan(
           spanName,
           {
@@ -242,7 +251,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               "http.request.method": request.method,
               "url.path": path,
               "moyai.gateway.kind": script ? "script" : catalog ? "catalog" : mcp ? "mcp" : "model",
-              ...(mcpMethod ? { "mcp.method": mcpMethod } : {}),
+              ...(rpc ? { "mcp.method": rpc.method } : {}),
             },
           },
           parentCtx,
@@ -391,7 +400,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               headers.set("content-type", "application/json")
             }
             // A connector continuation has only the newly authorized server, with the owner's grant.
-            if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
+            if (servers) headers.set("x-mcp-servers", servers)
+            else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
             const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
             response = await context.with(relayCtx, () => sendMcp(access.userId, path, {
               method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
@@ -442,6 +452,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
+          }
+          if (manual && rpc?.method === "tools/list") {
+            const message = await selectedToolList(response, manual, rpc.id)
+            endSpan()
+            return reply.send(message)
           }
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"

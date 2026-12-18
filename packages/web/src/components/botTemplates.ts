@@ -1,6 +1,6 @@
 import type { Bot } from "@moyai/shared"
 
-export type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor">
+export type BotDraft = Pick<Bot, "name" | "description" | "systemPrompt" | "avatarIcon" | "avatarColor" | "mcpAccess">
 export const botTemplates = {
   custom: { name: "", description: "", avatarIcon: "moyai", avatarColor: "original", systemPrompt: "" },
   engineer: { name: "Product Engineer", description: "Build and test a change.", avatarIcon: "fox", avatarColor: "original", systemPrompt: "You are a product engineer. Understand the requested outcome and inspect the relevant code before making changes. Preserve existing patterns, make focused changes, and verify the result with appropriate tests. Summarize what changed and any remaining decisions." },
