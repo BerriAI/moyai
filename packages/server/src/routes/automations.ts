@@ -62,10 +62,10 @@ export class AutomationScheduler {
     if (matches) await this.trigger(auto, undefined, occurrence, true)
   }
 
-  async trigger(auto: Automation, extraContext?: string, operationKey?: string, scheduled = false): Promise<string | null> {
+  async trigger(auto: Automation, extraContext?: string, operationKey?: string, scheduled = false, background = scheduled): Promise<string | null> {
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     if (auto.botId && !bot?.enabled) {
-      if (scheduled) return null
+      if (background) return null
       throw new Error("The selected bot is unavailable. Edit this automation to choose another bot.")
     }
     try {
@@ -84,11 +84,6 @@ export class AutomationScheduler {
           })
           if (task?.session.id) {
             span.setAttribute("moyai.session_id", task.session.id)
-          } else {
-            await this.store.recordAutomationOutcome(auto.id, {
-              lastRunStatus: "skipped_concurrency",
-              lastRunError: "Skipped because a previous run is still active.",
-            })
           }
           return task?.session.id ?? null
         },
@@ -99,7 +94,7 @@ export class AutomationScheduler {
           lastRunStatus: "auth_required",
           lastRunError: "Sign in to LiteLLM Gateway to resume this automation.",
         })
-        if (scheduled) return null
+        if (background) return null
         throw error
       }
       await this.store.recordAutomationOutcome(auto.id, {

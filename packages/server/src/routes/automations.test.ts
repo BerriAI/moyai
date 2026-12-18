@@ -7,6 +7,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions } from "../runtime/schedules.js"
+import { admitTask } from "../runtime/tasks.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
@@ -282,12 +283,25 @@ describe("automation management", () => {
     assert.equal(saved?.lastRunStatus, "auth_required")
     assert.match(saved?.lastRunError ?? "", /Sign in/i)
 
-    // Concurrency limit records skipped_concurrency
+    // Background webhook trigger on SignInRequired records auth_required without throwing
+    assert.equal(await scheduler.trigger(auto, "{}", "op-1b", false, true), null)
+    // Manual trigger still rethrows SignInRequired
+    await assert.rejects(() => scheduler.trigger(auto, undefined, "op-1c", false, false), SignInRequired)
+
+    // Non-concurrency null return from startTask (e.g. edited/paused) does not clobber status
     mode = "skip"
     assert.equal(await scheduler.trigger(auto, undefined, "op-2", true), null)
     saved = await store.getAutomation(auto.id)
-    assert.equal(saved?.lastRunStatus, "skipped_concurrency")
-    assert.match(saved?.lastRunError ?? "", /previous run/i)
+    assert.equal(saved?.lastRunStatus, "auth_required")
+
+    // admitTask distinguishes edited/paused ("rejected") from concurrency limit ("concurrency")
+    assert.equal(await admitTask(store, { userId: auto.ownerId, automation: { ...auto, updatedAt: "stale" }, prompt: auto.prompt }), "rejected")
+    await store.upsertAutomation({ ...auto, enabled: false })
+    const paused = (await store.getAutomation(auto.id))!
+    assert.equal(await admitTask(store, { userId: paused.ownerId, automation: paused, prompt: paused.prompt, scheduled: true }), "rejected")
+    await store.upsertAutomation({ ...auto, enabled: true, maxConcurrency: 0 })
+    const zeroConc = (await store.getAutomation(auto.id))!
+    assert.equal(await admitTask(store, { userId: zeroConc.ownerId, automation: zeroConc, prompt: zeroConc.prompt }), "concurrency")
 
     // Unexpected failure records failed + error message and rethrows
     mode = "fail"
@@ -295,5 +309,18 @@ describe("automation management", () => {
     saved = await store.getAutomation(auto.id)
     assert.equal(saved?.lastRunStatus, "failed")
     assert.equal(saved?.lastRunError, "Sandbox allocation timed out")
+
+    // expectedSessionId prevents an older concurrent run from overwriting a newer run's outcome
+    await store.recordAutomationOutcome(auto.id, { lastRunSessionId: "sess-new", lastRunStatus: "running", lastRunError: null })
+    await store.recordAutomationOutcome(auto.id, { expectedSessionId: "sess-old", lastRunStatus: "succeeded", lastRunError: null })
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunSessionId, "sess-new")
+    assert.equal(saved?.lastRunStatus, "running")
+
+    // Concurrent config edit via upsertAutomation preserves cleared lastRunError: null
+    await store.upsertAutomation({ ...auto, name: "Renamed", lastRunError: "stale error" })
+    saved = await store.getAutomation(auto.id)
+    assert.equal(saved?.name, "Renamed")
+    assert.equal(saved?.lastRunError, null)
   })
 })

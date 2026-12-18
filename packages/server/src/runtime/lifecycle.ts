@@ -935,7 +935,16 @@ export class SessionOrchestrator {
         previous.botId !== bot?.id || previous.parentSessionId !== input.parentSessionId || previous.automationId)) {
         throw taskError(409, "Child session changed.")
       }
-      if (!await admitTask(store, { ...input, teamId })) return null
+      const admission = await admitTask(store, { ...input, teamId })
+      if (admission !== "admitted") {
+        if (admission === "concurrency" && automation) {
+          await store.recordAutomationOutcome(automation.id, {
+            lastRunStatus: "skipped_concurrency",
+            lastRunError: "Skipped because a previous run is still active.",
+          })
+        }
+        return null
+      }
       let parentSessionId = input.parentSessionId
       if (!parentSessionId && bot) {
         const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
@@ -1254,10 +1263,19 @@ export class SessionOrchestrator {
   }
 
   private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
-    if (!task.parentSessionId || !task.taskKey) return
+    if (!task.taskKey) return
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
     if (!run || !runIds.includes(run.id)) return
-    const { followup } = await this.reportFinishedTask(store, task, run, "failed", run.error ?? "Interrupted by server restart")
+    const reason = run.error ?? "Interrupted by server restart"
+    if (task.automationId) {
+      await store.recordAutomationOutcome(task.automationId, {
+        expectedSessionId: task.id,
+        lastRunStatus: "failed",
+        lastRunError: reason.slice(0, 500),
+      })
+    }
+    if (!task.parentSessionId) return
+    const { followup } = await this.reportFinishedTask(store, task, run, "failed", reason)
     return followup
   }
 
@@ -1852,11 +1870,13 @@ export class SessionOrchestrator {
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const task = await store.getSession(sessionId)
-    if (task?.automationId) {
+    if (task?.automationId && task.taskKey === run.operationKey) {
+      const completed = status === "completed"
+      const reason = text || (status === "interrupted" ? "Run interrupted" : "Run failed")
       await store.recordAutomationOutcome(task.automationId, {
-        lastRunSessionId: task.id,
-        lastRunStatus: failed ? "failed" : "succeeded",
-        lastRunError: failed ? text.slice(0, 500) : null,
+        expectedSessionId: task.id,
+        lastRunStatus: completed ? "succeeded" : "failed",
+        lastRunError: completed ? null : reason.slice(0, 500),
       })
     }
     const { report, followup } = task ? await this.reportFinishedTask(store, task, run, status, text) : {}

@@ -207,6 +207,7 @@ export interface Store {
   countTasks(scope: { botId: string } | { automationId: string }): Promise<number>
   noteAutomationRun(id: string): Promise<void>
   recordAutomationOutcome(id: string, outcome: {
+    expectedSessionId?: string
     lastRunAt?: string
     lastRunSessionId?: string | null
     lastRunStatus: Automation["lastRunStatus"]
@@ -435,6 +436,7 @@ export class PostgresStore implements Store {
   }
 
   async recordAutomationOutcome(id: string, outcome: {
+    expectedSessionId?: string
     lastRunAt?: string
     lastRunSessionId?: string | null
     lastRunStatus: Automation["lastRunStatus"]
@@ -446,7 +448,10 @@ export class PostgresStore implements Store {
     }
     if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
     if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
-    await this.db.update(automationsTable).set(patch).where(eq(automationsTable.id, id))
+    const where = outcome.expectedSessionId !== undefined
+      ? and(eq(automationsTable.id, id), eq(automationsTable.lastRunSessionId, outcome.expectedSessionId))
+      : eq(automationsTable.id, id)
+    await this.db.update(automationsTable).set(patch).where(where)
   }
 
   async enqueue(
@@ -2155,6 +2160,7 @@ export class MemoryStore implements Store {
   }
 
   async recordAutomationOutcome(id: string, outcome: {
+    expectedSessionId?: string
     lastRunAt?: string
     lastRunSessionId?: string | null
     lastRunStatus: Automation["lastRunStatus"]
@@ -2162,6 +2168,7 @@ export class MemoryStore implements Store {
   }) {
     const auto = this.automations.get(id)
     if (!auto) return
+    if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
     if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
     if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
     auto.lastRunStatus = outcome.lastRunStatus
@@ -2639,13 +2646,13 @@ export class MemoryStore implements Store {
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
-    const saved = {
+    const saved = current ? {
       ...a,
-      lastRunAt: current?.lastRunAt ?? a.lastRunAt,
-      lastRunSessionId: current?.lastRunSessionId ?? a.lastRunSessionId,
-      lastRunStatus: current?.lastRunStatus ?? a.lastRunStatus,
-      lastRunError: current?.lastRunError ?? a.lastRunError,
-    }
+      lastRunAt: current.lastRunAt,
+      lastRunSessionId: current.lastRunSessionId,
+      lastRunStatus: current.lastRunStatus,
+      lastRunError: current.lastRunError,
+    } : { ...a }
     this.automations.set(a.id, saved)
     return { ...saved }
   }
