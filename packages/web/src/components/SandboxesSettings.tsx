@@ -277,7 +277,7 @@ function CreateSandboxDialog({ open, templates, onClose, onCreated }: {
     <form id="create-sandbox-plugin" className="management-form" onSubmit={submit}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Plugin ID" hint="Lowercase letters, numbers, and hyphens (e.g. finance-restricted).">
-        <input autoFocus required pattern="[a-z0-9][a-z0-9-]{1,62}[a-z0-9]" placeholder="finance-restricted" value={id} onChange={e => setId(e.target.value)} />
+        <input autoFocus required pattern="[a-z0-9][a-z0-9-]{1,62}" placeholder="finance-restricted" value={id} onChange={e => setId(e.target.value)} />
       </Field>
       <Field label="Display name">
         <input required placeholder="Finance (Non-Root)" value={name} onChange={e => setName(e.target.value)} />

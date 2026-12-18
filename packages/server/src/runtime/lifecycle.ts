@@ -73,6 +73,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 interface NewSession {
   userId: string
   teamId?: string | null
+  isAdmin?: boolean
   title?: string
   harnessId?: string
   blueprintId?: string
@@ -427,8 +428,19 @@ export class SessionOrchestrator {
     return [...byId.values()]
   }
 
-  getBlueprint(id = "portable-default"): Blueprint {
-    const b = this.sandboxRegistry.getBlueprint(id) ?? this.blueprints.get(id)
+  private findBlueprint(id: string): Blueprint | undefined {
+    return this.sandboxRegistry.getBlueprint(id) ?? this.blueprints.get(id)
+  }
+
+  getBlueprint(id = "portable-default", access?: { teamId?: string | null; isAdmin?: boolean; includeDisabled?: boolean }): Blueprint {
+    const plugin = this.sandboxRegistry.get(id)
+    if (plugin) {
+      if (access && !this.sandboxRegistry.canUse(plugin, access)) {
+        throw Object.assign(new Error(`Unknown blueprint '${id}'`), { statusCode: 400 })
+      }
+      return this.sandboxRegistry.getBlueprint(id)!
+    }
+    const b = this.blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
   }
@@ -796,9 +808,12 @@ export class SessionOrchestrator {
 
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
+    await this.sandboxRegistry.refreshIfStale()
     const resolved = await this.resolveNewSession(params)
     const harness = this.getHarness(resolved.harnessId)
-    const blueprint = this.getBlueprint(params.blueprintId)
+    const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
+    const effectiveTeamId = account ? account.user.teamId : params.teamId
+    const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: params.isAdmin })
     return withSpan(
       "moyai.session.create",
       {
@@ -809,8 +824,7 @@ export class SessionOrchestrator {
         ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
       },
       async (span) => {
-        const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-        let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
+        let session = this.newSession({ ...resolved, teamId: effectiveTeamId })
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
           if (session.isBotChat && session.botId) {
@@ -2093,7 +2107,8 @@ export class SessionOrchestrator {
         if (!submitted) await assertHarnessEnabled(this.store, run.harnessId)
         let current = await this.store.getSession(sessionId)
         if (!current) return
-        const blueprint = this.getBlueprint(current.blueprintId)
+        await this.sandboxRegistry.refreshIfStale()
+        const blueprint = this.getBlueprint(current.blueprintId, { includeDisabled: false })
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         recovery?.signal.throwIfAborted()
         const githubContext = !submitted ? this.prepareGitHubContext(current, run) : undefined
@@ -2337,9 +2352,6 @@ export class SessionOrchestrator {
                   }
                 }
                 await finish("completed", text, { usage: event.usage, segments })
-                if (blueprint.cleanupMode === "after_turn") {
-                  await this.checkpointAndRelease(sessionId).catch(() => {})
-                }
                 return
               }
               if (event.type === "interrupted") {
@@ -3000,8 +3012,10 @@ export class SessionOrchestrator {
     modelId?: string
     blueprintId?: string
     userId: string
+    isAdmin?: boolean
     loginRevision?: string
   }): Promise<Session> {
+    await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
     await assertHarnessEnabled(this.store, params.harnessId)
@@ -3010,12 +3024,15 @@ export class SessionOrchestrator {
       throw new SessionBusy()
     }
     const account = await this.gateway.login?.account(params.userId, params.loginRevision)
+    const effectiveTeamId = account ? account.user.teamId : source.teamId
+    const targetBlueprintId = params.blueprintId ?? source.blueprintId
+    this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: params.isAdmin })
     const linked = this.newSession({
       userId: params.userId,
-      teamId: account ? account.user.teamId : source.teamId,
+      teamId: effectiveTeamId,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
       harnessId: params.harnessId,
-      blueprintId: params.blueprintId ?? source.blueprintId,
+      blueprintId: targetBlueprintId,
       modelId: params.modelId ?? source.modelId,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
@@ -3247,12 +3264,13 @@ export class SessionOrchestrator {
 
   private releasesSandboxAfterTurn(session: Session): boolean {
     return (this.config.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
-      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0
+      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0 ||
+      this.findBlueprint(session.blueprintId)?.cleanupMode === "after_turn"
   }
 
   private async reapAfterTurn(sessionId: string): Promise<void> {
-    if (!this.config.releaseTaskSandboxesAfterTurn && !this.config.blueprintIdleTimeouts) return
     try {
+      await this.sandboxRegistry.refreshIfStale()
       const session = await this.store.getSession(sessionId)
       if (session && this.releasesSandboxAfterTurn(session)) {
         await this.reapIdleSession(session)
@@ -3264,7 +3282,7 @@ export class SessionOrchestrator {
 
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
-    const blueprint = this.blueprints.get(s.blueprintId)
+    const blueprint = this.findBlueprint(s.blueprintId)
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
@@ -3288,6 +3306,7 @@ export class SessionOrchestrator {
   }
 
   async reapIdleSessions(): Promise<number> {
+    await this.sandboxRegistry.refreshIfStale()
     const sessions = await this.store.listSessions()
     const now = Date.now()
     let released = 0

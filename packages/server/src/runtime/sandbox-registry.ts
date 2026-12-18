@@ -1,6 +1,7 @@
 import {
   DEFAULT_SANDBOX_PLUGINS,
   SandboxPluginSchema,
+  normalizePluginSecurity,
   resolveSandboxPluginManifest,
   sandboxPluginToBlueprint,
   type Blueprint,
@@ -17,14 +18,25 @@ export interface SandboxListFilter {
   includeDisabled?: boolean
 }
 
+export interface SandboxAccessFilter {
+  teamId?: string | null
+  isAdmin?: boolean
+  includeDisabled?: boolean
+}
+
+const DEFAULT_REFRESH_TTL_MS = 5_000
+
 export class SandboxRegistry {
   private readonly builtins = new Map<string, SandboxPlugin>()
   private readonly custom = new Map<string, SandboxPlugin>()
+  private lastLoadedAt = 0
+  private inflightLoad: Promise<void> | null = null
 
   constructor(
     private readonly store: Store,
     private readonly gitLoader = new GitPluginLoader(),
     builtins: readonly SandboxPlugin[] = DEFAULT_SANDBOX_PLUGINS,
+    private readonly refreshTtlMs = DEFAULT_REFRESH_TTL_MS,
   ) {
     for (const plugin of builtins) {
       this.builtins.set(plugin.id, plugin)
@@ -32,33 +44,50 @@ export class SandboxRegistry {
   }
 
   async load(): Promise<void> {
-    const stored = await this.store.listSandboxPlugins()
-    this.custom.clear()
-    for (const plugin of stored) {
-      if (!this.builtins.has(plugin.id)) {
-        this.custom.set(plugin.id, plugin)
+    if (this.inflightLoad) return this.inflightLoad
+    this.inflightLoad = (async () => {
+      const stored = await this.store.listSandboxPlugins()
+      this.custom.clear()
+      for (const plugin of stored) {
+        if (!this.builtins.has(plugin.id)) {
+          this.custom.set(plugin.id, plugin)
+        }
       }
+      this.lastLoadedAt = Date.now()
+    })().finally(() => {
+      this.inflightLoad = null
+    })
+    return this.inflightLoad
+  }
+
+  async refreshIfStale(): Promise<void> {
+    if (Date.now() - this.lastLoadedAt >= this.refreshTtlMs) {
+      await this.load()
     }
+  }
+
+  canUse(plugin: SandboxPlugin, access?: SandboxAccessFilter): boolean {
+    if (!access?.includeDisabled && !plugin.enabled) return false
+    if (!access?.isAdmin && access?.teamId !== undefined && plugin.allowedTeamIds && plugin.allowedTeamIds.length > 0) {
+      return access.teamId !== null && plugin.allowedTeamIds.includes(access.teamId)
+    }
+    return true
   }
 
   list(filter: SandboxListFilter = {}): SandboxPlugin[] {
     const all = [...this.builtins.values(), ...this.custom.values()]
-    return all.filter(plugin => {
-      if (!filter.includeDisabled && !plugin.enabled) return false
-      if (filter.teamId !== undefined && plugin.allowedTeamIds && plugin.allowedTeamIds.length > 0) {
-        return filter.teamId !== null && plugin.allowedTeamIds.includes(filter.teamId)
-      }
-      return true
-    })
+    return all.filter(plugin => this.canUse(plugin, filter))
   }
 
   get(id: string): SandboxPlugin | undefined {
     return this.custom.get(id) ?? this.builtins.get(id)
   }
 
-  getBlueprint(id: string): Blueprint | undefined {
+  getBlueprint(id: string, access?: SandboxAccessFilter): Blueprint | undefined {
     const plugin = this.get(id)
-    return plugin ? sandboxPluginToBlueprint(plugin) : undefined
+    if (!plugin) return undefined
+    if (access && !this.canUse(plugin, access)) return undefined
+    return sandboxPluginToBlueprint(plugin)
   }
 
   listBlueprints(filter: SandboxListFilter = {}): Blueprint[] {
@@ -66,6 +95,7 @@ export class SandboxRegistry {
   }
 
   async create(input: CreateSandboxPluginInput, actorId: string): Promise<SandboxPlugin> {
+    await this.load()
     if (this.builtins.has(input.id)) {
       throw Object.assign(new Error(`'${input.id}' is a built-in sandbox template ID. Choose a different ID.`), {
         statusCode: 409,
@@ -100,7 +130,7 @@ export class SandboxRegistry {
       computerUseEnabled: input.computerUseEnabled ?? base?.computerUseEnabled ?? false,
       runtimeProfile: input.runtimeProfile ?? base?.runtimeProfile ?? "portable",
       resources: { ...(base?.resources ?? {}), ...(input.resources ?? {}) },
-      security: { ...(base?.security ?? {}), ...(input.security ?? {}) },
+      security: normalizePluginSecurity(base?.security, input.security),
       placement: {
         ...(base?.placement ?? {}),
         ...(input.placement ?? {}),
@@ -125,6 +155,7 @@ export class SandboxRegistry {
   }
 
   async update(id: string, patch: UpdateSandboxPluginInput): Promise<SandboxPlugin> {
+    await this.load()
     if (this.builtins.has(id)) {
       throw Object.assign(new Error("Built-in templates cannot be edited directly. Clone one into a custom sandbox plugin."), {
         statusCode: 400,
@@ -149,7 +180,7 @@ export class SandboxRegistry {
       ...(patch.prepareCommands !== undefined && { prepareCommands: patch.prepareCommands }),
       ...(patch.env !== undefined && { env: patch.env }),
       resources: { ...existing.resources, ...(patch.resources ?? {}) },
-      security: { ...existing.security, ...(patch.security ?? {}) },
+      security: normalizePluginSecurity(existing.security, patch.security),
       placement: {
         ...existing.placement,
         ...(patch.placement ?? {}),
@@ -170,6 +201,7 @@ export class SandboxRegistry {
   }
 
   async installFromGit(input: InstallGitSandboxPluginInput, actorId: string): Promise<SandboxPlugin> {
+    await this.load()
     const loaded = await this.gitLoader.load({
       repoUrl: input.repoUrl,
       gitRef: input.gitRef,
@@ -212,13 +244,14 @@ export class SandboxRegistry {
       installedBy: actorId,
       now,
     })
-    const plugin = existing ? { ...resolved, createdAt: existing.createdAt } : resolved
+    const plugin = existing ? { ...resolved, createdAt: existing.createdAt, enabled: existing.enabled } : resolved
     const saved = await this.store.upsertSandboxPlugin(plugin)
     this.custom.set(saved.id, saved)
     return saved
   }
 
   async syncFromGit(id: string, actorId: string): Promise<SandboxPlugin> {
+    await this.load()
     const existing = this.custom.get(id)
     if (!existing) {
       throw Object.assign(new Error(`Sandbox plugin '${id}' not found.`), { statusCode: 404 })
@@ -236,6 +269,7 @@ export class SandboxRegistry {
   }
 
   async delete(id: string, options: { force?: boolean } = {}): Promise<boolean> {
+    await this.load()
     if (this.builtins.has(id)) {
       throw Object.assign(new Error("Built-in sandbox templates cannot be deleted."), { statusCode: 400 })
     }

@@ -210,6 +210,9 @@ function buildPluginNetworkPolicy(blueprint: Blueprint): NetworkPolicy | undefin
 
 function buildPluginExtensions(blueprint: Blueprint): Record<string, string> | undefined {
   const extensions: Record<string, string> = {}
+  if (blueprint.imagePullSecret) {
+    extensions["moyai.imagePullSecret"] = blueprint.imagePullSecret
+  }
   const placement = blueprint.placement
   if (placement?.runtimeClassName) extensions["moyai.runtimeClassName"] = placement.runtimeClassName
   if (placement?.nodePool) extensions["moyai.nodePool"] = placement.nodePool

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
@@ -258,5 +258,65 @@ lifecycle:
     } finally {
       await server.close()
     }
+  })
+
+  it("enforces symlink containment, access restrictions, sync enabled state, security normalization, imagePullSecret, and store refresh", async () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), "moyai-outside-"))
+    tempDirs.push(outsideDir)
+    const outsideSecret = join(outsideDir, "host.txt")
+    writeFileSync(outsideSecret, "host-file-content", "utf8")
+
+    const { dir } = makeTempGitPluginRepo(`
+apiVersion: moyai.ai/v1
+kind: SandboxPlugin
+id: secure-plugin
+name: Secure Plugin
+extends: ubuntu-dev
+imagePullSecret: regcred-private
+security:
+  allowSudo: false
+`)
+    rmSync(join(dir, "README.md"))
+    symlinkSync(outsideSecret, join(dir, "README.md"))
+    execFileSync("git", ["add", "README.md"], { cwd: dir })
+    execFileSync("git", ["commit", "-m", "symlink readme"], { cwd: dir })
+
+    const loader = new GitPluginLoader()
+    await assert.rejects(() => loader.load({ repoUrl: dir, gitRef: "main" }), /escapes the repository root/i)
+
+    rmSync(join(dir, "README.md"))
+    writeFileSync(join(dir, "README.md"), "# Safe README\n", "utf8")
+    execFileSync("git", ["add", "README.md"], { cwd: dir })
+    execFileSync("git", ["commit", "-m", "safe readme"], { cwd: dir })
+
+    const store = new MemoryStore()
+    const registryA = new SandboxRegistry(store, loader, undefined, 0)
+    const registryB = new SandboxRegistry(store, loader, undefined, 0)
+
+    const installed = await registryA.installFromGit(
+      { repoUrl: dir, gitRef: "main", allowedTeamIds: ["team-a"] },
+      "admin-1",
+    )
+    assert.equal(installed.security.allowSudo, false)
+    assert.equal(installed.security.allowPrivilegeEscalation, false)
+    assert.equal(installed.imagePullSecret, "regcred-private")
+
+    // Multi-replica refresh picks up plugin written by registryA
+    await registryB.refreshIfStale()
+    const bpForTeamA = registryB.getBlueprint("secure-plugin", { teamId: "team-a" })
+    assert.equal(bpForTeamA?.imagePullSecret, "regcred-private")
+    assert.equal(registryB.getBlueprint("secure-plugin", { teamId: "team-b" }), undefined)
+
+    // Disable and verify sync preserves disabled state and access checks block it
+    await registryA.update("secure-plugin", { enabled: false })
+    const synced = await registryA.syncFromGit("secure-plugin", "admin-1")
+    assert.equal(synced.enabled, false)
+    assert.equal(registryA.getBlueprint("secure-plugin", { teamId: "team-a" }), undefined)
+
+    // Explicit contradictory security flags are rejected
+    await assert.rejects(
+      () => registryA.update("secure-plugin", { security: { allowSudo: false, allowPrivilegeEscalation: true } }),
+      /allowPrivilegeEscalation: false/,
+    )
   })
 })

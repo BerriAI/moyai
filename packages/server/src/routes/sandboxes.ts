@@ -26,6 +26,7 @@ export function registerSandboxRoutes(
   app.get("/api/sandboxes", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    await registry.refreshIfStale()
     const isAdmin = user.role === "admin"
     return {
       sandboxes: registry.list({
@@ -38,6 +39,7 @@ export function registerSandboxRoutes(
   app.get<{ Params: { id: string } }>("/api/sandboxes/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    await registry.refreshIfStale()
     const plugin = registry.get(request.params.id)
     if (!plugin) return reply.status(404).send({ error: "Sandbox plugin not found" })
     if (user.role !== "admin") {
@@ -91,6 +93,7 @@ export function registerSandboxRoutes(
   app.post<{ Params: { id: string } }>("/api/admin/sandboxes/:id/test", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    await registry.refreshIfStale()
     const plugin = registry.get(request.params.id)
     if (!plugin) return reply.status(404).send({ error: "Sandbox plugin not found" })
     const blueprint = sandboxPluginToBlueprint(plugin)

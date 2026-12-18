@@ -78,7 +78,9 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint">,
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+    sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
+  },
   skills: SkillsHub,
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
@@ -146,8 +148,9 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    await orchestrator.sandboxRegistry?.refreshIfStale()
     try {
-      orchestrator.getBlueprint(bot.blueprintId)
+      orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
     } catch {
       return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
     }
@@ -162,8 +165,9 @@ export function registerBotRoutes(
     const parsed = BotUpdateSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     if (parsed.data.blueprintId !== undefined) {
+      await orchestrator.sandboxRegistry?.refreshIfStale()
       try {
-        orchestrator.getBlueprint(parsed.data.blueprintId)
+        orchestrator.getBlueprint(parsed.data.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
       } catch {
         return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
       }

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join, normalize, relative, resolve, sep } from "node:path"
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { parseSandboxPluginYaml, type SandboxPluginManifest } from "@moyai/shared"
 
@@ -66,14 +66,31 @@ function safeChildPath(root: string, subpath: string | null): string {
   return target
 }
 
-async function readBoundedText(path: string, maxBytes: number): Promise<string | null> {
+async function resolveInsideRoot(rootReal: string, targetPath: string): Promise<string | null> {
+  let real: string
   try {
-    const info = await stat(path)
+    real = await realpath(targetPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+  const rel = relative(rootReal, real)
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw Object.assign(new Error("Plugin file escapes the repository root."), { statusCode: 400 })
+  }
+  return real
+}
+
+async function readBoundedText(rootReal: string, path: string, maxBytes: number): Promise<string | null> {
+  const real = await resolveInsideRoot(rootReal, path)
+  if (!real) return null
+  try {
+    const info = await stat(real)
     if (!info.isFile()) return null
     if (info.size > maxBytes) {
       throw Object.assign(new Error(`File ${path} exceeds ${maxBytes} byte limit.`), { statusCode: 400 })
     }
-    return await readFile(path, "utf8")
+    return await readFile(real, "utf8")
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
     throw error
@@ -97,9 +114,17 @@ export class GitPluginLoader {
     try {
       await this.cloneRepo(repoUrl, gitRef, dir)
       const commitSha = await this.headCommit(dir)
+      const rootReal = await realpath(dir)
       const pluginDir = safeChildPath(dir, subpath)
-      const rawManifest = await readBoundedText(join(pluginDir, "sandbox.yaml"), MAX_MANIFEST_BYTES)
-        ?? await readBoundedText(join(pluginDir, "sandbox.yml"), MAX_MANIFEST_BYTES)
+      const realPluginDir = await resolveInsideRoot(rootReal, pluginDir)
+      if (!realPluginDir) {
+        throw Object.assign(
+          new Error(`No sandbox.yaml found in ${subpath ? `${repoUrl} (${subpath})` : repoUrl}.`),
+          { statusCode: 400 },
+        )
+      }
+      const rawManifest = await readBoundedText(rootReal, join(realPluginDir, "sandbox.yaml"), MAX_MANIFEST_BYTES)
+        ?? await readBoundedText(rootReal, join(realPluginDir, "sandbox.yml"), MAX_MANIFEST_BYTES)
       if (!rawManifest) {
         throw Object.assign(
           new Error(`No sandbox.yaml found in ${subpath ? `${repoUrl} (${subpath})` : repoUrl}.`),
@@ -107,8 +132,8 @@ export class GitPluginLoader {
         )
       }
       const manifest = parseSandboxPluginYaml(rawManifest)
-      const dockerfile = await readBoundedText(join(pluginDir, "Dockerfile"), MAX_MANIFEST_BYTES)
-      const readme = await readBoundedText(join(pluginDir, "README.md"), MAX_README_BYTES)
+      const dockerfile = await readBoundedText(rootReal, join(realPluginDir, "Dockerfile"), MAX_MANIFEST_BYTES)
+      const readme = await readBoundedText(rootReal, join(realPluginDir, "README.md"), MAX_README_BYTES)
       return {
         repoUrl,
         gitRef,

@@ -303,6 +303,23 @@ export function parseSandboxPluginYaml(raw: string): SandboxPluginManifest {
   return SandboxPluginManifestSchema.parse(parsed)
 }
 
+export function normalizePluginSecurity(
+  base: Partial<SandboxSecurity> | undefined,
+  override: Partial<SandboxSecurity> | undefined,
+): SandboxSecurity {
+  const merged = SandboxSecuritySchema.parse({
+    ...(base ?? {}),
+    ...(override ?? {}),
+    ...(override?.allowSudo === false && override.allowPrivilegeEscalation === undefined
+      ? { allowPrivilegeEscalation: false }
+      : {}),
+  })
+  if (!merged.allowSudo && merged.allowPrivilegeEscalation) {
+    throw Object.assign(new Error("allowSudo: false requires allowPrivilegeEscalation: false."), { statusCode: 400 })
+  }
+  return merged
+}
+
 export function resolveSandboxPluginManifest(
   manifest: SandboxPluginManifest,
   base: SandboxPlugin | undefined,
@@ -343,7 +360,7 @@ export function resolveSandboxPluginManifest(
     computerUseEnabled: manifest.computerUseEnabled ?? base?.computerUseEnabled ?? false,
     runtimeProfile: manifest.runtimeProfile ?? base?.runtimeProfile ?? "portable",
     resources: { ...(base?.resources ?? {}), ...(manifest.resources ?? {}) },
-    security: { ...(base?.security ?? {}), ...(manifest.security ?? {}) },
+    security: normalizePluginSecurity(base?.security, manifest.security),
     placement: {
       ...(base?.placement ?? {}),
       ...(manifest.placement ?? {}),
@@ -370,6 +387,7 @@ export function sandboxPluginToBlueprint(plugin: SandboxPlugin): Blueprint {
     name: plugin.name,
     description: plugin.description,
     imageRef: plugin.imageRef,
+    imagePullSecret: plugin.imagePullSecret,
     runtimeProfile: plugin.runtimeProfile,
     cpuLimit: plugin.resources.cpuLimit,
     cpuRequest: plugin.resources.cpuRequest,

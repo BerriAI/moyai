@@ -36,6 +36,7 @@ export const BlueprintSchema = z.object({
   name: z.string(),
   description: z.string().default(""),
   imageRef: z.string(),
+  imagePullSecret: z.string().nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   cpuLimit: z.string().default("2"),
   // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.

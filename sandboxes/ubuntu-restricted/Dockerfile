@@ -25,6 +25,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# User-space runtime managers (mise + uv) so tools installed during a session live under /workspace
+# and survive pod deletion + checkpoint restore.
+RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
 COPY --from=moyai-runner /app /app
 
 # Non-root user with NO sudo

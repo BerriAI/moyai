@@ -289,6 +289,7 @@ export function registerSessionRoutes(
       conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
+      isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -511,6 +512,7 @@ export function registerSessionRoutes(
       modelId: input.modelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      isAdmin: user.role === "admin",
     })
     return reply.status(201).send({ session: linked })
   })
