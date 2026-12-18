@@ -18,6 +18,7 @@ import {
 import type { AppConfig } from "../config.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
+import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
@@ -77,6 +78,12 @@ export function registerSessionRoutes(
     const session = sessionId && await store.getSession(sessionId)
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
+    }
+    if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
+      const bot = await store.getBot(session.botId)
+      if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
+        return reply.status(404).send({ error: "Bot not found" })
+      }
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
       const runs = await store.listRuns(session.id)
@@ -255,6 +262,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
+    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+      return reply.code(404).send({ error: "Bot not found" })
+    }
     const uploads = input.uploadIds
     // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
     if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })

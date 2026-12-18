@@ -277,9 +277,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config)
-  registerA2ARoutes(app, config, store, orchestrator)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
-  registerSlackRoutes(app, config, slack)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
       registerSlackTools(app, tools, connectorFlow)

@@ -51,7 +51,7 @@ export class ManagedApps {
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
     const bot = await this.store.getBot(id)
-    if (!bot?.enabled) return
+    if (!bot?.enabled || bot.ownerId !== session.userId) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
       installation, source.senderId, `${id}/${source.channel}/${source.threadTs}`, session,
@@ -61,7 +61,7 @@ export class ManagedApps {
 
   async status(user: Owner, botId: string) {
     const bot = await this.store.getBot(botId)
-    if (!bot?.enabled) throw new WorkspaceError("Bot unavailable.", 404)
+    if (!bot?.enabled || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
     const app = settings && await this.get(settings.installation, botId)
     return { available: !!(settings?.workspaceId && settings.botToken && this.publicUrl.startsWith("https://")),

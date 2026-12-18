@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, Mentions, UploadIds, type BotActivity, type Session } from "@moyai/shared"
+import { BotSchema, Mentions, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { getRequestUser } from "../auth/auth.js"
+import { canUseBot } from "../runtime/bot-access.js"
+import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
 const BotUpdateSchema = BotSchema.pick({
@@ -20,6 +21,7 @@ const BotUpdateSchema = BotSchema.pick({
   modelId: true,
   maxChildSessions: true,
   enabled: true,
+  visibility: true,
 }).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
 
 const DelegationSchema = z.object({
@@ -76,19 +78,33 @@ export function registerBotRoutes(
   orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
   skills: SkillsHub,
 ): void {
+  const visibleBot = (bot: Bot, userId: string) =>
+    bot.ownerId === userId ? bot : { ...bot, systemPrompt: "" }
+  const canShareWithTeam = async (user: AuthUser) =>
+    !!user.teamId && config.authMode !== "proxy" &&
+      (await store.listUsers()).some(account => !account.disabled && account.teamId && account.teamId !== user.teamId)
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const query = z.object({ scope: z.enum(["mine", "all"]).default("all") }).safeParse(request.query)
-    if (!query.success) return reply.status(400).send({ error: "Choose Mine or All." })
     const bots = await store.listBots()
-    return { bots: query.data.scope === "mine" ? bots.filter(bot => bot.ownerId === user.id) : bots }
+    if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
+    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId)))
+    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await canShareWithTeam(user) }
+  })
+
+  app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const bot = await store.getBot(request.params.id)
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
+    return { bot: visibleBot(bot, user.id) }
   })
 
   app.get<{ Params: { id: string } }>("/api/bots/:id/activity", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (!await store.getBot(request.params.id)) return reply.status(404).send({ error: "Bot not found" })
+    const bot = await store.getBot(request.params.id)
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     const query = z.object({
       offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
       limit: z.coerce.number().int().min(1).max(100).default(30),
@@ -110,6 +126,7 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
+      visibility: "private",
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       modelId: body.modelId ?? defaults?.modelId,
@@ -148,7 +165,7 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const bot = await store.getBot(id)
-    if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId })
     return { session }
@@ -159,7 +176,7 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const bot = await store.getBot(id)
-    if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    if (bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })

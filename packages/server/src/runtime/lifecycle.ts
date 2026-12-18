@@ -57,6 +57,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -811,7 +812,9 @@ export class SessionOrchestrator {
           if (session.isBotChat && session.botId) {
             const botId = session.botId
             return this.store.withTaskLock(botId, null, async tx => {
-              if (!(await tx.getBot(botId))?.enabled) throw taskError(409, "This bot is unavailable.")
+              const bot = await tx.getBot(botId)
+              if (!bot || !await canUseBot(tx, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
+              if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
               return tx.createSession(session)
             })
           }
@@ -892,6 +895,7 @@ export class SessionOrchestrator {
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
       const current = await tx.getBot(bot.id)
+      if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
       }
@@ -922,6 +926,7 @@ export class SessionOrchestrator {
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")
       const previous = await store.findTask(key)
       if (previous) {
         if (input.child && !sameChildSettings(previous, input.child)) {
@@ -1032,6 +1037,7 @@ export class SessionOrchestrator {
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
+      if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
@@ -1742,7 +1748,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && (bot?.maxChildSessions || context?.personal)) || repositories.promptPrefix ? delegation : undefined
+    const delegationPayload = (session.isBotChat && context?.personal) || repositories.promptPrefix ? delegation : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.

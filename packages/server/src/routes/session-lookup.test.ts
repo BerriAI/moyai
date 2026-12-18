@@ -111,6 +111,7 @@ describe("session lookup MCP", () => {
     await store.updateRun("run-mine", { status: "completed", finishedAt: new Date().toISOString() })
     assert.equal((await call("run-mine", undefined, "search_sessions", {})).statusCode, 403)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
+    await store.upsertBot({ ...bot, visibility: "organization" })
     const chat = await orchestrator.createSession({ userId: "alex", botId: bot.id, isBotChat: true })
     await activeRun(store, chat.id, "run-bot")
     assert.equal((await call("run-bot", undefined, "search_sessions", {})).statusCode, 403)

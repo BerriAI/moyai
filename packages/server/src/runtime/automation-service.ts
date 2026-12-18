@@ -79,7 +79,8 @@ export class AutomationService {
     if (!botId) return this.store.upsertAutomation(auto, revision)
     return this.store.withTaskLock(botId, revision ? auto.id : null, async (tx) => {
       const bot = await tx.getBot(botId)
-      if (!bot || (auto.enabled && !bot.enabled)) {
+      if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
+      if (auto.enabled && !bot.enabled) {
         throw serviceError(400, "Choose an available bot.")
       }
       return tx.upsertAutomation(auto, revision)
@@ -177,13 +178,17 @@ export class AutomationService {
     return saved
   }
 
-  async runNow(ownerId: string, id: string): Promise<{ ok: boolean; sessionId: string | null }> {
+  async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
     const auto = await this.store.getAutomation(id)
     if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    if (auto.botId && !(await this.store.getBot(auto.botId))?.enabled) {
-      throw serviceError(400, "The selected bot is unavailable. Edit this automation to choose another bot.")
+    if (auto.botId) {
+      const bot = await this.store.getBot(auto.botId)
+      if (bot?.ownerId !== ownerId) throw serviceError(404, "Bot not found")
+      if (!bot.enabled) {
+        throw serviceError(400, "The selected bot is unavailable. Edit this automation to choose another bot.")
+      }
     }
-    const sessionId = await this.scheduler.trigger(auto)
+    const sessionId = await this.scheduler.trigger(auto, undefined, undefined, false, teamId)
     return { ok: Boolean(sessionId), sessionId }
   }
 
