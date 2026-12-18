@@ -227,7 +227,16 @@ async function deliverEphemeralReply(botToken: string, target: SlackTarget, text
 // Confirmation for a button tap. The response URL was vetted by
 // parseSlackClick / parseSlackSignInClick and posting to it needs no bot credentials.
 async function respondToInteraction(responseUrl: string, text: string, replaceOriginal = false) {
-  const response = await fetch(responseUrl, {
+  const parsed = new URL(responseUrl)
+  if (parsed.protocol !== "https:" || parsed.hostname !== "hooks.slack.com" || parsed.port || parsed.username || parsed.password) {
+    throw new Error("Invalid Slack interaction response URL")
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean)
+  if (segments.length === 0 || segments.some(segment => !/^[A-Za-z0-9._-]+$/.test(segment) || segment === "." || segment === "..")) {
+    throw new Error("Invalid Slack interaction response URL")
+  }
+  const url = `https://hooks.slack.com/${segments.map(encodeURIComponent).join("/")}`
+  const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ response_type: "ephemeral", replace_original: replaceOriginal, text: formatSlackReply(text) }),
