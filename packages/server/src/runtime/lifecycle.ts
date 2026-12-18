@@ -1690,6 +1690,7 @@ export class SessionOrchestrator {
     secrets.push(access.gatewayApiKey)
     if (access.gatewayMcpToken) secrets.push(access.gatewayMcpToken)
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
+    if (access.gatewayScriptToken) secrets.push(access.gatewayScriptToken)
     if (access.skills) secrets.push(access.skills.token)
     // Always provide delegation so the open_pull_request tool is available to all coding sessions.
     // The endpoint still gates delegate_task behind the bot-chat check.
@@ -1746,6 +1747,7 @@ export class SessionOrchestrator {
       workloadIdentity,
       gatewayModelMetadata,
       gatewayImageToken: access.gatewayImageToken,
+      gatewayScriptToken: access.gatewayScriptToken,
       gatewayMcpToken: access.gatewayMcpToken, skills: access.skills, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...repositories.workspaceFiles },
       env: {

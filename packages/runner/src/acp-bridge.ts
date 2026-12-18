@@ -23,7 +23,7 @@ import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
-import { configuredServer } from "./relay.js"
+import { configuredRelay, configuredServer } from "./relay.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -542,10 +542,13 @@ function spawnEnvironment(
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 
 function relaySpawnEnvironment(
-  harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, gateway: string,
+  harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
 ): NodeJS.ProcessEnv {
+  const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
     gateway.slice(0, -3), "<RUNNER_RELAY>", true)
+  env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
+  env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
   if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
     env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
@@ -1064,7 +1067,7 @@ export class AcpBridge {
     try {
       entry = this.spawnProcess(harness, cwd, (relay, git) => {
         const gatewayUrl = relay!.gatewayUrl
-        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, gatewayUrl))
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!))
         if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
           : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
@@ -1203,7 +1206,7 @@ export class AcpBridge {
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!.gatewayUrl,
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
           )))
         if (!rejection && early) {
           let finalizeRejection: PrewarmRejection | undefined
@@ -1439,8 +1442,9 @@ export class AcpBridge {
         const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
+        const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? req.gatewayScriptToken : undefined
         const isHermes = req.harness.command === "hermes"
-        const useGatewayRelay = isAntigravity || Boolean(req.gatewayModelMetadata) || taggedDirectGateway ||
+        const useGatewayRelay = isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
           (moyaiGateway && (!turnScoped || isHermes))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
@@ -1473,7 +1477,7 @@ export class AcpBridge {
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!.gatewayUrl)
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
                 req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway)),
             MOYAI_SESSION_ID: req.sessionId,
@@ -1505,8 +1509,9 @@ export class AcpBridge {
             relayBase, leaseGit)
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
-          if (relaySecret) addSecret?.(relaySecret)
-          entry.redactStderr = withRedactedSecrets([relaySecret], () =>
+          const relaySecrets = [relaySecret, entry.relay?.scriptKey]
+          for (const secret of relaySecrets) if (secret) addSecret?.(secret)
+          entry.redactStderr = withRedactedSecrets(relaySecrets, () =>
             AsyncLocalStorage.bind((text: string) => redactRunnerText(text)),
           )
           const modelBaseUrl = useGatewayRelay ? entry.relay!.gatewayUrl : req.gatewayBaseUrl
@@ -1569,7 +1574,7 @@ export class AcpBridge {
           let thoughtEmitted = ""
           let thoughtTimer: NodeJS.Timeout | undefined
           let lastPlanSerialized = ""
-          const flushThought = withRedactedSecrets([relaySecret], () => AsyncLocalStorage.bind((terminal = false) => {
+          const flushThought = withRedactedSecrets(relaySecrets, () => AsyncLocalStorage.bind((terminal = false) => {
             clearTimeout(thoughtTimer)
             thoughtTimer = undefined
             if (!thoughtStream.output || thoughtEmitted.endsWith(TRUNCATED)) return
@@ -1609,7 +1614,7 @@ export class AcpBridge {
             if (requestTimer) requestTimer.refresh()
             else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
           }
-          entry.handlers = withRedactedSecrets([relaySecret], () => ({
+          entry.handlers = withRedactedSecrets(relaySecrets, () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
               // session/load may replay history before the current prompt starts.
               if (!streamingPrompt || params?.sessionId !== sessionId || !params?.update) return
@@ -1851,7 +1856,7 @@ export class AcpBridge {
             cancelTimer = setTimeout(expire, 2000)
           }
           signal.addEventListener("abort", onAbort, { once: true })
-          const finished = await withRedactedSecrets([relaySecret], async () => {
+          const finished = await withRedactedSecrets(relaySecrets, async () => {
             try {
               signal.throwIfAborted()
               if (entry.earlyAttach) await entry.relay?.end()
@@ -1861,6 +1866,7 @@ export class AcpBridge {
                   ...(taggedDirectGateway && req.attribution),
                   authorization: `Bearer ${req.gatewayApiKey}`,
                 },
+                scriptToken,
                 codexCatalog: codexGatewayCatalog,
                 ...(isAntigravity && { geminiModel: req.modelId }),
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
@@ -2096,6 +2102,11 @@ export class AcpBridge {
                       "Keep the current working directory for commands within the checked-out repository.",
                     ].join("\n") : null,
                     recoveringNativeSession ? formatRecoveryHistory(req.history) : null,
+                    scriptToken && [
+                      "For subtasks requiring other models, scripts can use the signed-in user’s LiteLLM access.",
+                      "Use MOYAI_LITELLM_BASE_URL (includes /v1) and MOYAI_LITELLM_API_KEY as a bearer token.",
+                      "List /models first. Keep credentials private and never save them in files.",
+                    ].join(" "),
                     req.prompt,
                   ].filter(Boolean).join("\n\n")
                   const blocks = (text: string, images?: InputImage[]) => [
@@ -2147,7 +2158,7 @@ export class AcpBridge {
               const gatewayError = entry.relay?.lastGatewayError()
               const stderrTail = entry.stderrTail.trim()
               if (stderrTail) {
-                const safeStderr = redactRunnerText(stderrTail, [relaySecret])
+                const safeStderr = redactRunnerText(stderrTail, relaySecrets)
                 console.error(
                   `[moyai-runner] ACP adapter '${req.harness.command}' error run=${req.runId} model=${req.modelId}: ${safeStderr}`,
                 )

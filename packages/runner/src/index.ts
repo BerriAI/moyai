@@ -98,6 +98,7 @@ function collectTurnSecrets(req: {
   gatewayApiKey?: string
   gatewayMcpToken?: string
   gatewayImageToken?: string
+  gatewayScriptToken?: string
   skills?: { token: string }
   computerKey?: string
   steeringKey?: string
@@ -117,6 +118,7 @@ function collectTurnSecrets(req: {
   if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
+  if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
   if (req.skills) secrets.push(req.skills.token)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
