@@ -9,8 +9,6 @@ import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchFi
 import { botTemplates, type BotDraft } from "./botTemplates"
 import "./bots.css"
 
-const templates = Object.entries(botTemplates)
-
 function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void }) {
   const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
   const [busy, setBusy] = React.useState(false)
@@ -29,6 +27,7 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : "New bot"}
+    description={bot ? undefined : "Pick a name and an icon, then tell the bot its job in chat. It remembers."}
     footer={<Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
       {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
     </Button>}>
@@ -39,22 +38,14 @@ function BotEditor({ open, onClose, bot, onSaved }: { open: boolean; onClose: ()
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
-      <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
+      {bot && <details className="management-details" open onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
-        {!bot && <Field label="Template">
-          <select defaultValue="custom" onChange={event => {
-            const template = templates.find(([id]) => id === event.target.value)?.[1]
-            if (template) setDraft(current => ({ ...template, name: current.name || template.name }))
-          }}>
-            {templates.map(([id, item]) => <option key={id} value={id}>{item.name || "Custom"}</option>)}
-          </select>
-        </Field>}
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
         <Field label="Concurrent tasks" hint="Includes automations. Set to 0 for chat only.">
           <input type="number" min={0} required value={limit} onChange={event => setLimit(event.target.value)} />
         </Field>
-      </details>
+      </details>}
       {bot && <label className="management-check"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />Enabled</label>}
     </form>
   </ManagementDialog>
@@ -299,12 +290,25 @@ export function BotSlack({ botId, sessionId }: { botId: string; sessionId: strin
       .catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [botId])
+  React.useEffect(() => {
+    // Authorization happens in another tab; pick up the result when the user comes back.
+    if (!status?.available || status.name) return
+    let active = true
+    const refresh = () => void api.botSlack(botId).then(result => { if (active) setStatus(result) }).catch(() => {})
+    window.addEventListener("focus", refresh)
+    return () => { active = false; window.removeEventListener("focus", refresh) }
+  }, [botId, status])
   async function add() {
     setBusy(true)
     try {
       if (!status?.available) return setError("Ask an admin to connect Slack to Moyai first.")
       const result = await api.addBotToSlack(botId, sessionId)
-      if ("url" in result) window.location.assign(result.url)
+      if ("url" in result) {
+        // Keep this chat (and any draft message) in place while Slack authorizes in a new tab.
+        const popup = window.open(result.url, "_blank")
+        if (popup) popup.opener = null
+        else window.location.assign(result.url)
+      }
       else setStatus({ ...status, name: result.name })
     } catch (e) { setError(errorMessage(e)) }
     finally { setBusy(false) }

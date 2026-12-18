@@ -248,6 +248,56 @@ describe("bot customization and delegation", () => {
     assert.equal(listed?.statusCode, 200)
     assert.match(listed.body, /"name":"open_pull_request"/)
     assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
+    assert.doesNotMatch(listed.body, /"name":"update_bot_instructions"/)
+  })
+
+  it("saves instructions the owner teaches in chat and keeps the tool out of other users' chats", async t => {
+    const { app, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0 } })).json().bot
+    const prompts: string[] = []
+    const listings: string[] = []
+    let saved = ""
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://runner.example.test/turns")
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      prompts.push(turn.prompt)
+      if (turn.delegation) {
+        const mcp = (payload: object) => app.inject({
+          method: "POST", url: new URL(turn.delegation!.url).pathname,
+          headers: { authorization: "Bearer " + turn.delegation!.token, accept: "application/json, text/event-stream" },
+          payload,
+        })
+        listings.push((await mcp({ id: 1, jsonrpc: "2.0", method: "tools/list", params: {} })).body)
+        saved = (await mcp({ id: 2, jsonrpc: "2.0", method: "tools/call", params: {
+          name: "update_bot_instructions",
+          arguments: { instructions: "Review release notes weekly.", description: "Writes release notes." },
+        } })).body
+      }
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const turn = async (userId: string) => {
+      const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
+      await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes" })
+      for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+    }
+    await turn(bot.ownerId)
+    assert.match(prompts[0], /update_bot_instructions/)
+    assert.match(listings[0], /"name":"update_bot_instructions"/)
+    assert.doesNotMatch(listings[0], /"name":"delegate_task"/)
+    assert.match(saved, /Saved\./)
+    const taught = await store.getBot(bot.id)
+    assert.equal(taught?.systemPrompt, "Review release notes weekly.")
+    assert.equal(taught?.description, "Writes release notes.")
+
+    await turn("sam")
+    assert.doesNotMatch(prompts[1], /update_bot_instructions/)
+    assert.match(prompts[1], /Review release notes weekly\./)
+    // Another user's chat on a chat-only bot gets no delegation server at all.
+    assert.equal(listings.length, 1)
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

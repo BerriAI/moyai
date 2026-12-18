@@ -10,6 +10,7 @@ const urls = {
   interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
+const botRedirectUrl = "https://moyai.example.test/api/integrations/slack/bots/callback"
 
 test("the Slack credential form requires both secrets for a new app", () => {
   assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
@@ -55,9 +56,9 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.equal(replacesEventsUrl, true)
   assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
   assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
-  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read"])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read", "app_configurations:write", "managed_apps:install"])
   assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write"])
-  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
     bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups"],
@@ -77,7 +78,8 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.equal(updated.settings.socket_mode_enabled, false)
   assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
   assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
-  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["app_configurations:write", "managed_apps:install"])
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
   assert.throws(() => reviewSlackManifest({}), /display_information/)
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
