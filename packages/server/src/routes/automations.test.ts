@@ -39,9 +39,9 @@ describe("automation management", () => {
       payload: { name: "Daily review", prompt: "Review CI", cronExpression: "0 9 * * *", timezone },
     })
     assert.equal((await create("Imaginary/City")).statusCode, 400)
-    const legacy = (await create()).json().automation
-    assert.equal(legacy.timezone, null)
-    assert.equal(scheduler.nextRun(legacy.id), new Date(2026, 5, 1, 9).toISOString())
+    const defaultSchedule = (await create()).json().automation
+    assert.equal(defaultSchedule.timezone, "UTC")
+    assert.equal(scheduler.nextRun(defaultSchedule.id), "2026-06-01T09:00:00.000Z")
     const created = await create("America/New_York")
     assert.equal(created.statusCode, 201)
     const { id } = created.json().automation

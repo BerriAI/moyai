@@ -196,7 +196,7 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id)))
+      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
     }
 
     registerTool("schedule_task", {
