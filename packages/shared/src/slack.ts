@@ -45,7 +45,7 @@ const messageScopes = ["app_mentions:read", "chat:write", "im:history", "channel
 const channelScopes = ["channels:read", "groups:read"] as const
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write"]
+export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write"]
 export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join"] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
@@ -241,7 +241,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!flag <what you expected>` (flag this session for admin review; alias `!feedback`), and " +
   "`!help` (list commands; alias `!commands`). " +
-  "Send `@Moyai sleep` to pause replies in this thread. Mention the bot again to resume. " +
+  "Send `@Moyai sleep` to pause replies in this thread; the bot confirms with a 💤 reaction on that message. Mention the bot again to resume. " +
   "In a thread without a session yet, mentioning the bot with `!model`, `!agent <agent> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +
   "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 

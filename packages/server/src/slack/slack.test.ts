@@ -282,6 +282,7 @@ async function webChat(t: import("node:test").TestContext) {
       return { ok: true, channel: { ...room, id: body.channel, is_member: body.channel !== "C2", is_ext_shared: body.channel === "C4" } }
     }
     if (method === "conversations.members") return { ok: true, members: body.channel === "C3" || !controls.member ? [] : ["U2"] }
+    if (method === "reactions.add") return { ok: true }
     assert.equal(method, "chat.postMessage")
     if (controls.limited) throw new WebAPIRateLimitedError(5)
     posts.push(body)
@@ -3346,10 +3347,15 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
     await workspace.messages.link(installation, code, account, true)
   }
   const controls = { local: true, active: true, member: true, lookup: async () => {} }
+  const reactions: Record<string, unknown>[] = []
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { user?: string }) => {
     if (method === "users.info") {
       await controls.lookup()
       return { ok: true, user: { id: args.user, team_id: controls.local ? "T1" : "T2", deleted: !controls.active } }
+    }
+    if (method === "reactions.add") {
+      reactions.push(args)
+      return { ok: true }
     }
     assert.equal(method, "conversations.members")
     return { ok: true, members: controls.member ? ["U1", "U2", "U3"] : ["U1", "U2"] }
@@ -3358,7 +3364,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
   await send(slackEvent("start", "channel", "U2", { ts: root }))
   const reply = (ts: string, text: string, sender = "U3", type = "app_mention") =>
     slackEvent(text, "channel", sender, { ts, threadTs: root, type })
-  return { ...ctx, installation, root, reply, controls, teammate }
+  return { ...ctx, installation, root, reply, controls, teammate, reactions }
 }
 
 test("a top-level feedback mention still reaches the linked sender's agent", async t => {
@@ -3538,8 +3544,10 @@ test("only the owner can grant steering, and a grant never transfers the session
 })
 
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
-  const { starts, send, reply } = await sharedThread(t)
+  const { starts, send, reply, reactions } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)
+  // The only acknowledgement is a zzz reaction on the sleep message itself.
+  assert.deepEqual(reactions, [{ channel: "C1", timestamp: "1700.101", name: "zzz" }])
   assert.equal(await send(reply("1700.102", "status update", "U2", "message")), undefined)
   assert.equal(await send(reply("1700.103", "!help", "U3", "message")), undefined)
   assert.equal(await send(reply("1700.104", "/wake", "U2", "message")), undefined)
@@ -3731,9 +3739,11 @@ test("a bare Moyai tag resumes replies without a separate command", async t => {
 })
 
 test("only authorized mentions change sleep state and older deliveries cannot override them", async t => {
-  const { starts, send, reply, workspace, installation, controls } = await sharedThread(t)
+  const { starts, send, reply, workspace, installation, controls, reactions } = await sharedThread(t)
   controls.member = false
   assert.match((await send(reply("1700.101", "sleep")))!, /can’t steer/)
+  // A refused sleep gets no zzz reaction.
+  assert.equal(reactions.length, 0)
   controls.member = true
   await send(reply("1700.103", "continue", "U2"))
   await send(reply("1700.102", "sleep"))
@@ -3741,6 +3751,7 @@ test("only authorized mentions change sleep state and older deliveries cannot ov
   assert.equal(starts.length, 3)
 
   await send(reply("1700.105", "sleep"))
+  assert.deepEqual(reactions.map(reaction => reaction.timestamp), ["1700.102", "1700.105"])
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   assert.match((await send(reply("1700.106", "continue")))!, /can’t steer/)
   await send(reply("1700.107", "still quiet", "U2", "message"))
