@@ -1390,6 +1390,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     if (withSkill) assert.equal(selection?.loginRevision, revision)
     const input = {
       sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true,
+      initiator: { source: fromSlack ? "slack" as const : "web" as const, userId },
       mentions: selection?.mentions, loginRevision: selection?.loginRevision,
     }
     const started = fromSlack
@@ -1542,7 +1543,9 @@ describe("OIDC recovery during a running turn", () => {
       const cookie = await signIn()
       const user = await oidc.identify(cookie)
       const session = await server.orchestrator.createSession({ userId: user.id })
+      Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
       const run = await store.createRun({
+        initiatorUserId: user.id, initiatorSource: "web",
         id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
         harnessId: gemini ? "antigravity" : session.harnessId, modelId: gemini ? "gemini-4-neon" : session.modelId,
         sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,

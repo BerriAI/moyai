@@ -14,6 +14,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
+  initiator?: { source: "web"; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
