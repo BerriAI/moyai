@@ -1,6 +1,13 @@
 import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
 import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
 
+// IANA zone names are plain identifiers, so they can be inlined into the
+// bootstrap SQL below; anything unexpected falls back to UTC.
+function serverTimezone(): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  return /^[A-Za-z0-9_+/-]+$/.test(zone) ? zone : "UTC"
+}
+
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
@@ -480,7 +487,15 @@ CREATE TABLE IF NOT EXISTS session_commands (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
-`ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`,
+// Pre-existing cron automations ran in the server's timezone, so backfill
+// that zone when the column is first added; only new rows default to UTC.
+`DO $tz$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'automations' AND column_name = 'timezone') THEN
+    ALTER TABLE automations ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+    UPDATE automations SET timezone = '${serverTimezone()}';
+  END IF;
+END $tz$`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

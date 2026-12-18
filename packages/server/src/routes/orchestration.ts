@@ -107,8 +107,14 @@ export function registerOrchestration(
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
-    const background = (await store.turnStart(caller.id, run.id))?.background === true
+    const turn = await store.turnStart(caller.id, run.id)
+    const background = turn?.background === true
     const restricted = background || !!caller.botId
+    // A Slack turn steered by a teammate keeps the owner's userId but records
+    // the teammate in source.ownerId. Such turns must not manage the owner's
+    // account-wide automations (mirrors SessionWakes.edit).
+    const turnSource = turn?.source as Record<string, string> | undefined
+    const foreignActor = Boolean(turnSource?.ownerId)
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole)
     const server = new McpServer(
@@ -136,11 +142,19 @@ export function registerOrchestration(
             ...auto,
             nextRunAt: result.nextRuns[auto.id] ?? null,
           })),
-          sessionWakes: result.sessionWakes,
+          // Owner-wide wake prompts reveal other sessions' titles and saved
+          // instructions, so restricted or teammate-steered turns don't get them.
+          ...(restricted || foreignActor ? {} : { sessionWakes: result.sessionWakes }),
         }
       }))
 
-      registerTool("create_automation", {
+      const registerWriteTool = ((...args: unknown[]) => {
+        // Only turns driven by the owner's own account may change automations.
+        if (foreignActor) return undefined
+        return (registerTool as (...a: unknown[]) => unknown)(...args)
+      }) as typeof registerTool
+
+      registerWriteTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
         inputSchema: {
@@ -162,7 +176,7 @@ export function registerOrchestration(
         return { automation, nextRun: automations.nextRun(automation) }
       }))
 
-      registerTool("update_automation", {
+      registerWriteTool("update_automation", {
         title: "Update automation",
         description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
         inputSchema: {
@@ -182,7 +196,7 @@ export function registerOrchestration(
         return { automation }
       }))
 
-      registerTool("delete_automation", {
+      registerWriteTool("delete_automation", {
         title: "Delete automation",
         description: "Delete a standalone automation owned by this user.",
         inputSchema: {
@@ -190,7 +204,7 @@ export function registerOrchestration(
         },
       }, async ({ id }) => scheduled(async () => ({ deleted: await automations.remove(caller.userId, id), id })))
 
-      registerTool("run_automation", {
+      registerWriteTool("run_automation", {
         title: "Run automation now",
         description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works.",
         inputSchema: {

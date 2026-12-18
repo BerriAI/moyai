@@ -36,6 +36,9 @@ describe("automation management", () => {
     assert.deepEqual(scheduleExpressions("0 9 * * 7"), ["0 0 9 * * 0 *"])
     assert.deepEqual(scheduleExpressions("0 9 * * FRI#2"), ["0 0 9 * * 5 *"])
     assert.deepEqual(scheduleExpressions("0 9 1 * 1"), ["0 0 9 * * 1 *", "0 0 9 1 * * *"])
+    // One-time instants are emitted as UTC parts and registered with a UTC
+    // schedule timezone, so the automation timezone cannot shift the moment.
+    assert.deepEqual(scheduleExpressions("2026-01-02T03:04:05Z"), ["5 4 3 2 1 * 2026"])
   })
 
   it("narrows last-day-of-month (L) candidates to days 28-31 instead of scheduling every day", () => {
