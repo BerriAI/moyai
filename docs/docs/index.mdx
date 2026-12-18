@@ -22,7 +22,7 @@ mode: "wide"
   Install LiteLLM Commit for evaluation on an existing Kubernetes cluster:
 
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres
+  curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres
   ```
 
   Full steps are in the [Quickstart](/docs/quickstart). Prompts for coding agents are in [Use with AI agents](/docs/ai-agents).
@@ -80,11 +80,11 @@ LiteLLM Commit is a workspace where your team hands coding tasks to AI agents. Y
 </Columns>
 
 <Note>
-  LiteLLM Commit is also known as Moyai, its earlier name. The Helm chart, container image, Kubernetes names and environment variables still use `moyai`, and some screens still show the old name.
+  The Helm chart, container image, Kubernetes names and environment variables use `moyai`.
 </Note>
 
 export const HeroPanel = () => {
-  const install = "curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.sh | bash -s -- --with-postgres";
+  const install = "curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres";
   const agentPrompt = "Set up LiteLLM Commit for me. Read https://commit.litellm.ai/docs/quickstart.md and https://commit.litellm.ai/docs/reference/install-flags.md. Show me my current kubectl context, run the install with --dry-run first, and only run the real install after I say yes.";
   const tabs = [
     { label: "Install", kind: "terminal", text: install },

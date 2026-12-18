@@ -88,13 +88,13 @@ export const CodeBoxStyle = () => {
 Mention the bot in a channel or send it a DM to start a session. It replies in the thread when it needs input or has a result.
 
 <Note>
-  The bot is named `@Moyai` by default. Examples below use that name.
+  The bot is named `@Commit` by default. Examples below use that name.
 </Note>
 
 ## Start a session
 
 ```text
-@Moyai the checkout page throws on empty carts, find the cause in acme/web and open a draft PR with a fix
+@Commit the checkout page throws on empty carts, find the cause in acme/web and open a draft PR with a fix
 ```
 
 - The first time, follow the private link to sign in and confirm your Slack profile. The bot picks up your latest mention once you link.
@@ -107,12 +107,12 @@ Mention the bot in a channel or send it a DM to start a session. It replies in t
 
 | Command | What it does |
 | --- | --- |
-| `@Moyai /model` | Show the session's agent and model, or pick another from a menu |
-| `@Moyai /model <model-id>` | Use another model from the next turn |
-| `@Moyai /agent <agent> [model-id]` | Switch agent. The thread continues in a linked session. |
-| `@Moyai /profile save <name>` | Save current settings as a profile |
-| `@Moyai /profile` | Search and apply a saved profile |
-| `@Moyai /help` | List commands |
+| `@Commit /model` | Show the session's agent and model, or pick another from a menu |
+| `@Commit /model <model-id>` | Use another model from the next turn |
+| `@Commit /agent <agent> [model-id]` | Switch agent. The thread continues in a linked session. |
+| `@Commit /profile save <name>` | Save current settings as a profile |
+| `@Commit /profile` | Search and apply a saved profile |
+| `@Commit /help` | List commands |
 
 Only the session owner can change the agent or model. Other slash text goes to the agent as a prompt, so `/review` reaches the agent.
 
@@ -123,14 +123,14 @@ Only the session owner can change the agent or model. Other slash text goes to t
 - Change access in one thread:
 
 ```text
-@Moyai allow @teammate
-@Moyai revoke @teammate
+@Commit allow @teammate
+@Commit revoke @teammate
 ```
 
 ## Post elsewhere
 
 ```text
-@Moyai post the summary in #releases
+@Commit post the summary in #releases
 ```
 
 - Only the session owner can do this, in a workspace channel you and the bot both belong to.
@@ -143,7 +143,7 @@ Attach a screenshot and ask for a review, or ask for a demo recording in the thr
 ## Search Slack
 
 ```text
-@Moyai find where we discussed the rate limit change
+@Commit find where we discussed the rate limit change
 ```
 
 | Where you ask | What it can search |

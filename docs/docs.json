@@ -2,7 +2,7 @@
   "theme": "mint",
   "version": 2,
   "name": "LiteLLM Commit",
-  "description": "LiteLLM Commit (also known as Moyai) is a self-hosted platform that runs coding agents like Claude Code, Codex and Hermes in isolated Kubernetes sandboxes behind your LiteLLM gateway.",
+  "description": "LiteLLM Commit is a self-hosted platform that runs coding agents like Claude Code, Codex and Hermes in isolated Kubernetes sandboxes behind your LiteLLM gateway.",
   "colors": {
     "primary": "#203bc1",
     "light": "#a4baff",
@@ -31,7 +31,7 @@
         "label": "Quickstart"
       },
       {
-        "href": "https://github.com/BerriAI/moyai",
+        "href": "https://github.com/BerriAI/commit",
         "type": "github"
       }
     ],
@@ -43,7 +43,7 @@
   },
   "footer": {
     "socials": {
-      "github": "https://github.com/BerriAI/moyai"
+      "github": "https://github.com/BerriAI/commit"
     }
   },
   "search": {
@@ -145,7 +145,7 @@
   },
   "markdown": {
     "instructions": [
-      "LiteLLM Commit was previously named Moyai. The GitHub repository (BerriAI/moyai), the Helm chart, container images and environment variables still use the moyai name.",
+      "The Helm chart, container images, Kubernetes names and environment variables use the moyai name.",
       "Start new installs from the quickstart at /docs/quickstart. Run the install script with --dry-run before changing a cluster, and confirm the kubectl context with the user first.",
       "Model and MCP server access comes from the user's LiteLLM gateway. Fix model access in LiteLLM, not in LiteLLM Commit.",
       "Never write gateway keys or other credentials into files in the user's repository. Use Kubernetes Secrets.",
