@@ -104,7 +104,7 @@ describe("bot customization and delegation", () => {
     const add = async (chat: Session, patch: Partial<Session> = {}) => store.createSession({
       ...chat, id: randomUUID(), isBotChat: false, taskKey: randomUUID(), parentSessionId: chat.id, ...patch,
     })
-    const child = await add(alex)
+    const child = await add(alex, { createdAt: "2025-01-01T00:00:00.000Z" })
     const nested = await add(alex, { parentSessionId: child.id, botId: samBot.id })
     const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
     const regular = await add(alex, { botId: null, taskKey: null, parentSessionId: null })
@@ -138,6 +138,9 @@ describe("bot customization and delegation", () => {
     const page = await activity("?limit=1")
     assert.equal(page.workCount, 4)
     assert.equal(page.work.length, 1)
+    assert.notEqual(page.work[0].id, child.id)
+    await store.updateSession(child.id, { title: "Updated older work" })
+    assert.equal((await activity("?limit=1")).work[0].id, page.work[0].id)
     assert.deepEqual(new Set(page.pendingApprovals.map((item: { id: string }) => item.id)),
       new Set([chatAsk.id, nestedAsk.id, autoAsk.id, delegatedAsk.id]))
     const all = await activity()
