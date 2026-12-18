@@ -72,6 +72,15 @@ console.log(await saveAttachment(process.argv[1], response, new AbortController(
     assert Path(attachment).stat().st_mode & 0o777 == 0o640
     assert run_as_runner(control, "exec", "/bin/cat", attachment, capture_output=True).stdout == b"file"
     checkout = str(Path(restore) / "repo")
+    raw_checkout = os.fsencode(restore) + b"/raw-\xff"
+    run_as_runner("/usr/bin/git", "init", "-q", raw_checkout, umask=0o002)
+    assert os.stat(raw_checkout).st_uid == 1000
+    run_as_runner(control, "exec", "/bin/sh", "-c", """
+set -e
+echo tracked > example-secret.txt
+git -c "safe.directory=$PWD" add example-secret.txt
+git -c "safe.directory=$PWD" -c user.name=Example -c user.email=example@example.test commit -qm initial
+""", cwd=raw_checkout)
     run_as_runner(control, "exec", "/usr/bin/git", "-C", checkout, "remote", "add", "origin", "https://github.com/example/repo.git")
     run_as_runner(control, "exec", "/bin/sh", "-c", """
 set -e
@@ -122,6 +131,7 @@ await assert.rejects(openAttachment(root, "attachment-link"))
 await createWorkspaceBundle(root, [], async bundle => {
   const { stdout } = await exec("tar", ["-tzf", bundle.path])
   assert.doesNotMatch(stdout, /runner-only[/]file/)
+  assert.match(stdout, /example-secret.txt/)
 })
 """, restore)
     uid = Path(checkout) / "filter.uid"

@@ -80,7 +80,9 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
   const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
   if (agentIsolation && !handle) config.push("-c", `safe.directory=${cwd}`)
   const git = (args: string[]) => {
-    const command = isolatedHarness("git", [...config, ...args])
+    const command = agentIsolation && handle
+      ? isolatedHarness("/bin/sh", ["-c", 'exec git -c "safe.directory=$PWD" "$@"', "sh", ...config, ...args])
+      : isolatedHarness("git", [...config, ...args])
     return execFileAsync(command.executable, command.args, options)
   }
   try {
