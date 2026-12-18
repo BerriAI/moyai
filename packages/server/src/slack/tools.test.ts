@@ -139,7 +139,9 @@ async function fixture(
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
     switch (method) {
-      case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: { id: "U2", access_token: "example-manager" } }
+      case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: {
+        id: "U2", access_token: "example-manager", scope: "app_configurations:write,managed_apps:install,app_configurations:read",
+      } }
       case "apps.manifest.create":
         controls.manifests.push(args.manifest)
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
@@ -2340,6 +2342,67 @@ test("older managed Slack installs can still post without the customization scop
   assert.equal(sent[0].icon_url, author.icon_url)
   assert.equal(sent[1].icon_url, undefined)
   assert.equal(sent[1].username, undefined)
+})
+
+test("legacy managed manifest migration preserves Slack settings and only reinstalls once across replicas", async t => {
+  const { store, workspace, sessions } = await fixture(t)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
+  }))
+  const { installation } = (await workspace.current())!
+  const box = new SecretBox(config.sessionSecret)
+  const key = `slack:managed:${installation}:${bot.id}`
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    appId: "A42", signingSecret: "example-bot-signing", name: bot.name, botToken: "example-managed", botUserId: "U42",
+  }))
+  const legacy = {
+    display_information: { name: "Slack-specific name" },
+    oauth_config: { scopes: { bot: ["chat:write", "files:read"] } },
+    settings: { event_subscriptions: {
+      request_url: `https://moyai.example/hooks/slack/bots/${bot.id}`, bot_events: ["app_mention", "message.groups"],
+    } },
+  }
+  const calls: string[] = []
+  let approvalRequired = true
+  const approvalUrl = "https://slack.com/oauth/v2/authorize?team=T1"
+  const previous = WebClient.prototype.apiCall
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
+    if (method === "oauth.v2.access") return previous.call(this, method, args)
+    calls.push(method)
+    if (method === "apps.manifest.export") return { ok: true, manifest: legacy }
+    if (method === "apps.manifest.update") {
+      assert.deepEqual(args.manifest, {
+        ...legacy, oauth_config: { scopes: { bot: ["chat:write", "files:read", "chat:write.customize"] } },
+        settings: { event_subscriptions: {
+          ...legacy.settings.event_subscriptions, request_url: `https://moyai.example/hooks/slack/events?bot=${bot.id}`,
+        } },
+      })
+      return { ok: true, permissions_updated: true }
+    }
+    if (method === "apps.managedInstall" && approvalRequired) {
+      const denied = { ok: false, error: "app_approval_request_eligible", oauth_authorize_url: approvalUrl }
+      throw new WebAPIPlatformError(denied)
+    }
+    return previous.call(this, method, args)
+  })
+  assert.equal((await workspace.managed.status(owner, bot.id)).reauthorize, true)
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth && auth.cookie)
+  const replica = new SlackWorkspace(store, config, sessions)
+  t.after(() => replica.close())
+  const [result] = await Promise.all([
+    workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie),
+    replica.managed.status(owner, bot.id),
+  ])
+  assert.deepEqual(result, { sessionId: chat.id, url: approvalUrl })
+  assert.equal((await workspace.managed.get(installation, bot.id))?.botToken, "example-managed")
+  approvalRequired = false
+  assert.deepEqual(await workspace.managed.start(owner, bot.id, chat.id), { name: bot.name, appId: "A42" })
+  assert.equal((await replica.managed.status(owner, bot.id)).reauthorize, false)
+  assert.deepEqual(calls, ["apps.manifest.export", "apps.manifest.update", "apps.managedInstall", "apps.managedInstall", "auth.test"])
 })
 
 test("managed bot installation and signed mentions keep public threads separate from private chat", async t => {

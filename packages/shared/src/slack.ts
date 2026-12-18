@@ -2,7 +2,8 @@ import { z } from "zod"
 import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
-export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
+export const slackManifestReadScope = "app_configurations:read"
+export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 /** The redirect URL bot installs use, derived from the workspace app's admin redirect URL. */
 export function slackBotRedirectUrl(redirectUrl: string) {
   return redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
@@ -11,6 +12,14 @@ export const slackBotScopes = ["app_mentions:read", "chat:write", "im:history", 
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, "channels:read", "groups:read", "files:read", "files:write", "reactions:write"]
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"]
+export const slackCustomizeScope = "chat:write.customize"
+export const slackManagedBotScopes = ["app_mentions:read", "chat:write", "channels:read", "groups:read", slackCustomizeScope] as const
+export const slackManagedBotEvents = ["app_mention"] as const
+export const slackEventsPath = "/hooks/slack/events"
+
+export function slackManagedEventsUrl(publicUrl: string, botId: string) {
+  return `${publicUrl}${slackEventsPath}?bot=${encodeURIComponent(botId)}`
+}
 const strings = z.array(z.string()).default([])
 
 // Only inspect the fields Moyai uses. Preserve other app features and permissions on export.

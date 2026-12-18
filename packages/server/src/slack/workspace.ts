@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, slackBotScopes, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
@@ -205,7 +205,7 @@ async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send:
     return await send(author)
   } catch (error) {
     if (!author || !(error instanceof WebAPIPlatformError)
-      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== "chat:write.customize") throw error
+      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== slackCustomizeScope) throw error
     return send()
   }
 }
@@ -371,7 +371,7 @@ export class SlackWorkspace {
     this.box = new SecretBox(config.sessionSecret)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.managed = new ManagedApps(store, this.box, this, this.publicUrl, this.sessionSecret)
-    this.eventsUrl = `${this.publicUrl}/hooks/slack/events`
+    this.eventsUrl = `${this.publicUrl}${slackEventsPath}`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)

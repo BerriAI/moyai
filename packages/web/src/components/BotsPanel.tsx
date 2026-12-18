@@ -314,7 +314,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   }, [botId, retry, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
   React.useEffect(() => {
     // Authorization happens in another tab; pick up the result when the user comes back.
-    if (!status?.available || status.name) return
+    if (!status?.available || (status.name && !status.reauthorize)) return
     let active = true
     const refresh = () => void api.botSlack(botId).then(result => { if (active) setStatus(result) }).catch(() => {})
     window.addEventListener("focus", refresh)
@@ -331,7 +331,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
         if (popup) popup.opener = null
         else window.location.assign(result.url)
       }
-      else setStatus({ ...status, ...result })
+      else setStatus({ ...status, ...result, reauthorize: false })
     } catch (e) { setError(errorMessage(e)) }
     finally { setBusy(false) }
   }
@@ -340,6 +340,9 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
     {!status && !error ? <p className="management-muted" role="status">Checking Slack connection…</p>
       : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
         <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
+        {owner && status.reauthorize && <Button variant="outline" disabled={busy} onClick={() => void add()}>
+          <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
+        </Button>}
         {owner && status.appId && <div data-bot-color={bot.avatarColor}>
           <p>Slack requires you to upload the app icon. Download this bot’s avatar and upload it under Display Information in <a
             href={`https://api.slack.com/apps/${encodeURIComponent(status.appId)}/general`}
@@ -354,7 +357,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
         : <><strong>Not connected</strong>
           {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
             : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy} onClick={() => void add()}>
-              <Slack />{busy ? "Connecting…" : "Connect Slack"}</Button></div>
+              <Slack />{busy ? "Connecting…" : status.reauthorize ? "Reauthorize in Slack" : "Connect Slack"}</Button></div>
               : <p>Only the owner can connect this bot to Slack.</p>}</>)}
   </div>
 }
