@@ -103,7 +103,7 @@ export function registerSettingsRoutes(
       const input = DisabledHarnessesInput.parse(request.body)
       const disabled = new Set(input.disabledHarnessIds)
       if (disabled.size >= DEFAULT_HARNESSES.length) {
-        return reply.code(400).send({ error: "At least one agent harness must stay enabled." })
+        return reply.code(400).send({ error: "At least one harness must stay enabled." })
       }
       await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
       return harnessesView(disabled)

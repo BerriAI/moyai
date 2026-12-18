@@ -283,7 +283,7 @@ export class SlackSteering {
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
-        : "Only the session owner can change the agent or model."
+        : "Only the session owner can change the harness or model."
     }
     if (!owner || !isOwner(thread.owner, owner)) {
       if (!isMention) return

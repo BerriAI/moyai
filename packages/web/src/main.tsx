@@ -578,14 +578,14 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice(`Using ${modelId} from the next turn.`)
       return
     }
-    if (!harnesses.length) throw new Error("The agent list is unavailable. Wait for it to load or reload the page.")
+    if (!harnesses.length) throw new Error("The harness list is unavailable. Wait for it to load or reload the page.")
     const available = harnesses.map(h => h.id).join(", ")
     if (!command.harnessId) {
-      setFeedbackNotice(`${current} Available agents: ${available}.`)
+      setFeedbackNotice(`${current} Available harnesses: ${available}.`)
       return
     }
     const target = findHarness(harnesses, command.harnessId)
-    if (!target) throw new Error(`Unknown agent “${command.harnessId}”. Available agents: ${available}.`)
+    if (!target) throw new Error(`Unknown harness “${command.harnessId}”. Available harnesses: ${available}.`)
     const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
     if (!activeSessionId) {
       setSelectedHarness(target.id)
@@ -598,7 +598,7 @@ function App({ account, onAccountChange }: {
         setSelectedModel(modelId)
         setFeedbackNotice(`Already running ${target.name}; using ${modelId} from the next turn.`)
       } else {
-        setFeedbackNotice(`${current} Pick a different agent to switch: ${available}.`)
+        setFeedbackNotice(`${current} Pick a different harness to switch: ${available}.`)
       }
       return
     }

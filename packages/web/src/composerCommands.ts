@@ -25,8 +25,8 @@ export function findHarness<H extends { id: string; slug: string; name: string }
 
 export const composerCommandHelp = [
   "Composer commands (prefix with ! or /):",
-  "!model — show the session’s agent and model · !model <model-id> — use another model from the next turn",
-  "!agent — show the agent and the alternatives · !agent <agent> [model-id] — switch the coding agent (alias !harness)",
+  "!model — show the session’s harness and model · !model <model-id> — use another model from the next turn",
+  "!harness — show the current harness and alternatives · !harness <harness> [model-id] — switch harnesses",
   "!flag <what you expected> — flag this session for admin review",
   "!profile, !allow and !revoke manage Slack threads — send them in a Slack thread instead.",
 ].join("\n")
