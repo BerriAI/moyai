@@ -484,7 +484,9 @@ describe("bot child sessions", () => {
 
 describe("session scheduling tools", () => {
   for (const kind of ["chat", "bot", "child"]) {
-    it(`resumes the same ${kind} once after a busy period with no interactive grants`, async t => {
+    // A timer wake in the owner's own chat keeps the chat's interactive grants;
+    // a child session's wake stays restricted.
+    it(`resumes the same ${kind} once after a busy period with the originating chat's grants`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
       t.after(close)
       const call = toolCaller(app, config)
@@ -537,8 +539,8 @@ describe("session scheduling tools", () => {
       assert.equal(turns[0].sessionId, session.id)
       assert.ok(turns[0].prompt.includes(prompt))
       if (kind === "bot") assert.ok(turns[0].prompt.includes("Look for regressions."))
-      assert.equal(turns[0].sessionLookup, undefined)
-      assert.equal(turns[0].computerKey, undefined)
+      assert.equal(turns[0].sessionLookup !== undefined, kind !== "child")
+      assert.equal(turns[0].computerKey !== undefined, kind !== "child")
       const wakeRun = turns[0].runId
       assert.equal((await call(wakeRun, undefined, "get_session", { sessionId: other.id })).result?.isError, true)
       const child = parseJson((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).result)

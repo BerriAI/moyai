@@ -611,6 +611,54 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await call(initial, "files-read")).statusCode, 403)
   })
 
+  it("gives a scheduled wake the personal session's interactive tools", async t => {
+    const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
+    const { store, orchestrator, close } = await createServer({ config, sandboxes })
+    const login = new GatewayLogin(config, store)
+    const turns: Array<RunnerTurnRequest & { finish: () => void }> = []
+    t.after(async () => {
+      for (const turn of turns) turn.finish()
+      await close()
+    })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn: RunnerTurnRequest = JSON.parse(String(init.body))
+      await new Promise<void>(finish => turns.push({ ...turn, finish }))
+      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+    })
+    const flow = await login.begin()
+    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+    const { id: userId } = await login.identify(cookie)
+    const next = async (count: number) => {
+      for (let i = 0; i < 400 && turns.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal(turns.length, count)
+      return turns[count - 1]
+    }
+    const session = await orchestrator.createSession({ userId })
+    const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true })
+    const first = await next(1)
+    const wake = await orchestrator.wakes.schedule(
+      (await store.getSession(session.id))!, (await store.getRun(run.id))!, "Check again", { delaySeconds: 60 })
+    assert.ok(wake.dueAt)
+    first.finish()
+    for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    await orchestrator.wakes.tick(new Date(wake.dueAt))
+    const resumed = await next(2)
+    assert.notEqual(resumed.runId, first.runId)
+    assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+    assert.ok(resumed.gatewayMcpToken)
+    assert.ok(resumed.gatewayImageToken)
+    assert.ok(resumed.gatewayScriptToken)
+    assert.ok(resumed.skills?.token)
+    assert.ok(resumed.computerKey)
+    assert.ok(resumed.sessionLookup)
+    resumed.finish()
+  })
+
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
     const memory = new MemoryStore()
     const login = new GatewayLogin(config, memory)

@@ -34,7 +34,20 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
   const settings = box.open<SlackSettings>(key, await store.getGatewayGrant(key))
   if (!settings?.botToken) return
   if (!managedBotId && settings.botUserId !== botUserId) return
+  // The owner's current tool consent for this destination, so a scheduled wake can
+  // carry the same access as a live turn here. Execution re-verifies the profile.
+  const senderKey = `slack:sender:${settings.installation}:${senderId}`
+  const link = box.open<{
+    linkId?: string
+    account?: { userId: string; teamId: string | null }
+    allowTools?: boolean
+    allowChannelTools?: boolean
+  }>(senderKey, await store.getGatewayGrant(senderKey))
+  const ownerTools = link?.linkId === linkId && link.account?.userId === parent.userId
+    && link.account.teamId === parent.teamId
+    && Boolean(channel.startsWith("D") ? link.allowTools : link.allowChannelTools)
   return {
+    ownerTools,
     message: { text: scheduled ?? "Continue after the delegated task result.", source },
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
       installation: settings.installation, target: { channel, threadTs, senderId },
