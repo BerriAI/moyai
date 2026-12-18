@@ -2735,7 +2735,7 @@ export class SessionOrchestrator {
         throw Object.assign(new Error(activity.reason ?? "Cannot release sandbox while work is active"), { statusCode: 409 })
       }
       if (activity.needsRestore) {
-        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching agents.")
+        if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching harnesses.")
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
               current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
@@ -2805,12 +2805,12 @@ export class SessionOrchestrator {
           }),
         } satisfies RequestInit & { dispatcher: Agent }
         const res = await fetch(`${endpoint}/checkpoint`, options).catch(err => {
-          if (fork) throw new Error("Could not switch agents: the runner did not complete the workspace checkpoint.", { cause: err })
+          if (fork) throw new Error("Could not switch harnesses: the runner did not complete the workspace checkpoint.", { cause: err })
           throw err
         })
         if (!res.ok) {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
-          throw new Error(fork ? `Could not switch agents: ${detail}` : detail)
+          throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
         moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
           harness: harness.id,
@@ -2970,7 +2970,7 @@ export class SessionOrchestrator {
       }
       await store.copyTranscript(current, linked.id, transcriptKinds, sourceHarnessName)
       await store.appendEvent(linked.id, null, "status", {
-        message: `Switched agent from ${sourceHarnessName} to ${targetHarnessName}`,
+        message: `Switched harness from ${sourceHarnessName} to ${targetHarnessName}`,
       })
       await store.appendEvent(source.id, null, "harness_switched", {
         linkedSessionId: linked.id,
@@ -2984,7 +2984,7 @@ export class SessionOrchestrator {
       if (existing?.linkedFromSessionId !== source.id) return
       if (existing.userId === linked.userId && existing.harnessId === linked.harnessId && existing.modelId === linked.modelId &&
           existing.blueprintId === linked.blueprintId) return existing
-      throw taskError(409, "This session already switched agents. Continue from the linked session.")
+      throw taskError(409, "This session already switched harnesses. Continue from the linked session.")
     }
     if (source.sandboxId) {
       const existing = await existingSwitch(this.store)
@@ -2998,7 +2998,7 @@ export class SessionOrchestrator {
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-          throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+          throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
         }
         await publish(store, current, current.latestCheckpointKey)
       }
@@ -3108,7 +3108,7 @@ export class SessionOrchestrator {
         case "error":
         case "harness_switched":
           if (text) entries.push(text + "\n")
-          else if (kind === "harness_switched") entries.push("Agent switched\n")
+          else if (kind === "harness_switched") entries.push("Harness switched\n")
           break
       }
     }
