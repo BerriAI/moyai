@@ -462,6 +462,7 @@ describe("bot customization and delegation", () => {
     t.after(close)
     // Whitespace-only saved instructions must read as "no instructions" to the tool.
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0, systemPrompt: "  \n" } })).json().bot
+    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { visibility: "organization" } })).statusCode, 200)
     const long = "Review release notes weekly. Lead with breaking changes.".padEnd(30_000, " Flag renamed packages.")
     const prompts: string[] = []
     const listings: string[] = []
