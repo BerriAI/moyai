@@ -33,7 +33,7 @@ import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
-import { prepareInputs, type ReadCapture } from "./attachments.js"
+import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
@@ -99,11 +99,13 @@ function collectTurnSecrets(req: {
   gatewayApiKey?: string
   gatewayMcpToken?: string
   gatewayImageToken?: string
+  gatewayScriptToken?: string
   skills?: { token: string }
   computerKey?: string
   steeringKey?: string
   slackToken?: string
   delegation?: { token?: string }
+  uploadToken?: string
   sessionLookup?: { token?: string }
   credentialAccess?: { token: string }
   orchestration?: { token?: string }
@@ -119,12 +121,14 @@ function collectTurnSecrets(req: {
   if (req.workloadIdentity) secrets.push(req.workloadIdentity.capability)
   if (req.gatewayMcpToken) secrets.push(req.gatewayMcpToken)
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
+  if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
   if (req.skills) secrets.push(req.skills.token)
   if (req.credentialAccess) secrets.push(req.credentialAccess.token)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
+  if (req.uploadToken) secrets.push(req.uploadToken)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
@@ -206,7 +210,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const decisions = new Map<string, boolean>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
-  let preparedMcp: { binding: AttachBinding; slackToken: string; files: ReturnType<typeof attachments.begin>;
+  let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
     attached: Promise<{ attached: boolean; servers: string[] }>;
     expiry: ReturnType<typeof setTimeout>; cancel: AbortController } | undefined
   const matchesAttach = (a: AttachBinding, b: AttachBinding) =>
@@ -306,20 +310,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         (state.sessionId !== null && state.sessionId !== body.sessionId) || state.writerEpoch > body.writerEpoch) {
       return { attached: false, servers: [] }
     }
-    if (typeof body.slackToken !== "string" || !body.slackToken) {
+    const slackToken = typeof body.slackToken === "string" && body.slackToken ? body.slackToken : undefined
+    const gatewayMcpToken = typeof body.gatewayMcpToken === "string" && body.gatewayMcpToken ? body.gatewayMcpToken : undefined
+    if (body.slackToken !== undefined && !slackToken) {
       return reply.status(400).send({ error: "Invalid Slack grant" })
     }
-    const slack = slackServer(body.slackToken)
-    if (!slack) return { attached: false, servers: [] }
+    if (!slackToken && !gatewayMcpToken) {
+      return reply.status(400).send({ error: "Invalid MCP attach grants" })
+    }
+    const slack = slackToken ? slackServer(slackToken) : undefined
+    if (slackToken && !slack) return { attached: false, servers: [] }
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     const cancel = new AbortController()
-    const files = attachments.begin(slack, cancel.signal)
+    const files = slack ? attachments.begin(slack, cancel.signal) : undefined
     const pending = {
-      binding, slackToken: body.slackToken, files, cancel,
+      binding, slackToken, files, cancel,
       attached: bridge.earlyAttachPreparedMcp({
         ...binding,
         gatewayBaseUrl: body.gatewayBaseUrl,
-        gatewayMcpToken: typeof body.gatewayMcpToken === "string" ? body.gatewayMcpToken : undefined,
+        gatewayMcpToken,
         slack, slackFiles: files,
       }),
       expiry: setTimeout(() => { void dropPreparedMcp(pending) }, 30_000).unref(),
@@ -662,6 +671,12 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
+  app.post("/turns/:runId/approvals/:approvalId/acknowledge-expiry", async (request, reply) => {
+    const { runId, approvalId } = request.params as { runId: string; approvalId: string }
+    if (turn?.runId !== runId || !turn.acknowledgeApprovalExpiry(approvalId)) return reply.code(404).send()
+    return reply.code(204).send()
+  })
+
   app.get("/turns/:runId/events", async (request, reply) => {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
@@ -735,7 +750,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     decisions.clear()
     const stream = new TurnStream(parsed.runId, parsed.sessionId, parsed.writerEpoch)
     const slack = slackServer(parsed.slackToken)
-    const prepare = prepareInputs(wsRoot, controller.signal, slack && slackInputs(slack))
+    const readInput = parsed.uploadToken ? uploadReader(parsed.uploadToken) : slack && slackInputs(slack)
+    const prepare = prepareInputs(wsRoot, controller.signal, readInput)
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
     }, prepare)
@@ -754,6 +770,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.hijack()
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
+    const missingUploadServer = parsed.uploadToken && !readInput
+    delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     const emit = (event: RunnerStreamEvent) => {
       if (event.type === "complete" || event.type === "error") terminal = event
@@ -864,8 +882,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
+          if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
           const inputs = parsed.inputFiles ? await prepare(prepared?.prompt ?? parsed.prompt, parsed.inputFiles) : undefined
           const turn = { ...parsed, ...prepared, ...inputs, skills: undefined, computer: local, additionalServers, steering: input,
+            onApprovalExpiry: stream.trackApprovalExpiry.bind(stream),
             ...(workspaceLost ? { nativeSessionId: null } : {}) }
           if (preparingResume) await preparingResume
           await withRedactedSecrets(tokens, () =>

@@ -3,12 +3,14 @@ import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 
 export interface TaskRequest {
+  uploads?: string[]
   userId: string
   teamId?: string | null
   parentSessionId?: string
   parentRunId?: string
   bot?: Bot
   automation?: Automation
+  automationAttempt?: number
   prompt: string
   userAuthored?: boolean
   operationKey?: string
@@ -80,7 +82,9 @@ export function taskKey(input: TaskRequest) {
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex")
 }
 
-export async function admitTask(store: Store, input: TaskRequest) {
+export type TaskAdmission = "admitted" | "concurrency" | "rejected"
+
+export async function admitTask(store: Store, input: TaskRequest): Promise<TaskAdmission> {
   const { bot, automation, parentSessionId, parentRunId } = input
   if (parentSessionId) {
     const parent = await store.getSession(parentSessionId, "update")
@@ -107,16 +111,16 @@ export async function admitTask(store: Store, input: TaskRequest) {
   }
   if (automation) {
     const current = await store.getAutomation(automation.id)
-    if (!current || current.ownerId !== input.userId || current.updatedAt !== automation.updatedAt) return false
-    if (input.scheduled && (!current.enabled || current.triggerType !== "cron")) return false
-    if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return false
+    if (!current || current.ownerId !== input.userId || current.updatedAt !== automation.updatedAt) return "rejected"
+    if (input.scheduled && (!current.enabled || current.triggerType !== "cron")) return "rejected"
+    if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return "concurrency"
   }
   if (bot) {
     const current = await store.getBot(bot.id)
     if (!current?.enabled || current.updatedAt !== bot.updatedAt) throw taskError(409, "Bot settings changed. Reopen the bot and try again.")
-    if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return false
+    if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return "concurrency"
   }
-  return true
+  return "admitted"
 }
 
 export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {

@@ -19,6 +19,7 @@ export interface SlackBinding {
   userId: string
   teamId: string | null
   loginRevision?: string
+  senderRevision?: string
   linkId: string
 }
 
@@ -46,11 +47,22 @@ type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
 // A Slack Connect channel can have a local context_team_id. Require affirmative
 // evidence that both rooms are local before crossing a conversation boundary.
-function localRoom(room: Room, workspace: string) {
+export function localRoom(room: Room, workspace: string) {
   return room.context_team_id === workspace && room.is_archived === false && typeof room.is_private === "boolean"
     && room.is_shared === false && room.is_ext_shared === false && !room.is_org_shared && !room.is_global_shared
     && !room.is_pending_ext_shared && !room.pending_shared?.length && !room.pending_connected_team_ids?.length
     && !room.shared_team_ids?.some(team => team !== workspace) && !room.connected_team_ids?.length
+}
+
+export async function memberRoom(bot: WebClient, channel: string, senders: [string, ...string[]], publicWorkspace?: string) {
+  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
+  const info = await bot.conversations.info({ channel })
+  const room = info.channel
+  if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
+    || !(room.is_channel || room.is_group)) throw denied()
+  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw denied()
+  await checkMembership(bot, channel, ...senders)
+  return room
 }
 
 async function personalChat(store: Store, session: Session) {
@@ -156,7 +168,7 @@ export class SlackToolAccess {
 
   async validate({ refreshAudience = false } = {}) {
     const { sessionId, writerEpoch, sandboxId } = this.grant
-    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision } = this.binding
+    const { installation, userId, teamId, botUserId, workspaceId, senderId, linkId, loginRevision, senderRevision } = this.binding
     const [run, session, current] = await Promise.all([
       this.store.getRun(this.runId), this.store.getSession(sessionId), this.workspace.current(),
     ])
@@ -167,7 +179,9 @@ export class SlackToolAccess {
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
     const profile = await this.workspace.messages.linkedSender(installation, session, senderId)
-    if (!profile || profile.linkId !== linkId || profile.loginRevision !== loginRevision) throw denied()
+    if (!profile || profile.linkId !== linkId || (senderRevision === undefined
+      ? profile.loginRevision !== loginRevision
+      : profile.senderRevision !== senderRevision)) throw denied()
     if (this.fromSlack && this.origin && !this.origin.channel.startsWith("D")) {
       const speakers = await this.workspace.steering.participants(this.runId)
       if (this.grant.participant) speakers.push(this.grant.participant)
@@ -189,15 +203,8 @@ export class SlackToolAccess {
     return { bot: await this.workspace.botClient(this.binding.installation) }
   }
 
-  private async memberRoom(bot: WebClient, channel: string, publicOnly = false) {
-    if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
-    const info = await bot.conversations.info({ channel })
-    const room = info.channel
-    if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
-      || !(room.is_channel || room.is_group)) throw denied()
-    if (publicOnly && (!localRoom(room, this.binding.workspaceId) || !room.is_channel || room.is_group || room.is_private)) throw denied()
-    await checkMembership(bot, channel, ...this.requesterIds)
-    return room
+  private memberRoom(bot: WebClient, channel: string, publicOnly = false) {
+    return memberRoom(bot, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
   }
 
   private async sourceRoom(bot: WebClient, target?: string) {
@@ -244,6 +251,30 @@ export class SlackToolAccess {
     await this.memberRoom(bot, channel, Boolean(source))
     await this.validate()
     return bot
+  }
+
+  /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
+  async findUsers(query: string, cursor?: string) {
+    const { bot } = await this.clients()
+    const needle = query.toLowerCase()
+    const members = []
+    let next = cursor
+    // Scan ahead through non-matching directory pages, and return every match
+    // on a scanned page: a capped result would hide people the cursor skips.
+    for (let scanned = 0; scanned < 10; scanned++) {
+      const page = await bot.users.list({ limit: 200, cursor: next })
+      if (!page.ok) throw new WorkspaceError("Couldn’t read the Slack directory.")
+      for (const user of page.members ?? []) {
+        if (!user.id || user.deleted || (user.team_id && user.team_id !== this.binding.workspaceId)) continue
+        const names = [user.profile?.display_name, user.real_name, user.name].filter((name): name is string => Boolean(name))
+        if (!names.some(name => name.toLowerCase().includes(needle))) continue
+        members.push({ id: user.id, name: names[0], ...(user.is_bot ? { bot: true } : {}) })
+      }
+      next = page.response_metadata?.next_cursor || undefined
+      if (!next || members.length) break
+    }
+    await this.validate()
+    return { members, nextCursor: next }
   }
 
   // A live correction reuses the turn grant but moves the history boundary.

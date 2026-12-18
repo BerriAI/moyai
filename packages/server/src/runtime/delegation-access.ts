@@ -6,7 +6,7 @@ const localSecret = randomBytes(32)
 
 // The server checks that this exact run is active on every request. The runner
 // never receives a user cookie or a credential for the general sessions API.
-function runScopedAccess(config: AppConfig, kind: "credentials" | "delegation" | "session-lookup" | "orchestration", runId: string) {
+function runScopedAccess(config: AppConfig, kind: "credentials" | "delegation" | "session-lookup" | "orchestration" | "uploads", runId: string) {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
   const token = createHmac("sha256", secret).update(`moyai-${kind}-v1:${runId}`).digest("base64url")
   const url = new URL(`/api/internal/${kind}/${encodeURIComponent(runId)}`, config.internalUrl).toString()
@@ -26,6 +26,14 @@ export function credentialAccess(config: AppConfig, runId: string) {
 
 export function validCredentialAccess(config: AppConfig, runId: string, authorization?: string) {
   return validToken(credentialAccess(config, runId).token, authorization)
+}
+
+export function uploadToken(config: AppConfig, runId: string) {
+  return runScopedAccess(config, "uploads", runId).token
+}
+
+export function validUploadAccess(config: AppConfig, runId: string, authorization?: string) {
+  return validToken(uploadToken(config, runId), authorization)
 }
 
 export function delegationAccess(config: AppConfig, runId: string) {

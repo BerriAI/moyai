@@ -3,25 +3,43 @@ import { Slack } from "lucide-react"
 import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand } from "../brand"
+import { clearSlackReturn } from "../routing"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
-const storageKey = "moyai-slack-profile-link"
+export function SlackSignIn({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
+  const [confirmed, setConfirmed] = React.useState<"resuming" | "signed_in">()
+  const [error, setError] = React.useState("")
 
-export function readSlackProfileLink() {
-  const token = new URLSearchParams(location.hash.slice(1)).get("slack_profile_link")
-  try {
-    if (!token) return sessionStorage.getItem(storageKey)
-    sessionStorage.setItem(storageKey, token)
-  } catch {
-    // This tab may not have browser storage.
+  React.useEffect(() => {
+    void api.confirmSlackSignIn(token).then(({ resuming }) => {
+      clearSlackReturn()
+      setConfirmed(resuming ? "resuming" : "signed_in")
+    }).catch(error => setError(errorMessage(error)))
+  }, [token])
+
+  function dismiss() {
+    clearSlackReturn()
+    onDone()
   }
-  if (token) history.replaceState(history.state, "", location.pathname + location.search)
-  return token
-}
 
-function clearSlackProfileLink() {
-  try { sessionStorage.removeItem(storageKey) } catch {}
+  return <main className="center">
+    <section className="login slack-confirm">
+      <MoyaiBrand />
+      <div className="login-heading">
+        <h1>{confirmed ? "Signed in to Moyai" : "Slack sign-in"}</h1>
+        {account && <p className="muted">{account}</p>}
+      </div>
+      {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed === "resuming"
+        ? "Moyai is picking up your message. Check Slack for a reply."
+        : confirmed
+          ? "Return to Slack and resend your message where you first sent it."
+          : "Checking your Slack connection…"}</p>}
+      <div className="slack-confirm-actions">
+        <Button onClick={dismiss}>Return to Moyai</Button>
+      </div>
+    </section>
+  </main>
 }
 
 function SlackIdentity({ profile }: { profile: SlackProfileLinkPreview }) {
@@ -69,7 +87,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
     setError("")
     try {
       const { resuming } = await api.confirmSlackProfileLink(token, !!allowToolChoice && tools)
-      clearSlackProfileLink()
+      clearSlackReturn()
       setLinked(resuming ? "resuming" : "linked")
     } catch (error) {
       setError(errorMessage(error))
@@ -79,7 +97,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
   }
 
   function dismiss() {
-    clearSlackProfileLink()
+    clearSlackReturn()
     onDone()
   }
 
@@ -89,12 +107,12 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       <h1>{linked ? "Slack profile linked" : "Link Slack profile"}</h1>
       {linked
         ? <p role="status">{linked === "resuming"
-          ? "Moyai is picking up your latest request. Check the Slack thread for a reply."
-          : "Mention Moyai in Slack to start a task. If you sent a command, send it again."}</p>
+          ? "Commit is picking up your latest request. Check the Slack thread for a reply."
+          : "Mention Commit in Slack to start a task. If you sent a command, send it again."}</p>
         : profile
           ? <>
             <SlackIdentity profile={profile} />
-            <p>Link this profile to {account ? <strong>{account}</strong> : "your Moyai account"}?</p>
+            <p>Link this profile to {account ? <strong>{account}</strong> : "your Commit account"}?</p>
             {allowToolChoice && <label className="management-check">
               <input type="checkbox" checked={tools} disabled={busy} onChange={e => setTools(e.target.checked)} />
               Use my tools and skills for my DMs and channel requests
@@ -104,7 +122,7 @@ export function SlackProfileLink({ token, account, allowToolChoice, onDone }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="slack-confirm-actions">
         <Button variant={linked ? "default" : "ghost"} onClick={dismiss} disabled={busy}>
-          {linked ? "Return to Moyai" : "Cancel"}
+          {linked ? "Return to Commit" : "Cancel"}
         </Button>
         {!linked && profile && <Button onClick={() => void link()} disabled={busy}>{busy ? "Linking…" : "Link profile"}</Button>}
       </div>
