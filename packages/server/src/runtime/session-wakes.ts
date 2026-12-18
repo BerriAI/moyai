@@ -34,7 +34,7 @@ export type SessionWake = {
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
 }
-export type WakeQuery = { sessionId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
+export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
 function nextTime(expression: string, timezone: string, now: Date) {
   if (expression.split(/\s+/).length !== 5) throw new Error("Use a five-field cron expression.")

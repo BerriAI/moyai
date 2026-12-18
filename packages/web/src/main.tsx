@@ -77,7 +77,6 @@ function App({ account, onAccountChange }: {
   }
   if (route.tab === "settings") lastSettingsSection.current = route.section
   if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
-  const [automationTrigger, setAutomationTrigger] = React.useState<"slack" | "webhook" | undefined>()
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
@@ -99,6 +98,7 @@ function App({ account, onAccountChange }: {
     sessionId: string | null
     skill: SkillRef
   } | null>(null)
+  const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   const activeSessionIdRef = React.useRef(activeSessionId)
   const creationGeneration = React.useRef(0)
@@ -117,6 +117,7 @@ function App({ account, onAccountChange }: {
     } else {
       setPendingSkillState(null)
     }
+    setApprovalTarget(current => route.tab === "sessions" && route.sessionId === current?.sessionId ? current : undefined)
     setMobileOpen(false)
   }, [route])
   const pendingSkill = route.tab === "sessions" && pendingSkillState && pendingSkillState.sessionId === activeSessionId
@@ -124,7 +125,9 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
-  const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef }) => {
+  const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
+    setApprovalTarget(next.tab === "sessions" && options?.approvalId
+      ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
     if (next.tab === "sessions") {
       setRetainedSessionId(next.sessionId)
       setPendingSkillState(options?.pendingSkill ? { sessionId: next.sessionId, skill: options.pendingSkill } : null)
@@ -136,7 +139,7 @@ function App({ account, onAccountChange }: {
   }, [navigateRoute])
   const navigateSession = React.useCallback((
     id: string | null,
-    options?: { replace?: boolean; pendingSkill?: SkillRef },
+    options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string },
   ) => {
     if (options?.replace && routeRef.current.tab !== "sessions") {
       setRetainedSessionId(id)
@@ -165,7 +168,7 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread } = useSlackThread(
+  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
   )
   // A session refresh started before a decision may still list it as pending.
@@ -762,6 +765,7 @@ function App({ account, onAccountChange }: {
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
             key={activeSessionId}
+            slackDestination={slackDestination}
             session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
             sessions={sessions}
             timeline={timeline}
@@ -779,9 +783,10 @@ function App({ account, onAccountChange }: {
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
-            onSelectSession={(id) => { navigateSession(id); void refreshSessions().catch(() => {}) }}
+            onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
             pendingSkill={pendingSkill}
+            initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
@@ -913,9 +918,7 @@ function App({ account, onAccountChange }: {
                 navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
               }
             }}
-            initialTrigger={automationTrigger}
-            onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
-            onNavigateIntegrations={() => selectTab("integrations")}
+            onStartChat={() => navigateSession(null)}
             onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
@@ -934,7 +937,6 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            onCreateAutomation={(provider) => { setAutomationTrigger(provider); selectTab("automations") }}
           />
         )}
         {route.tab === "settings" && account && (

@@ -45,6 +45,8 @@ import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
+import { AutomationService } from "./runtime/automation-service.js"
+import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -261,7 +263,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerUploads(app, config, store)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
@@ -269,13 +271,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator, automationService)
   registerSessionLookup(app, config, store)
-  registerAutomationRoutes(app, config, store, scheduler)
-  registerA2ARoutes(app, config, store, orchestrator)
+  registerAutomationRoutes(app, config, store, scheduler, automationService)
+  registerPlatformToolCatalogRoutes(app, config)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
-  registerSlackRoutes(app, config, slack)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
       registerSlackTools(app, tools, connectorFlow)

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -81,6 +82,7 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+export const BotVisibility = z.enum(["private", "team", "organization"])
 
 export const BotSchema = z.object({
   id: z.string(),
@@ -89,6 +91,7 @@ export const BotSchema = z.object({
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
+  visibility: BotVisibility.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
@@ -100,6 +103,30 @@ export const BotSchema = z.object({
 })
 export type Bot = z.infer<typeof BotSchema>
 
+export const AutomationRunStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "auth_required",
+  "skipped_concurrency",
+])
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
+
+export const AutomationTriggerFilterSchema = z.object({
+  channelId: z.string().trim().min(1).optional(),
+  eventType: z.string().trim().min(1).optional(),
+  textContains: z.string().trim().min(1).optional(),
+})
+export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
+export interface BotActivity {
+  work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
+    status: RunStatus | "not_started"
+  }>
+  workCount: number
+  pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
+}
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -107,14 +134,40 @@ export const AutomationSchema = z.object({
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
+  timezone: z.string().trim().min(1).default("UTC"),
   webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
+  webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().nullable().default(null),
+  lastRunSessionId: z.string().nullable().default(null),
+  lastRunStatus: AutomationRunStatusSchema.nullable().default(null),
+  lastRunError: z.string().nullable().default(null),
+  lastStartError: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+export const LiveSessionWakeSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  prompt: z.string(),
+  dueAt: z.string().nullable(),
+  cron: z.string().optional(),
+  timezone: z.string().optional(),
+  watch: z.object({
+    repository: z.string(),
+    prNumber: z.number().int().positive(),
+    event: z.enum(["pr_comment", "ci_completed"]),
+    checkName: z.string().optional(),
+    once: z.boolean().optional(),
+  }).optional(),
+  destination: z.enum(["slack", "session"]),
+})
+export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>

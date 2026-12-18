@@ -1,6 +1,6 @@
 import React from "react"
 import { ExternalLink, Slack, RefreshCw } from "lucide-react"
-import { managerCallback, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
+import { slackBotRedirectUrl, slackManagerScopes, reviewSlackManifest, slackCredentialFormState, type SlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -92,7 +92,7 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
   const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, interactiveUrl: status.interactiveUrl, redirectUrl: status.redirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Commit" }, features: { bot_user: { display_name: "Commit" } } }, urls).updated
-  const botRedirect = status.redirectUrl.replace(/\/api\/admin\/integrations\/slack\/oauth\/callback$/, managerCallback)
+  const botRedirect = slackBotRedirectUrl(status.redirectUrl)
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -148,7 +148,8 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
       {!disconnect && <details className="management-details">
         <summary>Give bots their own Slack mentions</summary>
         <p>In your Slack app’s OAuth &amp; Permissions, add {slackManagerScopes.join(" and ")} under User Token Scopes.
-          Add this redirect URL so bot owners can authorize Slack once and install bots from chat.</p>
+          Add this redirect URL so bot owners can authorize Slack once and install bots from chat.
+          Apps created or updated with the Commit app settings below already include both.</p>
         <CopyValue value={botRedirect} label="Bot redirect URL" />
         <p>Named bots receive only @mentions. Editing or deleting a mention may still leave the original task running. To stop a task, open its session in Commit.</p>
       </details>}

@@ -36,11 +36,10 @@ interface IntegrationsPanelProps {
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
-  onCreateAutomation: (provider: IntegrationProvider) => void
 }
 
 export function IntegrationsPanel({
-  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onCreateAutomation, onOpenSlackSettings,
+  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
@@ -215,8 +214,7 @@ export function IntegrationsPanel({
       </ManagementDialog>
 
       <ManagementDialog open={Boolean(trigger)} onOpenChange={open => { if (!open) setSelectedTrigger(null) }}
-        title={trigger?.name ?? "Automation trigger"}
-        footer={<Button onClick={() => { if (selectedTrigger) onCreateAutomation(selectedTrigger) }}><Plus />New automation</Button>}>
+        title={trigger?.name ?? "Automation trigger"}>
         {trigger && <div className="integration-details">
           {triggersLoading ? <p role="status">Checking verification…</p> : !selectedStatus ?
             <ErrorNotice>Verification unavailable.<Button variant="ghost" onClick={() => void refreshTriggers()}>Retry</Button></ErrorNotice> : <>
@@ -231,7 +229,7 @@ export function IntegrationsPanel({
             <p>Each channel mention runs all active Slack automations. DMs and replies use the workspace bot.</p>
             <a className="integration-doc-link" href={SLACK_DOCS} target="_blank" rel="noreferrer">Slack Events API <ExternalLink size={13} /></a>
           </> : <>
-            <p>POST JSON to run all active webhook automations. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
+            <p>New webhook automations created in chat receive a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token returned at creation time. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
             {endpoint && <CopyValue label="Example request" value={webhookExample} multiline />}
           </>}
           <details className="management-details">

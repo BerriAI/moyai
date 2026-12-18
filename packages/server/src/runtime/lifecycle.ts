@@ -49,13 +49,16 @@ import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
+import { proxyTeamId } from "../auth/auth.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, WorkspaceAccessRevoked, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, delegationAccess, orchestrationAccess, sessionLookupAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -810,7 +813,9 @@ export class SessionOrchestrator {
           if (session.isBotChat && session.botId) {
             const botId = session.botId
             return this.store.withTaskLock(botId, null, async tx => {
-              if (!(await tx.getBot(botId))?.enabled) throw taskError(409, "This bot is unavailable.")
+              const bot = await tx.getBot(botId)
+              if (!bot || !await canUseBot(tx, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
+              if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
               return tx.createSession(session)
             })
           }
@@ -891,6 +896,7 @@ export class SessionOrchestrator {
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
       const current = await tx.getBot(bot.id)
+      if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
       }
@@ -912,10 +918,16 @@ export class SessionOrchestrator {
   async startTask(input: TaskRequest) {
     const { bot, automation, userId } = input
     const account = await this.gateway.login?.account(userId, input.loginRevision, "task")
-    const teamId = account ? account.user.teamId : input.teamId ?? null
+    let teamId = account ? account.user.teamId : input.teamId ?? null
+    if (!account && input.teamId === undefined && bot && automation) {
+      if (this.config.authMode === "proxy") teamId = proxyTeamId(this.config)
+      else if (this.config.authMode === "dev") teamId = "team-default"
+      else teamId = (await findDirectoryUser(this.store, userId))?.teamId ?? null
+    }
     const key = input.prepared?.taskKey ?? taskKey(input)
     let notification: SessionEvent | undefined
     const task = await this.store.withTaskLock(bot?.id ?? null, automation?.id ?? null, async store => {
+      if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")
       const previous = await store.findTask(key)
       if (previous) {
         if (input.child && !sameChildSettings(previous, input.child)) {
@@ -935,13 +947,25 @@ export class SessionOrchestrator {
         previous.botId !== bot?.id || previous.parentSessionId !== input.parentSessionId || previous.automationId)) {
         throw taskError(409, "Child session changed.")
       }
-      if (!await admitTask(store, { ...input, teamId })) return null
+      const admission = await admitTask(store, { ...input, teamId })
+      if (admission !== "admitted") {
+        if (admission === "concurrency" && automation) {
+          await store.recordAutomationOutcome(automation.id, {
+            attempt: input.automationAttempt,
+            lastRunStatus: "skipped_concurrency",
+            lastRunError: "Skipped because a previous run is still active.",
+          })
+        }
+        return null
+      }
       let parentSessionId = input.parentSessionId
       if (!parentSessionId && bot) {
         const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
         parentSessionId = chat.id
       }
-      const summary = input.prompt.length > 48 ? `${input.prompt.slice(0, 48)}…` : input.prompt
+      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
+      const boundary = promptTitle.lastIndexOf(" ", 48)
+      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id,
@@ -981,9 +1005,19 @@ export class SessionOrchestrator {
         throw error
       })
       if (parentSessionId) {
-        notification = await store.appendEvent(parentSessionId, null, "task_started", { taskId: session.id, title: session.title })
+        notification = await store.appendEvent(parentSessionId, null, "task_started", {
+          taskId: session.id, title: session.title, ...(automation && { automationId: automation.id }),
+        })
       }
-      if (automation) await store.noteAutomationRun(automation.id)
+      if (automation) {
+        await store.recordAutomationOutcome(automation.id, {
+          lastRunAt: new Date().toISOString(),
+          lastRunSessionId: session.id,
+          attempt: input.automationAttempt,
+          lastRunStatus: "running",
+          lastRunError: null,
+        })
+      }
       return { session, run, event, actor, deduplicated: false }
     })
     if (task && !task.deduplicated && !this.durable) {
@@ -1022,6 +1056,7 @@ export class SessionOrchestrator {
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
+      if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
       modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
@@ -1247,10 +1282,19 @@ export class SessionOrchestrator {
   }
 
   private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
-    if (!task.parentSessionId || !task.taskKey) return
+    if (!task.taskKey) return
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
     if (!run || !runIds.includes(run.id)) return
-    const { followup } = await this.reportFinishedTask(store, task, run, "failed", run.error ?? "Interrupted by server restart")
+    const reason = run.error ?? "Interrupted by server restart"
+    if (task.automationId) {
+      await store.recordAutomationOutcome(task.automationId, {
+        expectedSessionId: task.id,
+        lastRunStatus: "failed",
+        lastRunError: reason.slice(0, 500),
+      })
+    }
+    if (!task.parentSessionId) return
+    const { followup } = await this.reportFinishedTask(store, task, run, "failed", reason)
     return followup
   }
 
@@ -1339,6 +1383,7 @@ export class SessionOrchestrator {
 
   async steerWebTurn(params: {
     userAuthored?: boolean
+    onQueued?: TurnInput["onQueued"]
     sessionId: string; userId: string; teamId: string | null;
     operationKey: string; prompt: string; modelId?: string;
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
@@ -1732,7 +1777,7 @@ export class SessionOrchestrator {
     // The endpoint still gates delegate_task behind the bot-chat check.
     const delegation = delegationAccess(this.config, run.id)
     secrets.push(delegation.token)
-    const delegationPayload = (session.isBotChat && bot?.maxChildSessions) || repositories.promptPrefix ? delegation : undefined
+    const delegationPayload = (session.isBotChat && context?.personal) || repositories.promptPrefix ? delegation : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     // Interactive turns can look up the owner's other sessions: the same scope the owner already sees.
@@ -1775,7 +1820,15 @@ export class SessionOrchestrator {
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
-      prompt: [repositories.promptPrefix, bot?.systemPrompt, cloudAccessHint, connectorHint, handoff.prompt].filter(Boolean).join("\n\n"),
+      prompt: [
+        repositories.promptPrefix, bot?.systemPrompt,
+        // Only on owner-authored turns: follow-up and wake turns don't get the tool.
+        session.isBotChat && context?.personal
+          && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
+          ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
+          : undefined,
+        cloudAccessHint, connectorHint, handoff.prompt,
+      ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       slackToken: workspace?.slackToken, steeringKey, uploadToken: fileToken,
@@ -1845,6 +1898,15 @@ export class SessionOrchestrator {
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const task = await store.getSession(sessionId)
+    if (task?.automationId && task.taskKey === run.operationKey) {
+      const completed = status === "completed"
+      const reason = text || (status === "interrupted" ? "Run interrupted" : "Run failed")
+      await store.recordAutomationOutcome(task.automationId, {
+        expectedSessionId: task.id,
+        lastRunStatus: completed ? "succeeded" : "failed",
+        lastRunError: completed ? null : reason.slice(0, 500),
+      })
+    }
     const { report, followup } = task ? await this.reportFinishedTask(store, task, run, status, text) : {}
     const queued = followup ?? (task ? await this.enqueueTaskFollowup(store, task) : undefined)
     // Publish only once the run and session are saved, so a refresh the event triggers sees the run finished.

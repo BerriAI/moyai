@@ -18,12 +18,12 @@ export interface AppNavigation {
   navigate: (next: AppRoute, options?: NavigateOptions) => void
 }
 
-export function useAppRoute(isAdmin: boolean): AppNavigation {
+export function useAppRoute(canManageSlack: boolean): AppNavigation {
   const routerLocation = useLocation()
   const routerNavigate = useNavigate()
   const parsed = React.useMemo(
-    () => readAppRoute(routerLocation, isAdmin),
-    [isAdmin, routerLocation],
+    () => readAppRoute(routerLocation, canManageSlack),
+    [canManageSlack, routerLocation],
   )
   const routeRef = React.useRef(parsed.route)
   routeRef.current = parsed.route

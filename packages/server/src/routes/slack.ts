@@ -3,11 +3,12 @@ import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
-import { managerCallback } from "@moyai/shared"
+import { managerCallback, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
@@ -39,7 +40,7 @@ function readProfileLink(body: unknown) {
   return parsed.data
 }
 
-export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace) {
+export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, slack?: SlackWorkspace, store?: Store) {
   const baseUrl = stripTrailingSlashes(config.publicUrl)
   const secureCookie = baseUrl.startsWith("https://")
 
@@ -163,13 +164,34 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get("/api/integrations/slack/threads", async request => ({
       sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
     }))
+    const sync = "/api/integrations/slack/threads/:id/sync"
+    routes.get<{ Params: { id: string } }>(sync, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      if (!slack) return { state: "setup" }
+      return slack.sessionSync(getRequestUser(request, config)!, request.params.id)
+    })
+    routes.post<{ Params: { id: string } }>(sync, {
+      bodyLimit: 1024, config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+    }, async request => {
+      if (!slack) throw new WorkspaceError("Connect a Slack workspace first.", 409)
+      const parsed = SlackSyncRequest.safeParse(request.body)
+      if (!parsed.success) throw new WorkspaceError("Choose your direct messages or a Slack channel.")
+      return slack.sessionSync(getRequestUser(request, config)!, request.params.id, parsed.data)
+    })
     const managerCookie = "moyai_bot_slack_state"
     routes.get<{ Params: { id: string } }>("/api/bots/:id/slack", async request => {
-      if (!slack) return { available: false }
-      return { available: true, ...await slack.managed.status(getRequestUser(request, config)!, request.params.id) }
+      const user = getRequestUser(request, config)!
+      if (slack) return slack.managed.status(user, request.params.id)
+      if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
+      return { available: false }
     })
     routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
-      if (!slack) throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
+      if (!slack) {
+        if ((await store?.getBot(request.params.id))?.ownerId !== getRequestUser(request, config)!.id) {
+          throw new WorkspaceError("Bot unavailable.", 404)
+        }
+        throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
+      }
       const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
       const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
       if (!("cookie" in result)) return result
@@ -186,7 +208,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       if (!slack || !query.success) return reply.redirect(back + "?bot_slack_error=Slack+authorization+cancelled")
       try {
         const id = await slack.managed.complete(getRequestUser(request, config)!, query.data.code, query.data.state, request.cookies[managerCookie])
-        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id))
+        return reply.redirect(baseUrl + "/sessions/" + encodeURIComponent(id) + "?bot_slack=connected")
       } catch (error) {
         const message = error instanceof WorkspaceError ? error.message : "Could not add this bot to Slack."
         return reply.redirect(back + "?bot_slack_error=" + encodeURIComponent(message))

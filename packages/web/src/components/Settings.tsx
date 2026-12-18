@@ -5,7 +5,7 @@ import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GR
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -190,16 +190,6 @@ function SignInLabel({ user }: { user: MoyaiUser }) {
 function lastActive(user: MoyaiUser) {
   if (!user.lastSignInAt) return "Never"
   return new Date(user.lastSignInAt).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
-}
-
-function useLoad<T>(load: () => Promise<T>) {
-  const [data, setData] = React.useState<T>()
-  const [error, setError] = React.useState("")
-  const refresh = React.useCallback(async () => {
-    try { setData(await load()); setError("") } catch (err) { setError(errorMessage(err)) }
-  }, [load])
-  React.useEffect(() => { void refresh() }, [refresh])
-  return { data, setData, error, refresh }
 }
 
 /** The display name of a custom role; built-in names resolve without a request. */
