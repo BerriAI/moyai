@@ -463,12 +463,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             ? observeAnthropicSse(source, relaySpan)
             : source
           if (publish) {
-            // Surface the published gateway artifact in the session timeline. The
-            // link is only a pointer: the gateway checks the viewer when opened.
+            // Surface the published gateway artifact in the session timeline and
+            // hand the adapter a Moyai link. Moyai's artifact page embeds the
+            // gateway-hosted page, so the gateway still checks the viewer.
             stream = observeArtifactPublish(stream, isEventStream, publish, artifact => {
               store.appendEvent(session.id, run.id, "gateway_artifact", { ...artifact }).catch(err =>
                 console.warn(`[moyai-gateway] could not record published artifact run=${run.id}: ${err instanceof Error ? err.message : String(err)}`))
-            })
+            }, id => `${login.publicUrl.replace(/\/+$/, "")}/artifacts/${id}`)
           }
           stream.once("end", () => {
             relaySpan.setStatus({ code: SpanStatusCode.OK })

@@ -53,12 +53,12 @@ function CompactionBanner({ startedAt }: { startedAt: string }) {
   )
 }
 
-// A page the run published to the LiteLLM gateway. Moyai links to it; the
-// gateway decides whether the viewer may open it, same as any gateway page.
+// A page the run published to the LiteLLM gateway, viewed on Moyai's artifact
+// page. The gateway keeps hosting the content and checks the viewer's access.
 function GatewayArtifactCard({ artifact }: { artifact: GatewayArtifact }) {
   return <article className="message gateway-artifact" aria-label="Published artifact">
     <small>Gateway artifact{artifact.visibility ? ` · ${artifact.visibility}` : ""}</small>
-    <a href={artifact.url} target="_blank" rel="noreferrer">
+    <a href={`/artifacts/${encodeURIComponent(artifact.artifactId)}`} target="_blank" rel="noreferrer">
       <strong>{artifact.title}</strong> <ArrowUpRight size={14} aria-hidden />
     </a>
   </article>

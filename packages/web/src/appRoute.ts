@@ -11,6 +11,7 @@ export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
+  | { tab: "artifacts"; artifactId: string }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string }
   | { tab: "automations"; filter: AutomationFilter; q: string }
@@ -23,6 +24,8 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
+    // An artifact page only exists with an id; fall back to the home chat.
+    case "artifacts": return { tab: "sessions", sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "" }
     case "automations": return { tab, filter: "all", q: "" }
@@ -52,6 +55,11 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
   const q = params.get("q") ?? ""
   switch (page) {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
+    case "artifacts": {
+      const artifactId = decodeSegment(segment)?.trim()
+      if (artifactId) return { tab: page, artifactId }
+      break
+    }
     case "settings": {
       const requested = decodeSegment(segment)
       const section = settingsSections.find(value => value === requested) ?? "profile"
@@ -93,6 +101,7 @@ export function appRouteUrl(
   const params = new URLSearchParams()
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
+    case "artifacts": path = `/artifacts/${encodeURIComponent(route.artifactId)}`; break
     case "settings": if (route.section !== "profile") path += "/" + route.section; break
     case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
     case "board":

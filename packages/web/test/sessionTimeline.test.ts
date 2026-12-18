@@ -169,7 +169,8 @@ test("keeps a commandless read label when the result adds execution diagnostics"
 
 function rows(events: SessionEvent[]) {
   return sessionTimeline(events).map(item => item.kind === "activity"
-    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text : item.name)
+    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text
+    : item.kind === "artifact" ? item.artifact.title : item.name)
 }
 
 test("progress stays between the tools that prompted it and the answer appears once", () => {

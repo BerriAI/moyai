@@ -207,6 +207,8 @@ export const api = {
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
+  artifact: (id: string, signal?: AbortSignal) =>
+    req<{ url: string }>(`/api/artifacts/${encodeURIComponent(id)}`, { signal }),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,

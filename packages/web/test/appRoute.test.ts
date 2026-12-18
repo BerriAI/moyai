@@ -9,6 +9,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   const routes: Array<[string, AppRoute]> = [
     ["/", { tab: "sessions", sessionId: null }],
     ["/sessions/sess.1%2Fwith%20space", { tab: "sessions", sessionId: "sess.1/with space" }],
+    ["/artifacts/30cee653-60ee-447f-a5b5-4645b8487b0c", { tab: "artifacts", artifactId: "30cee653-60ee-447f-a5b5-4645b8487b0c" }],
     ["/board", { tab: "board", scope: { kind: "all" }, layout: "board", q: "", agent: null }],
     ["/board?layout=list", { tab: "board", scope: { kind: "all" }, layout: "list", q: "", agent: null }],
     ["/board?layout=list&q=fix+%26+ship&agent=claude-code", {

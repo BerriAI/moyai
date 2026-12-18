@@ -167,8 +167,8 @@ export class LiteLLMGateway {
     return { gatewayBaseUrl: this.baseUrl, dashboardUrl: this.login?.mcpDashboardUrl, connectUrl: this.login?.mcpConnectUrl }
   }
 
-  /** Browser-facing gateway root, used to resolve gateway-relative connector logos. */
-  private async gatewayUiRoot(): Promise<string | undefined> {
+  /** Browser-facing gateway root, used to resolve gateway-relative connector logos and artifact pages. */
+  async gatewayUiRoot(): Promise<string | undefined> {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")

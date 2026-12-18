@@ -80,38 +80,53 @@ export function extractPublishedArtifact(body: string, isEventStream: boolean, c
 
 /**
  * Tee the relayed MCP response and report the artifact a successful
- * `litellm_publish_artifact` call produced, forwarding every byte unchanged.
+ * `litellm_publish_artifact` call produced. With `rewriteUrl`, the forwarded
+ * body links the adapter to Moyai's artifact page instead of the gateway's;
+ * the recorded artifact keeps the gateway address. An oversized response is
+ * forwarded unchanged.
  */
 export function observeArtifactPublish(
   source: Readable,
   isEventStream: boolean,
   call: ArtifactPublishCall,
   onArtifact: (artifact: GatewayArtifact) => void,
+  rewriteUrl?: (artifactId: string) => string,
 ): Readable {
   const chunks: Buffer[] = []
   let size = 0
   let overflow = false
   const stream = new Transform({
     transform(chunk: Buffer, _encoding, done) {
-      this.push(chunk)
-      if (!overflow) {
-        size += chunk.length
-        if (size > MAX_CAPTURE_BYTES) {
-          overflow = true
-          chunks.length = 0
-        } else {
-          chunks.push(chunk)
-        }
+      if (overflow) {
+        this.push(chunk)
+        return done()
       }
+      size += chunk.length
+      if (size > MAX_CAPTURE_BYTES) {
+        overflow = true
+        for (const held of chunks) this.push(held)
+        chunks.length = 0
+        this.push(chunk)
+        return done()
+      }
+      chunks.push(chunk)
+      // Without a rewrite, forward each byte as it arrives and only observe.
+      if (!rewriteUrl) this.push(chunk)
       done()
     },
     flush(done) {
-      if (!overflow && chunks.length) {
-        try {
-          const artifact = extractPublishedArtifact(Buffer.concat(chunks).toString("utf8"), isEventStream, call)
-          if (artifact) onArtifact(artifact)
-        } catch { /* never fail the relayed response over capture */ }
-      }
+      if (overflow) return done()
+      let body = Buffer.concat(chunks).toString("utf8")
+      try {
+        const artifact = extractPublishedArtifact(body, isEventStream, call)
+        if (artifact) onArtifact(artifact)
+        // Replacing the URL inside JSON strings and SSE data lines is safe:
+        // artifact links contain no quotes, escapes or line breaks.
+        if (rewriteUrl && artifact) {
+          body = body.replaceAll(new RegExp(ARTIFACT_URL, "g"), (_match, id: string) => rewriteUrl(id.toLowerCase()))
+        }
+      } catch { /* never fail the relayed response over capture */ }
+      if (rewriteUrl) this.push(Buffer.from(body, "utf8"))
       done()
     },
   })

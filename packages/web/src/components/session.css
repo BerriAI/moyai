@@ -130,6 +130,16 @@
   border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .changed-files li { padding-block: 4px; }
+.artifact-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.artifact-view-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 18px; border-bottom: 1px solid var(--ui-border);
+}
+.artifact-view-header h1 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 14px; font-weight: 550; }
+.artifact-view-header a { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ui-accent); }
+.artifact-view > .working { padding: 18px; }
+.artifact-view .management-error { margin: 18px; }
+.artifact-frame { flex: 1; width: 100%; border: 0; background: #fff; }
 .gateway-artifacts ul { padding: 6px; }
 .gateway-artifacts li { padding-block: 0; }
 .gateway-artifacts li a {

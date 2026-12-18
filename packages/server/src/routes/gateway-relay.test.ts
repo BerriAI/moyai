@@ -686,7 +686,9 @@ it("records a gateway artifact event when the relayed MCP publish succeeds", asy
     },
   })
   assert.equal(res.statusCode, 200, res.body)
-  assert.match(res.body, /ui\/artifact/)
+  // The adapter is handed Moyai's artifact page; the gateway address never reaches it.
+  assert.match(res.body, new RegExp(`${publicUrl}/artifacts/30cee653-60ee-447f-a5b5-4645b8487b0c`))
+  assert.doesNotMatch(res.body, /ui\/artifact/)
   // The capture is recorded after the relayed body finishes streaming.
   let artifactEvent
   for (let attempt = 0; attempt < 50 && !artifactEvent; attempt++) {

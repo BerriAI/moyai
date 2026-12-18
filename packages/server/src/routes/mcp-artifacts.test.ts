@@ -93,3 +93,30 @@ test("observeArtifactPublish skips capture on oversized responses but still forw
   assert.equal(forwarded, big.length + publishResponse(ARTIFACT_URL).length)
   assert.equal(seen.length, 0)
 })
+
+test("observeArtifactPublish rewrites the forwarded link to Moyai while recording the gateway address", async () => {
+  const seen: GatewayArtifact[] = []
+  const rewrite = (id: string) => `https://moyai.example.com/artifacts/${id}`
+  const stream = observeArtifactPublish(Readable.from([Buffer.from(publishResponse(`See ${ARTIFACT_URL} now`))]), false,
+    { id: 7, title: "Lens mockup" }, artifact => seen.push(artifact), rewrite)
+  let forwarded = ""
+  for await (const chunk of stream) forwarded += chunk.toString()
+  assert.equal(forwarded, publishResponse(`See https://moyai.example.com/artifacts/${ARTIFACT_ID} now`))
+  assert.equal(seen[0]?.url, ARTIFACT_URL)
+})
+
+test("observeArtifactPublish rewrites SSE frames and leaves non-publish bodies unchanged", async () => {
+  const sse = `data: ${publishResponse(`Done: ${ARTIFACT_URL}`)}\n\n`
+  const rewrite = (id: string) => `https://moyai.example.com/artifacts/${id}`
+  const rewritten = observeArtifactPublish(Readable.from([Buffer.from(sse)]), true, { id: 7 }, () => {}, rewrite)
+  let body = ""
+  for await (const chunk of rewritten) body += chunk.toString()
+  assert.equal(body, `data: ${publishResponse(`Done: https://moyai.example.com/artifacts/${ARTIFACT_ID}`)}\n\n`)
+
+  // A failed publish is forwarded untouched, so the adapter sees the gateway's own error.
+  const failed = publishResponse(`refused ${ARTIFACT_URL}`, { isError: true })
+  const untouched = observeArtifactPublish(Readable.from([Buffer.from(failed)]), false, { id: 7 }, () => assert.fail("no artifact"), rewrite)
+  let out = ""
+  for await (const chunk of untouched) out += chunk.toString()
+  assert.equal(out, failed)
+})

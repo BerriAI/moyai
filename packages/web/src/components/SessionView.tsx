@@ -415,7 +415,7 @@ export function SessionView({
             <summary><Globe size={15} aria-hidden />{timeline.artifacts.length} artifact{timeline.artifacts.length === 1 ? "" : "s"}</summary>
             <ul aria-label="Published gateway artifacts">
               {timeline.artifacts.map(artifact => <li key={artifact.artifactId}>
-                <a href={artifact.url} target="_blank" rel="noreferrer">
+                <a href={`/artifacts/${encodeURIComponent(artifact.artifactId)}`} target="_blank" rel="noreferrer">
                   <span className="session-title">{artifact.title}</span>
                   {artifact.visibility && <small>{artifact.visibility}</small>}
                   <ArrowUpRight size={14} aria-hidden />

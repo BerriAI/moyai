@@ -11,6 +11,7 @@ import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
+import { ArtifactView } from "./components/ArtifactView"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
@@ -846,6 +847,7 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
+        {route.tab === "artifacts" && <ArtifactView key={route.artifactId} artifactId={route.artifactId} />}
         {route.tab === "board" && (
           <KanbanBoard
             sessions={sessions}
