@@ -1,5 +1,5 @@
 @media (min-width: 1001px) {
-  .workspace:not(.files-expanded):has(.workspace-panel) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+  .workspace:not(.files-expanded):has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
 }
 .workspace.files-expanded .chat { display: none; }
 
@@ -90,6 +90,6 @@
 .workspace-file-meta { color: var(--ui-muted); padding: 0 2px 8px; }
 
 @media (max-width: 1000px) {
-  .workspace:has(.workspace-panel) .chat, .workspace-panel .workspace-expand { display: none; }
+  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
   .workspace-panel button { min-height: 40px; }
 }

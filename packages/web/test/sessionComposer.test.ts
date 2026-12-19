@@ -75,9 +75,12 @@ async function sessionView(t: TestContext, initialPath = "/") {
 }
 
 test("an attachment chip opens rendered Markdown and switches to the source", async t => {
+  const largeId = crypto.randomUUID()
+  const source = "# Release notes\n\n- Includes `previews`\n\n[Visit details](#details)\n\n## Details\n\n<details><summary>Expand</summary>More text</details>\n\n<script>bad()</script>"
   t.mock.method(globalThis, "fetch", async (input: string) =>
-    input.includes("/artifacts/") ? new Response("# Release notes\n\n- Includes `previews`") : Response.json({ bots: [] }))
-  const { container, render, createSessionTimeline } = await sessionView(t)
+    input.endsWith(largeId) ? new Response("# Large file\n\n" + "long line\n".repeat(70_000) + "End marker")
+      : input.includes("/artifacts/") ? new Response(source) : Response.json({ bots: [] }))
+  const { window, container, render, createSessionTimeline } = await sessionView(t)
   const now = new Date().toISOString()
   const session = SessionSchema.parse({
     id: "artifact-session", userId: "alex", title: "Release notes", harnessId: "claude-code", modelId: "test-model",
@@ -88,7 +91,8 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
     id: crypto.randomUUID(), sessionId: session.id, runId: null, seq: 1, createdAt: now, kind: "artifact_published",
     payload: { id: crypto.randomUUID(), name: "notes.md", path: "docs/notes.md", size: 36 },
   }
-  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([event]).snapshot() })
+  const large: SessionEvent = { ...event, seq: 2, id: crypto.randomUUID(), payload: { id: largeId, name: "large.md", path: "docs/large.md", size: 700_000 } }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([event, large]).snapshot() })
   const mediaToggle = container.querySelector<HTMLButtonElement>('[title="View this session’s pull requests"]')!
   await act(async () => mediaToggle.click())
   assert.ok(container.querySelector(".session-media-panel"))
@@ -97,10 +101,29 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   const panel = container.querySelector(".artifact-panel")!
   assert.equal(panel.querySelector("h1")?.textContent, "Release notes")
   assert.equal(panel.querySelector("li code")?.textContent, "previews")
+  assert.equal(panel.querySelector("details summary")?.textContent, "Expand")
+  assert.equal(panel.querySelector("script"), null)
+  const heading = panel.querySelector<HTMLElement>("#document-heading-details")!
+  const scroll = t.mock.method(heading, "scrollIntoView", () => {})
+  await act(async () => panel.querySelector<HTMLAnchorElement>('[href="#details"]')!.click())
+  assert.equal(scroll.mock.callCount(), 1)
+  const scrollContainer = panel.querySelector<HTMLElement>(".artifact-content")!
+  scrollContainer.scrollTop = 300
+  const chips = container.querySelectorAll<HTMLButtonElement>(".publication-chip")
+  await act(async () => chips[1].click())
+  assert.match(panel.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "", /Showing the first part/)
+  assert.doesNotMatch(panel.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "", /End marker/)
+  const selected = panel.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!
+  assert.equal(selected.textContent, "large.md")
+  await act(() => selected.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })))
+  assert.equal(window.document.activeElement?.textContent, "notes.md")
+  assert.equal(scrollContainer.scrollTop, 300)
   await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Show raw Markdown"]')!.click())
   assert.match(panel.querySelector("pre")?.textContent ?? "", /^# Release notes/)
   await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Collapse panel"]')!.click())
-  assert.equal(container.querySelector(".artifact-panel"), null)
+  assert.equal(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"), null)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(window.document.activeElement, chips[1])
 })
 
 test("Profiles settings show empty, limit, and deletion feedback", async t => {

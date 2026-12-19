@@ -9,12 +9,12 @@ import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
 import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
 
-export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: () => void }) {
+export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: (opener: HTMLElement) => void }) {
   if (!session.sandboxId) return null
   const ready = canUseSessionGit(session.status)
   return (
     <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} disabled={!ready && !open}
-      title={ready || open ? "Browse the workspace files and diff" : "The workspace is not ready"} onClick={onToggle}>
+      title={ready || open ? "Browse the workspace files and diff" : "The workspace is not ready"} onClick={event => onToggle(event.currentTarget)}>
       <FolderGit2 /> Workspace
     </Button>
   )

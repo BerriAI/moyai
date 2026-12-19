@@ -3,7 +3,7 @@ import { sessionPath } from "../sessionRoute"
 export type ArtifactTab =
   | { kind: "artifact"; id: string; name: string; path?: string }
   | { kind: "workspace"; id: string; name: string }
-  | { kind: "preview"; id: string; name: string }
+  | { kind: "preview"; id: string; name: string; port?: number; ports?: number[] }
 
 export const tabKey = ({ kind, id }: ArtifactTab) => `${kind}:${id}`
 
@@ -36,4 +36,10 @@ export function previewAddress(input: string, origin: string) {
     const url = new URL(input, origin)
     if (url.origin === origin && !url.username && !url.password && !url.pathname.startsWith("/_moyai_preview/")) return url.href
   } catch { /* Invalid address. */ }
+}
+
+export function previewAccessHref(sessionId: string, previewId: string, path = "/", port?: number) {
+  const query = new URLSearchParams({ path })
+  if (port !== undefined) query.set("port", String(port))
+  return `/api/sessions/${encodeURIComponent(sessionId)}/previews/${encodeURIComponent(previewId)}/access?${query}`
 }

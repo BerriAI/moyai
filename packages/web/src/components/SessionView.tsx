@@ -155,18 +155,29 @@ export function SessionView({
   const [mediaExpanded, setMediaExpanded] = React.useState(false)
   const [tabs, setTabs] = React.useState<ArtifactTab[]>([])
   const [activeTab, setActiveTab] = React.useState<string>()
+  const [chatWidth, setChatWidth] = React.useState(38)
+  const panelOpener = React.useRef<HTMLElement>(null)
+  const openFileList = React.useRef(false)
   const publishedTabs = React.useMemo(() => timeline.items.flatMap((item): ArtifactTab[] =>
     item.kind === "artifact" ? [{ kind: "artifact", ...item.artifact }]
       : item.kind === "preview" ? [{ kind: "preview", ...item.preview }] : []), [timeline.items])
   const active = tabs.find(tab => tabKey(tab) === activeTab)
-  const displayTabs = tabs.map(tab => publishedTabs.find(published => tabKey(published) === tabKey(tab)) ?? tab)
-  const selectTab = (tab: ArtifactTab) => {
+  const latestPublications = React.useMemo(() => new Map(publishedTabs.map(tab => [tabKey(tab), tab])), [publishedTabs])
+  const displayTabs = tabs.map(tab => latestPublications.get(tabKey(tab)) ?? tab)
+  const selectTab = (tab: ArtifactTab, opener?: HTMLElement) => {
+    if (opener) panelOpener.current = opener
     if (computer.open) computer.show(false)
     setMediaOpen(false)
     setMediaExpanded(false)
     setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
     setActiveTab(tabKey(tab))
     setFilesOpen(true)
+  }
+  const closeFiles = () => {
+    setFilesOpen(false)
+    setFilesExpanded(false)
+    const opener = panelOpener.current
+    if (opener?.isConnected) requestAnimationFrame(() => opener.focus())
   }
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
@@ -234,6 +245,8 @@ export function SessionView({
     setMediaExpanded(false)
     setTabs([])
     setActiveTab(undefined)
+    openFileList.current = false
+    panelOpener.current = null
     if (!session?.id) return
     const openLinkedTab = () => {
       const tab = tabFromHash(window.location.hash)
@@ -509,7 +522,8 @@ export function SessionView({
               setMediaOpen(!mediaOpen)
             }} />
           {(!session.isBotChat || session.botPersonalTools) && <WorkspaceButton session={session} open={filesOpen}
-            onToggle={() => {
+            onToggle={opener => {
+              if (!filesOpen) panelOpener.current = opener
               if (!filesOpen && computer.open) computer.show(false)
               setMediaOpen(false)
               setMediaExpanded(false)
@@ -525,7 +539,8 @@ export function SessionView({
             </Button>}
         </div>
       </header>
-      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen && filesExpanded || mediaOpen && mediaExpanded) && !computer.open ? " files-expanded" : ""}`}>
+      <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen && filesExpanded || mediaOpen && mediaExpanded) && !computer.open ? " files-expanded" : ""}${filesOpen && active && !computer.open ? " artifact-split" : ""}`}
+        style={{ "--artifact-chat-width": `${chatWidth}%` } as React.CSSProperties}>
         <div className="chat" {...uploads.dropZone}>
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
@@ -560,21 +575,41 @@ export function SessionView({
         {!artifact && session.isBotChat && session.botId && (!filesOpen && !mediaOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
           onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
-        {filesOpen && !computer.open && (active
-          ? <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
-              expanded={filesExpanded} onSelect={selectTab} onAdd={() => setActiveTab(undefined)}
+        {filesOpen && active && !filesExpanded && !computer.open && <div className="artifact-splitter" role="separator" aria-orientation="vertical" aria-label="Resize preview panel"
+          aria-valuemin={25} aria-valuemax={75} aria-valuenow={chatWidth} tabIndex={0}
+          onKeyDown={event => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
+            event.preventDefault()
+            setChatWidth(current => event.key === "Home" ? 25 : event.key === "End" ? 75
+              : Math.max(25, Math.min(75, current + (event.key === "ArrowRight" ? 2 : -2))))
+          }}
+          onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+          onPointerMove={event => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+            const bounds = event.currentTarget.parentElement?.getBoundingClientRect()
+            if (bounds?.width) setChatWidth(Math.round(Math.max(25, Math.min(75, (event.clientX - bounds.left) / bounds.width * 100))))
+          }} />}
+        {active && <div className="artifact-panel-slot" hidden={!filesOpen || computer.open}>
+          <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
+              expanded={filesExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
               onRemove={tab => {
                 const remaining = tabs.filter(open => tabKey(open) !== tabKey(tab))
                 setTabs(remaining)
-                if (activeTab === tabKey(tab)) setActiveTab(remaining.length ? tabKey(remaining[remaining.length - 1]) : undefined)
+                if (activeTab === tabKey(tab)) {
+                  const at = tabs.findIndex(open => tabKey(open) === activeTab)
+                  const next = remaining[at] ?? remaining[at - 1]
+                  if (!next) openFileList.current = true
+                  setActiveTab(next && tabKey(next))
+                }
               }}
-              onExpand={() => setFilesExpanded(!filesExpanded)} onClose={() => { setFilesOpen(false); setFilesExpanded(false) }}
+              resumeDisabled={busy || submitting} onExpand={() => setFilesExpanded(!filesExpanded)} onClose={closeFiles}
               onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} />
-          : <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+        </div>}
+        {filesOpen && !active && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
               completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
-              startInFiles={tabs.length > 0} onOpenFile={file => selectTab({ kind: "workspace", id: file, name: file.split("/").at(-1) ?? file })}
+              startInFiles={openFileList.current} onOpenFile={file => selectTab({ kind: "workspace", id: file, name: file.split("/").at(-1) ?? file })}
               openTabs={displayTabs} onSelectTab={selectTab}
-              onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />)}
+              onClose={closeFiles} />}
         {mediaOpen && !computer.open && !filesOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
           media={computer.state?.media ?? []} session={session}
           expanded={mediaExpanded} onExpand={setMediaExpanded}

@@ -1,14 +1,20 @@
+import { timingSafeEqual } from "node:crypto"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { PreviewPort } from "@moyai/shared"
-import { previewHeaders, proxyPreviewHttp, runnerPreviewPath } from "@moyai/shared/preview-http"
+import { previewHeaders, previewPortKey, proxyPreviewHttp, runnerPreviewPath } from "@moyai/shared/preview-http"
 import { WebSocket } from "ws"
+import { isAcpRelayPort } from "./acp-relay.js"
 
 export function registerRunnerPreview(app: FastifyInstance, ownsWorkspace: (id: string, epoch: number) => boolean) {
   let binding: { id: string; epoch: number; key: string } | undefined
   const available = (candidate: typeof binding) => candidate === binding && Boolean(candidate && ownsWorkspace(candidate.id, candidate.epoch))
   const resolve = (request: FastifyRequest) => {
     const port = PreviewPort.safeParse(Number(request.headers["x-moyai-preview-port"]))
-    if (!port.success || !binding || !available(binding) || request.headers["x-moyai-preview-key"] !== binding.key) return
+    const supplied = request.headers["x-moyai-preview-key"]
+    if (!port.success || isAcpRelayPort(port.data) || !binding || !available(binding) || typeof supplied !== "string") return
+    const key = Buffer.from(previewPortKey(binding.key, port.data))
+    const received = Buffer.from(supplied)
+    if (received.length !== key.length || !timingSafeEqual(received, key)) return
     const address = app.server.address()
     if (typeof address === "object" && address?.port === port.data) return
     const path = request.url.slice(runnerPreviewPath.length)
@@ -29,7 +35,8 @@ export function registerRunnerPreview(app: FastifyInstance, ownsWorkspace: (id: 
           if (!location) return
           try {
             const url = new URL(location)
-            if (url.origin === target.endpoint.origin || url.origin === `http://${target.headers.host}`) {
+            if (["127.0.0.1", "localhost", "0.0.0.0", "[::1]"].includes(url.hostname) &&
+                url.port === target.endpoint.port && url.protocol === "http:") {
               headers.location = url.pathname + url.search + url.hash
             }
           } catch { /* Relative redirect. */ }

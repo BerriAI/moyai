@@ -1,7 +1,7 @@
 import { relative, resolve } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { ArtifactPath, MAX_ARTIFACT_BYTES, PreviewName, PreviewPort, type RunnerTurnRequest } from "@moyai/shared"
+import { ArtifactPath, MAX_ARTIFACT_BYTES, PreviewName, PreviewPort, PreviewPorts, type RunnerTurnRequest } from "@moyai/shared"
 import { z } from "zod"
 import { openAttachment } from "./attachments.js"
 import { configuredServer } from "./relay.js"
@@ -39,7 +39,7 @@ export function registerPublications(app: FastifyInstance, workspace: string) {
             const { handle, size } = await openAttachment(workspace, path)
             let bytes: Buffer
             try {
-              if (!size || size > MAX_ARTIFACT_BYTES) return result("Choose a non-empty workspace file up to 2 MiB.", true)
+              if (size > MAX_ARTIFACT_BYTES) return result("Choose a workspace file up to 2 MiB.", true)
               bytes = Buffer.alloc(size + 1)
               if ((await handle.read(bytes, 0, bytes.length, 0)).bytesRead !== size) {
                 return result("The file changed while it was being read.", true)
@@ -50,11 +50,12 @@ export function registerPublications(app: FastifyInstance, workspace: string) {
           } catch { return result("Could not attach the workspace file.", true) }
         })
         if (grant.previewsEnabled) server.registerTool("publish_preview", {
-          description: "Post an Open preview card for a running HTTP app in this sandbox. Start it first; reuse the same name to update its port without changing the preview URL.",
-          inputSchema: { name: PreviewName, port: PreviewPort },
-        }, async ({ name, port }, extra) => {
+          description: "Post an Open preview card for a running HTTP app. Specify port, or ports ordered with the main app first. Reuse the same name to update the app without changing the main preview URL.",
+          inputSchema: { name: PreviewName, port: PreviewPort.optional(), ports: PreviewPorts.optional() },
+        }, async ({ name, port, ports }, extra) => {
           try {
-            const ok = await publish({ kind: "preview", name, port }, extra.signal)
+            if ((port === undefined) === (ports === undefined)) return result("Specify either port or ports.", true)
+            const ok = await publish({ kind: "preview", name, port, ports }, extra.signal)
             return ok ? result("Published an Open preview card in chat.") : result("Moyai did not accept the preview.", true)
           } catch { return result("Could not publish the preview.", true) }
         })

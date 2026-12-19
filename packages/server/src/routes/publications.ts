@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import type { FastifyInstance } from "fastify"
-import { ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, PreviewName, PreviewPort, PreviewPublication, TEXT_EXTENSIONS } from "@moyai/shared"
+import { ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, PreviewName, PreviewPort, PreviewPorts, PreviewPublication, TEXT_EXTENSIONS } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -14,15 +14,17 @@ const maxEncodedBytes = 4 * Math.ceil(MAX_ARTIFACT_BYTES / 3)
 const publication = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("artifact"), writerEpoch: z.number().int().positive(),
-    path: ArtifactPath, content: z.string().min(4).max(maxEncodedBytes),
+    path: ArtifactPath, content: z.string().max(maxEncodedBytes),
   }),
-  z.object({ kind: z.literal("preview"), writerEpoch: z.number().int().positive(), name: PreviewName, port: PreviewPort }),
+  z.object({
+    kind: z.literal("preview"), writerEpoch: z.number().int().positive(), name: PreviewName,
+    port: PreviewPort.optional(), ports: PreviewPorts.optional(),
+  }),
 ])
 
-export function previewId(sessionId: string, name: string) {
-  const raw = /^sess-([a-f0-9-]{36})$/.exec(sessionId)?.[1] ?? sessionId
-  if (!z.string().uuid().safeParse(raw).success) return
-  return raw.replaceAll("-", "") + "-" + createHash("sha256").update(name.toLowerCase()).digest("hex").slice(0, 16)
+export function previewId(secret: string, sessionId: string, name: string) {
+  const hash = createHmac("sha256", secret).update(`preview-id\0${sessionId}\0${name.toLowerCase()}`).digest("hex")
+  return hash.slice(0, 32) + "-" + hash.slice(32, 48)
 }
 
 export async function publishedPreview(store: Store, sessionId: string, id: string) {
@@ -46,14 +48,14 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
         run.sandboxId !== session.sandboxId || run.writerEpoch !== data.writerEpoch) return reply.code(409).send()
     if (data.kind === "preview") {
       if (!config.previewDomain) return reply.code(404).send()
-      if (data.port === config.sandboxRunnerPort) return reply.code(400).send()
-      const id = previewId(session.id, data.name)
-      if (!id) return reply.code(400).send()
-      await orchestrator.publishWorkspaceItem(run, "preview_published", { id, name: data.name, port: data.port })
+      const ports = data.ports ?? (data.port === undefined ? undefined : [data.port])
+      if (!ports || (data.port !== undefined && data.ports) || ports.includes(config.sandboxRunnerPort)) return reply.code(400).send()
+      const id = (await store.previewIdByName(session.id, data.name)) ?? previewId(config.authProxySecret ?? config.sessionSecret, session.id, data.name)
+      await orchestrator.publishWorkspaceItem(run, "preview_published", { id, name: data.name, port: ports[0], ports })
       return reply.code(201).send({ id })
     }
     const bytes = Buffer.from(data.content, "base64")
-    if (!bytes.length || bytes.length > MAX_ARTIFACT_BYTES || bytes.toString("base64") !== data.content) {
+    if (bytes.length > MAX_ARTIFACT_BYTES || bytes.toString("base64") !== data.content) {
       return reply.code(400).send()
     }
     const id = randomUUID()

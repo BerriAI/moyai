@@ -10,6 +10,7 @@ import { createServer } from "../index.js"
 import { publicationToken } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { previewId } from "./publications.js"
+import { createPreviewServer } from "./preview.js"
 import { registerRunnerPreview } from "../../../runner/src/preview.js"
 
 test("private artifact snapshots and HTTP/WS previews use the owner and current sandbox", { timeout: 15000 }, async t => {
@@ -17,15 +18,23 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   const secret = randomUUID()
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_AUTH_MODE: "proxy",
-    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_PREVIEW_DOMAIN: "preview.moyai.example.test",
+    MOYAI_AUTH_PROXY_SECRET: secret, MOYAI_PUBLIC_URL: origin, MOYAI_PREVIEW_DOMAIN: "preview.example-other.test",
   })
   const app = Fastify()
   await app.register(websocket)
-  app.post("/echo", async req => ({ data: req.body, key: req.headers["x-moyai-preview-key"], cookie: req.headers.cookie }))
+  app.post("/echo", async (req, reply) => reply.header("x-frame-options", "DENY")
+    .header("content-security-policy", "default-src 'self'; frame-ancestors 'none', img-src https:")
+    .send({ data: req.body, key: req.headers["x-moyai-preview-key"], cookie: req.headers.cookie,
+      proxyIdentity: req.headers["x-auth-request-user"] }))
   app.get("/echo", { websocket: true }, ws => { ws.on("message", data => ws.send(data.toString())) })
   await app.listen({ host: "127.0.0.1", port: 0 })
   t.after(() => app.close())
   const port = (app.server.address() as { port: number }).port
+  const secondary = Fastify()
+  secondary.get("/health", async () => "second preview port")
+  await secondary.listen({ host: "127.0.0.1", port: 0 })
+  t.after(() => secondary.close())
+  const secondPort = (secondary.server.address() as { port: number }).port
   const runner = Fastify()
   await runner.register(websocket)
   let currentEpoch = 1
@@ -34,6 +43,10 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   t.after(() => runner.close())
   const server = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
   t.after(() => server.close())
+  const nestedConfig = { ...config, previewDomain: "preview.moyai.example.test" }
+  await (await createPreviewServer(nestedConfig, server.store, server.orchestrator))?.close()
+  await assert.rejects(createPreviewServer({ ...nestedConfig, publicUrl: "http://moyai.example.test" }, server.store, server.orchestrator),
+    /Nested previews require an HTTPS UI/)
   const owner = { origin, "x-moyai-auth-secret": secret, "x-moyai-user-email": "owner@example.test" }
   const other = { ...owner, "x-moyai-user-email": "other@example.test" }
   const created = await server.app.inject({ method: "POST", url: "/api/sessions", headers: owner, payload: { title: "Run the app" } })
@@ -59,28 +72,60 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   const artifactUrl = `/api/sessions/${id}/artifacts/${artifact.json().id}`
   assert.equal((await server.app.inject({ url: artifactUrl, headers: other })).statusCode, 404)
   assert.equal((await server.app.inject({ url: artifactUrl, headers: owner })).body, "# Snapshot")
-  const publication = await server.app.inject({ method: "POST", url, headers, payload: { kind: "preview", writerEpoch: 1, name: "My app", port } })
+  const empty = await server.app.inject({ method: "POST", url, headers, payload: { ...payload, path: "docs/empty.md", content: "" } })
+  assert.equal(empty.statusCode, 201)
+  const emptyFile = await server.app.inject({ url: `/api/sessions/${id}/artifacts/${empty.json().id}`, headers: owner })
+  assert.equal(emptyFile.statusCode, 200)
+  assert.equal(emptyFile.body, "")
+  const publication = await server.app.inject({ method: "POST", url, headers, payload: { kind: "preview", writerEpoch: 1, name: "My app", ports: [port, secondPort] } })
   assert.equal(publication.statusCode, 201, publication.body)
   const preview = publication.json().id
-  assert.equal(preview, previewId(id, "my APP"))
+  assert.equal(preview, previewId(secret, id, "my APP"))
   const access = (headers: Record<string, string>) => server.app.inject({ method: "POST", url: `/api/sessions/${id}/previews/${preview}/access`, headers })
   assert.equal((await access(other)).statusCode, 404)
   const granted = await access(owner)
   assert.equal(granted.statusCode, 200, granted.body)
   const { url: ticket, origin: previewOrigin } = granted.json()
   const { host, pathname, search } = new URL(ticket)
-  assert.equal(host, `${preview}.preview.moyai.example.test`)
+  assert.equal(host, `${preview}.preview.example-other.test`)
   const proxy = server.previews!
   const exchange = await proxy.inject({ url: pathname + search, headers: { host } })
   assert.equal(exchange.statusCode, 303, exchange.body)
   assert.match(String(exchange.headers["set-cookie"]), /HttpOnly/i)
   assert.match(String(exchange.headers["set-cookie"]), /Secure/i)
+  assert.match(String(exchange.headers["set-cookie"]), /SameSite=None/i)
+  assert.match(String(exchange.headers["set-cookie"]), /Partitioned/i)
   assert.doesNotMatch(String(exchange.headers["set-cookie"]), /Domain=/i)
   const cookie = String(exchange.headers["set-cookie"]).split(";")[0]
   assert.equal((await proxy.inject({ url: "/echo", headers: { host } })).statusCode, 403)
-  const echoed = await proxy.inject({ method: "POST", url: "/echo", headers: { host, cookie, origin: previewOrigin }, payload: { hello: "preview" } })
+  const echoed = await proxy.inject({ method: "POST", url: "/echo", headers: { host, cookie, origin: previewOrigin, "x-auth-request-user": "proxy-user" }, payload: { hello: "preview" } })
   assert.equal(echoed.statusCode, 200, echoed.body)
   assert.deepEqual(echoed.json(), { data: { hello: "preview" } })
+  assert.equal(echoed.headers["x-frame-options"], undefined)
+  assert.equal(echoed.headers["content-security-policy"], `frame-ancestors ${origin}; worker-src 'none', default-src 'self', img-src https:`)
+  const cold = await proxy.inject({ url: "/health", headers: {
+    host: `${preview}-${secondPort}.preview.example-other.test`, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
+  } })
+  assert.equal(cold.statusCode, 303)
+  const authorization = new URL(cold.headers.location!)
+  assert.equal(authorization.origin, origin)
+  assert.equal(authorization.searchParams.get("port"), String(secondPort))
+  assert.equal((await server.app.inject({ url: authorization.pathname + authorization.search, headers: other })).statusCode, 404)
+  const open = await server.app.inject({ url: authorization.pathname + authorization.search, headers: owner })
+  assert.equal(open.statusCode, 303)
+  const fresh = await server.app.inject({ url: open.headers.location!, headers: owner })
+  assert.equal(fresh.statusCode, 303)
+  const newTicket = new URL(fresh.headers.location!)
+  assert.notEqual(newTicket.search, search)
+  const secondHeaders = { host: newTicket.host }
+  const secondExchange = await proxy.inject({ url: newTicket.pathname + newTicket.search, headers: secondHeaders, remoteAddress: "192.0.2.2" })
+  assert.equal(secondExchange.headers.location, "/health")
+  const secondCookie = String(secondExchange.headers["set-cookie"]).split(";")[0]
+  assert.equal((await proxy.inject({ url: "/health", headers: { ...secondHeaders, cookie: secondCookie } })).body, "second preview port")
+  assert.equal((await proxy.inject({ url: "/health", headers: { ...secondHeaders, cookie } })).statusCode, 403)
+  assert.equal((await proxy.inject({ url: newTicket.pathname + newTicket.search, headers: secondHeaders, remoteAddress: "192.0.2.3" })).statusCode, 403)
+  const unsafe = await server.app.inject({ url: authorization.pathname + "?path=%2F%2Fevil.example", headers: owner })
+  assert.equal(unsafe.statusCode, 400)
   const listener = await proxy.listen({ host: "127.0.0.1", port: 0 })
   const socket = new WebSocket(listener.replace("http:", "ws:") + "/echo", { headers: { host, cookie, origin: previewOrigin } })
   t.after(() => socket.terminate())
@@ -102,4 +147,6 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   assert.equal(limited.statusCode, 429)
   assert.ok(Number(limited.headers["retry-after"]) > 0)
   assert.equal((await proxy.inject({ url: "/echo", headers: { host, cookie } })).statusCode, 410)
+  await server.store.updateUser(session.userId, { revokeSessions: true })
+  assert.equal((await proxy.inject({ url: "/echo", headers: { host, cookie } })).statusCode, 403)
 })
