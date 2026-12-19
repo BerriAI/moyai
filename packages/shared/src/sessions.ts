@@ -55,6 +55,7 @@ export const SessionSchema = z.object({
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
   automationId: z.string().nullable().optional(),
@@ -70,6 +71,8 @@ export const SessionSchema = z.object({
   nativeSessionId: z.string().nullable().default(null),
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
+  sandboxBootId: z.string().uuid().nullable().optional(),
+  workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
@@ -116,11 +119,13 @@ export const SessionEventKindSchema = z.enum([
   "tool_call",
   "tool_result",
   "generated_image",
+  "gateway_artifact",
   "approval_request",
   "approval_decision",
   "approval_expired",
   "sandbox_allocated",
   "sandbox_checkpointed",
+  "sandbox_checkpoint_failed",
   "sandbox_released",
   "sandbox_resumed",
   "harness_switched",
@@ -182,6 +187,7 @@ export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 export const SwitchHarnessInputSchema = z.object({
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
+  fallbackModelId: z.string().optional(),
   blueprintId: z.string().optional(),
 })
 export type SwitchHarnessInput = z.infer<typeof SwitchHarnessInputSchema>

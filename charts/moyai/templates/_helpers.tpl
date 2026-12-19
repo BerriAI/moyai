@@ -25,12 +25,43 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
+{{- define "moyai.imageReference" -}}
+{{- $registry := dig "imageRegistry" "" (.root.Values.global | default dict) | trimSuffix "/" -}}
+{{- $defaultReference := .defaultReference | default "" -}}
+{{- $reference := .reference -}}
+{{- if or (not $reference) (eq $reference $defaultReference) -}}
+  {{- $reference = $defaultReference -}}
+  {{- if $registry -}}
+    {{- $reference = splitList "/" $reference | rest | join "/" -}}
+  {{- end -}}
+{{- end -}}
+{{- $first := first (splitList "/" $reference) -}}
+{{- $qualified := and (contains "/" $reference) (or (contains "." $first) (contains ":" $first) (eq $first "localhost")) -}}
+{{- if and $registry (not $qualified) -}}
+  {{- printf "%s/%s" $registry $reference -}}
+{{- else -}}
+  {{- $reference -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "moyai.image" -}}
-{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) -}}
+{{- $repository := include "moyai.imageReference" (dict "root" . "reference" .Values.image.repository "defaultReference" "ghcr.io/berriai/moyai") -}}
+{{- printf "%s:%s" $repository (.Values.image.tag | toString) -}}
 {{- end -}}
 
 {{- define "moyai.sandboxImage" -}}
-{{- .Values.opensandbox.sandboxImage | default (include "moyai.image" .) -}}
+{{- if .Values.opensandbox.sandboxImage -}}
+  {{- include "moyai.imageReference" (dict "root" . "reference" .Values.opensandbox.sandboxImage "defaultReference" "ghcr.io/berriai/moyai-runner:2.0.0") -}}
+{{- else -}}
+  {{- include "moyai.image" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "moyai.imagePullSecrets" -}}
+{{- with . -}}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end -}}
 {{- end -}}
 
 {{- define "moyai.minReplicas" -}}

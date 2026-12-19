@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
@@ -10,7 +10,8 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
+import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
@@ -197,7 +198,9 @@ export function formatSlackReply(text: string, link?: string) {
   }
   if (!link) return formatted
   const body = formatted.trimEnd()
-  return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
+  // Slack strips zero-width characters on chat.postMessage, so an
+  // invisible-only body would deliver as a bare link. Send just the link.
+  return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
 async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
@@ -213,6 +216,9 @@ async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send:
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
 ): Promise<string | void> {
+  // Without blocks, a reply whose text Slack would render as empty becomes a
+  // bare session-link message. Skip delivery entirely.
+  if (!blocks && !hasVisibleText(text)) return
   const client = new WebClient(botToken, slackClientOptions)
   const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
     channel: target.channel,
@@ -342,7 +348,7 @@ export class SlackWorkspace {
   readonly interactiveUrl: string
   readonly redirectUrl: string
   private readonly commands: SlackSessionCommands
-  private readonly profiles: SlackProfiles
+  private readonly profiles: ProfileStore
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
@@ -377,7 +383,7 @@ export class SlackWorkspace {
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
-    this.profiles = new SlackProfiles(store, this.box)
+    this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
       listModels, this.profiles)
@@ -1004,7 +1010,7 @@ export class SlackWorkspace {
       settings.signingSecret !== verified.signingSecret || settings.workspaceId !== search.teamId) return { options: [] }
     const owner = await this.pickerOwner(settings.installation, search)
     if (typeof owner === "string") return { options: [] }
-    return this.commands.suggestions(settings.installation, owner.sender, search.control.kind, search.query)
+    return this.commands.suggestions(owner.sender, search.control.kind, search.query)
   }
 
   private async applyInteraction(installation: string, click: SlackClick) {
@@ -1018,7 +1024,7 @@ export class SlackWorkspace {
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
-      const profile = await this.profiles.get(settings.installation, sender.account.userId, click.name)
+      const profile = await this.profiles.get(sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }

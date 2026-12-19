@@ -21,7 +21,13 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   for (const provider of ["slack", "webhook"] as const) {
     await store.upsertAutomation(AutomationSchema.parse({ id: `auto-${provider}`, name: provider, ownerId: "user-dev", triggerType: "webhook", webhookProvider: provider, prompt: "Handle this event", createdAt: timestamp, updatedAt: timestamp }))
   }
-  const scheduler = { trigger: async (auto: Automation) => { triggered.push(auto.id); return `session-${auto.id}` } } as unknown as AutomationScheduler
+  const scheduler = {
+    trigger: async (...[auto, , , , , , receipt]: Parameters<AutomationScheduler["trigger"]>) => {
+      if (receipt) await store.recordWebhookDelivery(receipt.key)
+      triggered.push(auto.id)
+      return `session-${auto.id}`
+    },
+  } as unknown as AutomationScheduler
   const app = Fastify()
   registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
   // A sibling route must retain normal JSON parsing after the hook parser is installed.
@@ -367,6 +373,13 @@ describe("inbound trigger verification", () => {
     const service = new AutomationService(config, store, scheduler)
     const updated = await service.update("alice", legacy.id, { name: "Legacy hook renamed" })
     assert.equal(updated.webhookToken, null)
+    await service.update("alice", legacy.id, { webhookProvider: "slack" })
+    const converted = await service.update("alice", legacy.id, { webhookProvider: "webhook" })
+    assert.ok(converted.webhookToken)
+    assert.ok(service.webhookUrl(converted)?.endsWith("/hooks/automations/" + legacy.id))
+    const paused = await service.update("alice", legacy.id, { enabled: false })
+    assert.equal(paused.webhookToken, null)
+    assert.ok((await store.getAutomation(legacy.id))?.webhookToken === converted.webhookToken)
   })
 
   it("releases scoped webhook deduplication and returns 503 when background trigger returns null", async () => {
@@ -377,8 +390,14 @@ describe("inbound trigger verification", () => {
     const scheduler = {
       schedule: async () => {},
       unschedule: async () => {},
-      trigger: async () => {
+      trigger: async (...args: Parameters<AutomationScheduler["trigger"]>) => {
         attempts += 1
+        if (attempts === 3) {
+          const receipt = args[6]!
+          await store.recordWebhookDelivery(receipt.key)
+          receipt.result = "skipped"
+          return null
+        }
         return attempts === 1 ? null : "session-retry-after-null"
       },
     } as unknown as AutomationScheduler
@@ -397,6 +416,16 @@ describe("inbound trigger verification", () => {
     registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
     await app.ready()
     try {
+      const pending = "pending:\nhook:automation:auto-null-retry\nnull-retry-1"
+      await store.claimWebhookStart(pending, "first")
+      const overlap = await app.inject({
+        method: "POST", url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(overlap.statusCode, 503)
+      assert.equal(attempts, 0)
+      await store.releaseWebhookStart(pending, "first")
       const first = await app.inject({
         method: "POST",
         url: "/hooks/automations/auto-null-retry",
@@ -415,6 +444,15 @@ describe("inbound trigger verification", () => {
       assert.equal(second.statusCode, 200)
       assert.equal(second.json().deduplicated, false)
       assert.deepEqual(second.json().triggeredSessions, ["session-retry-after-null"])
+      const busy = () => app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "busy" },
+        payload: { event: "deploy" },
+      })
+      assert.equal((await busy()).statusCode, 200)
+      assert.equal((await busy()).json().deduplicated, true)
+      assert.equal(attempts, 3)
     } finally { await app.close() }
   })
 

@@ -27,9 +27,8 @@ spec:
       {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 0
-      {{- with $prepull.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
+      {{- with include "moyai.imagePullSecrets" (default .Values.imagePullSecrets $prepull.imagePullSecrets) }}
+      {{- . | nindent 6 }}
       {{- end }}
       {{- with $prepull.nodeSelector }}
       nodeSelector:
@@ -72,7 +71,7 @@ spec:
       initContainers:
         {{- range $index, $reference := $prepull.extraImages }}
         - name: extra-image-{{ $index }}
-          image: {{ $reference | quote }}
+          image: {{ include "moyai.imageReference" (dict "root" $ "reference" $reference) | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/true"]
           securityContext:
@@ -192,7 +191,7 @@ spec:
         {{- end }}
       containers:
         - name: pause
-          image: registry.k8s.io/pause:3.10.1
+          image: {{ include "moyai.imageReference" (dict "root" . "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1") | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

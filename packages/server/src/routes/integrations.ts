@@ -6,6 +6,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
@@ -135,7 +136,7 @@ export function registerIntegrationRoutes(
       if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
       return { mcps, ...await gateway.endpoints() }
     } catch (error) {
-      if (error instanceof SignInRequired) throw error
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })
@@ -156,7 +157,7 @@ export function registerIntegrationRoutes(
         }
         return { tools: await gateway.listMcpTools(user.id, serverId) }
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired || error instanceof AccountError) throw error
         return reply.status(502).send({ error: "Couldn’t load this connector’s tools. Check your connection and retry." })
       }
     })
@@ -176,7 +177,7 @@ export function registerIntegrationRoutes(
         return await reply.redirect(await connectorFlow.begin(user.id, serverId))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
@@ -206,7 +207,7 @@ export function registerIntegrationRoutes(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return sendError(known ? error.statusCode : 502,
           known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
       }
@@ -369,33 +370,35 @@ export function registerIntegrationRoutes(
       // A newline cannot appear in an HTTP delivery header, so a shared
       // webhook ID can never occupy a scoped delivery's receipt.
       const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
-      const isNew = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
-      if (!isNew) {
-        return reply.status(200).send({ ok: true, deduplicated: true, deliveryId: rawDelivery })
-      }
-      if (!matchesAutomationTrigger(auto, "webhook", body)) {
-        return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+      const claim = `pending:\n${deliveryKey}`
+      const owner = randomUUID()
+      if (!await store.claimWebhookStart(claim, owner)) {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        return reply.status(503).send({ ok: false, deliveryId: rawDelivery, pending: true })
       }
       try {
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
-        if (!sessionId) {
-          await store.deleteWebhookDelivery(deliveryKey)
-          return reply.status(503).send({
-            ok: false,
-            deduplicated: false,
-            deliveryId: rawDelivery,
-            triggeredSessions: [],
-          })
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        if (!matchesAutomationTrigger(auto, "webhook", body)) {
+          await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+          return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+        }
+        // Admission serializes identical operation keys across replicas. Only
+        // acknowledge a duplicate after the original task has committed.
+        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
+        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, undefined, receipt)
+        if (!sessionId && !receipt.result) {
+          return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
         }
         return {
-          ok: true,
-          deduplicated: false,
-          deliveryId: rawDelivery,
-          triggeredSessions: [sessionId],
+          ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
+          triggeredSessions: sessionId ? [sessionId] : [],
         }
-      } catch (error) {
-        await store.deleteWebhookDelivery(deliveryKey)
-        throw error
+      } finally {
+        await store.releaseWebhookStart(claim, owner)
       }
     })
   })

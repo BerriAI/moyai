@@ -39,6 +39,7 @@ export function SearchSelect<T extends string>({
   const current = options.find(option => option.value === value)
   const selected = current?.label ?? value
   const selectedLabel = current ? choiceLabel(current) : value
+  const triggerLabel = selectedLabel || (options.length ? "" : "No options")
   const filtered = options.filter(option => choiceLabel(option).toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = filtered.filter(option => !option.disabled)
   const active = enabled.find(option => option.value === highlight) ?? enabled[0]
@@ -73,7 +74,7 @@ export function SearchSelect<T extends string>({
     setOpen(next)
   }}>
     <Popover.Trigger type="button" className={`search-select${compact ? " compact" : ""}`}
-      aria-label={`${label}, ${selectedLabel || "No options"}`} title={title ?? selectedLabel}
+      aria-label={triggerLabel ? `${label}, ${triggerLabel}` : label} title={title ?? (selectedLabel || label)}
       disabled={disabled || !options.length}
       onKeyDown={event => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {

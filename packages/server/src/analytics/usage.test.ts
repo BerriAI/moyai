@@ -501,6 +501,7 @@ describe("PullRequestReviewLoop merged PR status", () => {
       store,
       {
         appSlug: async () => "moyai",
+        isRegisteredGitHubLogin: async () => true,
         sessionPullRequestDetails: async () => ({ state: "closed", mergeable: null, mergeableState: "clean", headSha: sha }),
         commentOnSessionPullRequest: async () => {},
         latestSessionPullRequestTrigger: async () => 0,
