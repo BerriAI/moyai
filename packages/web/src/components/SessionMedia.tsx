@@ -1,15 +1,15 @@
 import React from "react"
-import { Download, GitPullRequestArrow, Package, PanelRight, X } from "lucide-react"
+import { Download, GitPullRequestArrow, Images, PanelRight, X } from "lucide-react"
 import type { ComputerMedia, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { mediaName, mediaUrl } from "./computerMedia"
 
-export function ArtifactsButton({ media, open, onToggle }: { media: ComputerMedia[]; open: boolean; onToggle: () => void }) {
+export function SessionMediaButton({ media, open, onToggle }: { media: ComputerMedia[]; open: boolean; onToggle: () => void }) {
   if (!media.length) return null
   return (
     <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open}
       title="View this session’s saved screenshots and recordings" onClick={onToggle}>
-      <Package /> {media.length} artifact{media.length === 1 ? "" : "s"}
+      <Images /> Media ({media.length})
     </Button>
   )
 }
@@ -26,7 +26,7 @@ function fileLabel(item: ComputerMedia) {
  * every session — including ones whose current harness has no computer-use
  * tools.
  */
-export function ArtifactsPanel({ media, session, expanded, onExpand, onClose }: {
+export function SessionMediaPanel({ media, session, expanded, onExpand, onClose }: {
   media: ComputerMedia[]
   session: Session
   expanded: boolean
@@ -38,38 +38,39 @@ export function ArtifactsPanel({ media, session, expanded, onExpand, onClose }: 
   const url = selected && mediaUrl(session.id, selected)
   const pullRequests = session.pullRequests ?? []
   return (
-    <aside className="workspace-panel artifacts-panel" aria-label="Artifacts">
-      <div className="workspace-toolbar artifacts-toolbar">
-        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand artifacts"} className="workspace-expand"
-          aria-label={expanded ? "Show chat" : "Expand artifacts"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
-        <Button size="icon" variant="ghost" aria-label="Close artifacts" title="Close artifacts" onClick={onClose}><X /></Button>
+    <aside className="workspace-panel session-media-panel" aria-label="Session media">
+      <div className="workspace-toolbar session-media-toolbar">
+        <strong>Session media</strong>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand session media"} className="workspace-expand"
+          aria-label={expanded ? "Show chat" : "Expand session media"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label="Close session media" title="Close session media" onClick={onClose}><X /></Button>
       </div>
-      <div className="workspace-body artifacts-body">
+      <div className="workspace-body session-media-body">
         {pullRequests.length > 0 && <section aria-label="Pull requests">
           <h2>Pull requests</h2>
-          <ul className="artifact-prs">
+          <ul className="session-media-prs">
             {pullRequests.map(pr => {
               const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
               return <li key={`${pr.repository}#${pr.prNumber}`}>
                 <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">
                   <GitPullRequestArrow size={15} aria-hidden />
-                  <span className="artifact-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
+                  <span className="session-media-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
                   <small>{pr.branch}</small>
-                  <span className="artifact-pr-status" data-status={pr.status}>{pr.status}</span>
+                  <span className="session-media-pr-status" data-status={pr.status}>{pr.status}</span>
                 </a>
               </li>
             })}
           </ul>
         </section>}
-        <section aria-label="Saved captures">
-          <h2>Artifacts</h2>
-          <ul className="artifacts-list">
+        <section aria-label="Screenshots and recordings">
+          <h2>Screenshots and recordings</h2>
+          <ul className="session-media-list">
             {media.slice().reverse().map(item => {
               const src = mediaUrl(session.id, item)
               const recording = item.kind === "recording"
               return (
-                <li key={item.id} className="artifact-item">
-                  <div className="artifact-card">
+                <li key={item.id} className="session-media-item">
+                  <div className="session-media-card">
                     {recording
                       ? <video controls preload="metadata" src={src} />
                       : <button type="button" title="View full size" onClick={() => {
@@ -77,7 +78,7 @@ export function ArtifactsPanel({ media, session, expanded, onExpand, onClose }: 
                           dialog.current?.showModal()
                         }}><img alt={`Screenshot from ${new Date(item.createdAt).toLocaleString()}`} src={src} loading="lazy" /></button>}
                   </div>
-                  <a className="artifact-file" href={src} download={"moyai-" + mediaName(item)}
+                  <a className="session-media-file" href={src} download={"moyai-" + mediaName(item)}
                     title={`Download ${mediaName(item)}`}>
                     <Download size={14} aria-hidden />{fileLabel(item)}
                   </a>
@@ -87,9 +88,9 @@ export function ArtifactsPanel({ media, session, expanded, onExpand, onClose }: 
           </ul>
         </section>
       </div>
-      <dialog ref={dialog} aria-label="Saved artifact" onClose={() => setSelected(undefined)}>
+      <dialog ref={dialog} aria-label="Screenshot preview" onClose={() => setSelected(undefined)}>
         {selected && <>
-          <div className="artifact-preview-bar">
+          <div className="session-media-preview-bar">
             <span>{fileLabel(selected)}</span>
             <Button variant="outline" asChild><a href={url} download={"moyai-" + mediaName(selected)}><Download /> Download</a></Button>
             <Button variant="ghost" size="icon" aria-label="Close preview" onClick={() => dialog.current?.close()}><X /></Button>
