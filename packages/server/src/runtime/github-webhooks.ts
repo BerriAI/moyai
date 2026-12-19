@@ -1,0 +1,217 @@
+import { z } from "zod"
+import type { OpenSessionPullRequest, Session } from "@moyai/shared"
+import type { WatchEvent } from "./session-wakes.js"
+import type { Store } from "../db/store.js"
+
+const DETAIL_CHAR_LIMIT = 4_000
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
+
+export interface PullRequestDetails {
+  state: "open" | "closed"
+  mergeable: boolean | null
+  mergeableState: string
+  headSha: string
+}
+
+/** The minimal GitHub operations needed by webhook handling and session watches. */
+export interface PullRequestGateway {
+  appSlug(): Promise<string | null>
+  sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
+}
+
+const prNumberSchema = z.number().int().positive()
+const repositorySchema = z.object({ full_name: z.string().min(1) })
+const actorSchema = z.object({ login: z.string().min(1) })
+
+const PullRequestEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  pull_request: z.object({
+    number: prNumberSchema,
+    head: z.object({ sha: z.string().min(1) }),
+    merged: z.boolean().optional(),
+  }),
+})
+
+const CommentEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  comment: z.object({
+    body: z.string().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
+  review: z.object({
+    body: z.string().nullable().default(""),
+    user: actorSchema,
+    author_association: z.string().optional(),
+    commit_id: z.string().optional(),
+  }).optional(),
+  issue: z.object({ number: prNumberSchema, pull_request: z.object({}).passthrough().optional() }).optional(),
+  pull_request: z.object({ number: prNumberSchema }).optional(),
+})
+
+const checkSchema = z.object({
+  head_sha: z.string().min(1),
+  conclusion: z.string().nullable().default(null),
+  name: z.string().optional(),
+  app: z.object({ name: z.string() }).nullable().optional(),
+  pull_requests: z.array(z.object({ number: prNumberSchema })).default([]),
+})
+
+const CheckEvent = z.object({
+  action: z.string(),
+  repository: repositorySchema,
+  check_run: checkSchema.optional(),
+  check_suite: checkSchema.optional(),
+})
+
+function pullRequestNumberFromUrl(url: string): number | null {
+  const match = /\/pull\/(\d+)(?:[/?#]|$)/.exec(url)
+  if (!match) return null
+  const num = Number.parseInt(match[1]!, 10)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
+function truncate(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length > DETAIL_CHAR_LIMIT ? `${trimmed.slice(0, DETAIL_CHAR_LIMIT)}…` : trimmed
+}
+
+/**
+ * Tracks pull requests opened by sessions and delivers generic GitHub webhook
+ * events to explicitly registered session watches (no hardcoded reviewer loops).
+ */
+export class GitHubWebhookHandler {
+  constructor(
+    private readonly store: Store,
+    private readonly github: Pick<PullRequestGateway, "appSlug">,
+    private readonly watches?: { notify(event: WatchEvent): Promise<Set<string>> },
+  ) {}
+
+  async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
+    const prNumber = pullRequestNumberFromUrl(url)
+    if (!prNumber) return
+    await this.store.upsertSessionPullRequest({
+      repository: input.repository.toLowerCase(),
+      prNumber,
+      sessionId: session.id,
+      branch: input.branch,
+      headSha: input.commit,
+      status: "open",
+    })
+  }
+
+  async handleWebhook(event: string, payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    if (event === "pull_request") return this.handlePullRequestEvent(payload, deliveryId)
+    if (event === "issue_comment" || event === "pull_request_review" || event === "pull_request_review_comment") {
+      return this.handleCommentEvent(event, payload, deliveryId)
+    }
+    if (event === "check_run" || event === "check_suite") return this.handleCheckEvent(payload, deliveryId)
+    return { handled: false }
+  }
+
+  private async handlePullRequestEvent(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean }> {
+    const parsed = PullRequestEvent.safeParse(payload)
+    if (!parsed.success) return { handled: false }
+    const { action, repository, pull_request: pr } = parsed.data
+    const repo = repository.full_name.toLowerCase()
+    const row = await this.store.getSessionPullRequest(repo, pr.number)
+
+    if (action === "closed") {
+      if (row) {
+        await this.store.updateSessionPullRequest(repo, pr.number, {
+          status: pr.merged ? "merged" : "closed",
+          headSha: pr.head.sha,
+        })
+      }
+      const woke = (await this.watches?.notify({
+        repository: repo,
+        prNumber: pr.number,
+        event: "closed",
+        head: pr.head.sha,
+        detail: pr.merged ? "Pull request merged" : "Pull request closed",
+        deliveryId,
+      }))?.size ?? 0
+      return { handled: Boolean(row) || woke > 0 }
+    }
+
+    if (!row) return { handled: false }
+    if (action === "opened" || action === "reopened" || action === "synchronize") {
+      await this.store.updateSessionPullRequest(repo, pr.number, {
+        headSha: pr.head.sha,
+        status: "open",
+      })
+      return { handled: true }
+    }
+    return { handled: false }
+  }
+
+  private async handleCommentEvent(event: string, payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    const parsed = CommentEvent.safeParse(payload)
+    if (!parsed.success) return { handled: false }
+    const { action, repository, comment, review, issue, pull_request: pr } = parsed.data
+    if (event === "issue_comment" && (action !== "created" || !issue?.pull_request)) return { handled: false }
+    if (event === "pull_request_review_comment" && action !== "created") return { handled: false }
+    if (event === "pull_request_review" && action !== "submitted") return { handled: false }
+
+    const prNumber = pr?.number ?? issue?.number
+    const author = (comment?.user.login ?? review?.user.login ?? "").toLowerCase()
+    const association = (comment?.author_association ?? review?.author_association ?? "").toUpperCase()
+    const body = (comment?.body ?? review?.body ?? "").trim()
+    if (!prNumber || !author || !body) return { handled: false }
+    if (!TRUSTED_ASSOCIATIONS.has(association)) return { handled: false }
+
+    const appSlug = await this.github.appSlug().catch(() => null)
+    if (appSlug && author === `${appSlug.toLowerCase()}[bot]`) return { handled: false }
+
+    const repo = repository.full_name.toLowerCase()
+    const woke = (await this.watches?.notify({
+      repository: repo,
+      prNumber,
+      event: "pr_comment",
+      head: comment?.commit_id ?? review?.commit_id,
+      detail: `${author}: ${truncate(body)}`,
+      deliveryId,
+    }))?.size ?? 0
+    return { handled: woke > 0, woke: woke > 0 }
+  }
+
+  private async handleCheckEvent(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
+    const parsed = CheckEvent.safeParse(payload)
+    if (!parsed.success || parsed.data.action !== "completed") return { handled: false }
+    const isSuite = Boolean(parsed.data.check_suite && !parsed.data.check_run)
+    const check = parsed.data.check_run ?? parsed.data.check_suite
+    if (!check) return { handled: false }
+
+    const repo = parsed.data.repository.full_name.toLowerCase()
+    const checkName = isSuite ? undefined : check.name
+    const label = check.name ?? check.app?.name ?? (isSuite ? "CI" : "Check")
+    const detail = `${label} concluded ${check.conclusion ?? "completed"}`
+    let woke = 0
+    if (check.pull_requests.length) {
+      for (const pr of check.pull_requests) {
+        woke += (await this.watches?.notify({
+          repository: repo,
+          prNumber: pr.number,
+          event: "ci_completed",
+          head: check.head_sha,
+          checkName,
+          detail,
+          deliveryId,
+        }))?.size ?? 0
+      }
+    } else {
+      woke += (await this.watches?.notify({
+        repository: repo,
+        event: "ci_completed",
+        head: check.head_sha,
+        checkName,
+        detail,
+        deliveryId,
+      }))?.size ?? 0
+    }
+    return { handled: woke > 0, woke: woke > 0 }
+  }
+}

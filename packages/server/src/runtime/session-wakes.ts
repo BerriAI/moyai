@@ -3,7 +3,7 @@ import { Cron } from "croner"
 import type { Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { Store } from "../db/store.js"
-import type { PullRequestGateway } from "./pr-review-loop.js"
+import type { PullRequestGateway } from "./github-webhooks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export type Watch = {
