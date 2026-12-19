@@ -4,6 +4,8 @@ import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
+import { findDirectoryUser } from "../auth/accounts.js"
+import { proxyTeamId } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
@@ -102,7 +104,14 @@ export class AutomationService {
     return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
-  async listForUser(ownerId: string): Promise<{
+  /** The automation's team, resolved the same way session attribution resolves it. */
+  private async resolveTeamId(ownerId: string): Promise<string | null> {
+    if (this.config.authMode === "proxy") return proxyTeamId(this.config)
+    if (this.config.authMode === "dev") return "team-default"
+    return (await findDirectoryUser(this.store, ownerId))?.teamId ?? null
+  }
+
+  async listForUser(ownerId: string, teamId?: string | null): Promise<{
     automations: Automation[]
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
@@ -114,7 +123,7 @@ export class AutomationService {
       this.store.listSessions(ownerId),
     ])
     const automations = all
-      .filter((auto) => auto.ownerId === ownerId)
+      .filter((auto) => auto.ownerId === ownerId || (teamId != null && auto.teamId === teamId))
       .map((auto) => ({ ...auto, webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
@@ -151,6 +160,7 @@ export class AutomationService {
       id: `auto-${randomUUID()}`,
       name: body.name,
       ownerId,
+      teamId: await this.resolveTeamId(ownerId),
       botId: body.botId ?? null,
       triggerType,
       cronExpression: body.cronExpression ?? null,

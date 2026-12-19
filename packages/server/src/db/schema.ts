@@ -127,6 +127,7 @@ export const automationsTable = pgTable("automations", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   ownerId: text("owner_id").notNull(),
+  teamId: text("team_id"),
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
@@ -514,6 +515,7 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   owner_id TEXT NOT NULL,
+  team_id TEXT,
   bot_id TEXT,
   trigger_type TEXT NOT NULL,
   cron_expression TEXT,
@@ -547,6 +549,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_id TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

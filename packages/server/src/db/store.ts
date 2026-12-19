@@ -1727,7 +1727,8 @@ export class PostgresStore implements Store {
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
-      const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
+      // Ownership (owner and team) is fixed at creation; edits only change settings.
+      const { id, ownerId, teamId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
@@ -1739,6 +1740,7 @@ export class PostgresStore implements Store {
           ...values,
           id,
           ownerId,
+          teamId: teamId ?? null,
           createdAt: new Date(createdAt),
           lastRunAt: lastRunAt ? new Date(lastRunAt) : null,
           lastRunSessionId: lastRunSessionId ?? null,
@@ -2713,6 +2715,8 @@ export class MemoryStore implements Store {
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
     const saved = current ? {
       ...a,
+      ownerId: current.ownerId,
+      teamId: current.teamId,
       lastRunAt: current.lastRunAt,
       lastRunSessionId: current.lastRunSessionId,
       lastRunStatus: current.lastRunStatus,

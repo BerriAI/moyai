@@ -168,7 +168,10 @@ export function registerAutomationRoutes(
   app.get("/api/automations", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return handleService(reply, () => service.listForUser(user.id))
+    return handleService(reply, async () => ({
+      ...(await service.listForUser(user.id, user.teamId)),
+      viewerId: user.id,
+    }))
   })
 
   app.post("/api/automations", async (request, reply) => {
