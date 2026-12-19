@@ -11,10 +11,14 @@ import type {
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
+  AgentAvailability,
+  AgentPolicy,
   GitHubStatus,
   HarnessEntry,
   LiveSessionWake,
   ManualBoardStage,
+  PolicyKind,
+  PolicyScopeType,
   Run,
   Session,
   SessionFolder,
@@ -208,9 +212,19 @@ export const api = {
   skill: (name: string, signal: AbortSignal) =>
     req<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, { signal }),
 
-  saveFolder: (name: string, id?: string) => req<{ folder: SessionFolder }>(
+  saveFolder: (name: string, id?: string, teamId?: string | null) => req<{ folder: SessionFolder }>(
     id ? `/api/session-folders/${encodeURIComponent(id)}` : "/api/session-folders",
-    { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
+    { method: id ? "PATCH" : "POST", body: JSON.stringify(teamId === undefined ? { name } : { name, teamId }) }),
+  governance: () => req<{
+    policies: AgentPolicy[]
+    subjects: Record<PolicyKind, Array<{ id: string; name: string }>>
+    projects: SessionFolder[]
+    orgDisabledHarnessIds: string[]
+  }>("/api/admin/governance"),
+  saveGovernancePolicies: (change: { scopeType: PolicyScopeType; scopeId: string; kind: PolicyKind; disabledSubjectIds: string[] }) =>
+    req<{ policies: AgentPolicy[] }>("/api/admin/governance/policies", { method: "PUT", body: JSON.stringify(change) }),
+  governanceAvailability: (projectId?: string) =>
+    req<{ availability: AgentAvailability[] }>(`/api/governance/availability${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`),
   deleteFolder: (id: string) => req<{ ok: true }>(`/api/session-folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setDefaultFolder: (id: string, isDefault: boolean) => req<{ ok: true }>(
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
