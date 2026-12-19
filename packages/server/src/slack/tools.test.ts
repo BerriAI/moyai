@@ -1928,17 +1928,17 @@ test("a definitive rate limit allows retry but a lost response cannot duplicate 
   await start()
   const post = (id: number) => call(id, "send_message", { channel: "C5", text: "update" })
   controls.reject = true
-  assert.match((await post(1)).content[0].text, /15 seconds/)
+  assert.match((await post(1)).content[0].text, /^Moyai tool error: slack\.rate_limited\n.*15 seconds/)
   controls.reject = false
   await post(1)
   controls.tooLong = true
   assert.match((await post(2)).content[0].text, /too long/)
   controls.tooLong = false
   controls.missingScope = true
-  assert.match((await post(2)).content[0].text, /reinstall/)
+  assert.match((await post(2)).content[0].text, /^Moyai tool error: slack\.missing_scope\n.*reinstall/)
   controls.missingScope = false
   controls.timeout = true
-  assert.match((await post(2)).content[0].text, /unconfirmed/)
+  assert.match((await post(2)).content[0].text, /^Moyai tool error: slack\.delivery_unconfirmed\n.*unconfirmed/)
   controls.timeout = false
   assert.match((await post(2)).content[0].text, /unconfirmed/)
   assert.equal(sends.length, 2)
@@ -2047,6 +2047,9 @@ test("cross-channel reads require known local channels and current membership on
   const { start, call, controls, complete } = await fixture(t)
   await start()
   const query = { channel: "C5", query: "evidence" }
+  const inaccessible = await call(0, "read_thread", { channel: "C4", threadTs: "1700.202" })
+  assert.equal(inaccessible.isError, true)
+  assert.match(inaccessible.content[0].text, /^Moyai tool error: slack\.access_denied\n/)
   for (const id of ["C1", "C5"]) {
     for (const change of [
       { is_archived: true }, { is_member: false }, { is_ext_shared: true }, { is_shared: true },
