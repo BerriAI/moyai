@@ -11,6 +11,31 @@ function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], run
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
 
+test("shows gateway pages from older replies and promotes republished pages without duplicates", () => {
+  const first = crypto.randomUUID(), second = crypto.randomUUID()
+  const old = event("assistant_message", { text: "Done.", segments: ["See /ui/artifact?id=" + first.toUpperCase(), "Done."] })
+  const publish = event("gateway_artifact", { artifactId: second.toUpperCase() })
+  const refresh = event("gateway_artifact", { artifactId: first })
+  const timeline = createSessionTimeline([old, publish])
+  assert.deepEqual(timeline.snapshot().artifacts, [[second, publish.id], [first, old.id]])
+  const linked = crypto.randomUUID()
+  const reply = event("assistant_message", { text: "See also /artifacts/" + linked })
+  timeline.append(reply)
+  assert.deepEqual(timeline.snapshot().artifacts[0], [second, publish.id])
+  timeline.append(refresh)
+  assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id], [linked, reply.id]])
+})
+
+test("keeps links from visible streamed text after interruption or failure", () => {
+  for (const end of [event("status", { status: "interrupted" }), event("error", { message: "Stopped" })]) {
+    const id = crypto.randomUUID()
+    const timeline = createSessionTimeline([
+      event("assistant_delta", { text: "/artifacts/" }), event("assistant_delta", { text: id }), end,
+    ])
+    assert.deepEqual(timeline.snapshot().artifacts, [[id, end.id]])
+  }
+})
+
 test("a generated image appears once between activity and the final response", () => {
   const name = `image-${crypto.randomUUID()}.png`
   const image = event("generated_image", { name })

@@ -127,7 +127,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
             return <article key={id} className="message task-message">
-              <small>Background task · {String(payload.status ?? "Started")}</small>
+              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
               {sessions.some(s => s.id === taskId)
                 ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
                 : <strong>{String(payload.title)}</strong>}
@@ -165,7 +165,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
-          return <p key={id} className="management-muted">{text || "Agent switched"}</p>
+          return <p key={id} className="management-muted">{text || "Harness switched"}</p>
         })}
         {live && !active && (queued || !streaming) && !compactionStartedAt &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

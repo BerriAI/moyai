@@ -1,11 +1,12 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema, type Automation, type IntegrationProvider } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, McpServerId, type Automation, type IntegrationProvider } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
@@ -121,15 +122,21 @@ export function registerIntegrationRoutes(
   connectorFlow?: ConnectorOAuth,
 ): void {
   // 1. Agent tools: MCP servers registered on the LiteLLM / AI Gateway
-  app.get("/api/integrations/mcps", async (request, reply) => {
+  app.get<{ Querystring: { botId?: string } }>("/api/integrations/mcps", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
-      const mcps = await gateway.listMcpServers(user.id)
+      const { botId } = request.query
+      const bot = botId ? await store.getBot(botId) : undefined
+      if (botId && bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found." })
+      const selection = bot?.mcpAccess
+      const servers = await gateway.listMcpServers(user.id)
+      const mcps = Array.isArray(selection)
+        ? servers.filter(server => selection.some(entry => entry.serverId === server.id)) : servers
       if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
       return { mcps, ...await gateway.endpoints() }
     } catch (error) {
-      if (error instanceof SignInRequired) throw error
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })
@@ -137,6 +144,24 @@ export function registerIntegrationRoutes(
   })
 
   if (connectorFlow) {
+    app.get<{ Params: { serverId: string } }>("/api/integrations/mcps/:serverId/tools", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.status(401).send({ error: "Not authenticated" })
+      const serverId = McpServerId.parse(request.params.serverId)
+      try {
+        const server = await connectorFlow.visibleServer(user.id, serverId)
+        if (!server) return reply.status(404).send({ error: "Connector unavailable." })
+        await connectorFlow.decorateAuthStatus(user.id, [server])
+        if (server.userConnection === "needed") {
+          return reply.status(403).send({ error: "Connect this account in Integrations first." })
+        }
+        return { tools: await gateway.listMcpTools(user.id, serverId) }
+      } catch (error) {
+        if (error instanceof SignInRequired || error instanceof AccountError) throw error
+        return reply.status(502).send({ error: "Couldn’t load this connector’s tools. Check your connection and retry." })
+      }
+    })
+
     const page = (heading: string, detail: string, ok: boolean) =>
       connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
     // Browser routes for a connector's per-user OAuth. The person must already
@@ -152,7 +177,7 @@ export function registerIntegrationRoutes(
         return await reply.redirect(await connectorFlow.begin(user.id, serverId))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
@@ -182,7 +207,7 @@ export function registerIntegrationRoutes(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return sendError(known ? error.statusCode : 502,
           known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
       }
@@ -363,8 +388,8 @@ export function registerIntegrationRoutes(
         }
         // Admission serializes identical operation keys across replicas. Only
         // acknowledge a duplicate after the original task has committed.
-        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[5]> = { key: deliveryKey }
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, receipt)
+        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
+        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, undefined, receipt)
         if (!sessionId && !receipt.result) {
           return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
         }

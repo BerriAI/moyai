@@ -103,7 +103,7 @@ export function AutomationsPanel({
     }
   }, [load])
   React.useEffect(() => {
-    void api.listBots().then(({ bots }) => setBots(bots)).catch(() => {})
+    void api.listBots("mine").then(({ bots }) => setBots(bots)).catch(() => {})
   }, [])
 
   const term = search.toLowerCase().trim()

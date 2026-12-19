@@ -6,7 +6,13 @@ import type { Destination } from "./reply.js"
 
 export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch: Destination) {
   const key = `slack:turn:${runId}:watch`
-  await tx.updateGatewayGrant(key, async () => box.seal(key, watch))
+  await tx.updateGatewayGrant(key, async raw => {
+    if (!raw || !watch.webMessages) return box.seal(key, watch)
+    // A web follow-up joins its turn's web messages, keeping the delivery lease. steer never adds one
+    // to a Slack turn. If that changes, the Slack turn's watch still stays as it is.
+    const active = box.open<Destination>(key, raw)
+    return active?.webMessages ? box.seal(key, { ...active, webMessages: [...active.webMessages, ...watch.webMessages] }) : raw
+  })
 }
 
 // An automatic continuation has no incoming event. Reuse only the originating

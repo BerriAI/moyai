@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { mcpAuthTypeNeedsUserOAuth, type GatewayMcpServer } from "@moyai/shared"
+import { isMcpHeaderId, mcpAuthTypeNeedsUserOAuth, type GatewayMcpServer } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway, McpAuthStatus } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -10,6 +10,8 @@ const statusConcurrency = 4
 
 /** RFC 7636 section 4.2 requires an S256 challenge over the ASCII verifier. */
 export const pkceChallenge = (verifier: string) => createHash("sha256").update(verifier, "ascii").digest("base64url")
+export const connectorStartPath = (id: string) => `/api/integrations/connectors/${encodeURIComponent(id)}/oauth/start`
+
 const pendingKey = (userId: string, serverId: string) => `connector-oauth:pending:${userId}:${serverId}`
 
 export class ConnectorOAuthError extends Error {
@@ -66,7 +68,7 @@ export class ConnectorOAuth {
   }
 
   startPath(serverId: string): string {
-    return `/api/integrations/connectors/${encodeURIComponent(serverId)}/oauth/start`
+    return connectorStartPath(serverId)
   }
 
   connectUrl(serverId: string): string {
@@ -91,7 +93,7 @@ export class ConnectorOAuth {
       ?? servers.find(item => item.name.toLowerCase() === connector.toLowerCase())
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
-    if (server.id.trim() !== server.id || server.id.includes(",") || /[^ -~]/.test(server.id)) {
+    if (!isMcpHeaderId(server.id)) {
       throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))

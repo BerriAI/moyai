@@ -22,7 +22,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     await store.upsertAutomation(AutomationSchema.parse({ id: `auto-${provider}`, name: provider, ownerId: "user-dev", triggerType: "webhook", webhookProvider: provider, prompt: "Handle this event", createdAt: timestamp, updatedAt: timestamp }))
   }
   const scheduler = {
-    trigger: async (...[auto, , , , , receipt]: Parameters<AutomationScheduler["trigger"]>) => {
+    trigger: async (...[auto, , , , , , receipt]: Parameters<AutomationScheduler["trigger"]>) => {
       if (receipt) await store.recordWebhookDelivery(receipt.key)
       triggered.push(auto.id)
       return `session-${auto.id}`
@@ -393,7 +393,7 @@ describe("inbound trigger verification", () => {
       trigger: async (...args: Parameters<AutomationScheduler["trigger"]>) => {
         attempts += 1
         if (attempts === 3) {
-          const receipt = args[5]!
+          const receipt = args[6]!
           await store.recordWebhookDelivery(receipt.key)
           receipt.result = "skipped"
           return null

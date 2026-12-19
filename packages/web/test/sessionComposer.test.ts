@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
+import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -10,44 +11,129 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-async function sessionView(t: TestContext) {
+async function sessionView(t: TestContext, initialPath = "/") {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
     for (const close of cleanup.reverse()) await close()
   })
-  const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, IS_REACT_ACT_ENVIRONMENT: true }
+  const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
+    Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
+    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
+    cancelAnimationFrame: window.clearTimeout.bind(window),
+    getComputedStyle: window.getComputedStyle.bind(window),
+    IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
     Object.defineProperty(globalThis, key, { configurable: true, value })
     cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
   }
+  window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
+  const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
+  const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
   const root = createRoot(container)
-  cleanup.push(() => act(() => root.unmount()))
+  cleanup.push(() => act(async () => {
+    root.unmount()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }))
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, hasRuns = false) => act(() => root.render(
-    React.createElement(MemoryRouter, null, React.createElement(SessionView, {
-      session, sessions: [], timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
+  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
+    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
+      key: session?.id,
+      session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
       selectedHarness: session?.harnessId ?? "", selectedModel: "test-model", mentionsEnabled: false,
       onSelectSession: noop, onViewBots: noop, onSkillInserted: noop, onManageRepositories: noop,
       onChangeHarness: noop, onChangeModel: noop, onSubmitPrompt: submit,
-      hasRuns, onStartBacklog: startBacklog,
+      hasRuns: false, onStartBacklog: startBacklog,
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
+      ...overrides,
     })),
   ))
   const form = () => container.querySelector("form.composer")!
-  return { window, container, form, render, submit, startBacklog }
+  const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
+  const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
+    React.createElement(ProfilesSettings, {
+      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
+    }),
+  ))
+  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog }
 }
+
+test("Profiles settings show empty, limit, and deletion feedback", async t => {
+  const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
+  const { renderProfiles, container } = await sessionView(t)
+  const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
+    .find(button => button.getAttribute("aria-label") === name || button.textContent?.trim() === name)!
+  await renderProfiles()
+  assert.match(container.textContent!, /No profiles yet/)
+  assert.equal(button("New profile").disabled, false)
+  const item = { harnessId: "codex", modelId: "provider/model" }
+  const profiles = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`saved-${index}`, item]))
+  await renderProfiles({ profiles })
+  assert.match(container.textContent!, /10 of 10 profiles/)
+  assert.match(container.textContent!, /provider\/model/)
+  assert.equal(button("New profile").disabled, true)
+  await act(() => button("Delete saved-0").click())
+  await act(async () => button("Delete profile", document).click())
+  assert.match(document.body.textContent!, /Profile not found/)
+  assert.equal(fetchProfile.mock.callCount(), 1)
+})
+
+test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
+  let configured = false
+  let generated: string | undefined
+  const url = "https://moyai.example.test/hooks/github"
+  const copied = t.mock.fn(async (_value: string) => {})
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (!path.endsWith("/github/webhook")) return Response.json({ installed: false, available: false })
+    if (init?.method !== "POST") return Response.json({ configured, url })
+    configured = true
+    generated = randomBytes(32).toString("hex")
+    return Response.json({ configured, url, secret: generated })
+  })
+  const { window, renderGitHub } = await sessionView(t)
+  const clipboard = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: Object.assign(window.navigator, { clipboard: { writeText: copied } }) })
+  t.after(() => clipboard ? Object.defineProperty(globalThis, "navigator", clipboard) : Reflect.deleteProperty(globalThis, "navigator"))
+  const click = async (name: string) => {
+    const button = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === name || button.getAttribute("aria-label") === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+  const secret = () => document.querySelector<HTMLInputElement>('input[aria-label="Generated signing secret"]')
+  await renderGitHub()
+  await click("Set up webhook")
+  assert.equal(secret(), null)
+  assert.equal(document.querySelector("details summary")?.textContent, "Use an existing secret")
+  await click("Generate secret")
+  assert.ok(generated && secret()?.value === generated)
+  await click("Copy generated signing secret")
+  assert.ok(copied.mock.calls[0]?.arguments[0] === generated)
+  await click("Done")
+  assert.equal(secret(), null)
+  await click("Manage webhook")
+  assert.equal(secret(), null)
+  const previous = generated
+  await click("Rotate secret")
+  assert.ok(generated !== previous && secret()?.value === generated)
+  await click("Close dialog")
+  assert.equal(secret(), null)
+})
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
@@ -107,6 +193,37 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("the composer distinguishes auto routers in model options and the selected value", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, form, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const models = [
+    { id: "balanced", provider: "litellm", isAutoRouter: true },
+    { id: "direct-model", provider: "test" },
+  ]
+  const onChangeModel = t.mock.fn<(id: string) => void>()
+  await render(false, null, [], undefined, [], { models, selectedModel: "direct-model", onChangeModel })
+  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Model, "]')!
+  assert.equal(trigger().querySelector(".select-badge"), null)
+
+  await act(async () => trigger().click())
+  const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+  assert.deepEqual(options().map(option => option.querySelector(".select-badge")?.textContent), ["Auto router", undefined])
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "auto router")
+    search.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(options().length, 1)
+  await act(async () => options()[0].click())
+  assert.deepEqual(onChangeModel.mock.calls.map(call => call.arguments), [["balanced"]])
+
+  await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
+  assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
+  assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
+})
+
 test("the new-session composer holds a typed draft until models finish loading", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
@@ -159,16 +276,35 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   }
   const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
 
-  // A bot chat always runs the bot's configured agent and model.
-  await render(session({ isBotChat: true, botId: "bot1" }))
+  await render(session({ isBotChat: true, botId: "bot1" }), [claude])
+  assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
+  assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
+  assert.equal(container.querySelector(".composer-selects button[aria-label='Profile']"), null)
   await sendPrompt("!model test-model")
-  assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /bot chat/)
-  await sendPrompt("!agent codex")
-  assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /bot chat/)
-  await sendPrompt("!help")
   assert.equal(submit.mock.callCount(), 1)
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 2)
+  await sendPrompt("!help")
+  assert.equal(submit.mock.callCount(), 3)
+
+  const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
+  const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
+  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label='Profile']")!
+  await show(true, null, [claude], false, [], choices)
+  assert.equal(picker().disabled, true)
+  await show(false, null, [claude], false, [], { ...choices, models: [] })
+  assert.equal(picker().disabled, true)
+  for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
+    await show(false, current, [claude], false, [], choices)
+    assert.equal(picker().disabled, false)
+    assert.equal(picker().title, "Profile")
+    await act(() => picker().click())
+    await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
+    assert.match(notice(), /model is unavailable/)
+  }
+  assert.equal(onApplyProfile.mock.callCount(), 2)
+  await show(false, session({ status: "running" }), [claude], false, [], choices)
+  assert.equal(picker().disabled, true)
 
   // While a turn runs, agent switches are refused like the disabled dropdown;
   // model changes, the bare info form, and the current agent (no switch — it
@@ -190,7 +326,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await render(session({}))
   await sendPrompt("!agent Custom ACP Harness")
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /agent list is unavailable/)
+  assert.match(notice(), /harness list is unavailable/)
   await render(session({}), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 1)
@@ -224,7 +360,7 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   await act(async () => start()!.click())
   assert.deepEqual(startBacklog.mock.calls.map(call => call.arguments[0]), [draft, draft])
   assert.equal(submit.mock.callCount(), 0)
-  await render(false, session, [], undefined, true)
+  await render(false, session, [], undefined, [], { hasRuns: true })
   assert.equal(banner(), null)
   await render(false, { ...session, latestEventSeq: 1 })
   assert.equal(banner(), null)
@@ -240,19 +376,137 @@ function botChat() {
   return { bot, chat }
 }
 
-test("a failed bot lookup offers a retry that restores setup without losing the draft", async t => {
+function clickButton(container: ParentNode, text: string) {
+  const button = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.trim() === text)
+  assert.ok(button, `Expected a button labeled "${text}"`)
+  return act(async () => button.click())
+}
+
+test("refreshing loaded bot work keeps older tasks and updates their status", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  const work = Array.from({ length: 61 }, (_, index) => ({
+    id: `task-${index}`, title: index === 59 ? "Older task" : `Task ${index}`,
+    status: "running", automationId: null, updatedAt: bot.updatedAt,
+  }))
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    const query = new URL(path, "http://localhost").searchParams
+    const offset = Number(query.get("offset"))
+    const limit = Number(query.get("limit"))
+    return Response.json({ work: work.slice(offset, offset + limit), workCount: work.length, pendingApprovals: [] })
+  })
+  const { container, render } = await sessionView(t)
+  await render(false, session)
+  assert.doesNotMatch(container.textContent, /Older task/)
+  await clickButton(container, "Load more")
+  assert.match(container.textContent, /Older taskWorking/)
+  work[59].status = "completed"
+  work.unshift({ ...work[0], id: "new-task", title: "Newly started task" })
+  await render(false, session, [], undefined, [session])
+  assert.match(container.textContent, /Older taskDone/)
+  assert.match(container.textContent, /Newly started task/)
+  assert.doesNotMatch(container.textContent, /Task 60/)
+})
+
+test("Needs you opens from Workspace and routes an approval only for the review action", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), botPersonalTools: true, sandboxId: "sandbox" }
+  const child = { ...session, id: "task", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: child.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.includes("/activity")) return Response.json({ work: [], workCount: 0, pendingApprovals: [
+      { id: approval.id, sessionId: child.id, sessionTitle: "Child task", summary: approval.summary, createdAt: approval.createdAt },
+    ] })
+    return Response.json({ repositories: [], approvals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const open = t.mock.fn()
+  await render(false, session, [], undefined, [], { onSelectSession: open })
+  await clickButton(container, "Workspace")
+  assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
+  await clickButton(container, "Needs you1")
+  assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
+  await clickButton(container, "Review approval")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id, approval.id]])
+  await render(false, child, [], undefined, [], { approvals: [approval] })
+  assert.notEqual(document.activeElement?.id, "approval-ask")
+  await render(false, session)
+  await render(false, child, [], undefined, [], { initialApprovalId: approval.id, approvals: [approval] })
+  assert.equal(document.activeElement?.id, "approval-ask")
+  await render(false, session)
+  await render(false, child, [], undefined, [], { initialApprovalId: approval.id })
+  assert.match(container.textContent, /This approval was already handled/)
+  await clickButton(container, "Dismiss")
+  assert.doesNotMatch(container.textContent, /This approval was already handled/)
+})
+
+test("Slack return opens Settings without focusing the bot composer", async t => {
+  const { bot, chat } = botChat()
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/slack")) return Response.json({ available: true, owner: true, name: "Scout" })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { container, render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
+  await render(false, chat(bot.ownerId))
+  const dialog = document.querySelector('[role="dialog"]')
+  assert.ok(dialog)
+  assert.match(dialog.textContent, /Scout/)
+  assert.notEqual(document.activeElement, container.querySelector("textarea"))
+})
+
+test("a regular parent session still opens its child from the header", async t => {
+  const { bot, chat } = botChat()
+  const parent = { ...chat(bot.ownerId), botId: null, isBotChat: false }
+  const child = { ...parent, id: "child", title: "Child task", parentSessionId: parent.id }
+  const open = t.mock.fn()
+  const { container, render } = await sessionView(t)
+  await render(false, parent, [], undefined, [parent, child], { onSelectSession: open })
+  const children = container.querySelector('[aria-label="Child sessions"]')!
+  assert.ok(children)
+  await clickButton(children, "Child taskReady")
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[child.id]])
+})
+
+test("the visible Weekly account brief starter fills a new bot schedule", async t => {
+  const { bot, chat } = botChat()
+  t.mock.method(globalThis, "fetch", async (path: string) => Response.json(path === "/api/bots"
+    ? { bots: [bot] } : path === "/api/automations" ? { automations: [] } : { work: [], workCount: 0, pendingApprovals: [] }))
+  const { container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  await clickButton(container, "Settings")
+  await clickButton(document.body, "Automations")
+  await clickButton(document.body, "New schedule")
+  const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
+  const starter = [...modal.querySelectorAll("button")].find(button => button.textContent === "Weekly account brief")
+  assert.ok(starter)
+  assert.equal(starter.closest("details:not([open])"), null)
+  await clickButton(modal, "Weekly account brief")
+  assert.equal(modal.querySelector("input")?.value, "Weekly account brief")
+  assert.match(modal.textContent, /Every Monday/)
+  assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
+})
+
+test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
   const { bot, chat } = botChat()
   let attempts = 0
   t.mock.method(globalThis, "fetch", async (path: string) => {
-    if (path !== "/api/bots") return Response.json({ available: false })
+    if (path !== "/api/bots") return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
     if (++attempts === 1) throw new Error("Connection interrupted")
     return Response.json({ bots: [bot] })
   })
   const { window, container, form, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
-  const retry = container.querySelector<HTMLButtonElement>('.bot-welcome [role="alert"] button')
+  const work = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent.startsWith("Work"))!
+  assert.equal(work.getAttribute("aria-expanded"), "false")
+  await act(async () => work.click())
+  const retry = container.querySelector<HTMLButtonElement>('.bot-work-panel [role="alert"] button')
   assert.equal(retry?.textContent, "Retry")
-  assert.equal(container.querySelector(".bot-specialties"), null)
   const input = form().querySelector("textarea")!
   await act(() => {
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Keep my draft")
@@ -260,12 +514,12 @@ test("a failed bot lookup offers a retry that restores setup without losing the 
   })
   await act(async () => retry!.click())
   assert.equal(attempts, 2)
-  assert.equal(container.querySelector('.bot-welcome [role="alert"]'), null)
-  assert.match(container.textContent, /What should I specialize in/)
+  assert.equal(container.querySelector('.bot-work-panel [role="alert"]'), null)
+  assert.match(container.textContent, /New task/)
   assert.equal(form().querySelector("textarea")!.value, "Keep my draft")
 })
 
-test("only the owner can turn a welcome choice into instructions, without submitting a chat message", async t => {
+test("bot chat identifies the owner without exposing an account ID or offering a second setup wizard", async t => {
   const { bot, chat } = botChat()
   const patches: Partial<typeof bot>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
@@ -275,24 +529,88 @@ test("only the owner can turn a welcome choice into instructions, without submit
       patches.push(patch)
       return Response.json({ bot: { ...bot, ...patch } })
     }
-    return Response.json({ available: false })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
   })
-  const { window, container, render, submit } = await sessionView(t)
+  const { container, render, submit } = await sessionView(t)
   await render(false, chat("sam"))
-  assert.match(container.textContent, /Hi, I’m Scout/)
-  assert.equal(container.querySelector(".bot-welcome button"), null)
+  assert.match(container.textContent, /Owner: Another Moyai member/)
+  assert.doesNotMatch(container.textContent, /alex/)
   await render(false, chat("alex"))
-  const review = [...container.querySelectorAll(".bot-welcome button")].find(b => b.textContent.includes("Review pull requests"))
-  await act(async () => (review as HTMLButtonElement).click())
-  const scope = container.querySelector<HTMLInputElement>(".bot-setup input")!
-  await act(() => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(scope, "Payments")
-    scope.dispatchEvent(new window.Event("input", { bubbles: true }))
-  })
+  assert.match(container.textContent, /Owner: You/)
+  assert.match(container.textContent, /What should this bot take care of/)
+  assert.doesNotMatch(container.textContent, /Run in background|What should I specialize in/)
   assert.equal(patches.length, 0)
-  await act(async () => container.querySelector<HTMLButtonElement>(".bot-setup button[type=submit]")!.click())
-  assert.equal(patches.length, 1)
-  assert.match(patches[0].systemPrompt!, /Review changes.*Payments/s)
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(container.textContent, /Which pull request should I review first/)
+})
+
+test("All Bots separates the owner's bots from bots shared with them", async t => {
+  const { bot } = botChat()
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    bots: [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" }],
+  }))
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  assert.match(container.querySelector('[aria-label="Mine"]')!.textContent, new RegExp(bot.name))
+  assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
+  assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
+  assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+})
+
+test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
+  let connected = true
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [] })
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [{ id: "files", name: "Files" }] })
+    return connected ? Response.json({ tools: [{ name: "Files-read" }, { name: "Files-list" }] })
+      : Response.json({ error: "Connection failed" }, { status: 502 })
+  })
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  await clickButton(document, "Start from scratch")
+  await clickButton(document, "Manual")
+  const dialog = document.querySelector('[role="dialog"]')!
+  const toggle = () => act(async () => dialog.querySelector<HTMLButtonElement>(".bot-connector-heading")!.click())
+  await toggle()
+  await clickButton(dialog, "Select all")
+  await toggle()
+  connected = false
+  await toggle()
+  assert.match(dialog.textContent, /Connection failed/)
+  assert.doesNotMatch(dialog.textContent, /Unavailable/)
+  assert.match(dialog.textContent, /2 tools selected/)
+  await clickButton(dialog, "Clear all")
+  assert.match(dialog.textContent, /No MCP tools selected/)
+})
+
+test("General settings offer only distinct visibility choices, and only to the owner", async t => {
+  const { bot, chat } = botChat()
+  let canShareWithTeam = false
+  let visibility = bot.visibility ?? "private"
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility }], canShareWithTeam })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      visibility = JSON.parse(String(init.body)).visibility
+      return Response.json({ bot: { ...bot, visibility } })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
+  await render(false, chat("alex"))
+  await act(async () => settings().click())
+  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent), ["Private", "Everyone in this workspace"])
+  await render(false, chat("sam"))
+  await act(async () => settings().click())
+  assert.equal(document.querySelector('[role="dialog"] select'), null)
+  canShareWithTeam = true
+  await render(false, chat("alex"))
+  await act(async () => settings().click())
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  assert.deepEqual([...select.options].map(item => item.textContent), ["Private", "My team", "Everyone in this workspace"])
+  await act(async () => {
+    select.value = "team"
+    select.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.equal(visibility, "team")
 })

@@ -63,7 +63,7 @@ export function registerSettingsRoutes(
       const input = DisabledHarnessesInput.parse(request.body)
       const disabled = new Set(input.disabledHarnessIds)
       if (disabled.size >= DEFAULT_HARNESSES.length) {
-        return reply.code(400).send({ error: "At least one agent harness must stay enabled." })
+        return reply.code(400).send({ error: "At least one harness must stay enabled." })
       }
       await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
       return harnessesView(disabled)
@@ -122,6 +122,27 @@ export function registerSettingsRoutes(
       routes.delete("/api/admin/sso", async () => sso.clear())
     }
     if (gateway && gatewayLogin) {
+      const personalPath = "/api/settings/gateway-key"
+      routes.get(personalPath, async (request, reply) => {
+        reply.header("cache-control", "private, no-store")
+        const user = getRequestUser(request, config)!
+        const connection = await gateway.current({ fresh: true })
+        if (user.subject || connection?.method !== "personal-key") return { enabled: false }
+        const saved = await gateway.personal(user.id, connection)
+        return { enabled: true, url: connection.url, revision: saved?.revision ?? connection.revision, connected: !!saved }
+      })
+      routes.put(personalPath, async (request, reply) => {
+        const user = getRequestUser(request, config)!
+        if (user.subject) return reply.code(403).send({ error: "Use your password account to manage a virtual key." })
+        const body = z.discriminatedUnion("action", [
+          z.object({ action: z.literal("save"), accountId: z.string().min(1), revision: z.string().uuid(), token: GatewayInput.shape.token.unwrap() }).strict(),
+          z.object({ action: z.literal("remove"), accountId: z.string().min(1), revision: z.string().uuid() }).strict(),
+        ]).safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Check the virtual key and try again." })
+        if (body.data.accountId !== user.id) return reply.code(409).send({ error: "Account changed. Reload this page." })
+        return gateway.savePersonal(user.id, body.data.revision, body.data.action === "save" ? body.data.token : undefined)
+      })
+
       routes.get("/api/admin/integrations/gateway", async () => gateway.view())
       routes.put("/api/admin/integrations/gateway", async request => gateway.save(GatewayInput.parse(request.body)))
       routes.post("/api/admin/integrations/gateway/test", async request => {

@@ -44,7 +44,8 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
     {sync?.state === "link" && <p>Link one Slack profile in Integrations so Moyai can identify your replies.</p>}
     {linked && <p role="status">Reply in Slack to continue this session with its existing context.</p>}
     {sync?.state === "ready" && <div className="management-form">
-      <p>Moyai will post <strong>“{sync.title}”</strong> and a session link in {sync.workspace}. The web chat stays in Moyai.</p>
+      <p>Moyai will post <strong>“{sync.title}”</strong> and a session link in {sync.workspace}, then each new message you send here.
+        Earlier messages and Moyai’s answers to web messages stay in Moyai.</p>
       <SearchSelect label="Slack destination" value={channel} disabled={busy} onChange={setChannel}
         options={[
           { value: "dm", label: "Direct message (you)", icon: <MessageSquare size={15} /> },
@@ -52,7 +53,7 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
         ]} />
       {sync.channels === null && <p className="management-muted">Couldn’t load shared channels. You can still sync to your DM.</p>}
       {channel === "dm" ? <p>Reply in the DM thread to continue this session.</p>
-        : <p>Replies use the session’s context and are visible to everyone in the channel. {sync.allowOrganization
+        : <p>Everyone in the channel can see your new web messages and the thread’s replies. {sync.allowOrganization
           ? "Linked teammates in this channel can direct the session using your tools."
           : "Only you can direct the session unless you grant access."}</p>}
     </div>}
