@@ -402,19 +402,23 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PUT", "/api/integrations/mcps/mail/credential", member, { credential: randomUUID() })).statusCode, 403)
     assert.equal((await configure("http://gateway.example.test")).statusCode, 200)
     assert.equal((await configure(gatewayUrl)).statusCode, 200)
+    const user = (await call("GET", "/api/me", member)).json().user
     const currentRevision = async () => (await call("GET", path, member)).json().revision
     let revision = await currentRevision()
-    const save = (token: string) => call("PUT", path, member, { action: "save", token, revision })
+    const save = (token: string) => call("PUT", path, member, { action: "save", accountId: user.id, token, revision })
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
     for (const url of ["/api/skills", "/api/integrations/mcps"]) {
       assert.equal((await call("GET", url, member)).statusCode, 403)
     }
     assert.equal((await call("POST", "/api/management", member, { group: "discover" })).statusCode, 403)
     assert.equal((await save(randomUUID())).statusCode, 400)
+    // Both accounts are disconnected and share the same gateway revision.
+    const stale = { action: "save", accountId: user.id, token: first, revision }
+    assert.equal((await call("PUT", path, admin, stale)).statusCode, 409)
+    assert.equal((await call("GET", path, admin)).json().connected, false)
     assert.deepEqual((await save(first)).json(), { connected: true, modelCount: 1 })
     assert.equal((await call("GET", path, admin)).json().connected, false)
     assert.ok(!(await call("GET", path, member)).body.includes(first))
-    const user = (await call("GET", "/api/me", member)).json().user
     assert.ok(!(await store.getGatewayGrant("personal-gateway:" + user.id))?.includes(first))
     const gateway = new GatewaySettings(config, store)
     const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, gateway)
@@ -438,7 +442,7 @@ describe("accounts, roles and settings", () => {
     assert.ok(last === "Bearer " + first)
     revision = await currentRevision()
     assert.equal((await save(second)).statusCode, 200)
-    assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 409)
+    assert.equal((await call("PUT", path, member, { action: "remove", accountId: user.id, revision })).statusCode, 409)
     assert.equal((await save(first)).statusCode, 409)
     revision = await currentRevision()
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
@@ -446,7 +450,7 @@ describe("accounts, roles and settings", () => {
     assert.ok(String(last) === "Bearer " + second)
     beforeValidation = async () => {
       beforeValidation = undefined
-      assert.equal((await call("PUT", path, member, { action: "remove", revision })).statusCode, 200)
+      assert.equal((await call("PUT", path, member, { action: "remove", accountId: user.id, revision })).statusCode, 200)
     }
     assert.equal((await save(first)).statusCode, 409)
     assert.equal((await call("GET", "/api/models", member)).statusCode, 403)
