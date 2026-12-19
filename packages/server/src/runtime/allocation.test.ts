@@ -1,11 +1,15 @@
 import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
+import { createRunnerApp } from "@moyai/runner"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -596,13 +600,30 @@ it(failure === "fresh-prompt-disconnect"
   ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
   : failure === "setup-oom" ? "reports OOM when the submitted turn disconnects during prepared MCP setup"
   : failure === "late-setup-oom" ? "reports late OOM after prepared MCP cleanup fails"
-  : failure === "shutdown-delete-rejection" ? "keeps a handoff retryable when prepared MCP cleanup fails during worker shutdown"
+  : failure === "shutdown-delete-rejection" ? "hands off a prepared MCP turn without interrupting runner admission"
   : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
   const endpoint = "http://runner.early-attach-test"
+  let admissionScope = "test-attach-scope"
+  let runner: ReturnType<typeof createRunnerApp> | undefined
+  if (failure === "shutdown-delete-rejection") {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-attach-handoff-"))
+    runner = createRunnerApp({ workspaceDir, computer: false })
+    t.after(async () => {
+      await runner?.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    runner.addHook("preHandler", async request => {
+      if (request.routeOptions.url !== "/turns") return
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+      turn.gatewayBaseUrl = `${endpoint}/v1`
+    })
+    admissionScope = (await runner.inject("/activity")).json().turnAdmissionScope
+  }
   let released = false
   const diagnosedSandboxes: string[] = []
   let sandboxStatus = failure === "setup-oom" ? "OOMKilled" : "Running"
@@ -617,7 +638,7 @@ it(failure === "fresh-prompt-disconnect"
     },
     checkActivity: async () => ({
       activeTurns: 0, backgroundProcesses: 0, canRelease: true,
-      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-attach-scope",
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: admissionScope,
       supportsPreparedMcpAttach: true,
     }),
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
@@ -658,7 +679,7 @@ it(failure === "fresh-prompt-disconnect"
         if (method === "POST") {
           const body = JSON.parse(String(options?.body))
           assert.equal(body.slackToken, slackToken)
-          assert.equal(body.admissionScope, "test-attach-scope", "POST must carry the admissionScope from checkActivity")
+          assert.equal(body.admissionScope, admissionScope, "POST must carry the admissionScope from checkActivity")
           earlyAttachCalled = true
           earlyAttachGate.resolve()
           if (failure === "fresh-prompt-disconnect") return Response.json({ attached: false, servers: [] })
@@ -668,13 +689,23 @@ it(failure === "fresh-prompt-disconnect"
           earlyAttachCancelCalled = true
           deleteStarted.resolve()
           await allowDelete.promise
-          if (failure === "delete-rejection" || failure === "shutdown-delete-rejection") return new Response(null, { status: 503 })
+          if (runner) {
+            await runner.inject({ method: "DELETE", url: u.pathname, headers: Object.fromEntries(new Headers(options?.headers)),
+              payload: String(options?.body) })
+            return new Response(null, { status: 503 })
+          }
+          if (failure === "delete-rejection") return new Response(null, { status: 503 })
           if (setupOom) throw new TypeError("Disconnected")
           return Response.json({ disposed: true })
         }
       }
       if (u.pathname === "/turns") {
         turnSubmitted = true
+        if (runner) {
+          const response = await runner.inject({ method: "POST", url: u.pathname,
+            headers: Object.fromEntries(new Headers(options?.headers)), payload: String(options?.body) })
+          return new Response(response.body, { status: response.statusCode, headers: response.headers as Record<string, string> })
+        }
         if (failure === "turn-disconnect" || setupOom) throw new TypeError("Disconnected")
         if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
         if (failure === "fresh-prompt-disconnect") return new Response(JSON.stringify({ type: "prepared_mcp_prompt" }) + "\n")
@@ -683,6 +714,10 @@ it(failure === "fresh-prompt-disconnect"
       if (failure === "fresh-prompt-disconnect" && u.pathname === `/turns/${run.id}/events`) {
         reattachedAfter = u.searchParams.get("after")
         return new Response(JSON.stringify({ type: "complete", text: "Recovered" }) + "\n")
+      }
+      if (runner && u.pathname === "/v1/chat/completions") {
+        return new Response('data: {"choices":[{"delta":{"content":"Recovered"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } })
       }
     }
     return Response.json({})
@@ -704,17 +739,19 @@ it(failure === "fresh-prompt-disconnect"
   if (failure === "shutdown-delete-rejection") {
     const shutdown = new Error("WORKER_SHUTDOWN")
     cancelled.abort(shutdown)
-    await bounded(deleteStarted.promise, "cleanup DELETE")
     githubGate.resolve()
     allowDelete.resolve()
     await assert.rejects(executing, error => error === shutdown)
-    assert.equal(earlyAttachCancelCalled, true)
     assert.equal(turnSubmitted, false)
     const pending = await store.getRun(run.id)
     assert.equal(pending?.status, "running")
     assert.equal(pending?.finishedAt, null)
     assert.equal(pending?.error, null)
     assert.equal(await store.hasCommand(command), true)
+    await sessions.recoverTurn(command, new AbortController().signal)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    assert.equal(await store.hasCommand(command), false)
+    assert.equal(earlyAttachCancelCalled, false)
     return
   }
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))

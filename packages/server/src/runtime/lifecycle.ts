@@ -2113,7 +2113,10 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const cancelOnAbort = () => { void cancelPreparedMcp?.() }
+      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
+      const cancelOnAbort = () => {
+        if (!workerShuttingDown()) void cancelPreparedMcp?.()
+      }
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
@@ -2418,8 +2421,8 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             for await (const event of runnerEvents(response.body, secrets)) {
+              signal?.throwIfAborted()
               if (event.type === "prepared_mcp_prompt") {
-                signal?.throwIfAborted()
                 cancelPreparedMcp = undefined
                 if (recovery) await this.writeRun(run, recovery, async store => {
                   if (store instanceof PostgresStore) await store.advanceCursor(run.id)
@@ -2538,14 +2541,14 @@ export class SessionOrchestrator {
         )
         if (handoff) throw handoff.error
       } catch (error) {
-        if (error instanceof SandboxAllocationFailed && recovery?.signal.reason?.message !== "WORKER_SHUTDOWN") {
+        if (error instanceof SandboxAllocationFailed && !workerShuttingDown()) {
           await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
             if (!(cause instanceof LostOwnership)) throw cause
           })
           return
         }
         if (recovery?.signal.aborted) {
-          await cancelPreparedMcp?.().catch(() => {})
+          if (!workerShuttingDown()) await cancelPreparedMcp?.()
           throw error
         }
         if (cancelPreparedMcp) {
