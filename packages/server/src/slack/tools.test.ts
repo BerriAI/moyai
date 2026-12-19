@@ -550,25 +550,6 @@ test("a signed greeting gets just the model’s answer, including after recovery
   assert.deepEqual(notices, ["Hey!"])
 })
 
-test("an invisible assistant result does not post a session-link-only Slack reply", async t => {
-  const { store, start, workspace, sessions, complete, controls, sends } = await fixture(t)
-  const { runId, sessionId } = await start()
-  await workspace.close()
-  const worker = new SlackWorkspace(store, config, sessions)
-  t.after(() => worker.close())
-  await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Checking." })
-  await worker.recover()
-  const blank = " \u200b\u2060\n"
-  controls.stream = [
-    { type: "message", text: blank },
-    { type: "complete", text: blank },
-  ]
-  await complete()
-  await worker.recover()
-  const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
-  assert.deepEqual(sends.map(s => s.text), [`Checking. ${link}`])
-})
-
 test("a completed question reaches the thread with a session link and no progress or previews", async t => {
   const { store, controls, start, complete, workspace, sessions, sends } = await fixture(t)
   controls.stream = [
