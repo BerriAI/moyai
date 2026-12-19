@@ -408,6 +408,51 @@ describe("automation management", () => {
     }
   })
 
+  it("tracks a late admission and preserves a later request's failure in either order", async () => {
+    for (const failureFirst of [true, false]) {
+      const store = new MemoryStore()
+      const auto = automation()
+      await store.upsertAutomation(auto)
+      const earlier = await store.nextAutomationAttempt()
+      const later = await store.nextAutomationAttempt()
+      const start = () => store.recordAutomationOutcome(auto.id, {
+        attempt: earlier, lastRunSessionId: "live", lastRunStatus: "running",
+      })
+      if (!failureFirst) await start()
+      await store.recordAutomationOutcome(auto.id, failureFirst
+        ? { attempt: later, lastRunStatus: "failed", lastRunError: "Unavailable" }
+        : { attempt: later, lastRunStatus: "running", lastStartError: "Unavailable" })
+      if (failureFirst) await start()
+      const saved = await store.getAutomation(auto.id)
+      assert.equal(saved?.lastRunSessionId, "live")
+      assert.equal(saved?.lastStartError, "Unavailable")
+    }
+  })
+
+  it("does not report a concurrency skip as a start failure", async () => {
+    const store = new MemoryStore()
+    const auto = automation()
+    await store.upsertAutomation(auto)
+    const earlier = await store.nextAutomationAttempt()
+    await store.recordAutomationOutcome(auto.id, { lastRunStatus: "skipped_concurrency", lastRunError: "Busy" })
+    await store.recordAutomationOutcome(auto.id, {
+      attempt: earlier, lastRunStatus: "running", lastRunSessionId: "live",
+    })
+    assert.equal((await store.getAutomation(auto.id))?.lastStartError, null)
+  })
+
+  it("keeps a pending completion linked across a skip and a failed start", async t => {
+    const context = setup(async () => { throw new SignInRequired() })
+    t.after(context.close)
+    const auto = automation({ lastRunStatus: "skipped_concurrency", lastRunSessionId: "finishing" })
+    await context.store.upsertAutomation(auto)
+    await context.scheduler.trigger(auto, undefined, "retry", true)
+    await context.store.recordAutomationOutcome(auto.id, { expectedSessionId: "finishing", lastRunStatus: "succeeded" })
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "succeeded")
+    assert.match(saved?.lastStartError ?? "", /Sign in/)
+  })
+
   it("keeps a newer completed run when an earlier start fails late", async t => {
     const auto = automation()
     const context = setup(async () => {
