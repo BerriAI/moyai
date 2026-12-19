@@ -11,6 +11,7 @@ import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
+  hasVisibleText,
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
@@ -120,8 +121,14 @@ interface TurnInput {
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
 type RunFinalization = [
   run: Run, status: "completed" | "interrupted" | "failed", text: string,
-  options?: { preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[] },
+  options?: {
+    preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
+    /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
+    blankFinal?: boolean
+  },
 ]
+
+type PullRequestScope = string[] | "legacy" | "handoff-only"
 
 interface Recovery {
   workerId: string
@@ -1566,8 +1573,8 @@ export class SessionOrchestrator {
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
   async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest) {
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope) {
     const span = trace.getActiveSpan()
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
@@ -1584,10 +1591,15 @@ export class SessionOrchestrator {
       if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
     }
     await assertActive()
-    if (input.asOriginalRequester) {
+    if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+    }
+    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403)
+    if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
       if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
       if (original.initiatorUserId !== run.initiatorUserId) {
+        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403)
         if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
         if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
@@ -1599,11 +1611,13 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
       input = consumed
     }
+    const mode = scope === "legacy" ? "linked-user" : "user-or-app"
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
@@ -1615,12 +1629,12 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run),
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run, mode),
           runId: run.id,
         }),
       }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
       span?.setAttribute("moyai.pull_request.stage", "publish")
-    }, assertActive)
+    }, assertActive, mode)
     if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
@@ -1893,7 +1907,10 @@ export class SessionOrchestrator {
     const canRequestHandoff = originalRequester && originalRequester !== userId
     const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
-      ? internalMcpAccess(this.config, "delegation", toolBinding) : undefined
+      ? internalMcpAccess(this.config, "delegation", {
+        ...toolBinding, repositories: repositories.repositories ?? [],
+        ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
+      }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
@@ -1993,7 +2010,7 @@ export class SessionOrchestrator {
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments,
+    preserveSessionStatus, usage, submitted, segments, blankFinal,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2001,6 +2018,7 @@ export class SessionOrchestrator {
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
+        ...(blankFinal ? { blankFinal } : {}),
       })
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
@@ -2087,7 +2105,8 @@ export class SessionOrchestrator {
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
-        status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
+        status: "completed" | "interrupted" | "failed", text: string,
+        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
@@ -2399,16 +2418,20 @@ export class SessionOrchestrator {
                 // A normal terminal result also covers runners that fell back to a fresh adapter.
                 cancelPreparedMcp = undefined
                 let { text, segments } = event
+                // Legacy runners omit blankFinal. A replay after a saved cursor can
+                // start with just the trailing whitespace of a visible answer.
+                const partialReplay = recovery?.submitted && recovery.cursor > 0
+                const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
-                  const hasFinalSegment = Boolean(currentSegment.trim())
+                  const hasFinalSegment = hasVisibleText(currentSegment)
                   if (currentSegment) streamedSegments.push(currentSegment)
                   if (!text || (streamedSegments.length > 1 && text === redactTokens(streamedSegments.join(""), ...secrets))) {
-                    const filtered = streamedSegments.filter(segment => segment.trim()).map(segment => redactTokens(segment, ...secrets))
+                    const filtered = streamedSegments.filter(segment => hasVisibleText(segment)).map(segment => redactTokens(segment, ...secrets))
                     if (hasFinalSegment && filtered.length > 1) segments = filtered
                     text = joinTextSegments(filtered)
                   }
                 }
-                await finish("completed", text, { usage: event.usage, segments })
+                await finish("completed", text, { usage: event.usage, segments, blankFinal })
                 return
               }
               if (event.type === "interrupted") {

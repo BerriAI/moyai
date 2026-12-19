@@ -90,7 +90,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const text = z.string().trim().min(1)
   const message = z.object({ ...target, text })
   const requestTs = z.string().regex(/^\d+\.\d+$/).optional().describe(
-    "Message ts of the latest Slack request. Include it when posting here after a live follow-up mentions another channel for context.",
+    "Message ts of the latest Slack request. Include it when posting in the current channel after any live follow-up.",
   )
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
@@ -113,7 +113,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
-      access.wake ? "Originating channel ID" : "Current channel ID, tagged channel ID, or requested DM recipient’s user ID",
+      access.wake ? "Originating channel ID" : "Current channel ID, a channel ID tagged or named in the request (find named ones with list_channels), or requested DM recipient’s user ID",
     )
     server.registerTool("send_message", {
       description: access.wake
