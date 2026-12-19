@@ -1334,6 +1334,45 @@ test("Slack uploads wait for the thread share without publishing again", async t
   assert.equal(files.posts.length, 1)
 })
 
+test("send_file with topLevel posts in the main channel instead of the originating thread", async t => {
+  const { app, start, files, controls } = await fixture(t)
+  controls.question = "Send the image on main"
+  const turn = await start()
+  t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+  const upload = (requestId: number, target: object = {}) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "plot.png", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("plot")])
+    return app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: {
+        authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+      },
+    })
+  }
+
+  // Regression: the same channel without threadTs used to be pinned to the thread.
+  files.uploadThread = undefined as unknown as string
+  const sent = await upload(1, { channel: "C1", topLevel: true })
+  assert.equal(sent.statusCode, 200)
+  assert.deepEqual(sent.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.posts.length, 1)
+  assert.equal(files.posts[0].channel_id, "C1")
+  assert.equal(files.posts[0].thread_ts, undefined)
+  assert.equal((await upload(2, { topLevel: true })).statusCode, 200, "the channel defaults to the origin")
+  assert.equal(files.posts[1].thread_ts, undefined)
+
+  // Top-level files obey send_message destination rules.
+  assert.equal((await upload(3, { channel: "C5", topLevel: true })).statusCode, 403)
+  assert.equal((await upload(4, { channel: "C1", threadTs: "1700.123", topLevel: true })).statusCode, 400)
+  assert.equal(files.posts.length, 2)
+
+  // Without topLevel the file still replies in the thread.
+  files.uploadThread = "1700.123"
+  assert.equal((await upload(5, { channel: "C1" })).statusCode, 200)
+  assert.equal(files.posts[2].thread_ts, "1700.123")
+})
+
 test("Slack uploads cancel a stalled share check at the verification deadline", { timeout: 5_000 }, async t => {
   const { app, start, files } = await fixture(t)
   const turn = await start()
