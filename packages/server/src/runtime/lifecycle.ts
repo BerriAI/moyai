@@ -62,6 +62,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { GoalManager } from "./goals.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -354,6 +355,7 @@ export class SessionOrchestrator {
   readonly pullRequestReviews: PullRequestReviewLoop
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
+  readonly goals: GoalManager
 
   constructor(
     private readonly config: AppConfig,
@@ -372,6 +374,7 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
     })
@@ -534,8 +537,12 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        // The web client refreshes the sidebar on a frame, including folder-only edits.
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
+        // The web client refreshes the sidebar on a frame, including folder-only edits
+        // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        const goals = (await this.store.listGoals(["active", "paused", "blocked"]))
+          .filter(goal => goal.userId === state.userId)
+          .map(goal => [goal.sessionId, goal.updatedAt])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)

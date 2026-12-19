@@ -13,9 +13,10 @@ import {
   profileOptions, type SlackClick,
 } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
+import type { GoalSummary } from "../runtime/goals.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
-  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses">>
+  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
@@ -27,6 +28,7 @@ export const slackCommandHelp = [
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
+  "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!flag <what you expected>` — flag this session for admin review",
   "• `!help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
@@ -76,6 +78,14 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!prefixed) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
+  }
+  if (action === "goal") {
+    if (!prefixed) return
+    if (!rest.length) return { action: "goal", op: "status" }
+    const op = rest.length === 1 ? rest[0].toLowerCase() : undefined
+    if (op === "status" || op === "pause" || op === "resume" || op === "cancel") return { action: "goal", op }
+    // `!goal <objective>` is a prompt for the agent, which creates the goal itself.
+    return
   }
   if (!prefixed) return
   // Slack may wrap a pasted identifier in code formatting.
@@ -355,6 +365,9 @@ export class SlackSessionCommands {
       return session ? this.recordFeedback(session, command.expectations, request)
         : "Start a session in this thread first."
     }
+    if (command?.action === "goal") {
+      return session ? this.goalCommand(session, command.op) : "Start a session in this thread first."
+    }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
       return slackCommandHelp
     }
@@ -422,6 +435,24 @@ export class SlackSessionCommands {
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Owner controls for this session's persistent goal; the agent creates goals via goal_create. */
+  private async goalCommand(session: Session, op: "status" | "pause" | "resume" | "cancel"): Promise<string> {
+    const goals = this.sessions.goals
+    if (!goals) return "Goals aren’t available here."
+    const missing = "No goal in this session. Ask for one with `!goal <objective>`."
+    if (op === "status") {
+      const goal = await goals.status(session.id)
+      return goal ? formatGoal(goal) : missing
+    }
+    const result = op === "pause" ? await goals.pause(session)
+      : op === "resume" ? await goals.resume(session) : await goals.cancel(session)
+    if (result === null) return missing
+    if (typeof result === "string") return result
+    return op === "pause" ? "Goal paused; no checks run until `!goal resume`."
+      : op === "resume" ? "Goal resumed; it checks again now."
+        : "Goal cancelled."
   }
 
   /** Files a !flag report for this thread's session. Any linked sender in the thread may report. */
@@ -557,4 +588,13 @@ export class SlackSessionCommands {
 
 function withLink(link: string | undefined) {
   return link ? ` ${link}` : ""
+}
+
+function formatGoal(goal: GoalSummary) {
+  return [
+    `Goal (${goal.state}): ${goal.objective}`,
+    `Done when:\n${goal.criteria.map(criterion => `• ${criterion}`).join("\n")}`,
+    goal.note ? `Latest note: ${goal.note}` : "",
+    `Working turns used: ${goal.maxTicks === null ? goal.ticks : `${goal.ticks}/${goal.maxTicks}`}${goal.expiresAt === null ? "" : ` · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`}`,
+  ].filter(Boolean).join("\n")
 }

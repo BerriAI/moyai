@@ -33,6 +33,8 @@ export type SessionWake = {
   timezone?: string
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
+  /** Set on ticks the GoalManager owns; schedule_task never writes it. */
+  goalId?: string
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 

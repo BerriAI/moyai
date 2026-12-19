@@ -43,6 +43,18 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
+export const SessionGoalSchema = z.object({
+  objective: z.string(),
+  criteria: z.array(z.string()),
+  state: z.enum(["active", "paused", "blocked", "done", "cancelled", "expired"]),
+  note: z.string(),
+  ticks: z.number().int().min(0),
+  maxTicks: z.number().int().min(1).nullable(),
+  expiresAt: z.string().nullable(),
+  updatedAt: z.string(),
+})
+export type SessionGoal = z.infer<typeof SessionGoalSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -58,6 +70,8 @@ export const SessionSchema = z.object({
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
+  // Computed on authenticated session detail and list responses. Never accepted as input.
+  goal: SessionGoalSchema.nullable().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
