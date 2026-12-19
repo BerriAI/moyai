@@ -35,6 +35,8 @@ import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
+import { RuntimeSettings } from "./runtime/runtime-settings.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
@@ -126,6 +128,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  const runtimeSettings = new RuntimeSettings(config, store)
+  await runtimeSettings.load()
   await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
@@ -141,7 +145,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings)
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
@@ -153,6 +157,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     async (...args) => tools?.forTurn(...args),
     workloadIdentity,
     sandboxRegistry,
+    runtimeSettings,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -183,7 +188,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
-    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: config.checkpointMaxBytes })
+    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -282,6 +287,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
+  registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
