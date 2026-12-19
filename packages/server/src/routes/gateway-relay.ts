@@ -27,6 +27,7 @@ interface RunAccess extends LoginRef {
   connectorId?: string
   service?: boolean
   task?: boolean
+  perUser?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -196,7 +197,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if ((run.initiatorUserId ?? null) !== grantPrincipal) return refuseInactive("user_mismatch")
         if (run.writerEpoch !== session.writerEpoch) return refuseInactive("writer_epoch_mismatch")
         if (run.sandboxId !== session.sandboxId) return refuseInactive("sandbox_mismatch")
-        if ((access.service && (script || mcp || path === skillsPath || path === imagesPath)) ||
+        if ((access.service && (script || mcp || path === managementPath || path === skillsPath || path === imagesPath)) ||
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           })) return refuseInactive("grant_inactive")
@@ -236,17 +237,29 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const modelId = requested?.model ?? run.modelId
 
         if (path === managementPath) {
+          const selection = session.botId ? (await botContext(store, session))?.bot.mcpAccess : undefined
+          const mcpEnabled = !Array.isArray(selection)
           const permitted = async () => {
             const live = await store.getRun(access.runId)
             const owner = await store.getSession(session.id)
+            const current = owner?.botId ? await botContext(store, owner) : undefined
             return !!owner && live?.status === "running" && expires > Date.now() &&
               owner.status !== "archived" && owner.userId === access.userId && owner.teamId === access.teamId &&
               live.writerEpoch === owner.writerEpoch && live.sandboxId === owner.sandboxId &&
-              (!owner.botId || (await botContext(store, owner))?.personal === true)
+              (!owner.botId || (current?.personal === true && (!mcpEnabled || !Array.isArray(current.bot.mcpAccess))))
           }
           if (!await permitted()) return refuseInactive("management_access")
+          const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+          if (revision === null) return refuseInactive("grant")
           return manageGateway(request.body,
-            (path, init) => login.connectorRequest(access.userId, path, init, access.revision), reply, permitted)
+            (path, init) => login.connectorRequest(access.userId, path, init, revision), reply, permitted, {
+              enabled: mcpEnabled,
+              team: Boolean(access.teamId),
+              tools: async id => {
+                if (!await gateway.connectedMcpScope(access.userId, revision, id)) return []
+                return gateway.listMcpTools(access.userId, id, revision)
+              },
+            })
         }
 
         if (path === skillsPath) {
@@ -276,8 +289,24 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
         const selection = bot?.bot.mcpAccess
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
-        const servers = manual && botMcpServers(manual, rpc)
+        let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
+        if (access.perUser && rpc?.method === "tools/list") {
+          // Scope only discovery. LiteLLM enforces the calling user's grants on
+          // every invocation, including changes since discovery.
+          // A gateway can allow /mcp without exposing its management API.
+          // Keep its own authenticated discovery and any bot restrictions then.
+          const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+          if (revision === null) return refuseInactive("grant")
+          try {
+            servers = await gateway.connectedMcpScope(access.userId, revision, servers)
+          } catch {
+            if (!await login.hasActiveGrant(access.userId, revision)) return refuseInactive("grant")
+          }
+          if (servers === "") return reply.header("cache-control", "no-store").send({
+            jsonrpc: "2.0", id: rpc.id, result: { tools: [] },
+          })
+        }
         const relaySpan = getTracer().startSpan(
           spanName,
           {
@@ -462,7 +491,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // A connector continuation has only the newly authorized server, with the owner's grant.
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
-            const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
+            const sendMcp = access.perUser ? login.connectorRequest.bind(login)
+              : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
             response = await context.with(relayCtx, async () => {
               const revision = access.runRevision
                 ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision

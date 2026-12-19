@@ -1,9 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import { skillOperation } from "@moyai/shared"
+import { mcpOperation, skillOperation } from "@moyai/shared"
 import { readSkillZip } from "@moyai/shared/skill-archive"
 
-const catalog = z.object({ skills: z.array(z.string()) })
+const catalog = z.object({ skills: z.array(z.string()), mcp: z.array(z.string()).default([]) })
 const rpc = z.object({ method: z.string(), params: z.object({ name: z.string().optional() }).passthrough().optional() })
 
 type Save = (name: string, bytes: Buffer) => Promise<string>
@@ -41,7 +41,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
   const parsed = rpc.safeParse(body)
   if (!parsed.success) return
   const { method, params } = parsed.data
-  if (method !== "tools/list" && !(method === "tools/call" && params?.name === "manage_skills")) return
+  if (method !== "tools/list" && !(method === "tools/call" && (params?.name === "manage_skills" || params?.name === "manage_mcp"))) return
   const send = (request: object) => fetch(endpoint, {
     method: "POST", redirect: "error", body: JSON.stringify(request),
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
@@ -51,6 +51,14 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
     const response = await send({ group: "discover" })
     if (!response.ok) return void await response.body?.cancel()
     const allowed = catalog.parse(await response.json())
+    const mcp = mcpOperation.options.filter(option => allowed.mcp.includes(option.shape.action.value))
+    if (mcp.length) {
+      const operation: z.ZodTypeAny = z.discriminatedUnion("action", [mcp[0], ...mcp.slice(1)])
+      server.registerTool("manage_mcp", {
+        description: "Manage gateway MCP servers as the signed-in user. List first to avoid duplicates. A source repo is not a running MCP server. Ask for the deployed HTTP or SSE endpoint when it is missing. Request submits a server for review. Use request_connector_auth in Slack or connect for browser setup. Never ask for secrets in chat. Check tools after creation or approval before reporting a connector ready. Never grant shared access unless requested.",
+        inputSchema: { operation },
+      }, ({ operation }) => execute(send, { group: "mcp", operation }, save))
+    }
     const skills = skillOperation.options.filter(option => allowed.skills.includes(option.shape.action.value))
     if (skills.length) {
       const operation: z.ZodTypeAny = z.discriminatedUnion("action", [skills[0], ...skills.slice(1)])

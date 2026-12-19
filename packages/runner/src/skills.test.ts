@@ -103,10 +103,11 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const runner = Fastify()
   const calls: object[] = []
   let allowed = ["upload", "get"]
+  let mcp = ["request", "list"]
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
-    if (body.group === "discover") return { skills: allowed }
+    if (body.group === "discover") return { skills: allowed, mcp }
     calls.push(body)
     if (allowed.includes("download")) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
@@ -128,6 +129,22 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const headers = { authorization: "Bearer " + endpoint.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }))
   const schema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")?.inputSchema
+  const mcpSchema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_mcp")?.inputSchema
+  const member = JSON.stringify(await mcpSchema())
+  assert.match(member, /"request"/)
+  assert.doesNotMatch(member, /"create"|"approve"|"allow_all_keys"/)
+  mcp = ["create", "approve"]
+  assert.match(JSON.stringify(await mcpSchema()), /"approve"/)
+  const create = { action: "create", server: { server_name: "docs", url: "https://example.org/mcp" } }
+  const manage = (operation = create) => client.callTool({ name: "manage_mcp", arguments: { operation } })
+  assert.ok((await manage({ ...create, server: { server_name: "blender", url: "https://github.com/blender/blender" } })).isError)
+  assert.equal(calls.length, 0)
+  assert.equal((await manage()).isError, false)
+  assert.deepEqual(calls.pop(), { group: "mcp", operation: create })
+  mcp = ["request"]
+  assert.ok((await manage()).isError)
+  mcp = []
+  assert.equal(await mcpSchema(), undefined)
   const visible = JSON.stringify(await schema())
   assert.match(visible, /"upload"/)
   assert.doesNotMatch(visible, /"approve"|"delete"|test-management/)

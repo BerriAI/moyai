@@ -2,7 +2,9 @@ import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
-import { skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { mcpActions, mcpOperation, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { connectorStartPath } from "./connector-oauth.js"
+import { mcpRequest, mcpResult } from "./mcp-management.js"
 import { skillRequest } from "./skill-management.js"
 import type { ManagementRequest } from "./management-request.js"
 
@@ -11,7 +13,13 @@ const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
 
-async function permissions(send: Send) {
+interface McpContext {
+  team: boolean
+  enabled: boolean
+  tools(id: string): Promise<readonly unknown[]>
+}
+
+async function permissions(send: Send, mcp: McpContext) {
   // The lightweight admin response omits the gateway-wide key list. We only
   // need the signed-in user row, never the installed LiteAdmin tool catalog.
   const signal = AbortSignal.timeout(5000)
@@ -31,7 +39,10 @@ async function permissions(send: Send) {
   const access: GatewayRole | undefined = role === "proxy_admin" ? "admin"
     : ["internal_user", "org_admin", "team"].includes(role) ? "member"
     : ["proxy_admin_viewer", "internal_user_viewer"].includes(role) ? "viewer" : undefined
-  if (access) return { skills: skillActions(access) }
+  if (access) return {
+    skills: skillActions(access),
+    mcp: mcp.enabled ? mcpActions(access, mcp.team, role === "proxy_admin_viewer") : [],
+  }
 }
 
 // Never echo credentials, signed links, raw manifests or upstream exceptions
@@ -44,25 +55,39 @@ function publicResult(key: string, value: unknown) {
 
 const request = z.discriminatedUnion("group", [
   z.object({ group: z.literal("discover") }).strict(),
+  z.object({ group: z.literal("mcp"), operation: mcpOperation }).strict(),
   z.object({ group: z.literal("skills"), operation: skillOperation }).strict(),
 ])
 
-export async function manageGateway(body: unknown, send: Send, reply: FastifyReply, active: () => Promise<boolean>) {
+export async function manageGateway(body: unknown, send: Send, reply: FastifyReply, active: () => Promise<boolean>, mcp: McpContext) {
   reply.header("cache-control", "private, no-store")
   const input = request.safeParse(body)
   if (!input.success) return reply.code(400).send({ error: "Invalid management action." })
   try {
-    const allowed = await permissions(send)
+    const allowed = await permissions(send, mcp)
     if (!allowed) return reply.code(403).send({ error: "Gateway permissions unavailable." })
     if (input.data.group === "discover") return allowed
-    const { operation } = input.data
-    if (!allowed.skills.includes(operation.action)) return reply.code(403).send({ error: "Action unavailable." })
+    const { group, operation } = input.data
+    const actions: readonly string[] = allowed[group]
+    if (!actions.includes(operation.action)) return reply.code(403).send({ error: "Action unavailable." })
 
     let target: ManagementRequest
-    try {
-      target = await skillRequest(operation)
-    } catch {
-      return reply.code(400).send({ error: "Invalid skill archive." })
+    if (group === "mcp") {
+      if (operation.action === "tools") {
+        if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
+        const tools = await mcp.tools(operation.server_id)
+        return tools.length ? { status: "tools_listed", tools } : {
+          status: "no_tools_available", tools,
+          message: "Check connector sign-in, server health and the caller's gateway grants. Do not broaden access automatically.",
+        }
+      }
+      target = mcpRequest(operation)
+    } else {
+      try {
+        target = await skillRequest(operation)
+      } catch {
+        return reply.code(400).send({ error: "Invalid skill archive." })
+      }
     }
     if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
     const { path, method, body: payload, file } = target
@@ -79,7 +104,21 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     }
     const text = await response.text()
     if (!text) return { status: response.status === 202 ? "accepted" : "success" }
-    return reply.type("application/json").send(JSON.stringify(JSON.parse(text), publicResult))
+    const data = JSON.parse(text)
+    if (group === "mcp" && (operation.action === "create" || operation.action === "approve")) {
+      // Admin registration can succeed while a team-scoped session has no grant.
+      return reply.type("application/json").send(JSON.stringify({
+        ...data, status: "registered", message: "Access unverified. Check tools for this server before reporting it usable.",
+      }, mcpResult))
+    }
+    if (group === "mcp" && operation.action === "connect") {
+      if (data?.server_id !== operation.server_id) return reply.code(404).send({ error: "Unknown connector." })
+      if (data.auth_type === "oauth2" && data.oauth2_flow === "authorization_code" && !data.is_byok) {
+        return { sign_in_path: connectorStartPath(operation.server_id), status: "open_in_browser" }
+      }
+      return { status: data.is_byok ? "enter_key_in_gateway_connect_page" : "no_personal_oauth" }
+    }
+    return reply.type("application/json").send(JSON.stringify(data, group === "mcp" ? mcpResult : publicResult))
   } catch (error) {
     if (error instanceof SignInRequired) return reply.code(401).send({ error: "Sign in again." })
     return reply.code(502).send({ error: "Gateway request failed. Check current state before retrying." })
