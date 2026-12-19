@@ -647,6 +647,13 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     role = "proxy_admin"
     assert.equal((await call(remove)).json().status, "success")
     assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
+    // A same-account login rotates the credential but preserves this run's grant.
+    const renewed = await oidc.begin()
+    const nextParams = new URL(renewed.url).searchParams
+    nonce = nextParams.get("nonce")!
+    await oidc.finish(renewed.flow, nextParams.get("state"), "renewed-code")
+    assert.equal((await call(discovery)).statusCode, 200)
+    assert.equal((await call(check)).json().status, "no_tools_available")
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await call(remove)).statusCode, 403)
     assert.deepEqual(writes, ["/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
