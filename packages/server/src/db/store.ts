@@ -1900,16 +1900,23 @@ export class PostgresStore implements Store {
       .values({ ...pr, repository: pr.repository.toLowerCase(), closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
       .onConflictDoUpdate({
         target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
+        // Publishing can finish after a close webhook. Keep its queued check on
+        // every head and leave a final merge completely untouched.
+        setWhere: ne(sessionPullRequestsTable.status, "merged"),
         set: {
           sessionId: pr.sessionId,
           branch: pr.branch,
           headSha: pr.headSha,
           status: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.status} ELSE excluded.status END`,
-          closeCheckAt: sql`CASE WHEN ${sameHead} THEN ${sessionPullRequestsTable.closeCheckAt} ELSE NULL END`,
           updatedAt: new Date(),
         },
       })
       .returning()
+    if (!row) {
+      const merged = await this.getSessionPullRequest(pr.repository, pr.prNumber)
+      if (!merged) throw new Error("Pull request disappeared after upsert")
+      return merged
+    }
     const session = await this.getSession(row.sessionId)
     if (session) await this.notifyUserSessions(this.db, session.userId)
     return mapSessionPullRequest(row)
@@ -2767,12 +2774,13 @@ export class MemoryStore implements Store {
   async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
     const repository = pr.repository.toLowerCase()
     const existing = this.pullRequests.get(`${repository}#${pr.prNumber}`)
+    if (existing?.status === "merged") return { ...existing }
     const current = existing?.headSha === pr.headSha ? existing : undefined
     const saved: SessionPullRequest = {
       ...pr,
       repository,
       status: current?.status ?? pr.status,
-      closeCheckAt: existing ? current?.closeCheckAt ?? null : isoCloseCheck(pr.closeCheckAt),
+      closeCheckAt: existing ? existing.closeCheckAt : isoCloseCheck(pr.closeCheckAt),
       updatedAt: new Date().toISOString(),
     }
     this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)

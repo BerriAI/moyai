@@ -44,8 +44,16 @@ for (const backend of ["memory", "postgres"]) {
     const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
     assert.equal(cleared?.closeCheckAt, null)
     assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // A publish finishing after the close webhook must leave verification queued for the new head.
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
-    assert.equal(next.closeCheckAt, null)
+    assert.equal(next.closeCheckAt, first)
+    assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
+
+    const merged = await store.updateSessionPullRequest(repository, 2, { status: "merged", closeCheckAt: null }, next)
+    assert.ok(merged)
+    const delayed = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, sessionId: "late", branch: "old" })
+    assert.deepEqual(delayed, merged)
+    assert.deepEqual(await reader.getSessionPullRequest(repository, 2), merged)
     assert.deepEqual(await due(later), [])
   })
 }
@@ -70,10 +78,10 @@ it("upserts session pull requests and updates status on new head commits", { ski
   const inserted = await store.upsertSessionPullRequest(base)
   assert.equal(inserted.repository, repository.toLowerCase())
   assert.equal(inserted.headSha, headSha)
-  await store.updateSessionPullRequest(repository, base.prNumber, { status: "merged" })
+  await store.updateSessionPullRequest(repository, base.prNumber, { status: "closed" })
   // A stale re-upsert for the same head keeps the status that landed since the read.
   const preserved = await store.upsertSessionPullRequest(base)
-  assert.equal(preserved.status, "merged")
+  assert.equal(preserved.status, "closed")
   // A new head commit replaces the head and resets status.
   const nextSha = "b".repeat(40)
   const replaced = await store.upsertSessionPullRequest({ ...base, headSha: nextSha })

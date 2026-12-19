@@ -199,6 +199,54 @@ it("preserves pending comments when a delayed close needs verification", async (
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
 
+it("retires parked watches when a later tracked check confirms closure", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const pr = { repository: "example/project", prNumber: 19 }
+  const headSha = "b".repeat(40)
+  let state: "open" | "closed" = "open"
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() { return { state, headSha, mergeable: true, mergeableState: "clean" } },
+  }, async () => () => assert.fail("Checking a close must not start a turn"))
+  await wakes.watch(session, run, "Check the PR", { ...pr, event: "pr_comment" })
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  await wakes.notify({ ...pr, event: "verify_closed", detail: "Close", deliveryId: randomUUID() })
+  const now = new Date()
+  const later = new Date(now.getTime() + 60_000)
+  await store.upsertSessionPullRequest({
+    ...pr, sessionId: session.id, branch: "feature", headSha, status: "open", closeCheckAt: later.toISOString(),
+  })
+  await wakes.tick(now)
+  const rows = () => store.sessionWakes({ sessionId: session.id })
+  assert.deepEqual((await rows()).map(w => w.dueAt), [null])
+  state = "closed"
+  await wakes.tick(later)
+  const row = await store.getSessionPullRequest(pr.repository, pr.prNumber)
+  assert.equal(row?.status, "closed")
+  assert.equal(row?.closeCheckAt, null)
+  assert.deepEqual(await rows(), [])
+})
+
+it("does not infer closure when the owning session or its access disappears", async () => {
+  const store = new MemoryStore()
+  const { session } = await setup(store)
+  const repository = "example/project"
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() { throw new GitHubAccessError("Access revoked", 403) },
+  }, async () => () => assert.fail("Unexpected wake"))
+  for (const prNumber of [1, 2]) {
+    await store.upsertSessionPullRequest({
+      repository, prNumber, sessionId: session.id, branch: "feature", headSha: "a".repeat(40),
+      status: "open", closeCheckAt: new Date().toISOString(),
+    })
+    if (prNumber === 2) await store.deleteSession(session.id)
+    await wakes.tick()
+    const row = await store.getSessionPullRequest(repository, prNumber)
+    assert.equal(row?.status, "open")
+    assert.equal(row?.closeCheckAt, null)
+  }
+})
+
 it("retires inaccessible PRs and backs off on transient failures without blocking local cleanup", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
