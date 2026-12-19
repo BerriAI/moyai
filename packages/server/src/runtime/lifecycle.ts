@@ -1708,9 +1708,7 @@ export class SessionOrchestrator {
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new LostOwnership()
       }
-      const unbound = await store.updateSession(session.id, {
-        ...lostWorkspace(current), ...(restartNotice && { workspaceRestartNotice: restartNotice }),
-      })
+      const unbound = await store.updateSession(session.id, lostWorkspace(current, restartNotice))
       if (restartNotice) {
         await this.record(store, session.id, run.id, "status", { code: "sandbox_restarted", message: restartNotice })
       }
@@ -2068,6 +2066,7 @@ export class SessionOrchestrator {
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
+        workspaceRestartNotice?: string,
       ): Promise<boolean> => {
         let released: Session | undefined
         const apply = async (store: Store) => {
@@ -2081,7 +2080,7 @@ export class SessionOrchestrator {
           if (reclaimed) {
             const session = await store.getSession(sessionId)
             if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
-              await store.updateSession(sessionId, lostWorkspace(session))
+              await store.updateSession(sessionId, lostWorkspace(session, workspaceRestartNotice))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
               released = session
             }
@@ -2106,6 +2105,11 @@ export class SessionOrchestrator {
           span.setStatus({ code: SpanStatusCode.ERROR, message: text })
         }
         return Boolean(finished)
+      }
+
+      const failRestartedTurn = (session: Session) => {
+        const notice = sandboxRestartMessage(session)
+        return finish("failed", notice, undefined, session, false, Boolean(this.config.openSandboxDomain), notice)
       }
 
       try {
@@ -2146,12 +2150,11 @@ export class SessionOrchestrator {
                 this.assertRunnerIdentity(session, activity, freshlyBound, recoveryScope)
               }
               if (hasRunnerRestarted(session.sandboxBootId, activity)) {
-                const notice = sandboxRestartMessage(session)
                 if (submitted) {
-                  await finish("failed", notice, undefined, session, false, openSandbox)
+                  await failRestartedTurn(session)
                   return
                 }
-                throw new SandboxRestarted(session.sandboxId!, notice)
+                throw new SandboxRestarted(session.sandboxId!, sandboxRestartMessage(session))
               }
               if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
                   (openSandbox && !activity.turnAdmissionScope))) {
@@ -2327,7 +2330,7 @@ export class SessionOrchestrator {
               signal?.throwIfAborted()
               if (observed && hasRunnerRestarted(activity?.bootId ?? session.sandboxBootId, observed)) {
                 // Admission was fenced; leave the last checkpoint for the next turn and never replay a possibly submitted turn.
-                await finish("failed", sandboxRestartMessage(session), undefined, session, false, openSandbox)
+                await failRestartedTurn(session)
                 return
               }
               if (recovery?.submitted && observed?.sessionId === null && observed.writerEpoch === 0 &&
@@ -2848,9 +2851,7 @@ export class SessionOrchestrator {
           }
           if (idleReap && await tx.hasUnfinishedRun(sessionId)) throw new SessionHasUnfinishedRun()
           const restartNotice = restarted ? sandboxRestartMessage(current) : undefined
-          await tx.updateSession(sessionId, {
-            ...lostWorkspace(current), status: "paused", ...(restartNotice && { workspaceRestartNotice: restartNotice }),
-          })
+          await tx.updateSession(sessionId, { ...lostWorkspace(current, restartNotice), status: "paused" })
           if (restartNotice) {
             await tx.appendEvent(sessionId, null, "status", { code: "sandbox_restarted", message: restartNotice })
           }
@@ -3357,12 +3358,14 @@ export class SessionOrchestrator {
  * checkpoint, so only the native session that checkpoint captured can be resumed. Null starts a
  * new native session, to which the runner replays the conversation history.
  */
-function lostWorkspace(session: Session): Pick<Session, "sandboxId" | "sandboxEndpoint" | "sandboxBootId" | "nativeSessionId"> {
+function lostWorkspace(session: Session, workspaceRestartNotice?: string):
+  Pick<Session, "sandboxId" | "sandboxEndpoint" | "sandboxBootId" | "nativeSessionId" | "workspaceRestartNotice"> {
   return {
     sandboxId: null,
     sandboxEndpoint: null,
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
+    ...(workspaceRestartNotice && { workspaceRestartNotice }),
   }
 }
 

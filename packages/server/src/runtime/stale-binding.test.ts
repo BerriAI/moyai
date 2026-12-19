@@ -300,7 +300,7 @@ test("reports an in-place runner restart between the activity probe and turn adm
   assert.equal((await f.turn("First turn")).status, "completed")
   const fetchImpl = globalThis.fetch
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
-    if (String(input).endsWith("/turns") && init?.method === "POST") {
+    if (String(input) === "http://pod-1.test/turns" && init?.method === "POST") {
       assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), original.activity.turnAdmissionScope)
       f.pods.set("http://pod-1.test", restarted)
       return Response.json({ code: "STALE_WRITER" }, { status: 409 })
@@ -313,6 +313,10 @@ test("reports an in-place runner restart between the activity probe and turn adm
   assert.match(run.error ?? "", /the workspace was lost/i)
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
   assert.deepEqual(restarted.turns, [])
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("Retry after the restart race")).status, "completed")
+  assert.match(replacement.turns[0], /The workspace was lost.*\n\nRetry after the restart race$/)
 })
 
 test("replaces a Paused sandbox before admitting a new turn", async t => {
@@ -687,6 +691,35 @@ test("clears a failed submitted binding without allocating or replaying", { skip
   assert.match((await f.store.getRun(run.id))?.error ?? "", /sandbox was reclaimed/i)
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
   assert.equal(f.allocations(), 0)
+})
+
+test("informs the next durable turn when a restart invalidates a submitted turn", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  assert.ok(f.store instanceof PostgresStore)
+  const binding = { sandboxId: "old-sandbox", writerEpoch: 1 }
+  const restarted = f.healthy(binding.sandboxId)
+  restarted.activity.bootId = randomUUID()
+  f.podBySandbox.set(binding.sandboxId, "http://old-pod.test")
+  f.pods.set("http://old-pod.test", restarted)
+  await f.store.updateSession(f.session.id, {
+    ...binding, sandboxEndpoint: "http://old-pod.test", sandboxBootId: randomUUID(),
+    latestCheckpointKey: "checkpoints/durable/epoch-1.tar.gz",
+  })
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Already submitted" })
+  await f.store.updateRun(run.id, binding)
+  await f.store.markSubmitted(run.id, randomUUID(), false)
+  const signal = new AbortController().signal
+  await f.sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" }, signal)
+  assert.equal((await f.store.getRun(run.id))?.status, "failed")
+  assert.deepEqual(restarted.turns, [])
+  assert.equal(f.allocations(), 0)
+
+  const replacement = f.healthy("sandbox-1")
+  f.pods.set("http://pod-1.test", replacement)
+  const { run: next } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Resume checkpoint" })
+  await f.sessions.recoverTurn({ id: next.id, runId: next.id, sessionId: f.session.id, kind: "turn" }, signal)
+  assert.equal((await f.store.getRun(next.id))?.status, "completed")
+  assert.match(replacement.turns[0], /changes since the last checkpoint were lost.*\n\nResume checkpoint$/)
 })
 
 test("ends durable admission retries after four busy probes, not counting checkpoint waits", { skip: !databaseUrl }, async t => {
