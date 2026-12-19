@@ -138,11 +138,15 @@ test("session loader ignores aborted navigation fetches and propagates real fail
   loader.abort()
   await inFlight
   assert.equal(aborted, true)
+  assert.equal(loader.wasInterrupted(), true)
 
   await assert.rejects(
     loader.run(async () => { throw new Error("server down") }),
     { message: "server down" },
   )
+  assert.equal(loader.wasInterrupted(), false)
+  loader.abort()
+  assert.equal(loader.wasInterrupted(), false)
 })
 
 test("session loader supersedes an older load when a retry starts", async () => {
@@ -161,11 +165,14 @@ test("session loader supersedes an older load when a retry starts", async () => 
   assert.deepEqual(applied, ["second"])
 })
 
-test("bfcache pageshow retries only stuck loading or error session states", () => {
+test("bfcache pageshow retries stuck states and interrupted post-signin/setup loads", () => {
   assert.equal(shouldRetrySessionLoadOnPageShow(true, "error"), true)
   assert.equal(shouldRetrySessionLoadOnPageShow(true, "loading"), true)
   assert.equal(shouldRetrySessionLoadOnPageShow(true, "ready"), false)
   assert.equal(shouldRetrySessionLoadOnPageShow(true, "login"), false)
   assert.equal(shouldRetrySessionLoadOnPageShow(true, "setup"), false)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "login", true), true)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "setup", true), true)
   assert.equal(shouldRetrySessionLoadOnPageShow(false, "error"), false)
+  assert.equal(shouldRetrySessionLoadOnPageShow(false, "login", true), false)
 })

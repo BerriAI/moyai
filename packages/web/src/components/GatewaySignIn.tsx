@@ -121,7 +121,7 @@ export function GatewaySignIn({ children }: {
     runLoad()
     const onPageHide = () => loader.abort()
     const onPageShow = (event: PageTransitionEvent) => {
-      if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current)) return
+      if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
       setStatus("loading")
       runLoad()
     }

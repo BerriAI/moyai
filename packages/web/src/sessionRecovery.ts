@@ -93,8 +93,10 @@ export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
 export function createSessionLoader() {
   let generation = 0
   let controller: AbortController | null = null
+  let interrupted = false
 
   const abort = () => {
+    if (controller !== null) interrupted = true
     generation += 1
     controller?.abort()
     controller = null
@@ -102,6 +104,7 @@ export function createSessionLoader() {
 
   const run = async (task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>): Promise<void> => {
     controller?.abort()
+    interrupted = false
     const next = new AbortController()
     controller = next
     const gen = ++generation
@@ -116,9 +119,13 @@ export function createSessionLoader() {
     }
   }
 
-  return { run, abort }
+  return { run, abort, wasInterrupted: () => interrupted }
 }
 
-export function shouldRetrySessionLoadOnPageShow(persisted: boolean, status: "loading" | "ready" | "login" | "setup" | "error"): boolean {
-  return persisted && (status === "error" || status === "loading")
+export function shouldRetrySessionLoadOnPageShow(
+  persisted: boolean,
+  status: "loading" | "ready" | "login" | "setup" | "error",
+  interrupted = false,
+): boolean {
+  return persisted && (interrupted || status === "error" || status === "loading")
 }
