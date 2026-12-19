@@ -528,6 +528,35 @@ test("a rejected long-wait status retries once without marking the final reply u
     ["reply_refused", "reply_unavailable"].includes(String(event.payload.code))))
 })
 
+test("a failed wait status can retry after the reply cursor advances without a visible reply", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Done." }]
+  const { sessionId, runId } = await start()
+  await workspace.close()
+  const message = "Waiting for the background task."
+  const attempts: string[] = []
+  const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      attempts.push(text)
+      if (attempts.length === 1 || text === "Still running.") {
+        throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+      }
+      return "1800.100"
+    },
+  )
+  t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { name: "wait_for_task" })
+  await store.appendEvent(sessionId, runId, "status", { code: "long_wait", message })
+  await store.appendEvent(sessionId, runId, "user_message", { text: "Still running?", steered: "accepted" })
+  await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Still running." })
+  await worker.recover()
+  assert.deepEqual(attempts, [message, "Still running."])
+  await worker.recover()
+  await worker.recover()
+  assert.deepEqual(attempts, [message, "Still running.", message])
+  await complete()
+})
+
 test("a rate-limited long-wait status waits for Slack's retry delay", async t => {
   const { store, start, workspace, sessions, complete, controls } = await fixture(t)
   controls.stream = [{ type: "complete", text: "Done." }]

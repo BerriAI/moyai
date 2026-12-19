@@ -152,8 +152,13 @@ export async function replyInPlace(
     ? messages[0] : undefined
   const outgoing = messages.filter(message => message.final || replies.get(message.seq) === "answered" || message === opening)
     .map(({ seq, index, text }) => ({ seq, index, text, status: false }))
-  for (const event of events) {
-    if (event.kind === "status" && event.payload.code === "long_wait" &&
+  const pending = watch.longWaitRetry
+  const statusEvents = pending !== undefined && pending > (watch.longWaitThrough ?? 0) &&
+    pending <= (watch.through ?? watch.cursor) && !watch.replyPosted && !run.finishedAt
+    ? [...await store.listEvents(session.id, pending - 1, 1, pending), ...events]
+    : events
+  for (const event of statusEvents) {
+    if (event.runId === run.id && event.kind === "status" && event.payload.code === "long_wait" &&
       event.seq > (watch.longWaitThrough ?? 0) && typeof event.payload.message === "string") {
       outgoing.push({ seq: event.seq, index: undefined, text: event.payload.message, status: true })
     }
