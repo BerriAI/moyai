@@ -1472,8 +1472,9 @@ describe("OIDC recovery during a running turn", () => {
     "gateway-gemini-expired", "gateway-mcp-expired", "gateway-mcp-still-expired",
     "gateway-mcp-no-refresh", "gateway-mcp-invalid-grant", "gateway-mcp-outage",
     "gateway-mcp-connector-401", "gateway-mcp-replay-connector-401",
+    "mcp-new-login", "mcp-revoked",
   ] as const) {
-    const mcp = mode.startsWith("gateway-mcp-")
+    const mcp = mode.startsWith("gateway-mcp-") || mode.startsWith("mcp-")
     it(`keeps the active ${mcp ? "MCP" : "model"} request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
       let now = Date.now()
@@ -1580,6 +1581,25 @@ describe("OIDC recovery during a running turn", () => {
         payload: mcp ? { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } }
           : gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
+      if (mode === "mcp-new-login" || mode === "mcp-revoked") {
+        assert.equal((await post()).statusCode, 200)
+        if (mode === "mcp-revoked") await oidc.revokeGrant(cookie)
+        const signedIn = await signIn(cookie)
+        assert.equal((await oidc.identify(signedIn)).id, user.id)
+        await assert.rejects(oidc.identify(cookie), SignInRequired)
+        const response = await post()
+        if (mode === "mcp-revoked") {
+          assert.equal(response.statusCode, 401)
+          assert.equal(response.json().code, "auth_expired")
+          assert.equal(response.json().retryable, false)
+          assert.equal(requests, 1)
+        } else {
+          assert.equal(response.statusCode, 200, response.body)
+          assert.equal(response.json().result.content[0].text, "done")
+          assert.equal(requests, 2)
+        }
+        return
+      }
       if (gatewayExpires) {
         assert.equal((await post()).statusCode, 200)
         now += 60_000 // Still well before the local JWT renewal time.

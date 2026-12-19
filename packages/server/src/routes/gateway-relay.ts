@@ -446,11 +446,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
             const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, () => sendMcp(access.userId, path, {
-              method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-              // Give MCP DELETE a bounded chance to finish even after disconnect.
-              signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-            }, access.revision))
+            response = await context.with(relayCtx, async () => {
+              const revision = access.runRevision
+                ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+              if (revision === null) throw new SignInRequired()
+              return sendMcp(access.userId, path, {
+                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
+                // Give MCP DELETE a bounded chance to finish even after disconnect.
+                signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+              }, revision)
+            })
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
