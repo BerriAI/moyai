@@ -31,13 +31,18 @@ export class GitHubCredentials {
 
   workspaceEnv(session: Session, run: Run, context: RepositoryWorkspaceContext) {
     const relay = this.gitRelay(session, run, context.repositories ?? [])
+    const apiRelay = this.apiRelay(session, run, context.repositories ?? [])
     const committer = context.env.MOYAI_GIT_COMMITTER
     return {
       env: {
         ...(committer ? { MOYAI_GIT_COMMITTER: committer } : {}),
         ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify(relay) } : {}),
+        ...(apiRelay ? { MOYAI_GITHUB_API_RELAY: JSON.stringify(apiRelay) } : {}),
       },
-      redactions: relay ? [relay.token] : [],
+      redactions: [
+        ...(relay ? [relay.token] : []),
+        ...(apiRelay ? [apiRelay.token] : []),
+      ],
     }
   }
 
@@ -45,6 +50,64 @@ export class GitHubCredentials {
     const userId = humanRunPrincipal(run)
     if (!userId) throw new Error("Pull requests require a linked user.")
     return this.github.openSessionPullRequest(userId, input, () => push(), assertActive)
+  }
+
+  apiRelay(session: Session, run: Run, repositories: string[]) {
+    const userId = humanRunPrincipal(run)
+    if (!userId || !session.sandboxId) return
+    const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
+    if (!allowed.length) return
+    const grant: CredentialGrant & { repositories: string[] } = {
+      runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
+      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
+    }
+    return {
+      baseUrl: new URL("/api/internal/github/api/", this.config.internalUrl || this.config.publicUrl).toString(),
+      token: this.gitBox.seal("github-api", grant),
+    }
+  }
+
+  async githubApi(
+    token: string,
+    apiPath: string,
+    init: { method: string; headers?: Record<string, string>; body?: Uint8Array; signal?: AbortSignal },
+  ) {
+    const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("github-api", token)
+    if (!grant?.userId || !grant.repositories?.length || !await activeCredentialGrant(this.store, grant)) return
+    if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
+    let normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`
+    if (normalized.startsWith("/api/v3/")) normalized = normalized.slice("/api/v3".length)
+    else if (normalized === "/api/v3") normalized = "/"
+    else if (normalized === "/api/graphql" || normalized.startsWith("/api/graphql?")) normalized = normalized.slice("/api".length)
+    const [pathname] = normalized.split(/[?#]/)
+    if (!pathname || pathname.includes("..") || pathname.includes("//") || pathname.includes("\\")) return
+    const repoMatch = /^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(pathname)
+    let repository: string | undefined
+    if (repoMatch) {
+      const candidate = `${decodeURIComponent(repoMatch[1]!)}/${decodeURIComponent(repoMatch[2]!)}`
+      const parsed = parseRepository(candidate)
+      if (!parsed || !grant.repositories.includes(parsed.key)) return
+      repository = candidate
+    }
+    const safeHeaders: Record<string, string> = {}
+    for (const [key, value] of Object.entries(init.headers ?? {})) {
+      const lower = key.toLowerCase()
+      if (["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"].includes(lower)) {
+        safeHeaders[lower] = value
+      }
+    }
+    const response = await this.github.apiRequest(grant.userId, normalized, {
+      repository,
+      method: init.method,
+      headers: safeHeaders,
+      body: init.body ? new Uint8Array(init.body) : undefined,
+      signal: init.signal,
+    })
+    if (!await activeCredentialGrant(this.store, grant)) {
+      await response.body?.cancel()
+      return
+    }
+    return response
   }
 
   gitRelay(session: Session, run: Run, repositories: string[]) {

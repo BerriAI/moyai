@@ -1,0 +1,362 @@
+import assert from "node:assert/strict"
+import { generateKeyPairSync, randomBytes } from "node:crypto"
+import { describe, it } from "node:test"
+import Fastify from "fastify"
+import { RunSchema, SessionSchema } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { CredentialBroker } from "../credentials/broker.js"
+import { MemoryStore } from "../db/store.js"
+import { GitHubAccess } from "../github.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
+import { registerCredentialRoutes } from "./credentials.js"
+import { registerDelegation } from "./delegation.js"
+
+const { privateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs1", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+})
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
+
+async function createLiveFixture() {
+  const secret = randomBytes(32).toString("base64url")
+  const config = {
+    ...loadConfig({ MOYAI_SESSION_SECRET: secret }),
+    githubAppId: "42",
+    githubAppSlug: "moyai-test",
+    githubAppPrivateKey: privateKey,
+    githubOrganization: "Example",
+    githubUserAppClientId: "client-id",
+    githubUserAppClientSecret: randomBytes(32).toString("base64url"),
+  }
+  const store = new MemoryStore()
+  const requests: Array<{ method: string; path: string; body?: unknown }> = []
+  const installToken = randomBytes(24).toString("base64url")
+  const github = new GitHubAccess(config, async (input, init) => {
+    const url = new URL(String(input))
+    const method = init?.method ?? "GET"
+    const rawBody = typeof init?.body === "string" ? init.body : init?.body instanceof Uint8Array ? Buffer.from(init.body).toString("utf8") : undefined
+    let parsedBody: unknown
+    try { parsedBody = rawBody ? JSON.parse(rawBody) : undefined } catch { parsedBody = rawBody }
+    requests.push({ method, path: url.pathname + url.search, body: parsedBody })
+
+    if (url.pathname === "/app") return json({ slug: "moyai-test" })
+    if (url.pathname === "/app/installations") {
+      return json([{
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: {
+          contents: "write", pull_requests: "write", issues: "write", checks: "read",
+          actions: "write", statuses: "read", deployments: "read", administration: "read", metadata: "read",
+        },
+      }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/installation" || url.pathname === "/orgs/Example/installation") {
+      return json({
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: {
+          contents: "write", pull_requests: "write", issues: "write", checks: "read",
+          actions: "write", statuses: "read", deployments: "read", administration: "read", metadata: "read",
+        },
+      })
+    }
+    if (url.pathname === "/app/installations/17/access_tokens") {
+      return json({ token: installToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+    }
+    if (url.pathname === "/installation/repositories") {
+      return json({
+        total_count: 1,
+        repositories: [{
+          id: 1, name: "repo-1", owner: { login: "Example" }, description: "Main repo",
+          default_branch: "main", private: true, archived: false,
+        }],
+      })
+    }
+    if (url.pathname === "/repos/Example/repo-1") {
+      return json({
+        id: 1, name: "repo-1", full_name: "Example/repo-1", owner: { login: "Example" },
+        description: "Main repo", default_branch: "main", private: true, archived: false,
+        fork: false, html_url: "https://github.com/Example/repo-1", open_issues_count: 2,
+        topics: ["ts"], allow_squash_merge: true, allow_merge_commit: true, allow_rebase_merge: true, allow_auto_merge: true,
+        permissions: { push: true },
+      })
+    }
+    if (url.pathname === "/repos/Example/repo-1/branches/main/protection") {
+      return json({ required_status_checks: { strict: true, contexts: ["ci"] } })
+    }
+    if (url.pathname === "/repos/Example/repo-1/contents/.github/pull_request_template.md") {
+      return json({ path: ".github/pull_request_template.md", encoding: "base64", content: Buffer.from("## Summary\n").toString("base64") })
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls" && method === "GET") {
+      return json([{
+        number: 10, title: "Add parity", state: "open", draft: false, user: { login: "alice" },
+        head: { ref: "feat/parity", sha: "a".repeat(40) }, base: { ref: "main", sha: "b".repeat(40) },
+        labels: [{ name: "enhancement" }], html_url: "https://github.com/Example/repo-1/pull/10", updated_at: "2026-01-01T00:00:00Z",
+      }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10" && method === "GET") {
+      return json({
+        number: 10, node_id: "PR_kwDO10", title: "Add parity", body: "desc", state: "open", draft: false,
+        merged: false, mergeable: true, mergeable_state: "clean", user: { login: "alice" },
+        head: { ref: "feat/parity", sha: "a".repeat(40) }, base: { ref: "main", sha: "b".repeat(40) },
+        labels: [{ name: "enhancement" }], assignees: [{ login: "alice" }], requested_reviewers: [{ login: "bob" }],
+        additions: 10, deletions: 2, changed_files: 1, html_url: "https://github.com/Example/repo-1/pull/10",
+      })
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10" && method === "PATCH") {
+      const b = (parsedBody ?? {}) as Record<string, unknown>
+      return json({
+        number: 10, title: b.title ?? "Add parity", state: b.state ?? "open",
+        base: { ref: b.base ?? "main" }, html_url: "https://github.com/Example/repo-1/pull/10",
+      })
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10/merge" && method === "PUT") {
+      return json({ merged: true, sha: "c".repeat(40), message: "Pull Request successfully merged" })
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10/reviews") {
+      if (method === "POST") return json({ id: 501, state: "COMMENTED", html_url: "https://github.com/Example/repo-1/pull/10#pullrequestreview-501" }, 201)
+      return json([{ id: 501, user: { login: "bob" }, state: "APPROVED", body: "LGTM", submitted_at: "2026-01-01T00:00:00Z" }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10/comments" || url.pathname === "/repos/Example/repo-1/pulls/10/comments/701/replies") {
+      if (method === "POST") return json({ id: 702, html_url: "https://github.com/Example/repo-1/pull/10#discussion_r702" }, 201)
+      return json([{ id: 701, body: "nit", path: "a.ts", line: 1 }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/pulls/10/requested_reviewers" && method === "POST") {
+      return json({ requested_reviewers: [{ login: "bob" }], requested_teams: [] })
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/10/comments" || url.pathname === "/repos/Example/repo-1/issues/5/comments") {
+      if (method === "POST") return json({ id: 801, html_url: "https://github.com/Example/repo-1/issues/10#issuecomment-801" }, 201)
+      return json([{ id: 801, user: { login: "alice" }, body: "hi", created_at: "2026-01-01T00:00:00Z" }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/comments/801") {
+      if (method === "PATCH") return json({ id: 801, html_url: "https://github.com/Example/repo-1/issues/10#issuecomment-801" })
+      if (method === "DELETE") return new Response(null, { status: 204 })
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/10/labels") {
+      return json([{ name: "bug" }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/10/labels/bug" && method === "DELETE") {
+      return new Response(null, { status: 204 })
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/10/assignees") {
+      return json({ assignees: method === "DELETE" ? [] : [{ login: "alice" }] })
+    }
+    if (url.pathname.endsWith("/check-runs")) {
+      return json({ check_runs: [{ id: 901, name: "ci", status: "completed", conclusion: "success", html_url: "https://github.com/Example/repo-1/runs/901" }] })
+    }
+    if (url.pathname.endsWith("/status")) {
+      return json({ state: "success", statuses: [] })
+    }
+    if (url.pathname === "/repos/Example/repo-1/actions/jobs/901/logs") {
+      return new Response("line 1\nline 2\nPASS\n", { status: 200, headers: { "content-type": "text/plain" } })
+    }
+    if (url.pathname === "/repos/Example/repo-1/actions/runs") {
+      return json({ workflow_runs: [{ id: 301, name: "CI", status: "completed", conclusion: "success", head_branch: "main", head_sha: "a".repeat(40), html_url: "https://github.com/Example/repo-1/actions/runs/301" }] })
+    }
+    if (url.pathname === "/repos/Example/repo-1/actions/runs/301/rerun" && method === "POST") {
+      return new Response(null, { status: 201 })
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues" && method === "GET") {
+      return json([{ number: 5, title: "Bug report", state: "open", user: { login: "alice" }, labels: [], assignees: [], html_url: "https://github.com/Example/repo-1/issues/5" }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues" && method === "POST") {
+      return json({ number: 6, title: "New issue", state: "open", html_url: "https://github.com/Example/repo-1/issues/6" }, 201)
+    }
+    if (url.pathname === "/repos/Example/repo-1/issues/5") {
+      return json({ number: 5, title: "Bug report", body: "details", state: method === "PATCH" ? "closed" : "open", user: { login: "alice" }, labels: [], assignees: [], html_url: "https://github.com/Example/repo-1/issues/5" })
+    }
+    if (url.pathname === "/repos/Example/repo-1/labels") {
+      if (method === "POST") return json({ name: "priority", color: "ff0000", description: "High priority" }, 201)
+      return json([{ name: "bug", color: "d73a4a", description: "Something isn't working" }])
+    }
+    if (url.pathname === "/repos/Example/repo-1/releases") {
+      if (method === "POST") return json({ id: 401, tag_name: "v1.0.0", draft: false, html_url: "https://github.com/Example/repo-1/releases/tag/v1.0.0" }, 201)
+      return json([{ id: 400, tag_name: "v0.9.0", name: "v0.9.0", draft: false, prerelease: false, html_url: "https://github.com/Example/repo-1/releases/tag/v0.9.0" }])
+    }
+    if (url.pathname === "/graphql" && method === "POST") {
+      const q = String((parsedBody as { query?: string })?.query ?? "")
+      if (q.includes("markPullRequestReadyForReview")) return json({ data: { markPullRequestReadyForReview: { pullRequest: { number: 10, isDraft: false, url: "https://github.com/Example/repo-1/pull/10" } } } })
+      if (q.includes("convertPullRequestToDraft")) return json({ data: { convertPullRequestToDraft: { pullRequest: { number: 10, isDraft: true, url: "https://github.com/Example/repo-1/pull/10" } } } })
+      if (q.includes("resolveReviewThread")) return json({ data: { resolveReviewThread: { thread: { id: "PRRT_1", isResolved: true } } } })
+      return json({ data: { repository: { pullRequest: { id: "PR_kwDO10", reviewThreads: { nodes: [{ id: "PRRT_1", isResolved: false, path: "a.ts", line: 1, comments: { nodes: [] } }] } } } } })
+    }
+    return json({ message: `Unmocked path: ${method} ${url.pathname}` }, 404)
+  }, Date.now, store)
+
+  const broker = new CredentialBroker(config, store, github, {} as never)
+  const app = Fastify()
+  registerCredentialRoutes(app, config, broker)
+  registerDelegation(app, config, store, {} as never, github)
+
+  const now = new Date().toISOString()
+  const session = await store.createSession(SessionSchema.parse({
+    id: "sess-gh", userId: "alice", title: "GH Parity", harnessId: "codex", modelId: "model",
+    blueprintId: "portable", sandboxId: "sandbox-1", writerEpoch: 1, status: "running",
+    createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    ...session, id: "run-gh", sessionId: session.id, operationKey: "op-gh",
+    initiatorUserId: "alice", initiatorSource: "web", startedAt: now, prompt: "github parity",
+  }))
+  const { token: mcpToken } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: session.id, userId: "alice", sandboxId: "sandbox-1",
+    writerEpoch: 1,
+  })
+  return { app, broker, store, github, session, run, mcpToken, requests, installToken }
+}
+
+async function callMcpTool(app: ReturnType<typeof Fastify>, runId: string, token: string, name: string, args: Record<string, unknown>) {
+  const res = await app.inject({
+    method: "POST",
+    url: `/api/internal/delegation/${runId}`,
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    payload: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    },
+  })
+  assert.equal(res.statusCode, 200, `MCP HTTP error for ${name}: ${res.body}`)
+  const body = res.body.startsWith("event:")
+    ? JSON.parse(res.body.split("\n").find((l: string) => l.startsWith("data:"))!.slice(5))
+    : res.json()
+  assert.ok(!body.error, `JSON-RPC error for ${name}: ${JSON.stringify(body.error)}`)
+  assert.ok(!body.result?.isError, `Tool error for ${name}: ${JSON.stringify(body.result)}`)
+  return JSON.parse(body.result.content[0].text)
+}
+
+describe("GitHub parity MCP toolset, API relay, and login registration", () => {
+  it("executes all 35 github_* MCP tools end-to-end with GitHub App fallback (no user OAuth)", async () => {
+    const { app, run, mcpToken } = await createLiveFixture()
+    try {
+      const repo = "Example/repo-1"
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_list_repos", { query: "repo-1" })).total, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_repo_info", { repository: repo })).defaultBranch, "main")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_branch_protection", { repository: repo, branch: "main" })).protected, true)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_fetch_pr_template", { repository: repo })).found, true)
+
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_list_prs", { repository: repo })).length, 1)
+      const viewPr = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository: repo, prNumber: 10 })
+      assert.equal(viewPr.number, 10)
+      assert.equal(viewPr.reviewThreads[0].id, "PRRT_1")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_pr_events", { repository: repo, prNumber: 10, kind: "review_comments" })).length, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_update_pr", { repository: repo, prNumber: 10, title: "Updated" })).title, "Updated")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_mark_pr_ready", { repository: repo, prNumber: 10 })).isDraft, false)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_convert_pr_to_draft", { repository: repo, prNumber: 10 })).isDraft, true)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_close_pr", { repository: repo, prNumber: 10 })).state, "closed")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_reopen_pr", { repository: repo, prNumber: 10 })).state, "open")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { repository: repo, prNumber: 10, mergeMethod: "squash" })).merged, true)
+
+      assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_add_labels", { repository: repo, number: 10, labels: ["bug"] })).labels, ["bug"])
+      assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_remove_labels", { repository: repo, number: 10, labels: ["bug"] })).removed, ["bug"])
+      assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_request_reviewers", { repository: repo, prNumber: 10, reviewers: ["bob"] })).requestedReviewers, ["bob"])
+      assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_add_assignees", { repository: repo, number: 10, assignees: ["alice"] })).assignees, ["alice"])
+      assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_remove_assignees", { repository: repo, number: 10, assignees: ["alice"] })).assignees, [])
+      const commented = await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { repository: repo, prNumber: 10, body: "Done", resolveThreadId: "PRRT_1" })
+      assert.equal(commented.comment.id, 801)
+      assert.equal(commented.resolvedThread.isResolved, true)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_edit_comment", { repository: repo, commentId: 801, body: "Edited" })).id, 801)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_delete_comment", { repository: repo, commentId: 801 })).deleted, true)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_submit_pr_review", { repository: repo, prNumber: 10, event: "COMMENT", body: "Looks good" })).id, 501)
+
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: repo, prNumber: 10 })).pending, false)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository: repo, ref: "a".repeat(40) })).combinedStatus, "success")
+      assert.match((await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", { repository: repo, jobId: 901 })).logs, /PASS/)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: repo, action: "list" })).length, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: repo, action: "rerun", runId: 301 })).ok, true)
+
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_list_issues", { repository: repo })).length, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_view_issue", { repository: repo, issueNumber: 5 })).number, 5)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_create_issue", { repository: repo, title: "New issue" })).number, 6)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_update_issue", { repository: repo, issueNumber: 5, state: "closed" })).state, "closed")
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_comment_on_issue", { repository: repo, issueNumber: 5, body: "Tracking" })).id, 801)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_list_labels", { repository: repo })).length, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_create_label", { repository: repo, name: "priority", color: "ff0000" })).name, "priority")
+
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_list_releases", { repository: repo })).length, 1)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_create_release", { repository: repo, tagName: "v1.0.0" })).tagName, "v1.0.0")
+    } finally {
+      await app.close()
+    }
+  })
+
+  it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
+    const { app, broker, store, session, run, installToken } = await createLiveFixture()
+    try {
+      const relay = broker.github.apiRelay(session, run, ["Example/repo-1"])!
+      assert.ok(!relay.token.includes(installToken))
+
+      // Authorized repo works via /api/v3 prefix (as gh CLI sends it)
+      const okRes = await app.inject({
+        method: "GET",
+        url: "/api/internal/github/api/api/v3/repos/Example/repo-1",
+        headers: { authorization: `token ${relay.token}` },
+      })
+      assert.equal(okRes.statusCode, 200)
+      assert.equal(okRes.json().full_name, "Example/repo-1")
+
+      // GraphQL works via /api/graphql prefix (as gh CLI sends it)
+      const gqlRes = await app.inject({
+        method: "POST",
+        url: "/api/internal/github/api/api/graphql",
+        headers: { authorization: `token ${relay.token}`, "content-type": "application/json" },
+        payload: JSON.stringify({ query: "{ viewer { login } }" }),
+      })
+      assert.equal(gqlRes.statusCode, 200)
+
+      // Unauthorized repo is rejected with 403
+      const denied = await app.inject({
+        method: "GET",
+        url: "/api/internal/github/api/repos/Example/secret-repo",
+        headers: { authorization: `Bearer ${relay.token}` },
+      })
+      assert.equal(denied.statusCode, 403)
+
+      // Finished run revokes the relay token
+      await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+      const expired = await app.inject({
+        method: "GET",
+        url: "/api/internal/github/api/repos/Example/repo-1",
+        headers: { authorization: `Bearer ${relay.token}` },
+      })
+      assert.equal(expired.statusCode, 403)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it("tracks registered Moyai GitHub logins on OAuth link and clears them on disconnect", async () => {
+    const secret = randomBytes(32).toString("base64url")
+    const config = {
+      ...loadConfig({ MOYAI_SESSION_SECRET: secret }),
+      githubUserAppClientId: "client-id",
+      githubUserAppClientSecret: randomBytes(32).toString("base64url"),
+    }
+    const store = new MemoryStore()
+    const oauthToken = randomBytes(24).toString("base64url")
+    const github = new GitHubAccess(config, async (input) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/login/oauth/access_token") return json({ access_token: oauthToken })
+      if (path === "/user") return json({ login: "Moe-Berri", id: 123 })
+      return json({}, 404)
+    }, Date.now, store)
+
+    assert.equal(await github.isRegisteredGitHubLogin("moe-berri"), false)
+    const user = { id: "user-moe", email: "moe@berri.ai", name: "Moe", role: "member" as const, teamId: null }
+    const authUrl = new URL(await github.connections.authorizeUrl(user, "https://moyai.example.com"))
+    await github.completeOAuth("oauth-code", authUrl.searchParams.get("state")!, user, "https://moyai.example.com")
+
+    assert.equal(await github.isRegisteredGitHubLogin("moe-berri"), true)
+    assert.equal(await github.isRegisteredGitHubLogin("MOE-BERRI"), true)
+    assert.equal(await github.isRegisteredGitHubLogin("random-stranger"), false)
+
+    await github.connections.disconnect(user.id)
+    assert.equal(await github.isRegisteredGitHubLogin("moe-berri"), false)
+  })
+})

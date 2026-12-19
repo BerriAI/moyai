@@ -90,10 +90,27 @@ function refreshGrant(app: AppKey, grants: { installation: Installation; issued:
   return { expiresAt: Math.min(...grants.map(grant => grant.issued.expires)), scopes }
 }
 
+const PARITY_INSTALLATION_PERMISSIONS = [
+  "contents",
+  "pull_requests",
+  "issues",
+  "checks",
+  "actions",
+  "statuses",
+  "deployments",
+  "administration",
+  "metadata",
+  "members",
+] as const
+
 function installationScope(installation: Installation): InstallationScope {
-  const contents = permission(installation.permissions.contents)
-  const pullRequests = permission(installation.permissions.pull_requests)
-  return { permissions: { contents, ...(pullRequests !== "none" ? { pull_requests: pullRequests } : {}) } }
+  const permissions: Record<string, string> = {}
+  for (const key of PARITY_INSTALLATION_PERMISSIONS) {
+    const level = permission(installation.permissions[key])
+    if (level !== "none") permissions[key] = level
+  }
+  if (!permissions.contents) permissions.contents = permission(installation.permissions.contents)
+  return { permissions }
 }
 
 function permissionKey(permissions: Record<string, string>): string {
@@ -297,11 +314,14 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
-  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean, gitRead = false) {
+  async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    return this.connections.isRegisteredGitHubLogin(login)
+  }
+
+  private async sessionPullRequestAccess(userId: string | undefined, repository: string, write: boolean, gitRead = false) {
     const settings = await this.connections.settings()
-    const link = await this.connections.token(userId, this.connections.client(settings))
+    const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
     const app = this.connections.app(settings)
-    if (write && !link) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
     if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
@@ -318,9 +338,27 @@ export class GitHubAccess {
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
         throw pullRequestError(404)
       }
-      if (gitRead ? !hasContentsAccess(installation.data) : permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
+      if (gitRead) {
+        if (!hasContentsAccess(installation.data)) throw pullRequestError(403)
+        return this.createInstallationToken(app!, installation.data.id, {
+          repositories: [name!], permissions: { contents: "read" },
+        })
+      }
+      if (write) {
+        const hasWrite = permission(installation.data.permissions.pull_requests) === "write" ||
+          permission(installation.data.permissions.contents) === "write" ||
+          permission(installation.data.permissions.issues) === "write"
+        if (!hasWrite) throw pullRequestError(403)
+        return this.createInstallationToken(app!, installation.data.id, {
+          repositories: [name!], permissions: installationScope(installation.data).permissions,
+        })
+      }
+      const readPermissions = Object.fromEntries(
+        Object.entries(installationScope(installation.data).permissions).map(([k]) => [k, "read"]),
+      )
+      if (Object.keys(readPermissions).length === 0) throw pullRequestError(403)
       return this.createInstallationToken(app!, installation.data.id, {
-        repositories: [name!], permissions: gitRead ? { contents: "read" } : { pull_requests: "read" },
+        repositories: [name!], permissions: readPermissions,
       })
     }
     const token = link?.token ?? await installationToken()
@@ -328,7 +366,88 @@ export class GitHubAccess {
     return { link, repoPath, token, prUrl, owner: owner! }
   }
 
-  async gitReadAccess(userId: string, repository: string) {
+  async apiAccess(userId: string | undefined, repository?: string): Promise<{ token: string; isApp: boolean }> {
+    if (repository) {
+      const { link, token } = await this.sessionPullRequestAccess(userId, repository, false)
+      return { token, isApp: !link }
+    }
+    const settings = await this.connections.settings()
+    const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
+    if (link) return { token: link.token, isApp: false }
+    const app = this.connections.app(settings)
+    if (!app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
+    const access = await this.repositoryAccess(undefined, false, false)
+    if (access.token) return { token: access.token, isApp: true }
+    const firstScoped = access.scoped?.values().next().value
+    if (firstScoped) return { token: firstScoped, isApp: true }
+    const firstInstall = settings?.installations[0]
+    if (firstInstall) {
+      const installation = await this.refreshInstallation(app, firstInstall)
+      if (installation && !installation.suspended_at) {
+        const token = await this.createInstallationToken(app, installation.id, installationScope(installation))
+        return { token, isApp: true }
+      }
+    }
+    throw new GitHubAccessError("No active GitHub App installation is available.", 403)
+  }
+
+  async apiRequest(
+    userId: string | undefined,
+    path: string,
+    options: { repository?: string; method?: string; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<Response> {
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`
+    const repoMatch = /^\/repos\/([^/]+)\/([^/?#]+)/.exec(normalizedPath)
+    const inferredRepo = repoMatch ? `${decodeURIComponent(repoMatch[1]!)}/${decodeURIComponent(repoMatch[2]!)}` : undefined
+    const repository = options.repository ?? inferredRepo
+    if (repository) {
+      const [owner] = repository.split("/")
+      if (owner && !this.matchesOrganization(owner)) {
+        throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
+      }
+    }
+    const { token } = await this.apiAccess(userId, repository)
+    const headers: Record<string, string> = {
+      accept: "application/vnd.github+json",
+      "user-agent": "moyai",
+      "x-github-api-version": "2022-11-28",
+      ...options.headers,
+      authorization: `Bearer ${token}`,
+    }
+    if (options.body && !headers["content-type"] && !headers["Content-Type"]) {
+      headers["content-type"] = "application/json"
+    }
+    return this.fetcher(`https://api.github.com${normalizedPath}`, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body ?? undefined,
+      signal: options.signal ?? AbortSignal.timeout(30_000),
+    })
+  }
+
+  async graphql<T = unknown>(
+    userId: string | undefined,
+    query: string,
+    variables?: Record<string, unknown>,
+    repository?: string,
+  ): Promise<T> {
+    const response = await this.apiRequest(userId, "/graphql", {
+      repository,
+      method: "POST",
+      body: JSON.stringify({ query, variables: variables ?? {} }),
+    })
+    const payload = await this.readJson(response) as { data?: T; errors?: Array<{ message?: string }> }
+    if (!response.ok) {
+      const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
+      throw new GitHubAccessError(msg, response.status >= 400 && response.status < 500 ? response.status : 502)
+    }
+    if (payload?.errors?.length && !payload.data) {
+      throw new GitHubAccessError(payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error", 422)
+    }
+    return payload.data as T
+  }
+
+  async gitReadAccess(userId: string | undefined, repository: string) {
     return (await this.sessionPullRequestAccess(userId, repository, false, true)).token
   }
 
@@ -432,17 +551,17 @@ export class GitHubAccess {
     }
   }
 
-  async gitWriteAccess(userId: string, repository: string, branch: string) {
-    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
+  async gitWriteAccess(userId: string | undefined, repository: string, branch: string) {
+    const { link, repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const repo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() }).parse(await this.readJson(response))
-    if (repo.permissions?.push !== true || repo.archived || repo.default_branch === branch
+    if ((link && repo.permissions?.push !== true) || repo.archived || repo.default_branch === branch
       || `${repo.owner.login}/${repo.name}`.toLowerCase() !== repository.toLowerCase()) return
     return token
   }
 
-  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>, assertActive?: () => Promise<void>) {
+  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>, assertActive?: () => Promise<void>) {
     const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
@@ -747,7 +866,7 @@ export class GitHubAccess {
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "To open a pull request, use only open_pull_request on the moyai MCP server. Do not use gh pr create or other paths to push or publish. GitHub access from the shell is read-only.",
+        "To open a pull request from a local branch, use open_pull_request on the moyai MCP server. You also have structured github_* MCP tools (PRs, reviews, threads, checks, CI logs, issues, labels, repos, branch protection, releases, workflows) and an authenticated gh CLI backed by the server-side GitHub API relay.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",

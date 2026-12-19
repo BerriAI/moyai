@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
-import type { AuthUser } from "./auth/auth.js"
+import { isActiveDirectoryUser } from "./auth/accounts.js"
+import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -40,6 +41,7 @@ export function githubDeploymentSecret(config: AppConfig, store: Store): string 
     : config.authMode === "dev" && store instanceof MemoryStore ? developmentSecret : ""
 }
 const linkKey = (userId: string) => `workspace:github:link:${userId}`
+const loginKey = (login: string) => `workspace:github:login:${login.toLowerCase()}`
 const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
 const callbackPath = "/api/github/oauth/callback"
@@ -252,9 +254,14 @@ export class GitHubConnections {
     }
     const profile = await this.request(`${api}/user`, OAuthUserSchema, { headers: { authorization: `Bearer ${response.access_token}` } })
     const key = linkKey(user.id)
+    const previous = this.decode<Link>(key, await this.store.getGatewayGrant(key))
     await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom({
       clientId: client.id, login: profile.login, linkId: randomUUID(),
     }, response)))
+    if (previous && previous.login.toLowerCase() !== profile.login.toLowerCase()) {
+      await this.removeLoginIndex(previous.login, user.id)
+    }
+    await this.addLoginIndex(profile.login, user.id)
     return false
   }
 
@@ -300,7 +307,50 @@ export class GitHubConnections {
   }
 
   async disconnect(userId: string): Promise<void> {
-    await this.store.updateGatewayGrant(linkKey(userId), async () => null)
+    const key = linkKey(userId)
+    const previous = this.decode<Link>(key, await this.store.getGatewayGrant(key))
+    await this.store.updateGatewayGrant(key, async () => null)
+    if (previous) await this.removeLoginIndex(previous.login, userId)
+  }
+
+  private async addLoginIndex(login: string, userId: string): Promise<void> {
+    const key = loginKey(login)
+    await this.store.updateGatewayGrant(key, async raw => {
+      const existing = this.decode<{ userIds: string[] }>(key, raw)?.userIds ?? []
+      if (existing.includes(userId)) return raw
+      return this.box.seal(key, { userIds: [...existing, userId] })
+    })
+  }
+
+  private async removeLoginIndex(login: string, userId: string): Promise<void> {
+    const key = loginKey(login)
+    await this.store.updateGatewayGrant(key, async raw => {
+      const existing = this.decode<{ userIds: string[] }>(key, raw)?.userIds ?? []
+      const next = existing.filter(id => id !== userId)
+      return next.length ? this.box.seal(key, { userIds: next }) : null
+    })
+  }
+
+  async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    const normalized = login.trim().toLowerCase()
+    if (!normalized) return false
+    const key = loginKey(normalized)
+    let indexed: { userIds: string[] } | null
+    try {
+      indexed = this.decode<{ userIds: string[] }>(key, await this.store.getGatewayGrant(key))
+    } catch {
+      return false
+    }
+    if (!indexed?.userIds?.length) return false
+    const client = this.client(await this.settings())
+    if (!client) return false
+    for (const userId of indexed.userIds) {
+      const activeLink = await this.link(userId, client).catch(() => null)
+      if (!activeLink || activeLink.login.toLowerCase() !== normalized) continue
+      if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, userId)) continue
+      return true
+    }
+    return false
   }
 
   private linkFrom({ clientId, login, linkId }: Pick<Link, "clientId" | "login" | "linkId">, response: z.infer<typeof OAuthTokenSchema>): Link {

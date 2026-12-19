@@ -32,20 +32,23 @@ it("opens a draft only when draft is explicitly requested", async () => {
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("denies opening a pull request without OAuth even with the repository installed", async () => {
-  const { github, calls } = await setup(200, "", { appFallback: true })
-  await assert.rejects(github.openSessionPullRequest("another-user", input, async () => assert.fail()),
-    { statusCode: 403, message: /Connect your GitHub account/ })
-  assert.deepEqual(calls, [])
+it("falls back to the GitHub App installation token when opening a pull request without user OAuth", async () => {
+  const { github, scoped, calls } = await setup(200, "", { appFallback: true })
+  const result = await github.openSessionPullRequest("another-user", input, async value => {
+    assert.equal(value, scoped)
+    calls.push("push")
+  })
+  assert.deepEqual(calls, ["installation", "grant", "repository", "push", "draft"])
+  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("requires a linked user for Git writes and never grants writes to the default branch", async () => {
+it("falls back to the GitHub App for Git writes when unlinked and never grants writes to the default branch", async () => {
   const { github, actorToken } = await setup()
   assert.equal(await github.gitWriteAccess(user.id, input.repository, "main"), undefined)
   assert.equal(await github.gitWriteAccess(user.id, input.repository, input.branch), actorToken)
-  const { github: unlinked, calls } = await setup(200, "", { appFallback: true })
-  await assert.rejects(unlinked.gitWriteAccess("another-user", input.repository, input.branch), { statusCode: 403 })
-  assert.deepEqual(calls, [])
+  const { github: unlinked, scoped } = await setup(200, "", { appFallback: true })
+  assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, "main"), undefined)
+  assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, input.branch), scoped)
 })
 
 it("validates an explicit base and opens a stacked draft with the same GitHub identity", async () => {
@@ -208,7 +211,7 @@ async function setup(status = 200, validation = "", {
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : readOnly ? { contents: "read", pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")

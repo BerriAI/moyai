@@ -6,12 +6,13 @@ import { z } from "zod"
 import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError } from "../github.js"
+import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
+import { registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
@@ -22,7 +23,7 @@ function pushRequestErrorCode(error: unknown) {
   }
 }
 
-export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
+export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
     const grant = internalMcpGrant(config, "delegation", runId, request.headers.authorization)
@@ -45,6 +46,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
         body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
         baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+        draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
         asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
         handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
@@ -70,6 +72,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
       }
     }))
+
+    if (github) registerGitHubTools(server, github, run.initiatorUserId)
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
