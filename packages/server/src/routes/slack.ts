@@ -80,9 +80,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         }
         const verify = slackSignatureVerifier(request, rawBodies.get(request))
         const settings = verify ? await slack.current() : null
-        const secret = id
-          ? settings && (await slack.managed.get(settings.installation, id))?.signingSecret
-          : settings?.signingSecret ?? config.slackApp?.signingSecret
+        const managed = id && settings ? await slack.managed.get(settings.installation, id) : undefined
+        const secret = id ? managed?.signingSecret : settings?.signingSecret ?? config.slackApp?.signingSecret
         if (!secret || !verify?.(secret)) {
           if (!isInteraction) slackDecision(telemetry, "rejected", "invalid_signature")
           return reply.code(401).send({ error: "Invalid Slack signature." })
@@ -143,7 +142,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         } else if (body.type !== "event_callback") {
           slackDecision(telemetry, "filtered", "unsupported_event_type")
         } else {
-          if (!id) await slack.observeEvent(body, settings, telemetry)
+          if (!id || managed?.appId === body.api_app_id) await slack.observeEvent(body, settings, telemetry, id)
           await slack.handleEvent(body, settings, id, telemetry)
         }
         return { ok: true }

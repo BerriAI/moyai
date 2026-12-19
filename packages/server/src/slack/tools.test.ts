@@ -2697,6 +2697,31 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(await send("app_mention", appCredentials.signingSecret), 401)
   assert.equal(await send("app_mention", undefined, "A99"), 200)
   assert.equal(await send("message"), 200)
+  const installation = (await workspace.current())!.installation
+  const dm = { type: "message", channel: "D2", channel_type: "im", user: "U2", text: "Original request" }
+  const notify = (event: object, appId = "A42") => inject(webhook, {
+    type: "event_callback", api_app_id: appId, team_id: "T1", event_id: "EvDM", event,
+  }, "example-bot-signing")
+  for (const subtype of ["message_changed", "message_deleted"]) {
+    const ts = subtype === "message_changed" ? "1700.201" : "1700.202"
+    const previous = { ...dm, ts }
+    const change = {
+      ...dm, subtype, previous_message: previous,
+      ...(subtype === "message_changed" ? { message: { ...previous, text: "Revised request" } } : { deleted_ts: ts }),
+    }
+    const key = `slack:incoming:${installation}:${bot.id}:D2:${ts}`
+    const other = `slack:incoming:${installation}:bot-abcd:D2:${ts}`
+    await store.updateGatewayGrant(key, async () => "pending")
+    await store.updateGatewayGrant(other, async () => "another bot")
+    await notify(change, "A99")
+    assert.equal(await store.getGatewayGrant(key), "pending")
+    await notify(change)
+    assert.ok(!await store.getGatewayGrant(key))
+    assert.equal(await store.getGatewayGrant(other), "another bot")
+    await store.updateGatewayGrant(other, async () => null)
+    await notify(previous)
+    assert.ok(!await store.getGatewayGrant(key))
+  }
   assert.equal((await store.listSessions()).length, 1)
   controls.stream = [{ type: "message", text: "Done." }, { type: "complete", text: "Done." }]
   assert.equal(await send("app_mention"), 200)
@@ -2983,4 +3008,11 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   assert.match(turns[4].prompt, /Check the attachment/)
   assert.equal(turns[5].sessionId, turns[2].sessionId)
   assert.match(turns[5].prompt, /Broadcast follow-up/)
+  // Match workspace Slack routing: DM threads are distinct from the main DM.
+  await send({ ts: "1800.209", thread_ts: "1800.104" })
+  for (let i = 0; i < 100 && notices.length < 6; i++) await delay(5)
+  await send({ ts: "1800.210", thread_ts: "1800.104" })
+  for (let i = 0; i < 100 && notices.length < 7; i++) await delay(5)
+  assert.notEqual(turns[6].sessionId, dm.id)
+  assert.equal(turns[7].sessionId, turns[6].sessionId)
 })

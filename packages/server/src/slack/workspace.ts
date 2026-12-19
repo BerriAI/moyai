@@ -9,7 +9,7 @@ import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyn
 import { ManagedApps, managedConversation } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
-import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
+import { SlackInbox, invalidAdmissionDisposition, slackMessageId, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
@@ -495,7 +495,7 @@ export class SlackWorkspace {
     return this.threads.active(installation, channel, threadTs)
   }
 
-  async observeEvent(payload: Record<string, unknown>, settings: SlackSettings, telemetry: SlackEventTelemetry = {}) {
+  async observeEvent(payload: Record<string, unknown>, settings: SlackSettings, telemetry: SlackEventTelemetry = {}, managedBotId?: string) {
     if (settings.workspaceId && payload.team_id === settings.workspaceId
       && typeof payload.event_id === "string" && isRecord(payload.event)) {
       const { channel, subtype, previous_message: previous, message, deleted_ts: deletedTs } = payload.event
@@ -506,13 +506,13 @@ export class SlackWorkspace {
         const ts = subtype === "message_deleted" && typeof deletedTs === "string" ? deletedTs
           : isRecord(changed) ? changed.ts : undefined
         if (typeof ts === "string") {
-          await this.inbox.cancel(settings.installation, channel, ts)
+          await this.inbox.cancel(settings.installation, channel, ts, managedBotId)
           slackDecision({ ...telemetry, installation: settings.installation, channel, ts }, "cancelled", "edit_or_delete")
         }
       } else if (subtype === "message_changed" && isRecord(message)) {
         slackDecision(telemetry, "ignored", "unchanged_message")
       }
-      await this.threads.record(settings.installation, payload.event, payload.event_id)
+      if (!managedBotId) await this.threads.record(settings.installation, payload.event, payload.event_id)
     }
   }
 
@@ -1096,7 +1096,7 @@ export class SlackWorkspace {
       // Top-level feedback has no session to flag. Keep routing it to the sender's agent.
       command: command?.action === "feedback" && threadTs === ts ? undefined : command,
       message: {
-        id: managedBotId ? `${managedBotId}:${channel}:${ts}` : `${channel}:${ts}`,
+        id: slackMessageId(channel, ts, managedBotId),
         text,
         // DMs never read history. In a channel, show files only while the viewer still has access.
         files: direct && files.length ? files : undefined,

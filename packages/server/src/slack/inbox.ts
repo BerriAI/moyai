@@ -51,8 +51,11 @@ const leaseMs = 60_000
 // Slack retries at five minutes. Allow one processing lease for that delivery.
 export const mentionReorderMs = 5 * 60_000 + leaseMs
 const prefix = "slack:incoming:"
-const withdrawn = (installation: string, channel: string, ts: string) =>
-  `slack:withdrawn:${installation}:${channel}:${ts}`
+const withdrawn = (installation: string, messageId: string) => `slack:withdrawn:${installation}:${messageId}`
+
+export function slackMessageId(channel: string, ts: string, managedBotId?: string) {
+  return managedBotId ? `${managedBotId}:${channel}:${ts}` : `${channel}:${ts}`
+}
 
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
@@ -61,7 +64,7 @@ export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
 
 async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {
   if (!request.managedBotId) return false
-  return store.hasWebhookDelivery(withdrawn(request.installation, request.channel, request.ts))
+  return store.hasWebhookDelivery(withdrawn(request.installation, slackMessageId(request.channel, request.ts)))
 }
 
 // This inbox spans only the gap between acknowledging Slack and committing
@@ -135,14 +138,16 @@ export class SlackInbox {
     return dispatch
   }
 
-  async cancel(installation: string, channel: string, ts: string) {
-    const key = `${prefix}${installation}:${channel}:${ts}`
+  async cancel(installation: string, channel: string, ts: string, managedBotId?: string) {
+    const messageId = slackMessageId(channel, ts, managedBotId)
+    const key = `${prefix}${installation}:${messageId}`
     await this.store.updateGatewayGrant(key, async (_raw, tx) => {
       // Out-of-order delivery must not revive the previous text.
       await tx.recordWebhookDelivery(key, "slack")
-      await tx.recordWebhookDelivery(withdrawn(installation, channel, ts), "slack")
+      await tx.recordWebhookDelivery(withdrawn(installation, messageId), "slack")
       return null
     })
+    if (managedBotId) return
     // A workspace edit or deletion also withdraws managed deliveries of that
     // message, including those still in flight.
     const pending = await this.store.listGatewayGrants(`${prefix}${installation}:bot-`, `:${channel}:${ts}`)
@@ -264,8 +269,11 @@ export class SlackInbox {
       }
       return renewed
     }
-    const lostReason = async (store: Store) =>
-      await store.hasWebhookDelivery(withdrawn(installation, ticket.request.channel, ticket.request.ts)) ? "withdrawn" : "lease_lost"
+    const lostReason = async (store: Store) => {
+      const cancelled = await store.hasWebhookDelivery(withdrawn(installation, ticket.request.message.id))
+        || await managedWithdrawal(store, ticket.request)
+      return cancelled ? "withdrawn" : "lease_lost"
+    }
     const admitted = async () => {
       if (done) return
       await this.store.updateGatewayGrant(key, async raw => owns(raw) ? null : raw)
