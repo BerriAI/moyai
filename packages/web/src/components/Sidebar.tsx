@@ -299,12 +299,13 @@ export function Sidebar({
           return <button key={session.id} className="sidebar-goal" data-state={state}
             onClick={() => open(session.id)}
             aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
-            title={`${session.goal.objective} · ${goalStateLabel[state]} · ${session.goal.ticks}/${session.goal.maxTicks} turns`}>
+            title={`${session.goal.objective} · ${goalStateLabel[state]} · ${session.goal.maxTicks === null ? session.goal.ticks : `${session.goal.ticks}/${session.goal.maxTicks}`} turns`}>
             <Target size={13} aria-hidden />
             <span className="sidebar-goal-objective">{session.goal.objective}</span>
             <span className="sidebar-goal-meta">
               <span className="sidebar-goal-dot" aria-hidden />
-              {state === "active" ? `${session.goal.ticks}/${session.goal.maxTicks}` : goalStateLabel[state]}
+              {state !== "active" ? goalStateLabel[state]
+                : session.goal.maxTicks === null ? `${session.goal.ticks}` : `${session.goal.ticks}/${session.goal.maxTicks}`}
             </span>
           </button>
         })}
