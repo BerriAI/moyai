@@ -73,11 +73,13 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
 
 // A plain channel name counts only as a whole word, so "eng" does not match
 // "engineering" or "team-eng". Tags still win when the request has any.
+// Slack names cannot contain ".", "/", "@" or ":", so a name spliced into a
+// URL, path, email or mention by those characters is not a request to post.
 function namedIn(text: string, room: Room) {
   const name = room.name?.toLowerCase()
   if (!name) return false
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return new RegExp(`(?<![\\w#-])#?${escaped}(?![\\w-])`, "i").test(text)
+  return new RegExp(`(?<![\\w#.@/:-])#?${escaped}(?![\\w-])(?![.@/:][\\w-])`, "i").test(text)
 }
 
 async function personalChat(store: Store, session: Session) {
@@ -344,9 +346,11 @@ export class SlackToolAccess {
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
     if (channel === this.origin.channel) {
-      // A channel tag may be context. After a redirect, distinguish a fresh
-      // local post from one planned before the new request arrived.
-      if (!mentions.length || tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      // A channel tag or name may be context. A correction can also redirect
+      // by naming a channel without a tag, so after any mid-turn correction,
+      // distinguish a fresh local post from one planned before it arrived.
+      if (tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      if (!room || namedIn(latest.text, room)) return
       throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
     if (/^[UW]/.test(channel)) {
