@@ -83,11 +83,13 @@ export interface SessionPullRequest {
   branch: string
   headSha: string
   status: "open" | "clean" | "merged" | "closed"
+  closeCheckAt?: string | null
   updatedAt: string
 }
 
 export type SessionPullRequestPatch = Partial<Omit<SessionPullRequest, "repository" | "prNumber" | "updatedAt">>
-type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status">
+type PullRequestSnapshot = Pick<SessionPullRequest, "headSha" | "status" | "closeCheckAt">
+const CLOSE_CHECK_BATCH_SIZE = 25
 
 export class CheckpointArchiveGone extends Error {
   statusCode = 409
@@ -288,6 +290,9 @@ export interface Store {
   upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
+  /** A newer head or reopen cancels both the close and its watch cleanup. */
+  confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean>
+  duePullRequestCloses(now: string): Promise<SessionPullRequest[]>
   /** List tracked pull requests, optionally filtered to a set of session IDs. */
   listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
 
@@ -1894,9 +1899,12 @@ export class PostgresStore implements Store {
     const sameHead = sql`${sessionPullRequestsTable.headSha} = excluded.head_sha`
     const [row] = await this.db
       .insert(sessionPullRequestsTable)
-      .values({ ...pr, repository: pr.repository.toLowerCase() })
+      .values({ ...pr, repository: pr.repository.toLowerCase(), closeCheckAt: pr.closeCheckAt ? new Date(pr.closeCheckAt) : null })
       .onConflictDoUpdate({
         target: [sessionPullRequestsTable.repository, sessionPullRequestsTable.prNumber],
+        // Publishing can finish after a close webhook. Keep its queued check on
+        // every head and leave a final merge completely untouched.
+        setWhere: ne(sessionPullRequestsTable.status, "merged"),
         set: {
           sessionId: pr.sessionId,
           branch: pr.branch,
@@ -1906,6 +1914,11 @@ export class PostgresStore implements Store {
         },
       })
       .returning()
+    if (!row) {
+      const merged = await this.getSessionPullRequest(pr.repository, pr.prNumber)
+      if (!merged) throw new Error("Pull request disappeared after upsert")
+      return merged
+    }
     const session = await this.getSession(row.sessionId)
     if (session) await this.notifyUserSessions(this.db, session.userId)
     return mapSessionPullRequest(row)
@@ -1919,9 +1932,12 @@ export class PostgresStore implements Store {
 
   async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
     const [row] = await this.db.update(sessionPullRequestsTable)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({ ...patch, closeCheckAt: patch.closeCheckAt == null ? patch.closeCheckAt : new Date(patch.closeCheckAt), updatedAt: new Date() })
       .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber),
         expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
+        expected && (expected.closeCheckAt == null
+          ? isNull(sessionPullRequestsTable.closeCheckAt)
+          : eq(sessionPullRequestsTable.closeCheckAt, new Date(expected.closeCheckAt))),
         expected && eq(sessionPullRequestsTable.status, expected.status)))
       .returning()
     if (row && patch.status !== undefined) {
@@ -1929,6 +1945,34 @@ export class PostgresStore implements Store {
       if (session) await this.notifyUserSessions(this.db, session.userId)
     }
     return row ? mapSessionPullRequest(row) : null
+  }
+
+  async confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean> {
+    if (!expected.closeCheckAt || expected.status === "merged") return false
+    const { repository, prNumber } = expected
+    const pr = repository.toLowerCase() + "#" + prNumber
+    return this.db.transaction(async tx => {
+      // Serialize with watch edits first. The conditional update then holds the
+      // PR row lock through deletion, so a reopen cannot interleave with cleanup.
+      await tx.execute(sql`SELECT id FROM sessions WHERE id IN
+        (SELECT session_id FROM session_wakeups WHERE pull_request = ${pr}) ORDER BY id FOR UPDATE`)
+      const store = new PostgresStore(this.pool, tx)
+      const closed = await store.updateSessionPullRequest(repository, prNumber, {
+        status: "closed", headSha, closeCheckAt: null,
+      }, expected)
+      if (!closed) return false
+      await tx.execute(sql`DELETE FROM session_wakeups WHERE pull_request = ${pr}`)
+      return true
+    })
+  }
+
+  async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
+    const pr = sessionPullRequestsTable
+    const rows = await this.db.select().from(pr)
+      .where(and(lte(pr.closeCheckAt, new Date(now)), ne(pr.status, "merged")))
+      .orderBy(asc(pr.closeCheckAt), asc(pr.repository), asc(pr.prNumber))
+      .limit(CLOSE_CHECK_BATCH_SIZE)
+    return rows.map(mapSessionPullRequest)
   }
 
   async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
@@ -2748,11 +2792,13 @@ export class MemoryStore implements Store {
   async upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest> {
     const repository = pr.repository.toLowerCase()
     const existing = this.pullRequests.get(`${repository}#${pr.prNumber}`)
+    if (existing?.status === "merged") return { ...existing }
     const current = existing?.headSha === pr.headSha ? existing : undefined
     const saved: SessionPullRequest = {
       ...pr,
       repository,
       status: current?.status ?? pr.status,
+      closeCheckAt: existing ? existing.closeCheckAt : isoCloseCheck(pr.closeCheckAt),
       updatedAt: new Date().toISOString(),
     }
     this.pullRequests.set(`${repository}#${pr.prNumber}`, saved)
@@ -2765,14 +2811,47 @@ export class MemoryStore implements Store {
     return pr ? { ...pr } : null
   }
   async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
+    return this.patchPullRequest(repository, prNumber, patch, expected)
+  }
+
+  private patchPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot) {
     const key = `${repository.toLowerCase()}#${prNumber}`
     const existing = this.pullRequests.get(key)
-    if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status))) return null
-    const next: SessionPullRequest = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status ||
+      (existing.closeCheckAt ?? null) !== isoCloseCheck(expected.closeCheckAt)))) return null
+    const next: SessionPullRequest = {
+      ...existing, ...patch, updatedAt: new Date().toISOString(),
+      closeCheckAt: patch.closeCheckAt === undefined ? existing.closeCheckAt : isoCloseCheck(patch.closeCheckAt),
+    }
     this.pullRequests.set(key, next)
     const owner = this.sessions.get(next.sessionId)?.userId
     if (owner && patch.status !== undefined) this.notifyUserSessions(owner)
     return { ...next }
+  }
+  async confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean> {
+    if (!expected.closeCheckAt || expected.status === "merged") return false
+    const { repository, prNumber } = expected
+    const matches = (w: SessionWake) => w.watch?.repository === repository.toLowerCase() && w.watch.prNumber === prNumber
+    const ids = [...new Set([...this.wakes.values()].filter(matches).map(w => w.sessionId))].sort()
+    const commit = async (index: number): Promise<boolean> => {
+      const id = ids[index]
+      if (id !== undefined) return this.withSession(id, () => commit(index + 1))
+      // No await between the snapshot check, update and watch deletion.
+      const closed = this.patchPullRequest(repository, prNumber, { status: "closed", headSha, closeCheckAt: null }, expected)
+      if (!closed) return false
+      for (const [id, wake] of this.wakes) if (matches(wake)) this.wakes.delete(id)
+      return true
+    }
+    return commit(0)
+  }
+
+  async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
+    const cutoff = new Date(now).toISOString()
+    return [...this.pullRequests.values()]
+      .filter(pr => pr.status !== "merged" && pr.closeCheckAt && pr.closeCheckAt <= cutoff)
+      .sort((a, b) => a.closeCheckAt!.localeCompare(b.closeCheckAt!) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
+      .slice(0, CLOSE_CHECK_BATCH_SIZE)
+      .map(pr => ({ ...pr }))
   }
   async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
     if (sessionIds && sessionIds.length === 0) return []
@@ -2956,10 +3035,15 @@ function mapAutomation({ lastAttempt: _, ...r }: typeof automationsTable.$inferS
   }
 }
 
+function isoCloseCheck(value?: string | null) {
+  return value == null ? null : new Date(value).toISOString()
+}
+
 function mapSessionPullRequest(r: typeof sessionPullRequestsTable.$inferSelect): SessionPullRequest {
   return {
     ...r,
     status: r.status as SessionPullRequest["status"],
+    closeCheckAt: r.closeCheckAt?.toISOString() ?? null,
     updatedAt: toIso(r.updatedAt),
   }
 }

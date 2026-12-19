@@ -8,7 +8,7 @@ import { MemoryStore } from "../db/store.js"
 import { GitHubAccess } from "../github.js"
 import { registerGitHubHook } from "../routes/github.js"
 import { PullRequestEvents, type PullRequestDetails } from "./pr-review-loop.js"
-import type { WatchEvent } from "./session-wakes.js"
+import { SessionWakes, type WatchEvent } from "./session-wakes.js"
 
 const webhookSecret = randomBytes(32).toString("hex")
 const repository = "Example/project"
@@ -37,14 +37,15 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
     registeredLogins: null as Set<string> | null,
   }
   let details: PullRequestDetails = { state: "open", mergeable: true, mergeableState: "clean", headSha }
-  const events = new PullRequestEvents(store, {
+  const github = {
     appSlug: async () => "moyai-app",
-    isRegisteredGitHubLogin: async (login) => state.registeredLogins ? state.registeredLogins.has(login.toLowerCase()) : true,
+    isRegisteredGitHubLogin: async (login: string) => state.registeredLogins ? state.registeredLogins.has(login.toLowerCase()) : true,
     sessionPullRequestDetails: async () => {
       if (state.failDetails > 0) { state.failDetails--; throw new Error("GitHub unavailable") }
       return details
     },
-  }, {
+  }
+  const events = new PullRequestEvents(store, github, {
     retryDelaysMs: [1, 1],
     notify: async event => {
       notifications.push(event)
@@ -58,6 +59,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
   registerGitHubHook(app, config, store, events, connections)
   return {
     app, store, session, events, notifications, state,
+    tick: (now?: Date) => new SessionWakes(store, github, async () => assert.fail("Unexpected turn")).tick(now),
     setDetails: (patch: Partial<PullRequestDetails>) => { details = { ...details, ...patch } },
   }
 }
@@ -126,9 +128,11 @@ describe("pull request events", () => {
 
     const dev = await fixture({ MOYAI_AUTH_MODE: "dev" }, false)
     try {
+      dev.setDetails({ state: "closed" })
       await dev.events.trackPullRequest(dev.session, input, prUrl)
       const response = await deliver(dev.app, "pull_request", prEvent("closed"), { signature: null })
       assert.equal(response.statusCode, 200)
+      await dev.tick()
       assert.equal((await dev.store.getSessionPullRequest(repository, prNumber))?.status, "closed")
     } finally { await dev.app.close() }
   })
@@ -184,13 +188,68 @@ describe("pull request events", () => {
     } finally { await app.close() }
   })
 
-  it("marks the pull request closed and retires watches immediately", async () => {
-    const { app, store, session, events, notifications } = await fixture()
+  it("keeps a reopened PR and its new watch through a delayed close and a GitHub outage", async () => {
+    const { app, store, session, events, setDetails, state, tick } = await fixture()
+    try {
+      const read = () => store.getSessionPullRequest(repository, prNumber)
+      const watches = () => store.sessionWakes({ sessionId: session.id })
+      await events.trackPullRequest(session, input, prUrl)
+      setDetails({ state: "closed", headSha: nextSha })
+      await deliver(app, "pull_request", prEvent("closed"))
+      await tick()
+      assert.equal((await read())?.status, "closed")
+      assert.equal((await read())?.headSha, nextSha)
+      setDetails({ state: "open" })
+      await deliver(app, "pull_request", prEvent("reopened", nextSha))
+      await store.saveWake({
+        id: "watch", sessionId: session.id, userId: session.userId, teamId: null, originRunId: "run",
+        slack: false, prompt: "Review", dueAt: null, watch: { repository: storedRepository, prNumber, event: "pr_comment" },
+      })
+      await deliver(app, "pull_request", prEvent("closed"))
+      state.failDetails = 1
+      const now = new Date()
+      await tick(now)
+      const retry = new Date(now.getTime() + 60_000)
+      assert.equal((await read())?.closeCheckAt, retry.toISOString())
+      assert.equal((await watches()).length, 1)
+      await tick(retry)
+      assert.equal((await read())?.closeCheckAt, null)
+      assert.equal((await read())?.status, "open")
+      assert.equal((await watches()).length, 1)
+
+      setDetails({ state: "closed" })
+      await deliver(app, "pull_request", prEvent("closed", nextSha))
+      await tick()
+      assert.equal((await read())?.status, "closed")
+      assert.equal((await watches()).length, 0)
+    } finally { await app.close() }
+  })
+
+  it("keeps a merge final across queued closes, stale pushes and delayed publishes", async () => {
+    const { app, store, session, events, notifications, tick } = await fixture()
     try {
       await events.trackPullRequest(session, input, prUrl)
       await deliver(app, "pull_request", prEvent("closed"))
-      assert.equal((await store.getSessionPullRequest(repository, prNumber))?.status, "closed")
-      assert.equal(notifications[0]?.event, "closed")
+      const merge = prEvent("closed", nextSha)
+      await deliver(app, "pull_request", { ...merge, pull_request: { ...merge.pull_request, merged: true } })
+      assert.equal(notifications.at(-1)?.event, "closed")
+      const merged = await store.getSessionPullRequest(repository, prNumber)
+      assert.equal(merged?.status, "merged")
+      assert.equal(merged.headSha, nextSha)
+      assert.equal(merged.closeCheckAt, null)
+      for (const action of ["closed", "synchronize", "reopened"]) await deliver(app, "pull_request", prEvent(action))
+      await events.trackPullRequest(session, input, prUrl)
+      await tick()
+      assert.deepEqual(await store.getSessionPullRequest(repository, prNumber), merged)
+    } finally { await app.close() }
+  })
+
+  it("asks watch owners to verify an untracked close", async () => {
+    const { app, notifications } = await fixture()
+    try {
+      await deliver(app, "pull_request", prEvent("closed"), { id: "external-close" })
+      assert.equal(notifications[0]?.event, "verify_closed")
+      assert.equal(notifications[0]?.deliveryId, "external-close")
     } finally { await app.close() }
   })
 

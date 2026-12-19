@@ -115,7 +115,7 @@ export class PullRequestEvents {
   async handleWebhook(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean }> {
     switch (event) {
       case "pull_request":
-        return this.onPullRequest(payload)
+        return this.onPullRequest(payload, eventId)
       case "pull_request_review":
       case "pull_request_review_comment":
       case "issue_comment":
@@ -128,34 +128,47 @@ export class PullRequestEvents {
     }
   }
 
-  private async onPullRequest(payload: Record<string, unknown>): Promise<{ handled: boolean }> {
+  private async onPullRequest(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean }> {
     const parsed = PullRequestEvent.safeParse(payload)
     if (!parsed.success) return { handled: false }
     const { action, repository, pull_request } = parsed.data
-    if (action === "closed") await this.options.notify?.({
-      event: "closed", repository: repository.full_name, prNumber: pull_request.number, detail: "", deliveryId: "",
-    })
-    const row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
-    if (!row) return { handled: false }
+    let row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
     if (action === "closed") {
-      await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-        status: pull_request.merged ? "merged" : "closed",
+      // A merge is final. A delayed ordinary close may already have been superseded
+      // by a reopen. Keep its verification due until the watch worker can reach GitHub.
+      if (pull_request.merged) {
+        if (row && row.status !== "merged") await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+          status: "merged", headSha: pull_request.head.sha, closeCheckAt: null,
+        })
+      } else {
+        while (row && row.status !== "merged") {
+          const queued = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+            closeCheckAt: new Date().toISOString(),
+          }, row)
+          if (queued) return { handled: true }
+          row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
+        }
+      }
+      // A PR opened outside Moyai can have watches but no tracking row.
+      const watching = await this.options.notify?.({
+        event: pull_request.merged || row?.status === "merged" ? "closed" : "verify_closed",
+        repository: repository.full_name, prNumber: pull_request.number, detail: "", deliveryId,
       })
-      return { handled: true }
+      return { handled: !!row || !!watching?.size }
     }
+    if (!row) return { handled: false }
     if (action === "synchronize" || action === "reopened") {
       const headSha = pull_request.head.sha
-      for (let current: SessionPullRequest | null = row; current;
+      for (let current: SessionPullRequest | null = row; current && current.status !== "merged";
         current = await this.store.getSessionPullRequest(row.repository, row.prNumber)) {
         const session = await this.store.getSession(current.sessionId)
         if (!session) return { handled: false }
         const details = await this.withRetries(() =>
           this.github.sessionPullRequestDetails(session.userId, row.repository, row.prNumber))
         if (details.state !== "open" || details.headSha !== headSha) return { handled: false }
-        const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber,
-          headSha === current.headSha ? { status: current.status === "closed" ? "open" : current.status } : {
-            headSha, status: "open",
-          }, current)
+        const updated = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+          headSha, status: headSha === current.headSha && current.status === "clean" ? "clean" : "open", closeCheckAt: null,
+        }, current)
         if (!updated) continue
         return { handled: true }
       }
