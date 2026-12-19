@@ -1423,12 +1423,13 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
+    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-          last_active_at = now(), updated_at = now() ${preview} WHERE id = ${sessionId}
+          ${activity} updated_at = now() ${preview} WHERE id = ${sessionId}
         RETURNING latest_event_seq, user_id
       ),
       inserted AS (
@@ -2541,8 +2542,9 @@ export class MemoryStore implements Store {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
-    session.lastActiveAt = new Date().toISOString()
-    session.updatedAt = session.lastActiveAt
+    const now = new Date().toISOString()
+    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
       sessionId,
@@ -2550,7 +2552,7 @@ export class MemoryStore implements Store {
       seq: session.latestEventSeq,
       kind,
       payload,
-      createdAt: session.lastActiveAt,
+      createdAt: now,
     }
     const list = this.events.get(sessionId) ?? []
     list.push(evt)
