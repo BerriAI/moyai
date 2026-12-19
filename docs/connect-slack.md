@@ -12,7 +12,7 @@ Install the Moyai bot in your Slack workspace. You need a Moyai admin who can in
 
 Moyai sets managed apps' Events API URL to `https://<moyai-host>/hooks/slack/events?bot=<botId>`. The managed app uses its own signing secret. Keep this endpoint and the signed PNG route under `/hooks/slack/events/avatar/` reachable without interactive sign-in.
 
-For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks existing managed apps when their owner opens the bot's Slack settings and migrates them using the owner's manager grant. If Moyai shows **Reauthorize in Slack**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions; after approval, return to Moyai and retry if needed. Slack message avatars use the Moyai avatar, but the app's profile icon still requires uploading the PNG from **Download avatar**.
+For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks existing managed apps when their owner opens the bot's Slack settings and migrates them using the owner's manager grant. If Moyai shows **Reauthorize in Slack**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions; after approval, return to Moyai and retry if needed. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`.
 
 ## Permissions and events
 
