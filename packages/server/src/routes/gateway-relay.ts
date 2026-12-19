@@ -6,8 +6,8 @@ import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema } from "@moyai/shared"
-import type { AccountLogin } from "../auth/account-login.js"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { scriptInput, scriptModels } from "../gateway/script-models.js"
 import { generateImage, ImageError } from "../gateway/images.js"
@@ -331,6 +331,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           reply.raw.end(sseError(message, type))
           return reply
         }
+        const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
+          .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         try {
           const propagated = injectTraceHeaders({}, relayCtx)
           const headers = new Headers(gateway.buildAttributionHeaders({
@@ -467,11 +469,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
             const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, () => sendMcp(access.userId, path, {
-              method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-              // Give MCP DELETE a bounded chance to finish even after disconnect.
-              signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-            }, access.revision))
+            response = await context.with(relayCtx, async () => {
+              const revision = access.runRevision
+                ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+              if (revision === null) throw new SignInRequired()
+              return sendMcp(access.userId, path, {
+                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
+                // Give MCP DELETE a bounded chance to finish even after disconnect.
+                signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+              }, revision)
+            })
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
@@ -600,6 +607,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             if (reply.raw.headersSent) return streamError(failure.message, type)
             const error = { type, message: failure.message }
             return reply.code(status).send(path.startsWith("/v1/messages") ? { type: "error", error } : { error })
+          }
+          if (mcp && (err instanceof SignInRequired || err instanceof GatewayCredentialRejected)) {
+            relaySpan.setAttribute("http.response.status_code", 401)
+            endSpan(err)
+            return mcpAuthFailure(err instanceof GatewayCredentialRejected ? GATEWAY_MCP_CREDENTIAL_REJECTED : GATEWAY_MCP_AUTH_EXPIRED)
+          }
+          if (mcp && err instanceof RenewalUnavailable) {
+            relaySpan.setAttribute("http.response.status_code", err.statusCode)
+            endSpan(err)
+            return reply.code(err.statusCode).header("cache-control", "no-store")
+              .send({ error: err.message, retryable: true })
           }
           endSpan(err)
           if (reply.raw.headersSent && !reply.raw.destroyed) return streamError("The task could not continue after sign-in.")
