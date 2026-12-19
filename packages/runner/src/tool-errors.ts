@@ -6,6 +6,9 @@ const imageLocalReasons = [
 ] as const
 
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
+const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
+export type WaitErrorClass = typeof waitErrorClasses[number]
+const waitClasses = new Set<string>(waitErrorClasses)
 const imageClasses = new Set<string>([
   ...Object.keys(imageFailureReasons), ...imageLocalReasons,
 ].map(reason => "image." + reason))
@@ -13,11 +16,13 @@ const imageClasses = new Set<string>([
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
+  ["mcp__wait__wait_for_task", waitClasses],
+  ["wait: wait_for_task", waitClasses],
 ])
 
 const prefix = "Moyai tool error: "
 
-export function failedTool(errorClass: ImageErrorClass, message: string) {
+export function failedTool(errorClass: ImageErrorClass | WaitErrorClass, message: string) {
   return { isError: true, content: [{ type: "text" as const, text: prefix + errorClass + "\n" + message }] }
 }
 
