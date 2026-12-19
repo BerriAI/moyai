@@ -18,7 +18,7 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
-import { SecretBox, type SenderLogin } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, type SenderLogin } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -496,12 +496,13 @@ test("a rejected long-wait status retries once without marking the final reply u
     return async (target: Parameters<typeof post>[0], text: string) => {
       if (text === message) {
         attempts++
+        if (attempts === 1) throw new WorkspaceError("Slack channel access is unavailable.", 403)
         throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
       }
       return post(target, text)
     }
   })
-  const { runId } = await start()
+  const { runId, sessionId } = await start()
   emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
   emit({ type: "status", code: "long_wait", message })
   for (let i = 0; attempts < 2 && i < 100; i++) {
@@ -519,6 +520,9 @@ test("a rejected long-wait status retries once without marking the final reply u
   await workspace.recover()
   assert.equal(attempts, 2)
   assert.deepEqual(notices, ["Done."])
+  assert.deepEqual(controls.ephemeralAuthors, [])
+  assert.ok(!(await store.listEvents(sessionId)).some(event => event.kind === "status" &&
+    ["reply_refused", "reply_unavailable"].includes(String(event.payload.code))))
 })
 
 test("a live correction gets its own reply, skipping narration already in flight", async t => {
