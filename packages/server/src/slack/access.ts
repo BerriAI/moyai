@@ -71,15 +71,13 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   return room
 }
 
-// A plain channel name counts only as a whole word, so "eng" does not match
-// "engineering" or "team-eng". Tags still win when the request has any.
-// Slack names cannot contain ".", "/", "@" or ":", so a name spliced into a
-// URL, path, email or mention by those characters is not a request to post.
+// Match a standalone name with optional quotes and sentence punctuation.
+// A name embedded in a URL, path, email or mention is not a destination.
 function namedIn(text: string, room: Room) {
   const name = room.name?.toLowerCase()
   if (!name) return false
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return new RegExp(`(?<![\\w#.@/:-])#?${escaped}(?![\\w-])(?![.@/:][\\w-])`, "i").test(text)
+  return new RegExp(`(?:^|\\s)[("'“‘\`*~]*#?${escaped}[.,!?:;)"'”’\`*~]*(?=\\s|$)`, "i").test(text)
 }
 
 async function personalChat(store: Store, session: Session) {
@@ -169,7 +167,7 @@ export class SlackTools {
         ? "For the message above or recent channel context, call read_channel_history with no arguments. It and search_messages default to this channel."
         : "Use list_channels to find shared channels.",
       !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
-      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. No tag or extra confirmation needed.",
+      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. After any live follow-up, recheck the destination and include the latest message ts as requestTs when posting here.",
       grant.nativeReply && "For other destinations use send_message with a channel tagged or named in the request (for example “post in team-eng”; post without asking, but ask if the name is ambiguous), or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
@@ -350,12 +348,11 @@ export class SlackToolAccess {
       // by naming a channel without a tag, so after any mid-turn correction,
       // distinguish a fresh local post from one planned before it arrived.
       if (tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
-      if (!room || namedIn(latest.text, room)) return
+      if (!mentions.length && (!room || namedIn(latest.text, room))) return
       throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
     if (/^[UW]/.test(channel)) {
-      // DMs stay owner-selected. Channel cross-posts only need an authorized
-      // requester's tag: membership in the target is still required for all.
+      // DMs stay owner-selected. Channel cross-posts require membership for all.
       if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
       const users = latest.text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
       if (channel === this.binding.senderId || [...users].some(match => match[1] === channel)) return
