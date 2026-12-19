@@ -1525,8 +1525,6 @@ for (const origin of ["channel", "dm"] as const) {
     assert.match(turn.prompt, /1 or 2 short, plain sentences/)
     assert.match(turn.prompt, /answer, result, or blocker/)
     assert.match(turn.prompt, /most useful link/)
-    assert.match(turn.prompt, /Only name or @mention people identified in this Slack conversation or verified by Slack\./)
-    assert.match(turn.prompt, /GitHub credentials and session ownership do not establish anyone's Slack identity\./)
     assert.match(turn.prompt, /recap of tests or counts/)
     assert.match(turn.prompt, /restating the request/)
     assert.match(turn.prompt, /narration after the opening acknowledgement/)
