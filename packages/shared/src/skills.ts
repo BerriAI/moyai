@@ -41,6 +41,26 @@ export interface SkillPage {
   nextOffset: number | null
 }
 
+// The hub addresses skills by this slug, so the editor derives it from the
+// draft title the same way on both sides and shows it before saving.
+export function skillNameFromTitle(title: string): string {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64).replace(/-+$/, "")
+}
+
+export const SkillDraftSchema = z.object({
+  title: z.string().trim().min(1).max(120).refine(title => skillNameFromTitle(title), "Give the skill a name."),
+  description: z.string().trim().max(500).default(""),
+  markdown: z.string().max(200_000).default(""),
+})
+export type SkillDraft = z.infer<typeof SkillDraftSchema>
+
+// Hub write policy: admins publish immediately; other accounts create a
+// submission that stays pending until an admin approves it.
+export interface SkillPublication {
+  skill: Skill | null
+  pending: boolean
+}
+
 export interface SkillDetail {
   skill: Skill
   instructions: string
