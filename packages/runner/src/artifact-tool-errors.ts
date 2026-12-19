@@ -1,5 +1,5 @@
 const artifactErrorClasses = [
-  "artifact.auth_expired", "artifact.credential_rejected", "artifact.not_found_or_inaccessible",
+  "artifact.auth_expired", "artifact.credential_rejected", "artifact.unauthorized", "artifact.not_found_or_inaccessible",
   "artifact.visibility_denied", "artifact.upload_unavailable", "artifact.upload_missing",
   "artifact.rate_limited", "artifact.request_rejected", "artifact.upstream_error",
 ] as const
@@ -12,7 +12,7 @@ export function isArtifactTool(name: unknown) {
 
 export function artifactHttpErrorClass(status: number): ArtifactErrorClass {
   switch (status) {
-    case 401: return "artifact.credential_rejected"
+    case 401: return "artifact.unauthorized"
     case 403:
     case 404: return "artifact.not_found_or_inaccessible"
     case 429: return "artifact.rate_limited"

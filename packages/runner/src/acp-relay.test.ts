@@ -231,7 +231,7 @@ for (const [reconnect, code, message] of [
     const unauthorized = await post("tools/call", 97, sessionId, "litellm_share_artifact")
     assert.deepEqual(await unauthorized.json(), { jsonrpc: "2.0", id: 97,
       result: { isError: true, content: [{
-        type: "text", text: "Moyai tool error: artifact.credential_rejected\nLiteLLM could not complete this MCP request (HTTP 401).",
+        type: "text", text: "Moyai tool error: artifact.unauthorized\nLiteLLM could not complete this MCP request (HTTP 401).",
       }] },
     })
     const lost = await post("tools/call", 96, sessionId, "litellm_share_artifact")
