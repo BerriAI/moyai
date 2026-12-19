@@ -23,7 +23,7 @@ export function SessionToggles({ details, onDetails, workspace, onWorkspace, com
     {onWorkspace && <button type="button" aria-label="Files and diff" title="Files and diff" aria-pressed={workspace} onClick={onWorkspace}>
       <PanelRight size={16} />
     </button>}
-    {computer?.state?.available && onComputer && <button type="button" aria-label="Computer" title={computer.state.request ? "Computer: action needed" : "Computer"}
+    {computer?.supported && computer.state?.available && onComputer && <button type="button" aria-label="Computer" title={computer.state.request ? "Computer: action needed" : "Computer"}
       aria-pressed={computer.open} onClick={onComputer}>
       <Monitor size={16} />
       {(computer.state.request || computer.state.recording) && <span className="toggle-dot" data-tone={computer.state.request ? "warning" : "danger"} aria-hidden />}
@@ -52,16 +52,17 @@ export function SessionDetails({ session, sessions, computer, files, filesTrunca
     .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
   const workspaceReady = Boolean(session.sandboxId) && canUseSessionGit(session.status)
-  const sandbox = computer.state?.available || (showGit && session.sandboxId) || (session.sandboxId && session.status === "idle")
+  const desktop = computer.supported && computer.state?.available
+  const sandbox = desktop || (showGit && session.sandboxId) || (session.sandboxId && session.status === "idle")
   const git = showGit && (Boolean(session.sandboxId) || files.length > 0)
   // Before a sandbox exists there is nothing to show; an empty card would read as a broken box.
   if (!sandbox && !git && children.length === 0) return null
 
   return <aside className="session-details" aria-label="Session details">
     {sandbox && <section>
-      {computer.state?.available && <button type="button" className="details-row" aria-pressed={computer.open} onClick={onComputer}>
-        <Monitor size={16} aria-hidden /><span>{computer.state.request ? "Action needed" : "Computer"}</span>
-        {computer.state.recording && <Circle size={10} className="capture-dot" aria-label="Recording" />}
+      {desktop && <button type="button" className="details-row" aria-pressed={computer.open} onClick={onComputer}>
+        <Monitor size={16} aria-hidden /><span>{computer.state?.request ? "Action needed" : "Computer"}</span>
+        {computer.state?.recording && <Circle size={10} className="capture-dot" aria-label="Recording" />}
         <ChevronRight size={16} className="details-trail" aria-hidden />
       </button>}
       {showGit && session.sandboxId && <button type="button" className="details-row" disabled={!workspaceReady} onClick={onWorkspace}

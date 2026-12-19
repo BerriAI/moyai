@@ -75,7 +75,10 @@ export function createPollSync(
 }
 
 // Polling is read-only. A regular coding turn must never start a display.
-export function useComputer(session: Session | null) {
+// `supported` gates the interactive desktop (panel, control, auto-open); state
+// polling stays on for every session so saved captures remain reachable even
+// when the current harness has no computer-use tools.
+export function useComputer(session: Session | null, supported = true) {
   const id = session?.sandboxId ? session.id : undefined
   const active = session?.status === "running" || session?.status === "waiting_approval"
   const [state, setState] = useState<ComputerState>()
@@ -147,22 +150,26 @@ export function useComputer(session: Session | null) {
   // A successful poll alone does not mean a failed action took effect.
   useEffect(() => {
     setError("")
-  }, [state?.running, state?.controlled, state?.request?.id, state?.recording, state?.media.at(-1)?.id])
+  }, [state?.running, state?.controlled, state?.request?.id, state?.recording, state?.media?.at(-1)?.id])
 
   useEffect(() => {
-    if (state?.running && active && window.innerWidth > 1000) setOpen(true)
-  }, [state?.running, active])
+    if (!supported) {
+      setOpen(false)
+      setExpanded(false)
+    } else if (state?.running && active && window.innerWidth > 1000) setOpen(true)
+  }, [supported, state?.running, active])
 
   useEffect(() => {
-    if (state?.request) setOpen(true)
-  }, [state?.request?.id])
+    if (supported && state?.request) setOpen(true)
+  }, [supported, state?.request?.id])
 
   function show(value: boolean) {
+    if (value && !supported) return
     setOpen(value)
     setExpanded(false)
     setError("")
     if (value && !state?.running) void sync({ action: "open" })
   }
 
-  return { state, open: !!id && open, show, expanded, setExpanded, sync, error, busy }
+  return { state, supported, open: supported && !!id && open, show, expanded, setExpanded, sync, error, busy }
 }
