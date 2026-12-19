@@ -412,29 +412,41 @@ export class SlackWorkspace {
 
   // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
   // the thread it was synced to from the web, or else the thread it started in, through the owner's linked Slack profile.
-  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebSync | undefined> {
+  // Sending also checks the room a Slack-started session lives in. Reading the thread skips that Slack call.
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">, sending = false): Promise<WebSync | undefined> {
     const key = webSyncKey(session.id)
     const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
-    const installation = (await this.current())?.installation
-    if (sync) {
-      if (sync.installation !== installation) return
-      const { channel, threadTs, senderId } = sync.target
-      if (await this.messages.ownsConversation(sync.installation, senderId, slackConversationId(channel, threadTs), session)) return sync
-      return
+    if (!sync) {
+      // Every web message asks, even in sessions that never touched Slack, so a Slack failure must not block sending.
+      return this.startedThread(session, sending).catch(error => {
+        console.warn("Slack thread lookup failed; the web message stays in Moyai", error)
+        return undefined
+      })
     }
-    // A top-level DM binds the whole DM, so its messages go to the DM itself rather than a thread.
-    const thread = await this.threadFor(session)
-    if (!thread || thread.installation !== installation || (!thread.threadTs && !thread.channel.startsWith("D"))) return
-    const { channel, threadTs, senderId } = thread
-    const sender = await this.messages.linkedSender(thread.installation, session, senderId)
-    if (!sender || !await this.messages.ownsConversation(thread.installation, senderId, slackConversationId(channel, threadTs), session)) return
-    return { installation: thread.installation, linkId: sender.linkId, target: { channel, ...(threadTs && { threadTs }), senderId } }
+    if (sync.installation !== (await this.current())?.installation) return
+    const { channel, threadTs, senderId } = sync.target
+    return await this.messages.ownsConversation(sync.installation, senderId, slackConversationId(channel, threadTs), session) ? sync : undefined
   }
 
-  // A web-synced session shares the composer's new messages. Queue the exact
+  // The thread, or whole top-level DM, this session started in, if the owner can still post web messages there.
+  private async startedThread(session: Pick<Session, "id" | "userId" | "teamId">, sending: boolean): Promise<WebSync | undefined> {
+    const thread = await this.threadFor(session)
+    if (!thread) return
+    const { installation, workspaceId, channel, threadTs, senderId } = thread
+    const dm = channel.startsWith("D")
+    if (!threadTs && !dm) return
+    const sender = await this.messages.linkedSender(installation, session, senderId)
+    if (!sender || !await this.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)) return
+    // Never queue a message the share step would refuse, such as one for a room shared with another organization.
+    // A Slack error here is not a refusal: delivery retries and tells the owner if it fails.
+    if (sending && !dm && !await canSyncTo(await this.botClient(installation), workspaceId, senderId, channel).catch(() => true)) return
+    return { installation, linkId: sender.linkId, target: { channel, ...(threadTs && { threadTs }), senderId } }
+  }
+
+  // A session synced to Slack, or started there, shares the composer's new messages. Queue the exact
   // event with its admission, then wake the Slack worker once that commits.
   async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
-    const sync = await this.webSync(session)
+    const sync = await this.webSync(session, true)
     return sync && {
       onQueued: (tx: Store, runId: string, seq: number) =>
         this.notices.watch(tx, runId, { ...sync, cursor: seq, nativeReply: true, webMessages: [seq] }),

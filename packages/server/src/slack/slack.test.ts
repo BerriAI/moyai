@@ -520,6 +520,31 @@ for (const dm of [false, true]) {
   })
 }
 
+test("a session started in a room the owner cannot share to keeps web messages in Moyai, and a Slack failure never blocks one", async t => {
+  const { workspace, store, send, starts, submit, posts, controls } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const started = { id, userId: user.id, teamId: user.teamId }
+  assert.ok(await workspace.webMessage(started))
+  // The share step would refuse every message, so the composer makes no promise and nothing is queued.
+  controls.member = false
+  assert.equal(await workspace.webMessage(started), undefined)
+  // A Slack error while checking is not a refusal: delivery retries and tells the owner if it fails.
+  controls.member = true
+  controls.gone = true
+  assert.ok(await workspace.webMessage(started))
+  controls.gone = false
+  // Without a readable Slack binding, web messages still send, and stay in Moyai.
+  t.mock.method(workspace.messages, "conversations", async () => { throw new Error("cannot decrypt") })
+  assert.equal(await workspace.webMessage(started), undefined)
+  const before = posts.length
+  const res = await submit("Slack is unavailable", id)
+  assert.equal(res.statusCode, 202, res.body)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(posts.length, before)
+})
+
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
   const { workspace, send, link, starts, signIn, login } = await setup()
   await signIn("first")
