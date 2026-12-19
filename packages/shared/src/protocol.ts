@@ -131,7 +131,7 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
-  skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
+  skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   slackScope: z.enum(["wake"]).optional(),
   // Also emit each completed assistant message, independently of the transcript.
@@ -166,6 +166,7 @@ export function workspacePreparationPayload(
 }
 
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
+export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
@@ -204,6 +205,7 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   sandboxId: z.string().optional(),
+  bootId: z.string().uuid().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),

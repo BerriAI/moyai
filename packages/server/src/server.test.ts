@@ -940,11 +940,74 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const renewals: [string, number][] = []
     orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
 
+    const warn = t.mock.method(console, "warn", () => {})
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(checkpoints, 0)
     assert.deepEqual(renewals, [[session.sandboxId, 180], [session.sandboxId, 180]])
     assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
+    assert.equal(warn.mock.callCount(), 0)
+    assert.ok(!(await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_checkpoint_failed"))
+  })
+
+  it("logs and records only safe metadata when an idle checkpoint fails", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("Checkpoint upload rejected at https://storage.invalid/upload?signature=private-value")
+    })
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const lastActiveAt = new Date(0).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    const warn = t.mock.method(console, "warn", () => {})
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+    const current = await server.store.getSession(sessionId)
+    assert.equal(current?.status, "idle")
+    assert.equal(current?.latestCheckpointKey, null)
+    assert.equal(current?.sandboxId, session.sandboxId)
+    assert.equal(current?.lastActiveAt, lastActiveAt)
+
+    const host = new URL(session.sandboxEndpoint!).host
+    const failures = (await server.store.listEvents(sessionId))
+      .filter(event => event.kind === "sandbox_checkpoint_failed")
+      .map(({ runId, payload }) => ({ runId, payload }))
+    assert.deepEqual({ warnings: warn.mock.calls.map(call => call.arguments), failures }, {
+      warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
+      failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
+    })
+  })
+
+  it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { checkActivity: (endpoint: string, headers: Record<string, string>) => Promise<unknown> }
+    }
+    const checkActivity = orchestrator.sandboxes.checkActivity.bind(orchestrator.sandboxes)
+    let injected = false
+    orchestrator.sandboxes.checkActivity = async (endpoint, headers) => {
+      const activity = await checkActivity(endpoint, headers)
+      if (!injected) {
+        injected = true
+        await server.store.appendEvent(sessionId, null, "sandbox_checkpoint_failed", {
+          sandboxId: session.sandboxId, host: new URL(session.sandboxEndpoint!).host, errorClass: "Error",
+        })
+      }
+      return activity
+    }
+
+    const linked = await server.orchestrator.switchHarness({
+      sessionId,
+      userId: session.userId,
+      harnessId: "codex",
+    })
+    assert.equal(linked.linkedFromSessionId, sessionId)
+    assert.equal(injected, true)
   })
 
   it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
@@ -3173,12 +3236,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const appendEvent = server.store.appendEvent.bind(server.store)
     t.mock.method(server.store, "appendEvent", async (...args: Parameters<typeof appendEvent>) => {
       if (args[0] === sessions[0].id && args[2] === "sandbox_released") throw new Error("append failed")
+      if (args[0] === sessions[0].id && args[2] === "sandbox_checkpoint_failed") throw new Error("append failed")
       return appendEvent(...args)
     })
     const warn = t.mock.method(console, "warn", () => {})
     await server.orchestrator.reapIdleSessions()
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
-    assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
+    assert.deepEqual((await server.store.listEvents(sessions[1].id)).slice(-2).map(event => event.kind), [
+      "sandbox_released", "sandbox_checkpoint_failed",
+    ])
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
     assert.deepEqual(released, [])
   })

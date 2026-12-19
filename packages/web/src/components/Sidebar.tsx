@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Target,
+  PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Target,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -25,6 +25,7 @@ const destinations = [
   ["bots", "All Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
+  ["artifacts", "Artifacts", PanelsTopLeft],
   ["integrations", "Integrations", Plug],
 ] as const
 
@@ -241,7 +242,7 @@ export function Sidebar({
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
+          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)

@@ -89,6 +89,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     </SidebarPane>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+        {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "secrets" && <PersonalSecrets />}
         {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
@@ -106,7 +107,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         }} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
-          <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
+          <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
@@ -665,7 +666,49 @@ function FeedbackSettings() {
   </section>
 }
 
-function GatewaySettings({ onSave, signedInWithSso }: {
+function PersonalGateway({ accountId }: { accountId: string }) {
+  const { data, error } = useLoad(api.personalGateway)
+  const [busy, setBusy] = React.useState(false)
+  const [problem, setProblem] = React.useState("")
+  const [key, setKey] = React.useState("")
+  if (error) return <ErrorNotice>{error}</ErrorNotice>
+  if (!data?.enabled) return null
+  const change = async (value?: string) => {
+    setBusy(true)
+    setProblem("")
+    try {
+      await api.changeGatewayKey(accountId, data.revision, value)
+      // Drop all catalog and session data associated with the previous key.
+      window.location.reload()
+    } catch (e) {
+      setProblem(errorMessage(e))
+      setBusy(false)
+    }
+  }
+  return <section className="settings-section">
+    <PanelHeader title="Personal virtual key">
+      {data.connected && <span className="management-status active">Key saved</span>}
+    </PanelHeader>
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      if (key.trim()) void change(key.trim())
+    }}>
+      <div className="settings-card-body">
+        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". Use a personal key, never the gateway master key."}>
+          <input type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
+        </Field>
+        {problem && <ErrorNotice>{problem}</ErrorNotice>}
+      </div>
+      <footer className="settings-card-footer">
+        {data.connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change()}>Disconnect</Button>}
+        <Button type="submit" disabled={busy || !key.trim()}>{busy ? "Checking…" : data.connected ? "Replace key" : "Connect"}</Button>
+      </footer>
+    </form>
+  </section>
+}
+
+function GatewaySettings({ accountId, onSave, signedInWithSso }: {
+  accountId: string
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
 }) {
@@ -676,6 +719,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
       {settings?.url && <span className="management-status active">Configured</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
+    {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
   </section>
@@ -724,7 +768,8 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="url" type="url" required defaultValue={settings.url} placeholder="https://gateway.example.com" />
         </Field>
         <Field label="Authentication method">
-          <select className="management-input" value={method} onChange={event => setMethod(event.target.value === "token-exchange" ? "token-exchange" : "service-account")}>
+          <select className="management-input" value={method} onChange={event => setMethod(event.target.value as GatewayAuthMethod)}>
+            <option value="personal-key">Personal virtual keys</option>
             <option value="service-account">Service account token</option>
             <option value="token-exchange">Token exchange</option>
           </select>
@@ -735,6 +780,9 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="token" type="password" autoComplete="new-password" required={!settings.hasToken} />
         </Field>}
       </div>
+      {method === "personal-key" && <p className="management-muted">
+        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
+      </p>}
       {method === "token-exchange" && <p className="management-muted">
         Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
@@ -743,8 +791,8 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
     <footer className="settings-card-footer">
       <span role="status" className="management-muted">{status || (saved ? "Gateway settings saved." : "")}</span>
       <Button type="submit" disabled={busy}>Save changes</Button>
-      <Button type="button" variant="outline" onClick={testSavedConnection}
-        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>
+      {settings.method !== "personal-key" && <Button type="button" variant="outline" onClick={testSavedConnection}
+        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
     </footer>
   </form>
 }
