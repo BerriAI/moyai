@@ -136,6 +136,7 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),

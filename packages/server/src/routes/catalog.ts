@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
@@ -19,6 +20,7 @@ export function registerCatalogRoutes(
   config: AppConfig,
   store: Store,
 ): void {
+  registerArtifacts(app, config, gateway)
   app.get("/api/harnesses", async () => {
     const disabled = await readDisabledHarnesses(store)
     return {
