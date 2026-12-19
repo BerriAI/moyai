@@ -44,7 +44,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -2071,7 +2071,9 @@ export class SessionOrchestrator {
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
         const finished = !recovery
-          ? await this.store.withSession(sessionId, tx => apply(tx))
+          ? await this.store.withSession(sessionId, tx => apply(tx)).catch(error => {
+              if (!(error instanceof SessionNotFound) || error.sessionId !== sessionId) throw error
+            })
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
         if (finished && released && releaseReclaimed) this.releaseStaleSandbox(released)
         reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
