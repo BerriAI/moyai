@@ -294,7 +294,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   }))
 
   server.registerTool("github_view_pr", {
-    description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
+    description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. Failed optional lookups return null and are listed in unavailable. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
       prNumber: z.number().int().positive(),
@@ -307,14 +307,32 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const prRes = await github.apiRequest(userId, `${base}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<Record<string, unknown>>(prRes)
     const headSha = (pr.head as { sha?: string })?.sha ?? ""
-    const [commentsRes, reviewsRes, checks, threadPage] = await Promise.all([
-      github.apiRequest(userId, `${base}/issues/${prNumber}/comments?per_page=50`, { repository }),
-      github.apiRequest(userId, `${base}/pulls/${prNumber}/reviews?per_page=50`, { repository }),
-      includeChecks && headSha ? fetchChecksSnapshot(github, userId, repository, headSha) : null,
-      includeThreads ? reviewThreadPage(github, userId, repository, prNumber, threadsAfter) : null,
+    const unavailable: string[] = []
+    const optional = async <T>(field: string, read: () => Promise<T>) => {
+      try {
+        return await read()
+      } catch {
+        unavailable.push(field)
+        return null
+      }
+    }
+    const [comments, reviews, checks, threadPage] = await Promise.all([
+      optional("comments", async () => {
+        const res = await github.apiRequest(userId, `${base}/issues/${prNumber}/comments?per_page=50`, { repository })
+        const items = await readApiJson<Array<Record<string, unknown>>>(res)
+        return items.map(c => ({ id: c.id, author: (c.user as { login?: string } | null)?.login, body: c.body, createdAt: c.created_at }))
+      }),
+      optional("reviews", async () => {
+        const res = await github.apiRequest(userId, `${base}/pulls/${prNumber}/reviews?per_page=50`, { repository })
+        const items = await readApiJson<Array<Record<string, unknown>>>(res)
+        return items.map(r => ({ id: r.id, author: (r.user as { login?: string } | null)?.login, state: r.state, body: r.body, submittedAt: r.submitted_at }))
+      }),
+      includeChecks ? optional("checks", async () => {
+        if (!headSha) throw new GitHubAccessError("GitHub returned no head commit.")
+        return fetchChecksSnapshot(github, userId, repository, headSha)
+      }) : null,
+      includeThreads ? optional("reviewThreads", () => reviewThreadPage(github, userId, repository, prNumber, threadsAfter)) : null,
     ])
-    const comments = commentsRes.ok ? await commentsRes.json() as Array<Record<string, unknown>> : []
-    const reviews = reviewsRes.ok ? await reviewsRes.json() as Array<Record<string, unknown>> : []
     return {
       number: pr.number,
       nodeId: pr.node_id,
@@ -335,11 +353,12 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       deletions: pr.deletions,
       changedFiles: pr.changed_files,
       htmlUrl: pr.html_url,
-      comments: comments.map(c => ({ id: c.id, author: (c.user as { login?: string } | null)?.login, body: c.body, createdAt: c.created_at })),
-      reviews: reviews.map(r => ({ id: r.id, author: (r.user as { login?: string } | null)?.login, state: r.state, body: r.body, submittedAt: r.submitted_at })),
-      reviewThreads: threadPage?.nodes ?? [],
+      comments,
+      reviews,
+      reviewThreads: threadPage?.nodes ?? null,
       reviewThreadsPageInfo: threadPage?.pageInfo ?? null,
       checks,
+      unavailable: unavailable.sort(),
     }
   }))
 
@@ -395,7 +414,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       `mutation($id:ID!){ markPullRequestReadyForReview(input:{pullRequestId:$id}){ pullRequest{ number isDraft url } } }`,
       { id: pr.node_id },
       repository,
-      true,
+      "pull_requests",
     )
     const updated = data.markPullRequestReadyForReview?.pullRequest
     if (updated?.number !== prNumber || updated.isDraft !== false) {
@@ -415,7 +434,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       `mutation($id:ID!){ convertPullRequestToDraft(input:{pullRequestId:$id}){ pullRequest{ number isDraft url } } }`,
       { id: pr.node_id },
       repository,
-      true,
+      "pull_requests",
     )
     const updated = data.convertPullRequestToDraft?.pullRequest
     if (updated?.number !== prNumber || updated.isDraft !== true) {
@@ -470,7 +489,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         }`,
         { id: pr.node_id, method: mergeMethod.toUpperCase() },
         repository,
-        true,
+        "auto-merge",
       )
       const updated = data.enablePullRequestAutoMerge?.pullRequest
       if (updated?.number !== prNumber || !updated.autoMergeRequest) {
@@ -635,7 +654,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         `mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ id isResolved } } }`,
         { id: resolveThreadId },
         repository,
-        true,
+        "pull_requests",
       )
       const thread = data.resolveReviewThread?.thread
       if (thread?.id !== resolveThreadId || thread.isResolved !== true) {

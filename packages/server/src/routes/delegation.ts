@@ -58,7 +58,9 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
-        const result = await sessions.openPullRequestFromRun(run, parsed, grant.repositories ?? [])
+        // Only grants issued before repository scoping omitted this field.
+        const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
+        const result = await sessions.openPullRequestFromRun(run, parsed, scope)
         if ("code" in result) return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
           content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
         return { content: [{ type: "text", text: result.url }] }

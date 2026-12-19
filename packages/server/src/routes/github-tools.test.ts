@@ -80,7 +80,8 @@ async function createLiveFixture(respond?: (path: string, body: GraphqlBody) => 
           : url.pathname.includes("/issues") || url.pathname.includes("/labels") ? "issues"
           : url.pathname.includes("/releases") || url.pathname.endsWith("/merge") ? "contents"
           : "pull_requests"
-        assert.equal(permissions[permission], "write", `Missing ${permission} write access`)
+        const autoMerge = url.pathname === "/graphql" && body.query?.includes("enablePullRequestAutoMerge")
+        assert.deepEqual(permissions, autoMerge ? { contents: "write", pull_requests: "write" } : { [permission]: "write" })
       } else {
         assert.ok(Object.keys(permissions).length > 0 && Object.values(permissions).every(level => level === "read"))
       }
@@ -322,6 +323,20 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("forwards percent signs in labels and slash-separated branch names without rewriting the path", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (path.endsWith("/labels/100%25%20coverage")) return new Response(null, { status: 204 })
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    const labels = ["100% coverage"]
+    const removed = await callMcpTool(app, run.id, mcpToken, "github_remove_labels", { repository, number: 10, labels })
+    assert.deepEqual(removed.removed, labels)
+    await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository, ref: "feature/100%" })
+    assert.ok(requests.some(r => r.method === "DELETE" && r.path.endsWith("/labels/100%25%20coverage")))
+    assert.ok(requests.some(r => r.path.includes("/commits/feature%2F100%25/check-runs")))
+  })
+
   it("limits repository listings and MCP writes to the run's GitHub grant", async t => {
     const { app, run, mcpToken, requests } = await createLiveFixture()
     t.after(() => app.close())
@@ -346,7 +361,45 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     const repository = "Example/repo-1"
     await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" }, /403.*Forbidden/)
     await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository, ref: "missing", wait: "all" }, /404.*Missing commit/)
-    await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 10 }, /403.*Forbidden/)
+    const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 10 })
+    assert.equal(view.number, 10)
+    assert.equal(view.checks, null)
+    assert.deepEqual(view.unavailable, ["checks"])
+    assert.equal(view.reviewThreads[0].id, "PRRT_1")
+  })
+
+  it("keeps PR details and CI results when GitHub cannot return review threads", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path === "/graphql") return json({ data: { repository: null }, errors: [{ message: "Threads unavailable" }] })
+    })
+    t.after(() => app.close())
+    const pr = { repository: "Example/repo-1", prNumber: 10 }
+    const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", pr)
+    assert.equal(view.title, "Add parity")
+    assert.equal(view.comments[0].id, 801)
+    assert.equal(view.reviews[0].state, "APPROVED")
+    assert.equal(view.checks.combinedStatus, "success")
+    assert.equal(view.reviewThreads, null)
+    assert.equal(view.reviewThreadsPageInfo, null)
+    assert.deepEqual(view.unavailable, ["reviewThreads"])
+    const skipped = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { ...pr, includeThreads: false, includeChecks: false })
+    assert.deepEqual(skipped.unavailable, [])
+  })
+
+  it("distinguishes unavailable comments and reviews from an empty page and fails for missing PRs", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/comments")) return json({ message: "Forbidden" }, 403)
+      if (path.endsWith("/reviews")) throw new Error("Network unavailable")
+      if (path.endsWith("/pulls/11")) return json({ message: "Missing PR" }, 404)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 10 })
+    assert.equal(view.number, 10)
+    assert.equal(view.comments, null)
+    assert.equal(view.reviews, null)
+    assert.deepEqual(view.unavailable, ["comments", "reviews"])
+    await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 11 }, /404.*Missing PR/)
   })
 
   it("requires GraphQL mutation confirmation and rejects errors alongside partial data", async t => {
@@ -430,7 +483,8 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       assert.equal((await relayRequest("/repos/Example/repo-1/issues/10/comments", { body: "Done" })).statusCode, 201)
       const beforeDenied = requests.length
       for (const path of ["/search/issues", "/orgs/Example/repos", "/user", "/installation/repositories",
-        "/repos/Example/other", "/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other"]) {
+        "/repos/Example/other", "/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other",
+        "/repos/Example/repo-1/%252e%252e/other"]) {
         assert.equal((await relayRequest(path)).statusCode, 403, path)
       }
       assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "other" } })).statusCode, 403)

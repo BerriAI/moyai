@@ -100,8 +100,9 @@ function installationScope(installation: Installation): InstallationScope {
   return { permissions }
 }
 
-type RepositoryAccess = "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
-  "contents" | "pull_requests" | "issues" | "actions"
+type GraphqlWrite = "pull_requests" | "auto-merge"
+type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
+  "contents" | "issues" | "actions"
 
 function repositoryPermissions(installation: Installation, access: RepositoryAccess): Record<string, string> {
   const granted = installation.permissions
@@ -117,7 +118,8 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
     requested[key] = "read"
   } else {
     const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
-    for (const key of scope === "open-pr" ? ["contents", "pull_requests"] : [scope]) {
+    const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
+    for (const key of keys) {
       if (granted[key] !== "write") throw pullRequestError(403)
       requested[key] = "write"
     }
@@ -130,6 +132,8 @@ function apiOperation(method: string, resource: string): RepositoryAccess {
   if (method === "GET") return "api-read"
   const route = `${method} ${resource}`
   if (/^POST actions\/(runs\/\d+\/rerun(-failed-jobs)?|workflows\/[^/]+\/dispatches)$/.test(route)) return "actions"
+  // GitHub documents only Contents write for the REST merge endpoint.
+  // https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request
   if (/^(POST releases|PUT pulls\/\d+\/merge)$/.test(route)) return "contents"
   if (/^(PATCH pulls\/\d+|POST pulls\/\d+\/(reviews|requested_reviewers|comments(\/\d+\/replies)?)|(PATCH|DELETE) pulls\/comments\/\d+)$/.test(route)) return "pull_requests"
   if (/^(POST issues|PATCH issues\/\d+)$/.test(route)) return "issues"
@@ -164,6 +168,8 @@ const UserInstallationsSchema = z.object({
     suspended_at: z.string().nullable().optional(),
   })),
 })
+
+export type GitHubWriteMode = "linked-user" | "user-or-app"
 
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
@@ -342,9 +348,10 @@ export class GitHubAccess {
     return this.connections.isRegisteredGitHubLogin(login)
   }
 
-  private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess) {
+  private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess, mode: GitHubWriteMode = "user-or-app") {
     const settings = await this.connections.settings()
     const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
+    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
     const app = this.connections.app(settings)
     if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
     const [owner, name] = repository.split("/")
@@ -374,13 +381,15 @@ export class GitHubAccess {
   async apiRequest(
     userId: string | undefined,
     path: string,
-    options: { repository: string; method?: string; graphqlMutation?: boolean; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
     // Validate segments before fetch can normalize the path. Keep query values opaque.
-    const decodedPath = pathname.replace(/%2f/gi, "/").replace(/%2e/gi, ".")
-    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:5c|25)/i.test(pathname) ||
+    // Inspect encoded separators and dot segments without changing valid literal
+    // percent signs in label names and branch refs on the outbound request.
+    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
         decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
       throw new GitHubAccessError("Invalid GitHub API path.", 403)
     }
@@ -390,7 +399,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("A matching GitHub repository is required.", 403)
     }
     const resource = pathname.slice(prefix.length + 1)
-    const access = graphql ? (options.graphqlMutation ? "pull_requests" : "api-read") : apiOperation(method, resource)
+    const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
     const { token } = await this.repositoryCredential(userId, repository, access)
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
@@ -417,7 +426,7 @@ export class GitHubAccess {
     query: string,
     variables: Record<string, unknown>,
     repository: string,
-    mutation = false,
+    mutation?: GraphqlWrite,
   ): Promise<T> {
     const response = await this.apiRequest(userId, "/graphql", {
       repository, graphqlMutation: mutation,
@@ -540,8 +549,8 @@ export class GitHubAccess {
     }
   }
 
-  async gitWriteAccess(userId: string | undefined, repository: string, branch: string) {
-    const { link, repoPath, token } = await this.repositoryCredential(userId, repository, "contents")
+  async gitWriteAccess(userId: string | undefined, repository: string, branch: string, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token } = await this.repositoryCredential(userId, repository, "contents", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const repo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() }).parse(await this.readJson(response))
@@ -550,8 +559,9 @@ export class GitHubAccess {
     return token
   }
 
-  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>, assertActive?: () => Promise<void>) {
-    const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr")
+  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
+    assertActive?: () => Promise<void>, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })

@@ -4,7 +4,7 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
+import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
 import { relayGraphql } from "./github-graphql.js"
@@ -47,10 +47,11 @@ export class GitHubCredentials {
     }
   }
 
-  openPullRequest(run: Run, input: OpenSessionPullRequest, push: () => Promise<void>, assertActive: () => Promise<void>) {
+  openPullRequest(run: Run, input: OpenSessionPullRequest, push: () => Promise<void>, assertActive: () => Promise<void>,
+    mode: GitHubWriteMode = "user-or-app") {
     const userId = humanRunPrincipal(run)
     if (!userId) throw new Error("Pull requests require a linked user.")
-    return this.github.openSessionPullRequest(userId, input, () => push(), assertActive)
+    return this.github.openSessionPullRequest(userId, input, () => push(), assertActive, mode)
   }
 
   apiRelay(session: Session, run: Run, repositories: string[]) {
@@ -148,14 +149,14 @@ export class GitHubCredentials {
     return fetch(url, { ...init, headers, redirect: "error" })
   }
 
-  gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run) {
+  gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run, mode: GitHubWriteMode = "user-or-app") {
     if (run && !humanRunPrincipal(run)) throw new Error("A Git write requires a human principal.")
     const parsed = parseRepository(input.repository)
     if (!parsed) throw new Error("Invalid GitHub repository.")
     const grant: GitPushGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
-      repository: input.repository, branch: input.branch, commit: input.commit, nonce: randomUUID(),
+      repository: input.repository, branch: input.branch, commit: input.commit, nonce: randomUUID(), mode,
     }
     return {
       url: new URL(`/api/internal/git/${parsed.owner}/${parsed.name}.git`, this.config.internalUrl || this.config.publicUrl).href,
@@ -176,7 +177,7 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch)
+    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
     if (!token || !await active(this.store)) return
     if (body) {
       let admitted = false
@@ -281,6 +282,7 @@ type PendingPullRequest = {
 
 type GitPushGrant = Omit<CredentialGrant, "runId" | "userId"> & {
   runId?: string
+  mode?: GitHubWriteMode
   userId: string
   repository: string
   branch: string
