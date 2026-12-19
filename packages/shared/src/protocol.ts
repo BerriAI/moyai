@@ -194,6 +194,7 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   sandboxId: z.string().optional(),
+  bootId: z.string().uuid().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),

@@ -22,6 +22,22 @@ const bundleAndExtract = (source: string, target: string, extraPaths: string[] =
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
+    const first = createRunnerApp()
+    const second = createRunnerApp()
+    t.after(async () => { await first.close(); await second.close() })
+    const { bootId, turnAdmissionScope } = (await first.inject("/activity")).json()
+    assert.match(bootId, /^[\da-f-]{36}$/i)
+    assert.equal((await first.inject("/health")).json().activity.bootId, bootId)
+    assert.notEqual((await second.inject("/activity")).json().bootId, bootId)
+    const response = await second.inject({
+      method: "POST", url: "/checkpoint", headers: { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope },
+      payload: { sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint" },
+    })
+    assert.equal(response.statusCode, 409)
+    assert.equal(response.json().code, "STALE_WRITER")
+  })
+
   it("rejects workspace requests addressed to a different OpenSandbox before handling them", async t => {
     const sandboxId = randomUUID()
     const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }

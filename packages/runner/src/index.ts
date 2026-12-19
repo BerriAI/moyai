@@ -180,6 +180,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
+  const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
@@ -276,6 +277,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return {
       ...state,
+      bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
@@ -638,6 +640,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const receivedAt = performance.now()
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    if (scope !== undefined && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed")
+    }
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
