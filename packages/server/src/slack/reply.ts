@@ -1,5 +1,5 @@
 import { ATTACHMENT_PROMPT, type Run, type Session, type SessionEvent } from "@moyai/shared"
-import { WebAPIPlatformError } from "@slack/web-api"
+import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
@@ -193,6 +193,7 @@ export async function replyInPlace(
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
       }
     } catch (error) {
+      if (error instanceof WebAPIRateLimitedError) throw error
       if (status) {
         if (watch.longWaitRetry === seq) watch.longWaitThrough = seq
         else watch.longWaitRetry = seq

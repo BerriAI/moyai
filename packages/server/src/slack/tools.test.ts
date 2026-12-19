@@ -525,6 +525,40 @@ test("a rejected long-wait status retries once without marking the final reply u
     ["reply_refused", "reply_unavailable"].includes(String(event.payload.code))))
 })
 
+test("a rate-limited long-wait status waits for Slack's retry delay", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Done." }]
+  const { sessionId, runId } = await start()
+  await workspace.close()
+  const message = "Waiting for the background task."
+  const attempts: string[] = [], posts: string[] = [], privateNotices: string[] = []
+  const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      attempts.push(text)
+      if (attempts.length === 1) throw new WebAPIRateLimitedError(10)
+      posts.push(text)
+      return "1800.100"
+    },
+    async (_token, _target, text) => { privateNotices.push(text) },
+  )
+  t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { name: "wait_for_task" })
+  await store.appendEvent(sessionId, runId, "status", { code: "long_wait", message })
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  await worker.recover()
+  t.mock.timers.tick(9_999)
+  await worker.recover()
+  assert.deepEqual(attempts, [message])
+  t.mock.timers.tick(1)
+  await worker.recover()
+  assert.deepEqual(attempts, [message, message])
+  assert.deepEqual(posts, [message])
+  await complete()
+  await worker.recover()
+  assert.deepEqual(posts, [message, "Done."])
+  assert.deepEqual(privateNotices, [])
+})
+
 test("a live correction gets its own reply, skipping narration already in flight", async t => {
   const { store, start, workspace, sessions, complete, controls, notices } = await fixture(t)
   const { runId, sessionId } = await start()
