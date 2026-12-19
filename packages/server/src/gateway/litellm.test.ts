@@ -10,7 +10,8 @@ import { registerIntegrationRoutes } from "../routes/integrations.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
-import type { DelegatedGatewayLogin } from "./login.js"
+import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import type { GatewaySettings } from "./settings.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
 
@@ -297,6 +298,26 @@ describe("internal sandbox callback URL", () => {
     }),
     seal: (purpose: string) => `sealed-${purpose}`,
   } as unknown as DelegatedGatewayLogin
+
+  it("omits delegated automation tools for an SSO owner in personal-key mode", async () => {
+    const sso = { ...login, account: async () => ({ revision: "rev", user: { subject: "member" } }) } as unknown as DelegatedGatewayLogin
+    const settings = { current: async () => ({ method: "personal-key" }) } as unknown as GatewaySettings
+    const gateway = new LiteLLMGateway(config, sso, settings)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "automation"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "task"), { statusCode: 403 })
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", true), { statusCode: 403 })
+  })
+
+  it("keeps personal-key connector wakes scoped to the requested server", async () => {
+    const settings = { current: async () => ({ method: "personal-key" }), personal: async () => ({}) } as unknown as GatewaySettings
+    const account = { ...login, seal: (purpose: string, value: unknown) => purpose === "run-mcp" ? JSON.stringify(value) : purpose }
+    const gateway = new LiteLLMGateway({ ...config, authMode: "accounts" }, account, settings)
+    const wake = await gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, { connectorId: "calendar" })
+    const grant = JSON.parse(wake.gatewayMcpToken!)
+    assert.equal(grant.connectorId, "calendar")
+    assert.equal(grant.perUser, true)
+    assert.equal(wake.skills, undefined)
+  })
 
   it("never offers image generation with a deployment key", async () => {
     const local = new LiteLLMGateway(config)

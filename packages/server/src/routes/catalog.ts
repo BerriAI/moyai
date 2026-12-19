@@ -40,14 +40,14 @@ export function registerCatalogRoutes(
   app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {
     const user = getRequestUser(request, config)
     const login = gateway.login
-    if (config.authMode !== "accounts" || !user?.subject || !login?.connectorRequest) {
+    if (config.authMode !== "accounts" || !user || !login?.connectorRequest) {
       return reply.code(403).send({ error: "Connect a personal gateway account to manage resources." })
     }
     const { revision } = await login.account(user.id)
     return manageGateway(request.body,
       (path, init) => login.connectorRequest!(user.id, path, init, revision),
       reply, () => login.hasActiveGrant(user.id, revision), {
-        enabled: true, team: Boolean(user.teamId),
+        enabled: true, team: Boolean(user.teamId), personalKey: !user.subject,
         tools: async id => await gateway.connectedMcpScope(user.id, revision, id)
           ? gateway.listMcpTools(user.id, id, revision) : [],
       })
@@ -58,7 +58,7 @@ export function registerCatalogRoutes(
     reply.header("cache-control", "private, no-store")
     const user = getRequestUser(request, config)
     const login = gateway.login
-    if (config.authMode !== "accounts" || !user?.subject || !login?.connectorRequest) {
+    if (config.authMode !== "accounts" || !user || !login?.connectorRequest) {
       return reply.code(403).send({ error: "Connect a personal gateway account first." })
     }
     const { id } = z.object({ id: resourceId }).parse(request.params)
@@ -67,7 +67,7 @@ export function registerCatalogRoutes(
     const { revision } = await login.account(user.id)
     const allowed = await gatewayPermissions(
       (path, init) => login.connectorRequest!(user.id, path, init, revision),
-      { enabled: true, team: Boolean(user.teamId) },
+      { enabled: true, team: Boolean(user.teamId), personalKey: !user.subject },
     )
     if (!allowed?.mcp.includes("disconnect")) return reply.code(403).send({ error: "Connector key changes are unavailable." })
     const response = await login.connectorRequest(user.id, "/v1/mcp/server/" + id + "/user-credential", {
