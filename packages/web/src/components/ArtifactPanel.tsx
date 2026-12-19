@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowLeft, ArrowRight, Code, Copy, Download, ExternalLink, List, Maximize2, Minimize2, PanelRightClose, Plus, RefreshCw, Share2, X } from "lucide-react"
+import { ArrowLeft, ArrowRight, Code, Copy, Download, ExternalLink, FileText, Globe, List, Maximize2, Minimize2, PanelRightClose, Plus, RefreshCw, Share2, X } from "lucide-react"
 import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { defaultUrlTransform } from "react-markdown"
@@ -21,7 +21,7 @@ export function ArtifactPanel({ session, tabs, publications, active, expanded, o
       <div className="workspace-tabs artifact-tabs" role="tablist" aria-label="Open files and previews">
         {tabs.map(tab => <div key={tabKey(tab)} className="artifact-tab">
           <button type="button" role="tab" aria-selected={tabKey(tab) === tabKey(active)} title={tab.name}
-            onClick={() => onSelect(tab)}>{tab.name}</button>
+            onClick={() => onSelect(tab)}>{tab.kind === "preview" ? <Globe size={14} aria-hidden /> : <FileText size={14} aria-hidden />}<span>{tab.name}</span></button>
           <button type="button" aria-label={`Close ${tab.name}`} onClick={() => onRemove(tab)}><X size={13} /></button>
         </div>)}
       </div>
@@ -193,7 +193,8 @@ function WebPreview({ session, tab, onResume }: { session: Session; tab: Artifac
         aria-label="Open preview in new tab" title="Open preview in new tab"><ExternalLink size={16} /></a>}
       <Share sessionId={session.id} tab={tab} />
     </form>
-    {stopped ? <div className="preview-stopped"><p>Preview stopped — app not running.</p>
+    {stopped ? <div className="preview-stopped"><Globe size={24} aria-hidden /><p>Preview stopped — app not running.</p>
+      <span>Ask the agent to restart {tab.name}.</span>
       <Button type="button" variant="outline" onClick={onResume}>Resume preview</Button></div>
       : error ? <p className="workspace-error" role="alert">{error}</p>
       : source ? <div className={`preview-frame preview-${size}`}><iframe title={tab.name} src={source}
