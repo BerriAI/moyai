@@ -103,19 +103,22 @@ export function ConnectorControls({ server, actions, edit, done }: {
   const [confirm, setConfirm] = React.useState(false)
   const [key, setKey] = React.useState("")
   const server_id = server.id
-  return <div className="gateway-form">
+  const controls = React.useRef<HTMLDivElement>(null)
+  // A late response must not close a different connector's dialog.
+  const finish = (message: string) => { if (controls.current) done(message) }
+  return <div ref={controls} className="gateway-form">
     {server.byok && actions.includes("disconnect") && <form className="gateway-form" onSubmit={e => {
       e.preventDefault()
       void run(async () => {
         const response = await fetch("/api/integrations/mcps/" + encodeURIComponent(server_id) + "/credential", {
           method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: key }),
         })
-        setKey("")
         if (!response.ok) throw new Error("Couldn’t save this connector key. Check your access.")
-        done("Key saved. Test access to verify the connection.")
+        setKey("")
+        finish("Key saved. Test access to verify the connection.")
       })
     }}>
-      <Field label="Personal connector key"><input autoComplete="off" type="password" required value={key} onChange={e => setKey(e.target.value)} /></Field>
+      <Field label="Personal connector key"><input autoComplete="off" type="password" required disabled={busy} value={key} onChange={e => setKey(e.target.value)} /></Field>
       <Button disabled={busy || !key.trim()} variant="outline" type="submit">Save key</Button>
     </form>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -129,7 +132,7 @@ export function ConnectorControls({ server, actions, edit, done }: {
       {actions.includes("update") && <Button disabled={busy} variant="outline" onClick={edit}>Edit</Button>}
       {actions.includes("disconnect") && server.userConnection === "connected" && <Button variant="outline" disabled={busy} onClick={() => void run(async () => {
         await manage({ action: "disconnect", kind: server.byok ? "byok" : "oauth2", server_id })
-        done("Account disconnected.")
+        finish("Account disconnected.")
       })}>Disconnect</Button>}
       {actions.includes("delete") && <Button variant="ghost" disabled={busy} onClick={() => setConfirm(true)}>Delete</Button>}
     </div>
@@ -137,7 +140,7 @@ export function ConnectorControls({ server, actions, edit, done }: {
       <p>Delete this connector for everyone on the gateway?</p>
       <Button disabled={busy} onClick={() => void run(async () => {
         await manage({ action: "delete", server_id })
-        done("Deletion requested.")
+        finish("Deletion requested.")
       })}>Confirm deletion</Button>
       <Button variant="ghost" onClick={() => setConfirm(false)}>Cancel</Button>
     </>}

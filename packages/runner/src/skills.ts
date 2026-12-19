@@ -120,7 +120,8 @@ class TurnSkills {
     const path = join(directory, name)
     try {
       this.done.signal.throwIfAborted()
-      await writeFile(path, data, { flag: "wx", mode: 0o600 })
+      await chmod(directory, agentDirectoryMode)
+      await writeFile(path, data, { flag: "wx", mode: agentFileMode })
       this.done.signal.throwIfAborted()
       return path
     } catch (error) {
