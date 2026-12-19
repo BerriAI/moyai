@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto"
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify"
 import cookie from "@fastify/cookie"
+import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
 import { WebSocket } from "ws"
 import { previewCookie, previewHeaders, proxyPreviewHttp, runnerPreviewPath } from "@moyai/shared/preview-http"
@@ -66,6 +67,7 @@ export async function createPreviewServer(config: AppConfig, store: Store, orche
   }
   const app = Fastify({ bodyLimit: 16 * 1024 * 1024 })
   await app.register(cookie)
+  await app.register(fastifyRateLimit, { global: false })
   await app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   app.removeAllContentTypeParsers()
   app.addContentTypeParser("*", (_request, payload, done) => done(null, payload))
@@ -96,7 +98,9 @@ export async function createPreviewServer(config: AppConfig, store: Store, orche
     if ((request.ws || !["GET", "HEAD"].includes(request.method))
         && request.headers.origin !== `https://${request.host}`) return reply.code(403).send()
   })
-  app.get<{ Querystring: { ticket?: string } }>(exchangePath, async (request, reply) => {
+  app.get<{ Querystring: { ticket?: string } }>(exchangePath, {
+    config: { rateLimit: { max: 600, timeWindow: "1 minute" } },
+  }, async (request, reply) => {
     const grant = await authority(request, "ticket", request.query.ticket)
     if (!grant) return reply.code(403).send("Preview access expired. Reopen it in Moyai.")
     const { claim } = grant

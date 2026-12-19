@@ -94,4 +94,12 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   assert.equal((await proxy.inject({ url: "/echo", headers: { host, cookie } })).statusCode, 410)
   assert.deepEqual((await access(owner)).json(), { stopped: true })
   assert.equal((await server.app.inject({ url: artifactUrl, headers: owner })).body, "# Snapshot")
+
+  for (let attempt = 1; attempt < 600; attempt++) {
+    assert.equal((await proxy.inject({ url: pathname, headers: { host } })).statusCode, 403)
+  }
+  const limited = await proxy.inject({ url: pathname, headers: { host } })
+  assert.equal(limited.statusCode, 429)
+  assert.ok(Number(limited.headers["retry-after"]) > 0)
+  assert.equal((await proxy.inject({ url: "/echo", headers: { host, cookie } })).statusCode, 410)
 })
