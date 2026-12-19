@@ -501,6 +501,60 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
   assert.equal(invalid.statusCode, 400, invalid.body)
 })
 
+it("serves workspace images to the session owner with safe headers", async t => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const requests: string[] = []
+  const runner = createHttpServer((req, res) => {
+    requests.push(req.url ?? "")
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    if (url.pathname === "/workspace/media" && url.searchParams.get("file") === "out/chart.png") {
+      res.setHeader("content-type", "image/png")
+      return void res.end(png)
+    }
+    // A runner answering with another type than the extension implies is not trusted.
+    if (url.pathname === "/workspace/media" && url.searchParams.get("file") === "out/fake.png") {
+      res.setHeader("content-type", "text/html")
+      return void res.end("<script>alert(1)</script>")
+    }
+    res.statusCode = 404
+    res.end("{}")
+  })
+  await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+  const address = runner.address()
+  assert.ok(address && typeof address !== "string")
+  const endpoint = `http://127.0.0.1:${address.port}`
+  const server = await createServer({
+    config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_ENDPOINTS: endpoint }),
+  })
+  t.after(() => server.close())
+
+  const foreign = await server.orchestrator.createSession({ userId: "user-other", harnessId: "codex" })
+  await server.store.updateSession(foreign.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle" })
+  const denied = await server.app.inject({ url: `/api/sessions/${foreign.id}/workspace/media?file=out/chart.png` })
+  assert.equal(denied.statusCode, 404)
+  assert.deepEqual(requests, [])
+
+  const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+  await server.store.updateSession(session.id, { sandboxId: "workspace", sandboxEndpoint: endpoint, status: "idle", writerEpoch: 2 })
+  const image = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=out/chart.png` })
+  assert.equal(image.statusCode, 200, image.body)
+  assert.equal(image.headers["content-type"], "image/png")
+  assert.equal(image.headers["x-content-type-options"], "nosniff")
+  assert.equal(image.headers["cache-control"], "private, no-store")
+  assert.deepEqual(image.rawPayload, png)
+  assert.deepEqual(requests, [`/workspace/media?${new URLSearchParams({ sessionId: session.id, writerEpoch: "2", file: "out/chart.png" })}`])
+
+  for (const file of ["out/fake.png", "out/missing.png", "page.svg"]) {
+    const response = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=${file}` })
+    assert.equal(response.statusCode, 404, file)
+  }
+  const crossSite = await server.app.inject({
+    url: `/api/sessions/${session.id}/workspace/media?file=out/chart.png`, headers: { "sec-fetch-site": "cross-site" },
+  })
+  assert.equal(crossSite.statusCode, 404)
+})
+
 it("proxies workspace browsing and changed files to the runner for the session owner", async t => {
   const requests: string[] = []
   const runner = createHttpServer((req, res) => {

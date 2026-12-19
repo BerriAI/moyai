@@ -1,11 +1,12 @@
 import React from "react"
 import { ChevronDown, ChevronRight, File, Folder, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
+import { canUseSessionGit, workspaceMediaType, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 import { decodeBase64Text, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { WorkspaceMedia } from "./Markdown"
 import "./workspace.css"
 
 const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
@@ -263,7 +264,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
       {error && <p className="workspace-error" role="alert">{error}</p>}
       {/* A failed read hides the previous result: a deleted file must not keep its old preview. */}
       {error ? null : file ? (
-        !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
+        !content ? <WorkspaceLoading /> : <FileView sessionId={id} file={file} content={content} />
       ) : !entries ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
@@ -296,7 +297,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
   )
 }
 
-function FileView({ file, content }: { file: string; content: SessionWorkspaceFile }) {
+function FileView({ sessionId, file, content }: { sessionId: string; file: string; content: SessionWorkspaceFile }) {
   const lines = React.useMemo(() => {
     if (content.binary) return []
     // The trailing newline ends the last line; it is not an extra blank line.
@@ -307,7 +308,10 @@ function FileView({ file, content }: { file: string; content: SessionWorkspaceFi
   return (
     <div className="workspace-file" aria-label={file}>
       <p className="workspace-file-meta">{formatByteSize(content.size)}{content.truncated && " · showing the first part"}{content.binary && " · binary file"}</p>
-      {content.binary
+      {workspaceMediaType(file)
+        ? <WorkspaceMedia sessionId={sessionId} file={file}
+          fallback={<p className="workspace-note">This file could not be shown. It may be too large or no longer exist.</p>} />
+        : content.binary
         ? <p className="workspace-note">This file is not a text file, so there is no preview.</p>
         : (
           <div className="workspace-code">

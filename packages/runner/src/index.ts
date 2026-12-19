@@ -45,7 +45,7 @@ import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
-import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+import { listWorkspaceDirectory, readWorkspaceFile, readWorkspaceMedia, WorkspaceReadError } from "./workspace-files.js"
 import {
   initRunnerTelemetry,
   redactRunnerError,
@@ -510,6 +510,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { sessionId, writerEpoch } = parsed.data
     try {
       return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+    } catch (error) {
+      if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.get("/workspace/media", async (request, reply) => {
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
+    if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
+    const file = query.file
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      const media = await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceMedia(resolve(workspaceDir), file))
+      return reply.type(media.type).header("x-content-type-options", "nosniff").send(media.bytes)
     } catch (error) {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error

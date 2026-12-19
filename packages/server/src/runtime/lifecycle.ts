@@ -25,6 +25,8 @@ import {
   type Session,
   type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
+  SESSION_WORKSPACE_LIMITS,
+  workspaceMediaType,
   canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
   SessionGitChanges,
@@ -1563,6 +1565,28 @@ export class SessionOrchestrator {
   async workspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionWorkspaceFile)
+  }
+
+  /** Fetches an image or video from the workspace. Returns undefined when it cannot be shown. */
+  async workspaceMedia(session: Session, file: string): Promise<{ bytes: Buffer; type: string } | undefined> {
+    const type = workspaceMediaType(file)
+    if (!type || !session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) return
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      const response = await fetch(`${endpoint}/workspace/media?${query}`, {
+        headers: injectTraceHeaders({ ...headers }), redirect: "error", signal: AbortSignal.timeout(30_000),
+      })
+      // The runner picks the type from the same extension table; anything else is not shown.
+      if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim() !== type) {
+        await response.body?.cancel()
+        return
+      }
+      const bytes = Buffer.from(await response.arrayBuffer())
+      return bytes.length <= SESSION_WORKSPACE_LIMITS.mediaBytes ? { bytes, type } : undefined
+    } catch {
+      return
+    }
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {

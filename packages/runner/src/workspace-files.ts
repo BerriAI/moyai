@@ -1,7 +1,7 @@
 import { constants } from "node:fs"
 import { lstat, open, opendir } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
-import { SESSION_WORKSPACE_LIMITS, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
+import { SESSION_WORKSPACE_LIMITS, workspaceMediaType, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
 import { invalidRelativePath, withCheckout } from "./session-git.js"
 
 export class WorkspaceReadError extends Error {
@@ -89,4 +89,33 @@ export async function readWorkspaceFile(root: string, file: string): Promise<Ses
   })
   if (!content) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
   return content
+}
+
+/**
+ * Reads a whole image or video from the workspace so the web app can display it. Uses the
+ * same containment as previews; only known media extensions are served, with a fixed type.
+ */
+export async function readWorkspaceMedia(root: string, file: string): Promise<{ bytes: Buffer; type: string }> {
+  if (file.length > 1024 || invalidRelativePath(file)) throw new WorkspaceReadError("Invalid file path.", 400)
+  const type = workspaceMediaType(file)
+  if (!type) throw new WorkspaceReadError("This file is not an image or video.", 415)
+  const parent = dirname(file)
+  const name = basename(file)
+  const bytes = await withCheckout(root, parent === "." ? "." : parent, async cwd => {
+    const handle = await open(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
+    if (!handle) return null
+    try {
+      const stats = await handle.stat()
+      if (!stats.isFile()) return null
+      if (stats.size > SESSION_WORKSPACE_LIMITS.mediaBytes) return "too_large" as const
+      const buffer = Buffer.alloc(stats.size)
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0)
+      return buffer.subarray(0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  })
+  if (bytes === "too_large") throw new WorkspaceReadError("This file is too large to show.", 413)
+  if (!bytes) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
+  return { bytes, type }
 }

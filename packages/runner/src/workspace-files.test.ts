@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { checkoutChanges, parseChangedFiles, workspaceFilePatch } from "./session-git.js"
-import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+import { listWorkspaceDirectory, readWorkspaceFile, readWorkspaceMedia, WorkspaceReadError } from "./workspace-files.js"
 
 async function workspaceFixture(t: { after(fn: () => Promise<unknown>): void }) {
   const root = await mkdtemp(join(tmpdir(), "moyai-workspace-files-"))
@@ -59,6 +59,26 @@ it("reads a text file, flags binary content and truncates long files", async t =
   assert.equal(long.truncated, true)
   assert.equal(long.size, 300 * 1024)
   assert.equal(Buffer.from(long.content, "base64").byteLength, 256 * 1024)
+})
+
+it("reads whole workspace images and videos with a fixed type", async t => {
+  const root = await workspaceFixture(t)
+  await mkdir(join(root, "out"))
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(300 * 1024)])
+  await writeFile(join(root, "out", "chart.PNG"), png)
+  const image = await readWorkspaceMedia(root, "out/chart.PNG")
+  assert.equal(image.type, "image/png")
+  assert.equal(image.bytes.byteLength, png.byteLength)
+  await writeFile(join(root, "demo.mp4"), "mp4")
+  assert.equal((await readWorkspaceMedia(root, "demo.mp4")).type, "video/mp4")
+
+  await writeFile(join(root, "page.svg"), "<svg/>")
+  await assert.rejects(readWorkspaceMedia(root, "page.svg"), (error: WorkspaceReadError) => error.statusCode === 415)
+  await symlink(join(root, "demo.mp4"), join(root, "link.mp4"))
+  await assert.rejects(readWorkspaceMedia(root, "link.mp4"), (error: WorkspaceReadError) => error.statusCode === 404)
+  await assert.rejects(readWorkspaceMedia(root, "../x.png"), (error: WorkspaceReadError) => error.statusCode === 400)
+  await writeFile(join(root, "huge.webp"), Buffer.alloc(25 * 1024 * 1024 + 1))
+  await assert.rejects(readWorkspaceMedia(root, "huge.webp"), (error: WorkspaceReadError) => error.statusCode === 413)
 })
 
 it("rejects a reader-less named pipe without blocking", async t => {

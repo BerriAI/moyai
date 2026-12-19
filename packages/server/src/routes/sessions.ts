@@ -410,6 +410,24 @@ export function registerSessionRoutes(
     return orchestrator.workspaceFile(session, query.file)
   })
 
+  // Serves images and videos the agent saved so chat and the Files panel can show them inline.
+  app.get("/api/sessions/:id/workspace/media", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    reply.header("cache-control", "private, no-store")
+    const query = WorkspaceFileQuery.safeParse(request.query)
+    const session = await store.getSession(id)
+    if (!query.success || !session || request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    const media = await orchestrator.workspaceMedia(session, query.data.file)
+    if (!media) return reply.code(404).send()
+    const name = query.data.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_")
+    return reply.type(media.type)
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-security-policy", "default-src 'none'; sandbox")
+      .header("content-disposition", `inline; filename="${name}"`)
+      .send(media.bytes)
+  })
+
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)

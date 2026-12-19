@@ -51,3 +51,42 @@ test("slackMarkdown keeps the URL that slackVisibleText drops", () => {
   const converted = slackVisibleText(slackMarkdown("see <https://ci.example/run/1|the failing run> &amp; retry"), "U1")
   assert.equal(converted, "see [the failing run](https://ci.example/run/1) & retry")
 })
+
+test("workspace images and videos render inline in a session transcript", () => {
+  const html = renderToStaticMarkup(createElement(Markdown, {
+    sessionId: "s1",
+    text: [
+      "Saved `/workspace/out/moyai vs.png` and `/workspace/out/chart.png`. Done.",
+      "",
+      "![demo](sandbox:/workspace/demo.mp4)",
+      "",
+      "- also `/workspace/out/b.webp`",
+      "",
+      "[download](/workspace/out/chart.png)",
+      "",
+      "```\n/workspace/out/chart.png\n```",
+    ].join("\n"),
+  }))
+  const src = (file: string) => `/api/sessions/s1/workspace/media?file=${encodeURIComponent(file)}`.replace(/[?]/g, "\\?")
+  // Paths with spaces are not media references.
+  assert.doesNotMatch(html, /moyai%20vs/)
+  // The sentence stays whole; the preview follows the paragraph.
+  assert.match(html, new RegExp(`<code>/workspace/out/chart.png</code>. Done.</p><div class="workspace-media-row"><span class="workspace-media"><a href="${src("out/chart.png")}"`))
+  assert.match(html, new RegExp(`<video src="${src("demo.mp4")}" controls="" preload="metadata" aria-label="demo">`))
+  assert.match(html, new RegExp(`<li>also <code>/workspace/out/b.webp</code><div class="workspace-media-row"><span class="workspace-media"><a href="${src("out/b.webp")}"`))
+  assert.match(html, new RegExp(`<a href="${src("out/chart.png")}">download</a>`))
+  // A path inside a fenced block stays text.
+  assert.equal(html.match(/<img /g)?.length, 2)
+})
+
+test("a path that is also embedded is shown once", () => {
+  const html = renderToStaticMarkup(createElement(Markdown, {
+    sessionId: "s1", text: "Made `/workspace/out/chart.png`.\n\n![chart](/workspace/out/chart.png)",
+  }))
+  assert.equal(html.match(/<img /g)?.length, 1)
+})
+
+test("workspace paths are left alone without a session", () => {
+  const html = render("`/workspace/out/chart.png` ![x](/workspace/out/chart.png)")
+  assert.doesNotMatch(html, /workspace\/media/)
+})
