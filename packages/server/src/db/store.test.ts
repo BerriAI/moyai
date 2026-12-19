@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
+import { SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore } from "./store.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
@@ -55,6 +56,65 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual(delayed, merged)
     assert.deepEqual(await reader.getSessionPullRequest(repository, 2), merged)
     assert.deepEqual(await due(later), [])
+  })
+
+  it(`removes only matching watches when a PR close is confirmed (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/confirm-${randomUUID()}`
+    const userId = randomUUID()
+    const sessions = [randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+        for (const id of sessions) await store.deleteSession(id)
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const now = "2026-01-01T00:00:00.000Z"
+    for (const id of sessions) {
+      await store.createSession(SessionSchema.parse({
+        id, userId, title: "Watch", harnessId: "codex", modelId: "example", blueprintId: "portable",
+        writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+      }))
+    }
+    const wake = { userId, sessionId: sessions[0], teamId: null, originRunId: randomUUID(), slack: false as const, dueAt: null }
+    const watch = { repository, prNumber: 1, event: "pr_comment" as const }
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "comment", watch })
+    await store.saveWake({ ...wake, id: randomUUID(), sessionId: sessions[1], prompt: "ci", watch: { ...watch, event: "ci_completed" } })
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "other PR", watch: { ...watch, prNumber: 2 } })
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "other repo", watch: { ...watch, repository: repository + "-other" } })
+    const prompts = async () => (await store.sessionWakes({ userId })).map(row => row.prompt).sort()
+    const pending = await store.upsertSessionPullRequest({
+      repository, prNumber: 1, sessionId: sessions[0], branch: "feature", headSha: "a".repeat(40), status: "open", closeCheckAt: now,
+    })
+    const head = "b".repeat(40)
+    const reopened = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, pending)
+    assert.ok(reopened)
+    assert.equal(await store.confirmPullRequestClose(pending, head), false)
+    assert.deepEqual(await store.getSessionPullRequest(repository, 1), reopened)
+    assert.deepEqual(await prompts(), ["ci", "comment", "other PR", "other repo"])
+
+    const current = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: "2026-01-01T00:01:00.000Z" }, reopened)
+    assert.ok(current)
+    if (store instanceof PostgresStore) {
+      await assert.rejects(store.withSession(sessions[0], async tx => {
+        assert.equal(await tx.confirmPullRequestClose(current, head), true)
+        assert.deepEqual(await tx.sessionWakes({ pullRequest: repository + "#1" }), [])
+        throw new Error("Roll back confirmed close")
+      }), /Roll back confirmed close/)
+      assert.deepEqual(await store.getSessionPullRequest(repository, 1), current)
+      assert.deepEqual(await prompts(), ["ci", "comment", "other PR", "other repo"])
+    }
+    const results = await Promise.all([store.confirmPullRequestClose(current, head), store.confirmPullRequestClose(current, head)])
+    assert.deepEqual(results.sort(), [false, true])
+    const closed = await store.getSessionPullRequest(repository, 1)
+    assert.equal(closed?.status, "closed")
+    assert.equal(closed.headSha, head)
+    assert.equal(closed.closeCheckAt, null)
+    assert.deepEqual(await prompts(), ["other PR", "other repo"])
   })
 }
 

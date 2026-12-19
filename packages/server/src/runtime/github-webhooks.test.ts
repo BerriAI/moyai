@@ -112,7 +112,7 @@ describe("GitHubWebhookHandler", () => {
       assert.equal(response.statusCode, authMode === "dev" ? 200 : 503)
       await fixture.tick()
       assert.equal((await fixture.store.getSessionPullRequest(repository, 19))?.status, authMode === "dev" ? "closed" : "open")
-      assert.equal(fixture.notifications.length, authMode === "dev" ? 1 : 0)
+      assert.equal(fixture.notifications.length, 0)
     }
   })
 
@@ -175,7 +175,7 @@ describe("GitHubWebhookHandler", () => {
     assert.equal(await deliver("closed", previous), true)
     await fixture.tick()
     assert.equal((await read())?.headSha, headSha)
-    assert.equal(fixture.notifications.at(-1)?.event, "verify_closed")
+    assert.equal(fixture.notifications.length, 0)
     assert.equal(await deliver("reopened", headSha), false)
     assert.equal((await read())?.status, "closed")
     fixture.live.state = "open"
@@ -183,7 +183,7 @@ describe("GitHubWebhookHandler", () => {
     assert.equal((await read())?.status, "open")
     assert.equal(await deliver("closed", headSha), true)
     await fixture.tick()
-    assert.equal(fixture.notifications.at(-1)?.event, "verify_closed")
+    assert.equal(fixture.notifications.length, 0)
     assert.equal((await read())?.status, "open")
     await deliver("closed", headSha, true)
     for (const action of ["opened", "reopened", "synchronize"]) {
@@ -216,7 +216,7 @@ describe("GitHubWebhookHandler", () => {
       })
       assert.equal(close.statusCode, 200)
       assert.equal(close.json().handled, true)
-      assert.deepEqual(fixture.notifications.map(event => event.event), ["verify_closed"])
+      assert.equal(fixture.notifications.length, 0)
       const now = new Date()
       await fixture.tick(now)
       assert.equal((await read())?.status, "open")

@@ -195,7 +195,7 @@ export class SessionWakes {
 
   // Coalesce per head. A late event from a superseded commit must never
   // erase a current event while the session is busy.
-  async notify(event: WatchEvent, confirmedClose?: SessionPullRequest) {
+  async notify(event: WatchEvent) {
     const repository = event.repository.toLowerCase()
     const matched = new Set<string>()
     // Fork checks can omit pull_requests. Queue only matching CI subscriptions
@@ -211,11 +211,6 @@ export class SessionWakes {
       await this.store.withSession(sessionId, async (tx, current) => {
         const rows = (await tx.sessionWakes({ sessionId })).filter(w => ids.has(w.id))
         if (!rows.length) return
-        if (confirmedClose) {
-          const latest = await tx.getSessionPullRequest(repository, confirmedClose.prNumber)
-          if (latest?.status !== "closed" || latest.closeCheckAt !== confirmedClose.closeCheckAt ||
-            latest.headSha !== confirmedClose.headSha) return
-        }
         if (event.event === "closed" || current.status === "archived") {
           for (const wake of rows) await tx.removeWake(sessionId, wake.id)
           return
@@ -272,7 +267,6 @@ export class SessionWakes {
 
   private async checkClose(row: SessionPullRequest, now: Date) {
     const { repository, prNumber } = row
-    let expected = row
     try {
       const owner = await this.store.getSession(row.sessionId)
       const live = owner && await this.github.sessionPullRequestDetails(owner.userId, repository, prNumber)
@@ -281,30 +275,23 @@ export class SessionWakes {
           throw error
         })
       if (!live) {
-        // No owner or access means the PR state is unknown. Each watch can
-        // still verify it independently using its own owner's credentials.
+        // Only the individual watch owners may still have access to verify it.
+        await this.notify({
+          repository, prNumber, event: "verify_closed", detail: "",
+          deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
+        })
         await this.store.updateSessionPullRequest(repository, prNumber, { closeCheckAt: null }, row)
-        return
-      }
-      if (live.state === "open") {
+      } else if (live.state === "open") {
         await this.store.updateSessionPullRequest(repository, prNumber, {
           status: "open", headSha: live.headSha, closeCheckAt: null,
         }, row)
-        return
+      } else {
+        await this.store.confirmPullRequestClose(row, live.headSha)
       }
-      // Keep the check pending until cleanup succeeds. A watch may already
-      // have seen an earlier open state and gone back to waiting for events.
-      const closed = await this.store.updateSessionPullRequest(repository, prNumber, {
-        status: "closed", headSha: live.headSha,
-      }, row)
-      if (!closed) return
-      expected = closed
-      await this.notify({ repository, prNumber, event: "closed", detail: "", deliveryId: "" }, closed)
-      await this.store.updateSessionPullRequest(repository, prNumber, { closeCheckAt: null }, closed)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
         closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
-      }, expected).catch(() => console.warn("Could not reschedule a pull request check."))
+      }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
 

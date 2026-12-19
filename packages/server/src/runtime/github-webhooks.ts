@@ -148,7 +148,7 @@ export class GitHubWebhookHandler {
           const queued = await this.store.updateSessionPullRequest(repo, pr.number, {
             closeCheckAt: new Date().toISOString(),
           }, row)
-          if (queued) break
+          if (queued) return { handled: true }
           row = await this.store.getSessionPullRequest(repo, pr.number)
         }
       }
