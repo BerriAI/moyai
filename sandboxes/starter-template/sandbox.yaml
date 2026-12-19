@@ -1,0 +1,40 @@
+apiVersion: moyai.ai/v1
+kind: SandboxPlugin
+id: custom-java-dev
+name: Java 21 Dev (Custom Plugin)
+description: Example custom sandbox plugin extending ubuntu-dev with OpenJDK 21, Maven, gVisor, and after-turn cleanup.
+version: 1.0.0
+extends: ubuntu-dev
+
+# Remove the image line below if you only want to customize security/placement/network on top of ubuntu-dev.
+image: ghcr.io/your-org/moyai-sandbox-java-dev:1.0.0
+
+resources:
+  cpuLimit: "4"
+  memoryLimit: 8Gi
+
+security:
+  runAsRoot: false
+  allowSudo: true
+  allowPrivilegeEscalation: true
+
+placement:
+  runtimeClassName: gvisor
+  nodePool: eng-sandboxes
+  nodeSelector:
+    workload: sandboxes
+
+network:
+  mode: restricted
+  egressAllowlist:
+    - repo.maven.apache.org
+    - github.com
+
+lifecycle:
+  cleanupMode: after_turn
+  idleTimeoutSeconds: 300
+  warmPoolMin: 0
+  warmPoolMax: 0
+
+env:
+  JAVA_HOME: /usr/lib/jvm/java-21-openjdk-amd64
