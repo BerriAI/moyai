@@ -25,6 +25,9 @@
 .management-search input { flex: 1; min-width: 0; height: var(--ui-control-height); outline: 0; background: none; padding: 0; color: var(--ui-foreground); }
 .management-search:focus-within { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .management-count, .management-muted { color: var(--ui-muted); font-size: 13px; }
+/* Loads that finish fast shouldn't flash a loading message. */
+.loading-hint { animation: loading-hint-reveal 0.15s ease 0.4s backwards; }
+@keyframes loading-hint-reveal { from { opacity: 0; } }
 .management-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .management-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .management-filters button {

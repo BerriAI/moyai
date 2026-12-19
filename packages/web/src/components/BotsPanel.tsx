@@ -8,6 +8,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
+import { useStaleQuery } from "./useStaleQuery"
 import "./bots.css"
 
 const templates = [
@@ -291,12 +292,13 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   const botId = bot.id
   const routerLocation = useLocation()
   const routerNavigate = useNavigate()
-  const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
+  const query = useStaleQuery(`bot-slack:${botId}`, () => api.botSlack(botId))
+  const status = query.data
+  const setStatus = (value: NonNullable<typeof query.data>) => query.update(() => value)
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const [retry, setRetry] = React.useState(0)
+  const [actionError, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
+  const error = actionError || query.error
   React.useEffect(() => {
-    let active = true
     const params = new URLSearchParams(routerLocation.search)
     if (params.has("bot_slack_error") || params.has("bot_slack")) {
       params.delete("bot_slack_error")
@@ -307,10 +309,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
         { replace: true },
       )
     }
-    void api.botSlack(botId).then(result => { if (active) setStatus(result) })
-      .catch(e => { if (active) setError(errorMessage(e)) })
-    return () => { active = false }
-  }, [botId, retry, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
+  }, [routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
   React.useEffect(() => {
     // Authorization happens in another tab; pick up the result when the user comes back.
     if (!status?.available || (status.name && !status.reauthorize && !status.migrating)) return
@@ -340,8 +339,8 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   }
   return <div className="bot-general">
     {status?.migrating && <p className="management-muted" role="status">Updating Slack app…</p>}
-    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); setRetry(value => value + 1) }}>Try again</Button></ErrorNotice>}
-    {!status && !error ? <p className="management-muted" role="status">Checking Slack connection…</p>
+    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); query.refresh() }}>Try again</Button></ErrorNotice>}
+    {!status && !error ? <p className="management-muted loading-hint" role="status">Checking Slack connection…</p>
       : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
         <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
         {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>

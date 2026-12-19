@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import { useStaleQuery } from "./useStaleQuery"
 import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
@@ -71,12 +72,9 @@ export function BotSchedules({
   const setSearch = onSearchChange ?? setLocalSearch
   const setFilter = onFilterChange ?? setLocalFilter
   const clearFilters = onClearFilters ?? (() => { setLocalSearch(""); setLocalFilter("all") })
-  const [items, setItems] = React.useState<Automation[]>([])
+  const automations = useStaleQuery("automations", api.listAutomations)
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [timezone, setTimezone] = React.useState("")
-  const [nextRuns, setNextRuns] = React.useState<Record<string, string | null>>({})
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState("")
+  const [actionError, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
   const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
   const [open, setOpen] = React.useState(false)
@@ -105,17 +103,17 @@ export function BotSchedules({
     return () => clearTimeout(timer)
   }, [notice])
 
-  const load = React.useCallback(async () => {
-    try {
-      const result = await api.listAutomations()
-      setItems(result.automations.filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"))
-      setTimezone(result.schedulerTimezone ?? "")
-      setNextRuns(result.nextRuns ?? {})
-      setError("")
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setLoading(false) }
-  }, [scopedBot?.id])
-  React.useEffect(() => { void load() }, [load])
+  const load = automations.refresh
+  const loading = !automations.data
+  const items = React.useMemo(
+    () => (automations.data?.automations ?? []).filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"),
+    [automations.data, scopedBot?.id],
+  )
+  const setItems = React.useCallback((mutate: (previous: Automation[]) => Automation[]) =>
+    automations.update(previous => ({ ...previous, automations: mutate(previous.automations) })), [automations.update])
+  const timezone = automations.data?.schedulerTimezone ?? ""
+  const nextRuns = automations.data?.nextRuns ?? {}
+  const error = actionError || automations.error
   React.useEffect(() => {
     if (!scopedBot) void api.listBots("mine").then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default harness."))
   }, [scopedBot?.id])
@@ -236,7 +234,7 @@ export function BotSchedules({
             </button>)}
         </div>
       </div>}
-      {loading ? <p className="management-muted" role="status">{scopedBot ? "Loading schedules…" : "Loading automations…"}</p>
+      {loading ? <p className="management-muted loading-hint" role="status">{scopedBot ? "Loading schedules…" : "Loading automations…"}</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title={scopedBot ? "No schedules yet" : "No automations yet"}
           description={scopedBot ? "Set this bot to run automatically." : "Run a task on a schedule, Slack mention, or webhook."} />
         : !shown.length && !error ? <EmptyState icon={Search} title="No matching automations" description="Try another name or filter.">
