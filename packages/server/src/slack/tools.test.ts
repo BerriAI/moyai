@@ -118,18 +118,19 @@ async function fixture(
     await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
   }
   await link()
-  async function join(runId: string) {
+  async function join(runId: string, teamId = "team") {
     controls.teammate = true
     await dm("link", "U3")
-    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: "teammate", teamId: "team" }, false)
+    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: "teammate", teamId }, false)
     await workspace.messages.setPreferences(installation, { id: actor.userId, teamId: actor.teamId }, { allowOrganization: true })
     const teammate = await workspace.messages.profile(installation, "U3")
     const route = await workspace.steering.route({
       installation, channel: "C1", threadTs: "1700.123", ts: "1700.124", userId: "U3",
       isChannelReply: true, isMention: false, direct: false, message: { id: "C1:1700.124", text: "continue", metadata: {} },
     }, "T1", teammate!)
-    assert.ok(route && typeof route !== "string" && route.beforeSubmit)
+    assert.ok(route && typeof route !== "string" && route.beforeSubmit && route.source)
     await route.beforeSubmit(runId)
+    return route.source
   }
   const files = {
     uploadThread: "1700.123", thread: "1700.123", ts: "1700.123", size: 4,
@@ -239,7 +240,8 @@ async function fixture(
       assert.equal(response.statusCode, 200)
     } else {
       const session = await sessions.createSession({ ...actor, title: "Slack · imitation" })
-      await sessions.startTurn({ ...actor, sessionId: session.id, interactive, operationKey: "C1:1700.123", prompt: "web" })
+      await sessions.startTurn({ ...actor, sessionId: session.id, interactive, operationKey: "C1:1700.123", prompt: "web",
+        initiator: interactive ? { source: "web", userId: actor.userId } : undefined })
     }
     for (let i = 0; i < 100 && !turns.length; i++) await delay(2)
     assert.equal(turns.length, 1)
@@ -1759,7 +1761,7 @@ test("a Slack correction with tool admission enabled still steers its workspace 
   const { sessionId, runId } = await start()
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
   const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
-  const admission = { ...actor, sessionId, interactive: true }
+  const admission = { ...actor, sessionId, interactive: true, initiatorUserId: actor.userId }
   const text = "Use the original branch."
 
   assert.equal(await sessions.steerTurn({
@@ -1782,7 +1784,7 @@ for (const outcome of ["injected", "uncertain", "pending"] as const) {
     })
     const text = "Use <#C5> instead."
     assert.equal(await sessions.steerTurn({
-      ...actor, sessionId, operationKey: "redirect", prompt: text, message: { source, text },
+      ...actor, sessionId, initiatorUserId: actor.userId, operationKey: "redirect", prompt: text, message: { source, text },
     }), outcome)
     assert.deepEqual(during, [true, true])
     assert.equal(sends.length, 0)
@@ -2096,6 +2098,34 @@ test("an additional requester in a sealed turn must also belong to the channel",
   await complete()
 })
 
+test("scopes a teammate's Slack grant to their linked account even when the session has another team", async t => {
+  const { start, complete, store, tools, workspace, join, rpc, sends } = await fixture(t)
+  const { sessionId, runId } = await start()
+  const route = await join(runId, "teammate-team")
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(runId))!
+  const source = { ...(await store.turnStart(sessionId, runId))!.source as Record<string, string>, ...route,
+    senderId: "U3", ts: "1700.124" }
+  const profile = workspace.messages.profile.bind(workspace.messages)
+  t.mock.method(workspace.messages, "profile", async (installation: string, senderId: string) => {
+    const linked = await profile(installation, senderId)
+    return senderId === "U3" && linked ? { ...linked, allowChannelTools: true } : linked
+  })
+  const participantRun = { ...run, initiatorUserId: "teammate" }
+  const getRun = store.getRun.bind(store)
+  const getParticipantRun = t.mock.method(store, "getRun", (id: string) => id === runId ? Promise.resolve(participantRun) : getRun(id))
+  const grant = await tools.forTurn(session, participantRun, { ...actor, interactive: false }, source)
+  assert.ok(grant?.slackToken)
+  await assert.rejects(tools.forTurn(session, run, { ...actor, interactive: false }, source))
+  await store.appendEvent(sessionId, runId, "user_message", { source, text: "Post in this channel" })
+  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update" }, grant.slackToken)
+  assert.equal(posted.statusCode, 200, posted.body)
+  assert.equal(posted.json().result.isError, undefined, posted.body)
+  assert.equal(sends.at(-1)?.text, "Teammate update")
+  getParticipantRun.mock.restore()
+  await complete()
+})
+
 test("search reuses the active turn and both members’ channel access", async t => {
   const { start, call, controls, complete } = await fixture(t)
   await start()
@@ -2304,8 +2334,14 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
-test("a Slack channel timer waits for its destination and grants only origin-scoped Slack tools", async t => {
-  const { app, store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t)
+test("a Slack channel timer waits for its destination without granting Slack tools", async t => {
+  const { app, store, sessions, turns, complete, start, controls, workspace } = await fixture(t)
+  const replies: string[] = []
+  t.mock.method(workspace, "prepareReply", async () => async (target: { channel: string; threadTs?: string; senderId: string }, text: string) => {
+    assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+    replies.push(text)
+    return "1800.100"
+  })
   controls.channels.set("C2", { id: "C2", name: "other" })
   controls.stream = [{ type: "complete", text: "Checked." }]
   const first = await start()
@@ -2326,7 +2362,7 @@ test("a Slack channel timer waits for its destination and grants only origin-sco
       release = () => {
         if (released) return
         released = true
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Checked." }) + "\n"))
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Timer result." }) + "\n"))
         controller.close()
       }
     },
@@ -2336,60 +2372,24 @@ test("a Slack channel timer waits for its destination and grants only origin-sco
   for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
   const wakeTurn = turns[1]
   assert.equal(wakeTurn.sessionId, session.id)
-  assert.ok(wakeTurn.slackToken)
-  assert.equal(wakeTurn.slackScope, "wake")
+  assert.equal((await store.getRun(wakeTurn.runId))?.initiatorUserId, null)
+  assert.equal((await store.getRun(wakeTurn.runId))?.initiatorSource, "system")
+  assert.equal(wakeTurn.streamMessages, true)
+  assert.equal(wakeTurn.slackToken, undefined)
+  assert.equal(wakeTurn.slackScope, undefined)
   assert.ok(wakeTurn.prompt.includes("shared thread"))
   assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
-  const headers = { authorization: "Bearer " + wakeTurn.slackToken, accept: "application/json, text/event-stream" }
   const listed = await app.inject({
-    method: "POST", url: "/api/internal/slack", headers,
+    method: "POST", url: "/api/internal/slack",
+    headers: { accept: "application/json, text/event-stream" },
     payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
   })
-  assert.equal(listed.statusCode, 200)
-  assert.deepEqual(
-    (listed.json().result.tools as { name: string }[]).map(tool => tool.name).sort(),
-    ["read_thread", "send_message"],
-  )
-  // Can read the originating thread, but not another channel or thread.
-  const ownThread = await rpc(2, "read_thread", {}, wakeTurn.slackToken)
-  assert.equal(ownThread.statusCode, 200)
-  assert.equal(ownThread.json().result.isError, undefined)
-  assert.match(ownThread.json().result.content[0].text, /Thread context/)
-  const otherThread = await rpc(3, "read_thread", { channel: "C1", threadTs: "9999.1" }, wakeTurn.slackToken)
-  assert.equal(otherThread.json().result.isError, true)
-  const otherChannel = await rpc(4, "read_thread", { channel: "C2", threadTs: "1700.123" }, wakeTurn.slackToken)
-  assert.equal(otherChannel.json().result.isError, true)
-  // Can post a top-level message in the originating channel (without @here broadcast),
-  // but not to another channel or DM.
-  const before = sends.length
-  const posted = await rpc(5, "send_message", { channel: "C1", text: "@here Roundup ready." }, wakeTurn.slackToken)
-  assert.equal(posted.statusCode, 200)
-  assert.equal(posted.json().result.isError, undefined)
-  assert.equal(sends[before]?.channel, "C1")
-  assert.equal(sends[before]?.thread_ts, undefined)
-  assert.equal(sends[before]?.text, "@here Roundup ready.")
-  const tagged = await rpc(8, "send_message", {
-    channel: "C1", text: "<!here> Roundup for <!channel>, <!everyone> and <!subteam^S123|@oncall> in <#C1>.",
-  }, wakeTurn.slackToken)
-  assert.equal(tagged.json().result.isError, undefined)
-  assert.equal(sends[before + 1]?.text,
-    "&lt;!here&gt; Roundup for &lt;!channel&gt;, &lt;!everyone&gt; and &lt;!subteam^S123|@oncall&gt; in <#C1>.")
-  const crossChannel = await rpc(6, "send_message", { channel: "C2", text: "Nope" }, wakeTurn.slackToken)
-  assert.equal(crossChannel.json().result.isError, true)
-  const dm = await rpc(7, "send_message", { channel: "U2", text: "Nope" }, wakeTurn.slackToken)
-  assert.equal(dm.json().result.isError, true)
-  // File and avatar endpoints stay closed on wake turns.
-  const endpoints: [string, Record<string, string>][] = [
-    ["/api/internal/slack/download", { fileId: "F1" }],
-    ["/api/internal/slack/avatar", { user: "U2" }],
-    ["/api/internal/slack/attachments", { messageId: "1700.123", fileId: "F1" }],
-  ]
-  for (const [url, body] of endpoints) {
-    assert.equal(
-      (await app.inject({ method: "POST", url, headers: { authorization: "Bearer " + wakeTurn.slackToken }, payload: body })).statusCode,
-      403, url,
-    )
-  }
+  assert.equal(listed.statusCode, 403)
+  release()
+  for (let i = 0; i < 100 && !(await store.getRun(wakeTurn.runId))?.finishedAt; i++) await delay(5)
+  assert.equal((await store.getRun(wakeTurn.runId))?.status, "completed")
+  await workspace.recover()
+  assert.ok(replies.includes("Timer result."))
 })
 
 test("a Slack DM timer keeps slackToken unset", async t => {

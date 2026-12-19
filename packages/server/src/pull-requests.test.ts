@@ -32,24 +32,30 @@ it("opens a draft only when draft is explicitly requested", async () => {
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
-it("pushes and opens a draft with the repository-scoped app token when OAuth is not linked", async () => {
-  const { github, scoped, calls } = await setup(200, "", { appFallback: true })
-  const result = await github.openSessionPullRequest("another-user", input, async value => {
-    assert.equal(value, scoped)
-    calls.push("push")
-  })
-  assert.deepEqual(calls, ["installation", "grant", "repository", "push", "draft"])
-  assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+it("denies opening a pull request without OAuth even with the repository installed", async () => {
+  const { github, calls } = await setup(200, "", { appFallback: true })
+  await assert.rejects(github.openSessionPullRequest("another-user", input, async () => assert.fail()),
+    { statusCode: 403, message: /Connect your GitHub account/ })
+  assert.deepEqual(calls, [])
+})
+
+it("requires a linked user for Git writes and never grants writes to the default branch", async () => {
+  const { github, actorToken } = await setup()
+  assert.equal(await github.gitWriteAccess(user.id, input.repository, "main"), undefined)
+  assert.equal(await github.gitWriteAccess(user.id, input.repository, input.branch), actorToken)
+  const { github: unlinked, calls } = await setup(200, "", { appFallback: true })
+  await assert.rejects(unlinked.gitWriteAccess("another-user", input.repository, input.branch), { statusCode: 403 })
+  assert.deepEqual(calls, [])
 })
 
 it("validates an explicit base and opens a stacked draft with the same GitHub identity", async () => {
-  const { github, scoped, calls } = await setup(200, "", { appFallback: true, base: stackedBase })
+  const { github, actorToken, calls } = await setup(200, "", { base: stackedBase, draft: true })
   const stacked = OpenSessionPullRequest.parse({ ...input, baseBranch: stackedBase })
-  const result = await github.openSessionPullRequest("another-user", stacked, async value => {
-    assert.equal(value, scoped)
+  const result = await github.openSessionPullRequest(user.id, { ...stacked, draft: true }, async value => {
+    assert.equal(value, actorToken)
     calls.push("push")
   })
-  assert.deepEqual(calls, ["installation", "grant", "repository", "base", "push", "draft"])
+  assert.deepEqual(calls, ["repository", "base", "push", "draft"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
 })
 
@@ -153,15 +159,15 @@ it("credits Moyai on published pull requests whichever harness wrote the descrip
 })
 
 it("accepts the active environment App installation even with an older stored App", async () => {
-  const { github, scoped } = await setup(200, "", { storedApp: true, appFallback: true })
+  const { github, scoped } = await setup(200, "", { storedApp: true, appFallback: true, readOnly: true, gitRead: true })
   assert.equal((await github.connections.settings())?.app.id, 23)
-  await github.openSessionPullRequest("another-user", input, async value => { assert.equal(value, scoped) })
-  const wrongApp = await setup(200, "", { storedApp: true, installationAppId: 23, appFallback: true })
-  await assert.rejects(wrongApp.github.openSessionPullRequest("another-user", input, async () => assert.fail()), /GitHub App is installed/)
+  assert.equal(await github.gitReadAccess("another-user", input.repository), scoped)
+  const wrongApp = await setup(200, "", { storedApp: true, installationAppId: 23, appFallback: true, readOnly: true, gitRead: true })
+  await assert.rejects(wrongApp.github.gitReadAccess("another-user", input.repository), /GitHub App is installed/)
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -202,7 +208,7 @@ async function setup(status = 200, validation = "", {
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")

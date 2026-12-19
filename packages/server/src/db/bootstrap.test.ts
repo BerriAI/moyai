@@ -60,6 +60,42 @@ async function assertNoBootstrapDeadlocks(pool: pg.Pool) {
   assert.equal(deadlocks, 0, "PostgreSQL detected a deadlock (40P01) during schema bootstrap")
 }
 
+it("backfills only attributable unfinished legacy turns and preserves existing initiators", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const scenarios = [
+    { id: "web", status: "queued", payload: { userId: "actor" }, userId: null, source: "system" },
+    { id: "slack", status: "running", payload: { userId: "actor", source: { kind: "slack", senderId: "U1", linkId: "link" } }, userId: null, source: "system" },
+    { id: "teammate", status: "queued", payload: { userId: "actor", source: { kind: "slack", senderId: "U2", ownerId: "U1", linkId: "link" } }, userId: null, source: "system" },
+    { id: "pr-review", status: "queued", payload: { userId: "actor", text: "Review the pull request." }, userId: null, source: "system" },
+    { id: "automatic", status: "queued", payload: { userId: "actor", background: true }, userId: null, source: "system" },
+    { id: "completed", status: "completed", payload: { userId: "actor" }, userId: null, source: "system" },
+    { id: "unlinked", status: "queued", payload: { source: { kind: "slack", senderId: "U2" } }, userId: null, source: "slack" },
+    { id: "existing", status: "queued", payload: { userId: "actor" }, userId: "existing-user", source: "web" },
+  ]
+  await pool.query(`INSERT INTO sessions (id, user_id, title, harness_id, model_id, blueprint_id, status)
+    VALUES ('legacy', 'owner', 'Legacy', 'codex', 'example', 'portable-default', 'idle')`)
+  for (const [index, row] of scenarios.entries()) {
+    await pool.query(`INSERT INTO runs (id, session_id, operation_key, status, prompt, harness_id, model_id, writer_epoch,
+        initiator_user_id, initiator_source)
+      VALUES ($1, 'legacy', $1, $2, 'Example', 'codex', 'example', 0, $3, $4)`, [row.id, row.status, row.userId, row.source])
+    await pool.query(`INSERT INTO session_commands (id, session_id, run_id, kind, user_id)
+      VALUES ($1, 'legacy', $1, 'turn', 'actor')`, [row.id])
+    await pool.query(`INSERT INTO session_events (id, session_id, run_id, seq, kind, payload)
+      VALUES ($1, 'legacy', $1, $2, 'user_message', $3)`, [row.id, index + 1, row.payload])
+  }
+  const upgraded = new PostgresStore(connectionString)
+  t.after(() => upgraded.close())
+  for (let pass = 0; pass < 2; pass++) {
+    await upgraded.init()
+    const { rows } = await pool.query(`SELECT id, initiator_user_id AS "userId", initiator_source AS source FROM runs ORDER BY id`)
+    assert.deepEqual(rows, scenarios.map(row => ({
+      id: row.id,
+      userId: row.id === "slack" ? "actor" : row.userId,
+      source: row.id === "slack" ? "slack" : row.source,
+    })).sort((a, b) => a.id.localeCompare(b.id)))
+  }
+})
+
 it("bootstraps without deadlocking a task admission that holds the bot lock", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   await pool.query("INSERT INTO bots (id, name, owner_id) VALUES ('bot-deadlock', 'b', 'owner')")
