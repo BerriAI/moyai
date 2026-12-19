@@ -110,6 +110,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-state { gap: 5px; }
 .session-byline > svg ~ .session-state { margin-left: 4px; }
+/* Optically center the source icon on the text: glyph ink sits above the line box's geometric middle. */
+.session-byline > svg { flex: none; translate: 0 -1px; }
 .session-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .session-state[data-status="running"]::before { background: var(--ui-accent); }
 .session-state[data-status="waiting_approval"]::before { background: var(--ui-warning); }

@@ -37,7 +37,7 @@ const appCredentials = { clientId: "example-id", clientSecret: "example-secret",
 
 async function fixture(
   t: TestContext, attachment?: { id: string; name: string; url_private: string }, origin: "dm" | "channel" = "channel",
-  login?: SenderLogin,
+  login?: SenderLogin, allowTools = false,
 ) {
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
@@ -116,7 +116,7 @@ async function fixture(
   })
   const link = async () => {
     await dm("link")
-    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
+    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, allowTools, allowTools)
   }
   await link()
   async function join(runId: string, teamId = "team") {
@@ -1550,6 +1550,7 @@ test("the runner can resolve 'above' without a keyword, including after a live f
   const { prompt, sessionId, runId } = await start()
   assert.match(prompt, /channel C1, threadTs 1700\.123, message ts 1700\.123/)
   assert.match(prompt, /read_channel_history with no arguments/)
+  assert.match(prompt, /After any live follow-up, .*requestTs/)
   assert.match(prompt, /search_messages/)
   assert.match(prompt, /bare @Moyai .* is a greeting/)
   assert.deepEqual(controls.reads, [])
@@ -1637,7 +1638,9 @@ test("shared turns can post locally but cannot redirect to another channel or DM
   })
   const post = (channel: string) => call(1, "send_message", { channel, text: "The @here example" })
   for (const id of ["C5", "U2", "U3"]) assert.ok((await post(id)).isError)
-  assert.equal((await post("C1")).isError, undefined)
+  // A correction can redirect by name alone, so a local post must cite it.
+  assert.ok((await post("C1")).isError)
+  assert.equal((await call(2, "send_message", { channel: "C1", text: "The @here example", requestTs: "1700.124" })).isError, undefined)
   assert.equal(sends[0].text, "The @here example")
 })
 
@@ -1707,8 +1710,9 @@ test("a channel mentioned for context does not block posting in the current chan
   assert.equal((await call(1, "send_message", { channel: "C1", text: "Summary" })).isError, undefined)
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
   await store.appendEvent(sessionId, runId, "user_message", {
-    source: { ...source, ts: "1700.124" }, text: "Also summarize <#C6> here",
+    source: { ...source, ts: "1700.124" }, text: "Also summarize <#C6> here in dev",
   })
+  assert.ok((await call(2, "send_message", { channel: "C1", text: "Next summary" })).isError)
   const post = (channel: string, requestTs: string) => call(2, "send_message", { channel, text: "Next summary", requestTs })
   assert.ok((await post("C1", "1700.123")).isError)
   assert.ok((await post("C5", "1700.124")).isError)
@@ -1830,6 +1834,89 @@ test("new conversations require owner and app membership in local channels", asy
     assert.ok((await post("C5")).isError)
     controls.channels.clear()
   }
+  assert.deepEqual(sends, [])
+})
+
+for (const question of ["post in team-eng", "Share it in #team-eng please", "Team-Eng gets the PR link", "Post in “#team-eng”."]) {
+  test(`a channel named without a tag can receive a cross-post: ${question}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.equal((await call(1, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+    assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+  })
+}
+
+for (const [question, why] of [
+  ["post in eng", "a partial name"],
+  ["post in team-engineering", "a longer name"],
+  ["post it to the team", "no channel name"],
+  ["post in team-eng and <#C6>", "a tag that names another channel"],
+] as const) {
+  test(`an untagged cross-post is refused for ${why}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+for (const [question, why] of [
+  ["see https://team-eng.example.com/builds", "a URL"],
+  ["email bob@team-eng.io about it", "an email address"],
+  ["check /opt/team-eng/bin first", "a filesystem path"],
+  ["check team-eng/.github first", "a hidden directory path"],
+  ["check team-eng/../bin first", "a relative path"],
+  ["check team-eng/ first", "a directory name"],
+  ["see https://example.com/?q=team-eng", "a query parameter"],
+  ["curl team-eng:8080 for the status", "a host and port"],
+] as const) {
+  test(`a channel name inside ${why} does not authorize a cross-post`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+test("sentence punctuation after a named channel still reads as a request", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.channels.set("C5", { name: "team-eng" })
+  controls.question = "Post the PR in team-eng."
+  await start()
+  assert.equal((await call(1, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+  assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+})
+
+test("a named redirect refuses the post planned for the original channel", async t => {
+  const { start, call, controls, sends, store } = await fixture(t)
+  controls.channels.set("C5", { name: "team-eng" })
+  controls.question = "Post the PR link in this channel."
+  const { sessionId, runId } = await start()
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...source, ts: "1700.124" }, text: "Use team-eng instead.",
+  })
+  // The pending original-channel post must not slip out after the correction.
+  assert.ok((await call(1, "send_message", { channel: "C1", text: "PR" })).isError)
+  assert.equal((await call(2, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+  // Citing the correction explicitly keeps the original channel reachable.
+  assert.equal((await call(3, "send_message", { channel: "C1", text: "PR", requestTs: "1700.124" })).isError, undefined)
+  assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined], ["C1", undefined]])
+})
+
+test("a named channel still requires app and requester membership", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.channels.set("C3", { name: "team-eng" })
+  controls.channels.set("C2", { name: "private" })
+  controls.question = "post in team-eng, then private"
+  await start()
+  for (const channel of ["C3", "C2"]) assert.ok((await call(1, "send_message", { channel, text: "PR" })).isError)
   assert.deepEqual(sends, [])
 })
 
@@ -2119,7 +2206,8 @@ test("scopes a teammate's Slack grant to their linked account even when the sess
   assert.ok(grant?.slackToken)
   await assert.rejects(tools.forTurn(session, run, { ...actor, interactive: false }, source))
   await store.appendEvent(sessionId, runId, "user_message", { source, text: "Post in this channel" })
-  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update" }, grant.slackToken)
+  // A correction can redirect by name alone, so a local post must cite it.
+  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update", requestTs: "1700.124" }, grant.slackToken)
   assert.equal(posted.statusCode, 200, posted.body)
   assert.equal(posted.json().result.isError, undefined, posted.body)
   assert.equal(sends.at(-1)?.text, "Teammate update")
@@ -2335,6 +2423,54 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+for (const origin of ["channel", "dm"] as const) {
+  test(`an owner-scheduled ${origin} timer retains the linked sender's tools`, async t => {
+    const { store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t, undefined, origin, {
+      hasActiveGrant: async id => id === actor.userId,
+      account: async id => ({
+        user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+      }),
+    }, true)
+    controls.stream = [{ type: "complete", text: "Checked." }]
+    controls.question = origin === "dm" ? "Schedule a check for <#C5>." : "Schedule a check for <#C6>."
+    const first = await start()
+    assert.ok(first.slackToken)
+    const session = (await store.getSession(first.sessionId))!
+    if (origin === "channel") {
+      const { source } = (await store.turnStart(session.id, first.runId))!
+      await store.appendEvent(session.id, first.runId, "user_message", {
+        source: { ...source as Record<string, string>, ts: "1700.125" }, text: "Send the results to <#C5> instead.",
+      })
+    }
+    await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Send results to <#C6> and <@U3>", { delaySeconds: 30 })
+    await complete()
+    let finish!: () => void
+    controls.body = new ReadableStream({ start(controller) {
+      finish = () => {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+        controller.close()
+      }
+    } })
+    t.after(() => finish())
+    await sessions.wakes.tick(new Date(Date.now() + 60_000))
+    for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+    const wake = turns[1]
+    assert.equal(wake.sessionId, first.sessionId)
+    assert.equal(wake.initiatorUserId, actor.userId)
+    assert.equal((await store.getRun(wake.runId))?.initiatorSource, "slack")
+    assert.ok(wake.slackToken)
+    assert.equal(wake.slackScope, first.slackScope)
+    assert.ok(wake.sessionLookup)
+    // The owner tagged C5. The saved task text cannot authorize another recipient.
+    const post = async (id: number, channel: string) =>
+      (await rpc(id, "send_message", { channel, text: "Checked." }, wake.slackToken)).json().result
+    assert.ok((await post(1, "C6")).isError)
+    assert.ok((await post(2, "U3")).isError)
+    assert.equal((await post(3, "C5")).isError, undefined)
+    assert.deepEqual(sends.map(s => s.channel), ["C5"])
+  })
+}
+
 test("a Slack channel timer waits for its destination without granting Slack tools", async t => {
   const { app, store, sessions, turns, complete, start, controls, workspace } = await fixture(t)
   const replies: string[] = []
@@ -2378,6 +2514,7 @@ test("a Slack channel timer waits for its destination without granting Slack too
   assert.equal(wakeTurn.streamMessages, true)
   assert.equal(wakeTurn.slackToken, undefined)
   assert.equal(wakeTurn.slackScope, undefined)
+  assert.ok(wakeTurn.prompt.includes("not new authorization"))
   assert.ok(wakeTurn.prompt.includes("shared thread"))
   assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
   const listed = await app.inject({

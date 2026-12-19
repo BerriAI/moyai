@@ -399,7 +399,7 @@ export class WorkspaceMessages {
       if (match) return // A web request must never guess between two Slack identities.
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
-        allowChannelTools: link.allowChannelTools === true,
+        allowTools: link.allowTools === true, allowChannelTools: link.allowChannelTools === true,
         allowOrganization: link.allowOrganization !== false,
       }
     }

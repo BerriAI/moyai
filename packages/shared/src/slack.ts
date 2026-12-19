@@ -160,6 +160,8 @@ export interface SlackThreadPage {
   botUserId: string
   messages: SlackThreadMessage[]
   nextCursor?: string
+  /** Display names for users mentioned in message text, keyed by Slack user ID. */
+  users?: Record<string, string>
   /** Turn IDs keyed by Slack timestamp for sessions created before message attribution. */
   turns?: Record<string, string>
 }
@@ -193,10 +195,11 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
   }
 }
 
-export function slackVisibleText(text: string, botUserId?: string) {
+export function slackVisibleText(text: string, botUserId?: string, users?: Record<string, string>) {
   return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
-    .replace(/<@([A-Z0-9]+)>/g, "@$1").replace(/<#\w+\|([^<>]+)>/g, "#$1")
+    .replace(/<@([A-Z0-9]+)>/g, (_, id: string) => `@${users?.[id] ?? id}`)
+    .replace(/<#\w+\|([^<>]+)>/g, "#$1")
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
