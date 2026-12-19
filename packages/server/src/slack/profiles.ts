@@ -99,7 +99,7 @@ function picker(block: keyof typeof pickers, threadTs: string, active: PlainText
     type: "external_select",
     action_id: select,
     min_query_length: 0,
-    placeholder: plainText(`Search ${kind}s…`),
+    placeholder: plainText(`Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
     ...(active && { initial_option: active }),
   }
   return [
@@ -190,7 +190,7 @@ export function profileListReply(
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
-    ? "Search by profile, agent or model. Tap Save to apply both settings on the next turn."
+    ? "Search by profile, harness or model. Tap Save to apply both settings on the next turn."
     : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
@@ -227,7 +227,7 @@ export function agentPickerReply(
   harnessName: (id: string) => string,
 ): WorkspaceReply {
   const active = harnesses.find(agent => agent.id === current.harnessId)
-  const hint = "Search for an agent, then tap Save to continue in a linked session."
+  const hint = "Search for a harness, then tap Save to continue in a linked session."
   return { text, blocks: [
     nowRunning(current, harnessName),
     ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint),
