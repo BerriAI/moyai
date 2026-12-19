@@ -161,6 +161,8 @@ Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTT
 
 If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
 
+To run each sandbox in its own microVM instead of a shared-kernel container, for example on EKS bare-metal nodes, see [Run sandboxes in microVMs on AWS](microvm-sandboxes.md).
+
 ### Install Moyai
 
 Install the latest Moyai chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
