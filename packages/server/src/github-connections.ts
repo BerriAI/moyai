@@ -298,7 +298,7 @@ export class GitHubConnections {
         throw error
       }
     })
-    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403)
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403, "github_auth_expired")
     return result
   }
 
