@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -48,6 +48,8 @@ export const runsTable = pgTable(
     id: text("id").primaryKey(),
     sessionId: text("session_id").notNull(),
     operationKey: text("operation_key").notNull(),
+    initiatorUserId: text("initiator_user_id"),
+    initiatorSource: text("initiator_source").$type<Run["initiatorSource"]>().notNull().default("system"),
     status: text("status").notNull(),
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),
@@ -383,6 +385,8 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   UNIQUE(session_id, operation_key)
 )`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
@@ -427,6 +431,32 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
   WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message')`,
+`WITH legacy_turns AS (
+  SELECT DISTINCT ON (run.id) run.id, command.user_id, event.payload
+  FROM runs run
+  JOIN session_commands command ON command.run_id = run.id AND command.session_id = run.session_id
+    AND command.kind = 'turn'
+  JOIN session_events event ON event.run_id = run.id AND event.session_id = run.session_id
+    AND event.kind = 'user_message'
+  WHERE run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+    AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  ORDER BY run.id, event.seq, command.seq
+)
+UPDATE runs run
+SET initiator_user_id = legacy.user_id,
+    initiator_source = 'slack'
+FROM legacy_turns legacy
+WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+  AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  AND legacy.payload->>'userId' = legacy.user_id
+  AND legacy.payload->'background' IS DISTINCT FROM 'true'::jsonb
+  AND legacy.payload->'automatic' IS DISTINCT FROM 'true'::jsonb
+  AND NOT legacy.payload ? 'taskOrigin'
+  AND legacy.payload->'source'->>'kind' = 'slack'
+  AND NULLIF(legacy.payload->'source'->>'linkId', '') IS NOT NULL
+  AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
+  AND (legacy.payload->'source'->>'ownerId' IS NULL
+    OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,

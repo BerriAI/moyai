@@ -190,7 +190,7 @@ export function registerAcpServer(
     },
     finishRun(runId: string) {
       if (binding && binding.activeRunId === runId) {
-        binding = { ...binding, activeRunId: null }
+        binding = undefined
         recordedOperations.clear()
       }
     },

@@ -99,6 +99,16 @@ it("runs signed preparation before the agent and versions the result in the boun
   await createWorkspaceBundle(root, [], bundle => extractWorkspaceBundle(restored, bundle))
   assert.equal(await readFile(join(restored, "prepared"), "utf8"), "ab")
   await assert.rejects(stat(join(restored, workspacePreparationState)), { code: "ENOENT" })
+
+  const relayUrl = "https://moyai.example/api/internal/git/"
+  const relayToken = randomUUID()
+  const withRelay = await submit([
+    `test "$(git config --get url.${relayUrl}.insteadOf)" = https://github.com/ || exit 1`,
+    'test -z "$MOYAI_GIT_READ_RELAY" || exit 1',
+    `git config --get http.${relayUrl}.extraHeader`,
+  ], false, { MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: relayUrl, token: relayToken }) })
+  assert.ok(events(withRelay.body).some(event => event.type === "status" && /Workspace preparation completed/.test(event.message)))
+  assert.ok(!withRelay.body.includes(relayToken))
 })
 
 it("reports failure and timeout without blocking the agent or leaking turn credentials", async t => {

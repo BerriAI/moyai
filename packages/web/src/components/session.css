@@ -168,15 +168,15 @@
 }
 .composer {
   --input-min: 46px; --input-size: 16px; --inset: 12px;
-  position: relative; container: composer / inline-size; background: var(--ui-secondary);
-  padding: var(--inset); border-radius: 18px;
+  position: relative; container: composer / inline-size; background: var(--ui-background);
+  border: 1px solid var(--ui-border); padding: var(--inset); border-radius: 18px;
 }
 .composer textarea, .skill-editor, .skill-editor-placeholder {
   width: 100%; padding: 4px 6px; line-height: 1.55; font-size: var(--input-size); font-weight: 420;
   background: transparent; letter-spacing: -.016em; color: var(--ui-foreground);
 }
 .composer textarea, .skill-editor { display: block; resize: none; min-height: var(--input-min); max-height: min(240px, 36dvh); overflow-y: auto; overflow-wrap: anywhere; outline: none; }
-.composer:has(:is(textarea, .skill-editor):focus-visible) { outline: 1px solid var(--ui-border); }
+.composer:has(:is(textarea, .skill-editor):focus-visible) { border-color: var(--ui-muted); }
 .editor-input { position: relative; }
 .skill-editor p { margin: 0; }
 .skill-editor-placeholder { pointer-events: none; position: absolute; inset: 0; color: var(--ui-muted); }

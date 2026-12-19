@@ -63,12 +63,13 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
     lastCommit: { id: git("rev-parse", "HEAD"), subject: "Improve docs", body: "Describe the workflow." },
   }
   assert.deepEqual(await workspaceRepositories(root), { repositories: [expected], truncated: false })
+  const relay = { url: "https://moyai.example/api/internal/git/example/project.git", capability: "unused" }
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
-    commit: git("rev-parse", "HEAD~"), token: "unused",
+    commit: git("rev-parse", "HEAD~"), relay,
   }), /The checkout changed/)
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
-    commit: expected.lastCommit.id, token: "unused" }
+    commit: expected.lastCommit.id, relay }
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
@@ -104,7 +105,8 @@ exec "$(dirname "$0")/real-git" "$@"
     try {
       await pushWorkspaceBranch(process.argv[1], {
         sessionId: "session", writerEpoch: 1, path: "checkout", repository: "example/project",
-        branch: "feature/docs", commit: process.argv[2], token: "unused",
+        branch: "feature/docs", commit: process.argv[2],
+        relay: { url: "https://moyai.example.test/api/internal/git/example/project.git", capability: "<TEST_CAPABILITY>" },
       })
     } catch (error) {
       console.log(JSON.stringify({ statusCode: error.statusCode, reason: error.reason }))
