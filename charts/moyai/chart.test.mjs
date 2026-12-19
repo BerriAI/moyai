@@ -240,6 +240,28 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     ])
   })
 
+  it("mirrors legacy chart defaults carried forward by an upgrade", () => {
+    const mirror = "registry.example.test"
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=ghcr.io/berriai/moyai", "image.tag=canary",
+      "sandboxImagePrepull.pauseImage=registry.k8s.io/pause:3.10.1",
+    ]
+    const deployment = renderTemplate("deployment", sets, ["--is-upgrade"])
+    const server = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(deployment), [server])
+    assert.equal(sandboxImage(deployment), server)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets, ["--is-upgrade"])), [
+      server, `${mirror}/pause:3.10.1`,
+    ])
+
+    const withLegacyRunner = [...sets, "opensandbox.sandboxImage=ghcr.io/berriai/moyai-runner:2.0.0"]
+    const legacyRunner = `${mirror}/berriai/moyai-runner:2.0.0`
+    assert.equal(sandboxImage(renderTemplate("deployment", withLegacyRunner, ["--is-upgrade"])), legacyRunner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", withLegacyRunner, ["--is-upgrade"])), [
+      legacyRunner, `${mirror}/pause:3.10.1`,
+    ])
+  })
+
   it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
     const rendered = renderTemplate("sandbox-image-prepull", [enabled])
     assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)

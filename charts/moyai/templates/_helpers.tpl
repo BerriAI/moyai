@@ -27,9 +27,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- define "moyai.imageReference" -}}
 {{- $registry := dig "imageRegistry" "" (.root.Values.global | default dict) | trimSuffix "/" -}}
+{{- $defaultReference := .defaultReference | default "" -}}
 {{- $reference := .reference -}}
-{{- if not $reference -}}
-  {{- $reference = .defaultReference -}}
+{{- if or (not $reference) (eq $reference $defaultReference) -}}
+  {{- $reference = $defaultReference -}}
   {{- if $registry -}}
     {{- $reference = splitList "/" $reference | rest | join "/" -}}
   {{- end -}}
@@ -50,7 +51,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "moyai.sandboxImage" -}}
 {{- if .Values.opensandbox.sandboxImage -}}
-  {{- include "moyai.imageReference" (dict "root" . "reference" .Values.opensandbox.sandboxImage) -}}
+  {{- include "moyai.imageReference" (dict "root" . "reference" .Values.opensandbox.sandboxImage "defaultReference" "ghcr.io/berriai/moyai-runner:2.0.0") -}}
 {{- else -}}
   {{- include "moyai.image" . -}}
 {{- end -}}
