@@ -450,7 +450,10 @@ export class OpenSandboxProvider implements SandboxProvider {
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
     return {
-      image: this.config.sandboxImage || blueprint.imageRef,
+      // The blueprint registry already resolved the effective image: the
+      // MOYAI_SANDBOX_IMAGE override for built-in blueprints, the operator's
+      // imageRef for custom ones.
+      image: blueprint.imageRef,
       entrypoint: ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
       // The server uses explicit requests as the entire map, so a CPU request

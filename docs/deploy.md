@@ -249,6 +249,27 @@ Size for peak concurrent sessions, not account count. If 500 developers need up 
 
 By default, the portable blueprint keeps a session's sandbox for 900 idle seconds so the next turn can reuse it. To change this per blueprint, set `opensandbox.blueprintIdleTimeouts` to a map of blueprint IDs to non-negative integer seconds (or set `MOYAI_BLUEPRINT_IDLE_TIMEOUTS` to the same map as JSON outside Helm). For example, set `opensandbox.blueprintIdleTimeouts.portable-default=0` to checkpoint and release the sandbox as soon as the session becomes idle after a turn. The session remains available and its next turn restores the checkpoint in a new sandbox. This setting does not change how long unclaimed warm sandboxes stay in the pool.
 
+**Custom blueprints.** Besides the two built-in blueprints, operators can add custom blueprints with their own sandbox images under `opensandbox.customBlueprints` in Helm (or `MOYAI_CUSTOM_BLUEPRINTS` as the same JSON array outside Helm). Each entry requires `id` (lowercase letters, digits, dots, dashes and underscores, unique across the catalog), `name`, and `imageRef`, and may set `description`, `runtimeProfile` (`portable`, the default, or `fast-sandbox`) and `env` (extra sandbox environment variables). Custom blueprints appear alongside the built-ins wherever sessions, bots and automations pick a blueprint. Size them with `opensandbox.blueprintResources`, `opensandbox.blueprintIdleTimeouts` and `opensandbox.blueprintPrepareCommands` keyed by the custom ID; without overrides they inherit the defaults (2 CPU limit, 4Gi memory, 900 idle seconds). Image precedence: a custom blueprint always runs its own `imageRef`, while the deployment-wide image override (`opensandbox.sandboxImage` / `MOYAI_SANDBOX_IMAGE`, which Helm sets to the release's runner image by default) replaces only the built-in blueprints' image. Custom images must bundle the Moyai runner the same way the default sandbox image does, and should normally be built from it.
+
+For example:
+
+```yaml
+opensandbox:
+  customBlueprints:
+    - id: java-21
+      name: Java 21 Sandbox
+      description: Sandbox image with the Java 21 toolchain
+      imageRef: registry.example.com/moyai-sandbox-java:21
+      env:
+        JAVA_HOME: /usr/lib/jvm/java-21
+  blueprintResources:
+    java-21:
+      cpu: "4"
+      memory: 8Gi
+  blueprintIdleTimeouts:
+    java-21: 300
+```
+
 To checkpoint and release only task sandboxes after each turn, set `opensandbox.releaseTaskSandboxesAfterTurn=true` in Helm. It is off by default. When enabled, bot tasks (including delegated bot children) and automation tasks release their sandbox as soon as the session becomes idle, overriding their blueprint idle timeout. A later turn restores the checkpoint. Regular sessions, bot chats, and the warm pool keep their existing idle behavior. This setting is not available through admin settings or the API.
 
 The shared warm pool targets 2–10 idle sandboxes by default. Tune `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` to any non-negative integers (`warmPoolMin <= warmPoolMax`), or set both to 0 to disable prewarming. The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.

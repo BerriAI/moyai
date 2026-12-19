@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { BlueprintSchema, DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -20,40 +20,51 @@ const MemoryLimit = z.string()
   .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
 
+// Per-blueprint override maps may reference operator-defined custom blueprints,
+// so their IDs are validated against the merged catalog in loadConfig, after
+// MOYAI_CUSTOM_BLUEPRINTS has been parsed, rather than inside these schemas.
+const BlueprintId = z.string().min(1)
 const BlueprintResourcesSchema = z.record(
-  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  BlueprintId,
   z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
-).superRefine((overrides, ctx) => {
-  for (const blueprint of DEFAULT_BLUEPRINTS) {
-    const override = overrides[blueprint.id]
-    if (override?.cpuRequest === undefined) continue
-    const request = cpuMillicores(override.cpuRequest)
-    const limit = cpuMillicores(override.cpu ?? blueprint.cpuLimit)
-    if (request !== undefined && limit !== undefined && request > limit) {
+)
+const BlueprintPrepareCommandsSchema = z.record(BlueprintId, PrepareCommands)
+const BlueprintIdleTimeoutsSchema = z.record(BlueprintId, z.number().int().nonnegative())
+
+// Operator-defined sandbox blueprints (MOYAI_CUSTOM_BLUEPRINTS), merged into the
+// catalog alongside DEFAULT_BLUEPRINTS. Resources, idle timeouts and prepare
+// commands come from the per-blueprint override maps keyed by the custom ID;
+// every other field inherits the BlueprintSchema defaults.
+const CustomBlueprintsSchema = z.array(
+  z.object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, "Custom blueprint IDs use lowercase letters, digits, dots, dashes and underscores"),
+    name: z.string().trim().min(1),
+    description: z.string().optional(),
+    imageRef: z.string().trim().min(1),
+    runtimeProfile: RuntimeProfileSchema.optional(),
+    env: z.record(z.string()).optional(),
+  }).strict(),
+).superRefine((blueprints, ctx) => {
+  const seen = new Set(DEFAULT_BLUEPRINTS.map(blueprint => blueprint.id))
+  blueprints.forEach((blueprint, index) => {
+    if (seen.has(blueprint.id)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: [blueprint.id, "cpuRequest"],
-        message: "CPU request must not exceed the CPU limit",
+        path: [index, "id"],
+        message: DEFAULT_BLUEPRINTS.some(b => b.id === blueprint.id)
+          ? `Custom blueprint ID '${blueprint.id}' is already a built-in blueprint`
+          : `Duplicate custom blueprint ID '${blueprint.id}'`,
       })
     }
-  }
-})
-const BlueprintPrepareCommandsSchema = z.record(
-  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  PrepareCommands,
-)
-const BlueprintIdleTimeoutsSchema = z.record(
-  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.number().int().nonnegative(),
-)
+    seen.add(blueprint.id)
+  })
+}).transform(blueprints => blueprints.map(blueprint => BlueprintSchema.parse(blueprint)))
 
 // QA test services forwarded to sandbox turns of explicitly configured QA bots
 // on explicitly opted-in blueprints. They are kept out of the blueprint catalog
 // and the sandbox creation spec.
 const SandboxTestServicesSchema = z.object({
-  blueprints: z.array(
-    z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  ).min(1),
+  blueprints: z.array(BlueprintId).min(1),
   bots: z.array(z.string().trim().min(1)).min(1),
   databaseUrl: z.string().trim().min(1).optional(),
   temporalAddress: z.string().trim().min(1).optional(),
@@ -139,6 +150,7 @@ const ConfigSchema = z.object({
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
+  customBlueprints: CustomBlueprintsSchema.optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
@@ -228,6 +240,33 @@ const ConfigSchema = z.object({
 export type AppConfig = z.infer<typeof ConfigSchema>
 export type SsoSeed = NonNullable<AppConfig["ssoSeed"]>
 
+// Per-blueprint settings are validated here, against the merged catalog of
+// built-in and custom blueprints, so the override maps accept custom IDs.
+function validateBlueprintReferences(config: AppConfig) {
+  const blueprints = new Map(
+    [...DEFAULT_BLUEPRINTS, ...config.customBlueprints ?? []].map(blueprint => [blueprint.id, blueprint]),
+  )
+  const references: Array<[string, Iterable<string>]> = [
+    ["blueprintResources (MOYAI_BLUEPRINT_RESOURCES)", Object.keys(config.blueprintResources ?? {})],
+    ["blueprintIdleTimeouts (MOYAI_BLUEPRINT_IDLE_TIMEOUTS)", Object.keys(config.blueprintIdleTimeouts ?? {})],
+    ["blueprintPrepareCommands (MOYAI_BLUEPRINT_PREPARE_COMMANDS)", Object.keys(config.blueprintPrepareCommands ?? {})],
+    ["sandboxTestServices (MOYAI_SANDBOX_TEST_SERVICES_BLUEPRINTS)", config.sandboxTestServices?.blueprints ?? []],
+  ]
+  for (const [setting, ids] of references) {
+    for (const id of ids) {
+      if (!blueprints.has(id)) throw new Error(`Unknown blueprint ID '${id}' in ${setting}`)
+    }
+  }
+  for (const [id, override] of Object.entries(config.blueprintResources ?? {})) {
+    if (override.cpuRequest === undefined) continue
+    const request = cpuMillicores(override.cpuRequest)
+    const limit = cpuMillicores(override.cpu ?? blueprints.get(id)!.cpuLimit)
+    if (request !== undefined && limit !== undefined && request > limit) {
+      throw new Error(`CPU request must not exceed the CPU limit for blueprint '${id}'`)
+    }
+  }
+}
+
 function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
   const issuer = env.MOYAI_SSO_ISSUER?.trim()
   if (!issuer) return undefined
@@ -270,7 +309,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     // A stale v1 deployment must not fall through to unauthenticated dev mode.
     throw new Error("Replace MOYAI_GATEWAY_LOGIN with MOYAI_AUTH_MODE=litellm and set LITELLM_API_URL.")
   }
-  return ConfigSchema.parse({
+  const config = ConfigSchema.parse({
     port: env.PORT,
     httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
     host: env.HOST,
@@ -299,6 +338,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
+    customBlueprints: parseJsonSetting(env.MOYAI_CUSTOM_BLUEPRINTS, "MOYAI_CUSTOM_BLUEPRINTS"),
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
     releaseTaskSandboxesAfterTurn: env.MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN,
@@ -345,4 +385,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,
   })
+  validateBlueprintReferences(config)
+  return config
 }

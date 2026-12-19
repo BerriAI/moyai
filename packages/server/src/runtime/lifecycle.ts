@@ -370,7 +370,13 @@ export class SessionOrchestrator {
     workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
   ) {
-    if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
+    // MOYAI_SANDBOX_IMAGE replaces the built-in blueprints' default image; a
+    // custom blueprint always runs the imageRef its operator configured for it.
+    const catalog = [
+      ...DEFAULT_BLUEPRINTS.map(blueprint => ({ ...blueprint, imageRef: config.sandboxImage || blueprint.imageRef })),
+      ...config.customBlueprints ?? [],
+    ]
+    if (catalog.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
       this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
@@ -386,7 +392,7 @@ export class SessionOrchestrator {
       }
       this.durable = store
     }
-    for (const blueprint of DEFAULT_BLUEPRINTS) {
+    for (const blueprint of catalog) {
       const resources = config.blueprintResources?.[blueprint.id]
       this.blueprints.set(blueprint.id, {
         ...blueprint,

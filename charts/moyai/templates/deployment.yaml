@@ -236,6 +236,10 @@ spec:
             - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
               value: {{ . | mustToJson | quote }}
             {{- end }}
+            {{- with .Values.opensandbox.customBlueprints }}
+            - name: MOYAI_CUSTOM_BLUEPRINTS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
             - name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN
               value: {{ .Values.opensandbox.releaseTaskSandboxesAfterTurn | default false | quote }}
             {{- if .Values.opensandbox.staticEndpoints }}
