@@ -69,7 +69,11 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean; settings: Record<string, unknown> | null }>
+  harnesses: Array<{
+    id: string; name: string; description: string; disabled: boolean
+    settings: Record<string, unknown> | null
+    settingsFile: string | null
+  }>
   disabledHarnessIds: string[]
 }
 

@@ -889,7 +889,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
-          const settingsEntry = await harnessSettingsEntry(wsRoot, parsed.harness.id, parsed.harnessSettings)
+          const settingsEntry = await harnessSettingsEntry(wsRoot, parsed.harness.settingsFile, parsed.harnessSettings)
           if (settingsEntry) files.push(settingsEntry)
           if (files.length > 0) {
             await withRunnerSpan(

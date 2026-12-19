@@ -1,14 +1,6 @@
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 
-/**
- * Where each harness reads its native settings file, relative to the
- * workspace root. Harnesses without an entry ignore admin settings documents.
- */
-export const HARNESS_SETTINGS_FILES: Record<string, string> = {
-  "claude-code": ".claude/settings.json",
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -29,14 +21,14 @@ export function mergeSettings(existing: unknown, overrides: Record<string, unkno
 
 /**
  * The workspace file write that applies an admin harness settings document,
- * or undefined when the harness has no settings file, the document is empty,
- * or the existing file is not valid JSON (left untouched rather than
- * clobbering content the merge cannot preserve).
+ * or undefined when the harness has no settings file (the catalog's
+ * settingsFile), the document is empty, or the existing file is not valid
+ * JSON (left untouched rather than clobbering content the merge cannot
+ * preserve).
  */
 export async function harnessSettingsEntry(
-  workspaceRoot: string, harnessId: string, settings: Record<string, unknown> | undefined,
+  workspaceRoot: string, relPath: string | undefined, settings: Record<string, unknown> | undefined,
 ): Promise<[relPath: string, content: string] | undefined> {
-  const relPath = HARNESS_SETTINGS_FILES[harnessId]
   if (!relPath || !settings || Object.keys(settings).length === 0) return undefined
   let existing: unknown
   const raw = await readFile(resolve(workspaceRoot, relPath), "utf8").catch(() => undefined)

@@ -58,8 +58,8 @@ export function registerSettingsRoutes(
 
     const harnessesPath = "/api/admin/settings/harnesses"
     const harnessesView = (disabled: ReadonlySet<string>, settings: Record<string, Record<string, unknown>>) => ({
-      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) =>
-        ({ id, name, description, disabled: disabled.has(id), settings: settings[id] ?? null })),
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description, settingsFile }) =>
+        ({ id, name, description, disabled: disabled.has(id), settings: settings[id] ?? null, settingsFile: settingsFile ?? null })),
       disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => disabled.has(id)).map(({ id }) => id),
     })
     routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store), await readHarnessSettings(store)))
@@ -74,10 +74,16 @@ export function registerSettingsRoutes(
     })
     routes.put(`${harnessesPath}/:harnessId/settings`, async (request, reply) => {
       const { harnessId } = request.params as { harnessId: string }
-      if (!DEFAULT_HARNESSES.some(harness => harness.id === harnessId)) {
+      const harness = DEFAULT_HARNESSES.find(entry => entry.id === harnessId)
+      if (!harness) {
         return reply.code(404).send({ error: `Unknown harness '${harnessId}'` })
       }
       const input = HarnessSettingsInput.parse(request.body)
+      // Clearing a document is always allowed, so a harness that stops
+      // supporting settings cannot strand a stale document.
+      if (input.settings && Object.keys(input.settings).length > 0 && !harness.settingsFile) {
+        return reply.code(400).send({ error: `The ${harness.name} harness does not apply settings yet.` })
+      }
       const documents = await store.withDirectoryLock(async tx => {
         const current = Object.fromEntries(Object.entries(await readHarnessSettings(tx))
           .map(([id, settings]) => [id, { settings }]))

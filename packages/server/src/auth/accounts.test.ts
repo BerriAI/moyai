@@ -304,11 +304,11 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(initial.json(), {
       disabledHarnessIds: [],
       harnesses: [
-        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false, settings: null },
-        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false, settings: null },
-        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false, settings: null },
-        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false, settings: null },
-        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false, settings: null },
+        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: ".claude/settings.json" },
+        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: null },
+        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
+        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false, settings: null, settingsFile: null },
       ],
     })
 
@@ -353,11 +353,16 @@ describe("accounts, roles and settings", () => {
     const listed = await call("GET", "/api/admin/settings/harnesses", admin)
     assert.deepEqual(listed.json().harnesses.find((harness: { id: string }) => harness.id === "claude-code").settings, settings)
 
-    await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: { model: "gpt-5.4-codex" } })
-    assert.deepEqual(Object.keys((await store.getSetting("harness_settings"))!.value as object).sort(), ["claude-code", "codex"])
+    // A harness without a settings file rejects new documents but can always clear.
+    const unsupported = await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: { model: "gpt-5.4-codex" } })
+    assert.equal(unsupported.statusCode, 400)
+    assert.match(unsupported.json().error, /does not apply settings yet/)
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: null })).statusCode, 200)
+
     assert.equal((await call("PUT", path, admin, { settings: null })).statusCode, 200)
-    assert.deepEqual((await store.getSetting("harness_settings"))?.value, { codex: { settings: { model: "gpt-5.4-codex" } } })
-    assert.equal((await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: {} })).statusCode, 200)
+    assert.equal(await store.getSetting("harness_settings"), null)
+    assert.equal((await call("PUT", path, admin, { settings })).statusCode, 200)
+    assert.equal((await call("PUT", path, admin, { settings: {} })).statusCode, 200)
     assert.equal(await store.getSetting("harness_settings"), null)
   })
 

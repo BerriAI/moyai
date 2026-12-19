@@ -478,12 +478,21 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  function submitDraft() {
+  const validation = React.useMemo((): { error: string; settings?: undefined } | { error?: undefined; settings: Record<string, unknown> } => {
     let parsed: unknown
-    try { parsed = JSON.parse(draft.trim() || "{}") } catch { return setSaveError("Settings must be valid JSON.") }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return setSaveError("Settings must be a JSON object.")
-    const settings = parsed as Record<string, unknown>
-    void saveSettings(Object.keys(settings).length ? settings : null)
+    try { parsed = JSON.parse(draft.trim() || "{}") } catch (err) {
+      return { error: err instanceof SyntaxError ? `Not valid JSON: ${err.message}` : "Not valid JSON." }
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { error: "Settings must be a JSON object, like { \"extraKnownMarketplaces\": … }." }
+    }
+    return { settings: parsed as Record<string, unknown> }
+  }, [draft])
+  const draftKeys = validation.settings ? Object.keys(validation.settings) : []
+
+  function submitDraft() {
+    if (!validation.settings) return
+    void saveSettings(draftKeys.length ? validation.settings : null)
   }
 
   return <section className="settings-section">
@@ -508,12 +517,12 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
               </label>
             </td>
             <td>
-              <div className="settings-person">
+              {harness.settingsFile ? <div className="settings-person">
                 <Button variant="outline" size="sm" disabled={busy} onClick={() => openEditor(harness)}>
                   {configured ? "Edit settings" : "Add settings"}
                 </Button>
                 {configured && <small className="management-muted">Customized</small>}
-              </div>
+              </div> : <small className="management-muted">Not configurable yet</small>}
             </td>
           </tr>
         })}</tbody>
@@ -521,14 +530,22 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
     </div>}
     {editingRow && <div className="settings-card">
       <PanelHeader title={`${editingRow.name} settings`}
-        description="A JSON object merged over the harness's default settings file in each sandbox workspace. Saving an empty object removes the customization." />
-      <Field label="Settings JSON">
+        description={`This JSON object is merged into ${editingRow.settingsFile} in every sandbox workspace before ${editingRow.name} starts, on top of whatever the repository already has there. Nested objects merge; lists and values you set here win.`} />
+      <Field label={`Settings JSON — merged into ${editingRow.settingsFile}`}>
         <textarea rows={12} value={draft} spellCheck={false}
           aria-label={`${editingRow.name} settings JSON`} disabled={busy}
+          aria-invalid={Boolean(validation.error)}
           onChange={event => setDraft(event.target.value)} />
       </Field>
+      <p role="status" className="management-muted">
+        {validation.error ? validation.error
+          : draftKeys.length === 0 ? "Empty object — saving removes the customization."
+          : `Valid JSON. Saving applies ${draftKeys.length === 1 ? "1 setting" : `${draftKeys.length} settings`} (${draftKeys.join(", ")}) to every new ${editingRow.name} turn.`}
+      </p>
       <div className="management-actions">
-        <Button disabled={busy} onClick={submitDraft}>{busy ? "Saving…" : "Save settings"}</Button>
+        <Button disabled={busy || Boolean(validation.error)} onClick={submitDraft}>{busy ? "Saving…" : "Save settings"}</Button>
+        <Button variant="outline" disabled={busy || Boolean(validation.error)}
+          onClick={() => setDraft(JSON.stringify(validation.settings ?? {}, null, 2))}>Format</Button>
         <Button variant="outline" disabled={busy} onClick={() => { setEditing(null); setSaveError("") }}>Cancel</Button>
         <Button variant="destructive" disabled={busy || !editingRow.settings} onClick={() => void saveSettings(null)}>Remove</Button>
       </div>
