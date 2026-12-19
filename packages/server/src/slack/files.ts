@@ -56,6 +56,11 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
   if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
+  // send_message shows destination refusals to the agent. Do the same for
+  // files so it can recover, for example by retrying with requestTs.
+  if (error instanceof WorkspaceError && error.statusCode === 403) {
+    reply.header("x-moyai-slack-refusal", encodeURIComponent(error.message))
+  }
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
 }
 

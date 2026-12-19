@@ -1363,7 +1363,10 @@ test("send_file with topLevel posts in the main channel instead of the originati
   assert.equal(files.posts[1].thread_ts, undefined)
 
   // Top-level files obey send_message destination rules.
-  assert.equal((await upload(3, { channel: "C5", topLevel: true })).statusCode, 403)
+  const refused = await upload(3, { channel: "C5", topLevel: true })
+  assert.equal(refused.statusCode, 403)
+  assert.equal(decodeURIComponent(String(refused.headers["x-moyai-slack-refusal"])),
+    "Choose this channel or a channel tagged in the request.", "the agent learns why and how to recover")
   assert.equal((await upload(4, { channel: "C1", threadTs: "1700.123", topLevel: true })).statusCode, 400)
   assert.equal(files.posts.length, 2)
 

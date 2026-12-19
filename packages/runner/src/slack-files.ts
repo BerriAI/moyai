@@ -24,6 +24,11 @@ async function failure(response: Response, upload = false) {
     if (response.status === 502 && reason === "permission_check_failed") {
       return result("Could not recheck Slack channel permissions. No file was shared.", true)
     }
+    const refusal = response.status === 403 && response.headers.get("x-moyai-slack-refusal")
+    if (refusal) {
+      const text = (() => { try { return decodeURIComponent(refusal).slice(0, 300) } catch { return "" } })()
+      if (text) return result(`${text} No file was shared.`, true)
+    }
   }
   switch (response.status) {
     case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
