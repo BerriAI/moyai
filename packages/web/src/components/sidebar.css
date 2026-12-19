@@ -1,8 +1,8 @@
 .sidebar { display: flex; min-height: 0; }
 .sidebar-rail, .sidebar-rail :is(nav, footer), .sidebar-pane { display: flex; flex-direction: column; }
 .sidebar-rail {
-  width: 56px; flex-shrink: 0; gap: 17px; padding: 14px 0; align-items: center;
-  color: var(--ui-muted);
+  width: 56px; flex-shrink: 0; gap: 17px; padding: 12px 0; align-items: center;
+  color: var(--ui-muted); background: var(--ui-subtle);
 }
 .sidebar-rail :is(nav, footer) { align-items: center; gap: 6px; }
 /* In short windows only the middle nav section scrolls; brand and footer stay in place. */
@@ -12,10 +12,10 @@
 .sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
 .rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
   display: inline-flex; justify-content: center; align-items: center; gap: 10px;
-  width: 38px; height: 38px; border-radius: 10px;
+  width: 36px; height: 36px; border-radius: 10px;
 }
 .rail-button span, .mobile-menu { display: none; }
-.rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-hover); color: var(--ui-foreground); }
 .rail-button[aria-current] { color: var(--ui-accent); background: var(--ui-selection); }
 .rail-tooltip { z-index: 1020; color: var(--ui-primary-foreground); background: var(--ui-primary); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 500; }
 .account-menu .initials { background: var(--ui-selection); color: var(--ui-foreground); }
@@ -23,7 +23,7 @@
 .account-name { padding: 10px; font-weight: 540; overflow-wrap: anywhere; }
 .sidebar-pane {
   flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
-  padding: 14px 11px; gap: 5px; background: var(--ui-subtle);
+  padding: 12px 8px; gap: 4px; background: var(--ui-subtle);
   border-right: 1px solid var(--ui-border);
 }
 .sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; gap: 8px; }
@@ -34,7 +34,8 @@
   text-align: left; font-weight: 450; flex-shrink: 0;
 }
 .sidebar-link:hover, .sidebar-session:hover { background: var(--ui-hover); }
-.sidebar-link[aria-current], .sidebar-session:has([aria-current]) { background: var(--ui-selection); font-weight: 510; }
+.sidebar-link[aria-current], .sidebar-session:has([aria-current]) { background: var(--ui-selection); font-weight: 500; }
+html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(--ui-canvas); box-shadow: 0 0 0 1px var(--ui-border); }
 .sidebar-link[aria-current] svg { color: var(--ui-accent); }
 .sidebar :is(button, input):focus-visible { outline-offset: -2px; }
 .recent-sessions { width: clamp(252px, 21vw, 296px); padding: 10px; gap: 2px; }
@@ -61,7 +62,7 @@
 .session-day + .session-day { margin-top: 12px; }
 .session-day summary {
   display: flex; align-items: center; gap: 4px; padding: 8px 10px; list-style: none;
-  color: var(--ui-muted); font-size: 12px; font-weight: 520; outline-offset: -2px;
+  color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; outline-offset: -2px;
 }
 .session-day summary::-webkit-details-marker { display: none; }
 .session-day:not([open]) summary svg { transform: rotate(-90deg); }
@@ -72,29 +73,27 @@
 .session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
 .sidebar-session-link {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
-  font-size: 14px; line-height: 20px; font-weight: 525; letter-spacing: -.017em;
+  font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.01em;
 }
-.sidebar-session-link[aria-current] { font-weight: 580; }
+.sidebar-session-link[aria-current] { font-weight: 500; }
 .sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
-  margin-bottom: 1px; color: var(--ui-muted); flex-wrap: wrap; position: relative;
-  font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
+  color: var(--ui-muted); flex-wrap: wrap; position: relative;
+  font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
 }
 .sidebar-session-heading time {
-  color: var(--ui-muted); font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
+  margin-left: auto; color: var(--ui-muted); font-size: 11px; line-height: 16px;
+  font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
-:is(.sidebar-session-heading, .session-byline) time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .session-state { gap: 5px; }
 .session-byline > svg ~ .session-state { margin-left: 4px; }
-.session-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.session-state[data-status="running"]::before { background: var(--ui-success); }
+/* Optically center the source icon on the text: glyph ink sits above the line box's geometric middle. */
+.session-byline > svg { flex: none; translate: 0 -1px; }
+.session-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.session-state[data-status="running"]::before { background: var(--ui-accent); }
 .session-state[data-status="waiting_approval"]::before { background: var(--ui-warning); }
 .session-state[data-status="failed"]::before { background: var(--ui-danger); }
-.session-preview {
-  color: var(--ui-muted); font-size: 12.5px; line-height: 17px; font-weight: 400; letter-spacing: -.009em;
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-}
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
 .sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }

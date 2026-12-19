@@ -1,5 +1,7 @@
 import { z } from "zod"
-import { SkillName } from "@moyai/shared"
+import { registerArtifacts } from "./artifacts.js"
+import { gatewayPermissions, manageGateway } from "../gateway/management.js"
+import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"
@@ -18,6 +20,7 @@ export function registerCatalogRoutes(
   config: AppConfig,
   store: Store,
 ): void {
+  registerArtifacts(app, config, gateway)
   app.get("/api/harnesses", async () => {
     const disabled = await readDisabledHarnesses(store)
     return {
@@ -35,6 +38,53 @@ export function registerCatalogRoutes(
     models: await gateway.listModels(getRequestUser(request, config)?.id),
   }))
 
+  // Browser and agent actions use the same schemas, role checks and gateway routes.
+  app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    const login = gateway.login
+    if (config.authMode !== "accounts" || !user || !login?.connectorRequest) {
+      return reply.code(403).send({ error: "Connect a personal gateway account to manage resources." })
+    }
+    const { revision } = await login.account(user.id)
+    return manageGateway(request.body,
+      (path, init) => login.connectorRequest!(user.id, path, init, revision),
+      reply, () => login.hasActiveGrant(user.id, revision), {
+        enabled: true, team: Boolean(user.teamId), personalKey: !user.subject,
+        tools: async id => await gateway.connectedMcpScope(user.id, revision, id)
+          ? gateway.listMcpTools(user.id, id, revision) : [],
+      })
+  })
+
+  // BYOK values stay out of the agent action schema, transcripts and tool responses.
+  app.put("/api/integrations/mcps/:id/credential", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    const login = gateway.login
+    if (config.authMode !== "accounts" || !user || !login?.connectorRequest) {
+      return reply.code(403).send({ error: "Connect a personal gateway account first." })
+    }
+    const { id } = z.object({ id: resourceId }).parse(request.params)
+    const body = z.object({ credential: z.string().trim().min(1).max(8192) }).strict().safeParse(request.body)
+    if (!body.success) return reply.code(400).send({ error: "Enter a connector key." })
+    const { revision } = await login.account(user.id)
+    const allowed = await gatewayPermissions(
+      (path, init) => login.connectorRequest!(user.id, path, init, revision),
+      { enabled: true, team: Boolean(user.teamId), personalKey: !user.subject },
+    )
+    if (!allowed?.mcp.includes("disconnect")) return reply.code(403).send({ error: "Connector key changes are unavailable." })
+    const response = await login.connectorRequest(user.id, "/v1/mcp/server/" + id + "/user-credential", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ credential: body.data.credential, save: true }), signal: AbortSignal.timeout(10000),
+    }, revision)
+    if (!response.ok) {
+      await response.body?.cancel()
+      return reply.code(403).send({ error: "Gateway rejected this connector key." })
+    }
+    const result = z.object({ server_id: z.literal(id), has_credential: z.literal(true) }).safeParse(await response.json())
+    if (!result.success) return reply.code(502).send({ error: "Couldn’t confirm the saved key." })
+    return { saved: true }
+  })
+
   app.get("/api/skills", async (request, reply) => {
     reply.header("cache-control", "private, no-store")
     const user = getRequestUser(request, config)
@@ -43,6 +93,13 @@ export function registerCatalogRoutes(
       query: z.string().default(""), offset: z.coerce.number().int().nonnegative().default(0),
     }).parse(request.query)
     return gateway.skills.list(user.id, query, offset)
+  })
+
+  app.post("/api/skills", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return gateway.skills.publish(user.id, SkillDraftSchema.parse(request.body))
   })
 
   app.get("/api/skills/:name", async (request, reply) => {

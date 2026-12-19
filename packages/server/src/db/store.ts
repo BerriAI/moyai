@@ -286,6 +286,8 @@ export interface Store {
   upsertConnection(conn: Connection): Promise<Connection>
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
+  claimWebhookStart(key: string, owner: string): Promise<boolean>
+  releaseWebhookStart(key: string, owner: string): Promise<void>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
   hasWebhookDelivery(deliveryId: string): Promise<boolean>
   /** Release a claimed delivery whose processing failed, so the sender's retry is accepted. */
@@ -455,6 +457,18 @@ export class PostgresStore implements Store {
     }
     if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
     if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
+    // The lock orders admitted sessions. A slow earlier request can start
+    // after a newer one failed, so keep that failure alongside the live run.
+    if (outcome.lastRunStatus === "running" && outcome.lastRunSessionId && outcome.attempt !== undefined) {
+      await this.db.update(automationsTable).set({
+        ...patch,
+        lastAttempt: sql`greatest(last_attempt, ${outcome.attempt})`,
+        lastStartError: sql`CASE WHEN last_attempt > ${outcome.attempt}
+          THEN coalesce(last_start_error, CASE WHEN last_run_session_id IS NULL AND last_run_status IN ('failed', 'auth_required')
+            THEN last_run_error END) END`,
+      }).where(eq(automationsTable.id, id))
+      return
+    }
     // A completion belongs to its session. A new attempt supersedes only
     // older attempts, even when workers finish in the opposite order.
     if (!outcome.expectedSessionId) {
@@ -678,12 +692,19 @@ export class PostgresStore implements Store {
   }
 
   async abandonedQueuedTaskFollowups() {
-    const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
+    const rows = await this.db.select({
+      run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId,
+      // An interactive wake recorded its grant on its queued message; recovery
+      // must redispatch it with the same access it was admitted with.
+      interactive: sql<boolean>`EXISTS (SELECT 1 FROM session_events e
+        WHERE e.session_id = runs.session_id AND e.run_id = runs.id
+          AND e.kind = 'user_message' AND e.payload->>'interactive' = 'true')`,
+    })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
       .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
-    return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
+    return rows.map(({ run, userId, teamId, interactive }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: interactive === true } }))
   }
 
   async claimQueuedTaskFollowup(run: Run, traceId: string) {
@@ -1854,6 +1875,21 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  // A separate, expiring claim protects pre-admission work across replicas.
+  // Never hold a database connection while waiting for gateway sign-in.
+  async claimWebhookStart(key: string, owner: string) {
+    const result = await this.db.execute(sql`
+      INSERT INTO webhook_deliveries (delivery_id, provider) VALUES (${key}, ${owner})
+      ON CONFLICT (delivery_id) DO UPDATE SET provider = excluded.provider, received_at = now()
+      WHERE webhook_deliveries.received_at < now() - interval '5 minutes'
+      RETURNING delivery_id`)
+    return result.rows.length > 0
+  }
+
+  async releaseWebhookStart(key: string, owner: string) {
+    await this.db.execute(sql`DELETE FROM webhook_deliveries WHERE delivery_id = ${key} AND provider = ${owner}`)
+  }
+
   async recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean> {
     const res = await this.db
       .insert(webhookDeliveriesTable)
@@ -2227,9 +2263,15 @@ export class MemoryStore implements Store {
     if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
     if (!outcome.expectedSessionId) {
       const attempt = outcome.attempt ?? ++this.attempt
-      if (attempt <= (this.lastAttempts.get(id) ?? 0)) return
-      this.lastAttempts.set(id, attempt)
-      auto.lastStartError = outcome.lastStartError ?? null
+      if (attempt <= (this.lastAttempts.get(id) ?? 0)) {
+        if (outcome.lastRunStatus !== "running" || !outcome.lastRunSessionId) return
+        if (!auto.lastRunSessionId && (auto.lastRunStatus === "failed" || auto.lastRunStatus === "auth_required")) {
+          auto.lastStartError ??= auto.lastRunError
+        }
+      } else {
+        this.lastAttempts.set(id, attempt)
+        auto.lastStartError = outcome.lastStartError ?? null
+      }
     }
     if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
     if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
@@ -2768,6 +2810,15 @@ export class MemoryStore implements Store {
   }
   async deleteConnection(id: string): Promise<boolean> {
     return this.connections.delete(id)
+  }
+  private webhookStarts = new Map<string, string>()
+  async claimWebhookStart(key: string, owner: string) {
+    if (this.webhookStarts.has(key)) return false
+    this.webhookStarts.set(key, owner)
+    return true
+  }
+  async releaseWebhookStart(key: string, owner: string) {
+    if (this.webhookStarts.get(key) === owner) this.webhookStarts.delete(key)
   }
   async recordWebhookDelivery(deliveryId: string): Promise<boolean> {
     if (this.webhooks.has(deliveryId)) return false

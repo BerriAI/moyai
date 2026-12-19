@@ -14,6 +14,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
+import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
@@ -810,7 +811,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
@@ -833,7 +834,12 @@ function App({ account, onAccountChange }: {
           <SessionView
             key={activeSessionId}
             slackDestination={slackDestination}
-            session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
+            session={activeSession && listed ? {
+              ...activeSession,
+              // Only the sidebar response includes pull request summaries.
+              pullRequests: listed.pullRequests,
+              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+            } : activeSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
@@ -948,6 +954,9 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
+        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
+          open={artifactId => navigate({ ...route, artifactId })}
+          search={q => navigate({ ...route, q }, { replace: true })} />}
         {route.tab === "skills" && account?.skillsEnabled && (
           <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
@@ -1020,7 +1029,8 @@ function App({ account, onAccountChange }: {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
-                  skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
+                  personalGateway: settings.method === "personal-key" && !account?.subject,
+                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
