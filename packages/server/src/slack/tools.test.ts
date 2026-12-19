@@ -1833,6 +1833,43 @@ test("new conversations require owner and app membership in local channels", asy
   assert.deepEqual(sends, [])
 })
 
+for (const question of ["post in team-eng", "Share it in #team-eng please", "Team-Eng gets the PR link"]) {
+  test(`a channel named without a tag can receive a cross-post: ${question}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.equal((await call(1, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+    assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+  })
+}
+
+for (const [question, why] of [
+  ["post in eng", "a partial name"],
+  ["post in team-engineering", "a longer name"],
+  ["post it to the team", "no channel name"],
+  ["post in team-eng and <#C6>", "a tag that names another channel"],
+] as const) {
+  test(`an untagged cross-post is refused for ${why}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+test("a named channel still requires app and requester membership", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.channels.set("C3", { name: "team-eng" })
+  controls.channels.set("C2", { name: "private" })
+  controls.question = "post in team-eng, then private"
+  await start()
+  for (const channel of ["C3", "C2"]) assert.ok((await call(1, "send_message", { channel, text: "PR" })).isError)
+  assert.deepEqual(sends, [])
+})
+
 test("a teammate who already joined does not block an owner-tagged cross-post", async t => {
   const { start, call, join, controls, sends } = await fixture(t)
   controls.question = "Post in <#C5>."

@@ -113,7 +113,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
-      access.wake ? "Originating channel ID" : "Current channel ID, tagged channel ID, or requested DM recipient’s user ID",
+      access.wake ? "Originating channel ID" : "Current channel ID, a channel ID tagged or named in the request (find named ones with list_channels), or requested DM recipient’s user ID",
     )
     server.registerTool("send_message", {
       description: access.wake
