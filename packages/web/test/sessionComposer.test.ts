@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -62,8 +62,32 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  return { window, container, form, render, renderCatalog, renderGitHub, submit, startBacklog }
+  return { window, container, form, render, renderCatalog, renderGitHub, submit, startBacklog, createSessionTimeline }
 }
+
+test("an attachment chip opens rendered Markdown and switches to the source", async t => {
+  t.mock.method(globalThis, "fetch", async (input: string) =>
+    input.includes("/artifacts/") ? new Response("# Release notes\n\n- Includes `previews`") : Response.json({ bots: [] }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "artifact-session", userId: "alex", title: "Release notes", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event: SessionEvent = {
+    id: crypto.randomUUID(), sessionId: session.id, runId: null, seq: 1, createdAt: now, kind: "artifact_published",
+    payload: { id: crypto.randomUUID(), name: "notes.md", path: "docs/notes.md", size: 36 },
+  }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([event]).snapshot() })
+  await act(async () => container.querySelector<HTMLButtonElement>(".publication-chip")!.click())
+  const panel = container.querySelector(".artifact-panel")!
+  assert.equal(panel.querySelector("h1")?.textContent, "Release notes")
+  assert.equal(panel.querySelector("li code")?.textContent, "previews")
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Show raw Markdown"]')!.click())
+  assert.match(panel.querySelector("pre")?.textContent ?? "", /^# Release notes/)
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Collapse panel"]')!.click())
+  assert.equal(container.querySelector(".artifact-panel"), null)
+})
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
   let configured = false

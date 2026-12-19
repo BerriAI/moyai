@@ -247,6 +247,9 @@ export const api = {
     req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
   workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
     req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
+  previewAccess: (id: string, previewId: string, signal?: AbortSignal) =>
+    req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
+      `/api/sessions/${id}/previews/${previewId}/access`, { method: "POST", signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),

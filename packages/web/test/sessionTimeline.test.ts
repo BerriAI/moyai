@@ -6,10 +6,28 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
 import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
+import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
+
+test("publications yield clickable tab data without raw tool results", () => {
+  const artifact = { id: crypto.randomUUID(), name: "notes.md", path: "reports/notes.md", size: 12 }
+  const preview = { id: `${"a".repeat(32)}-${"b".repeat(16)}`, name: "App", port: 3000 }
+  const events = sessionTimeline([
+    event("artifact_published", artifact),
+    event("preview_published", { ...preview, port: 8788 }),
+    event("preview_published", preview),
+  ])
+  assert.deepEqual(events.map(item => item.kind), ["artifact", "preview"])
+  const tab = { kind: "artifact" as const, id: artifact.id, name: artifact.name }
+  assert.equal(tabFromHash(new URL(tabHref("sess-test", tab), "https://moyai.test").hash)?.id, artifact.id)
+  assert.equal(relativeDocumentPath("../images/diagram%201.png", artifact.path), "images/diagram 1.png")
+  assert.equal(relativeDocumentPath("%", artifact.path), undefined)
+  assert.equal(previewAddress("/details?tab=1", "https://preview.example.test"), "https://preview.example.test/details?tab=1")
+  assert.equal(previewAddress("//outside.example.test", "https://preview.example.test"), undefined)
+})
 
 test("a generated image appears once between activity and the final response", () => {
   const name = `image-${crypto.randomUUID()}.png`
@@ -169,7 +187,8 @@ test("keeps a commandless read label when the result adds execution diagnostics"
 
 function rows(events: SessionEvent[]) {
   return sessionTimeline(events).map(item => item.kind === "activity"
-    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text : item.name)
+    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text
+      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.name)
 }
 
 test("progress stays between the tools that prompted it and the answer appears once", () => {

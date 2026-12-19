@@ -104,6 +104,11 @@ export const RunnerTurnRequestSchema = z.object({
   }).optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
+  publication: z.object({
+    token: z.string().min(1),
+    previewsEnabled: z.boolean(),
+    previewKey: z.string().min(1).optional(),
+  }).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.

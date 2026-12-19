@@ -11,6 +11,12 @@ spec:
       targetPort: http
       protocol: TCP
       name: http
+    {{- with .Values.previews.domain }}
+    - port: 8789
+      targetPort: previews
+      protocol: TCP
+      name: previews
+    {{- end }}
   selector:
     app.kubernetes.io/name: {{ include "moyai.name" . }}
     app.kubernetes.io/instance: {{ .Release.Name }}

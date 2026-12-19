@@ -1,11 +1,12 @@
 import React from "react"
 import { ChevronDown, ChevronRight, File, Folder, FolderGit2, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
+import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
-import { decodeBase64Text, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
 
 export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: () => void }) {
@@ -27,22 +28,28 @@ const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label:
   untracked: { letter: "U", label: "Untracked" },
 }
 
-export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onClose }: {
+export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onClose, startInFiles, onOpenFile, openTabs, onSelectTab }: {
   session: Session
   completedTurn?: string
   expanded: boolean
   onExpand: (expanded: boolean) => void
   onClose: () => void
+  startInFiles: boolean
+  onOpenFile: (file: string) => void
+  openTabs: ArtifactTab[]
+  onSelectTab: (tab: ArtifactTab) => void
 }) {
   const ready = Boolean(session.sandboxId) && canUseSessionGit(session.status)
   const running = session.status === "running" || session.status === "waiting_approval"
-  const [tab, setTab] = React.useState<"changes" | "files">("changes")
+  const [tab, setTab] = React.useState<"changes" | "files">(startInFiles ? "files" : "changes")
   return (
     <aside className="workspace-panel" aria-label="Workspace">
       <div className="workspace-toolbar">
         <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
           <button type="button" role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>Diff</button>
           <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>Files</button>
+          {openTabs.map(open => <button key={tabKey(open)} type="button" role="tab" aria-selected={false}
+            onClick={() => onSelectTab(open)}>{open.name}</button>)}
         </div>
         <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand workspace"} className="workspace-expand"
           aria-label={expanded ? "Show chat" : "Expand workspace"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
@@ -50,7 +57,7 @@ export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onC
       </div>
       {tab === "changes"
         ? <WorkspaceChanges session={session} ready={ready} running={running} completedTurn={completedTurn} />
-        : <WorkspaceFiles session={session} ready={ready} completedTurn={completedTurn} />}
+        : <WorkspaceFiles session={session} ready={ready} completedTurn={completedTurn} onOpenFile={onOpenFile} />}
     </aside>
   )
 }
@@ -201,21 +208,20 @@ function DiffView({ diff }: { diff: FileDiff }) {
   )
 }
 
-function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; ready: boolean; completedTurn?: string }) {
+function WorkspaceFiles({ session, ready, completedTurn, onOpenFile }: {
+  session: Session; ready: boolean; completedTurn?: string; onOpenFile: (file: string) => void
+}) {
   const { id } = session
   const [dir, setDir] = React.useState(".")
   // Results carry the path they were read for, so a stale response never renders under another location.
   const [listing, setListing] = React.useState<{ dir: string; entries: SessionWorkspaceEntry[]; truncated: boolean }>()
-  const [file, setFile] = React.useState<string>()
-  const [loaded, setLoaded] = React.useState<{ file: string; content: SessionWorkspaceFile }>()
   const [error, setError] = React.useState("")
   // Navigating after a failure must re-read even when the location is unchanged.
   const [reload, setReload] = React.useState(0)
   const entries = listing && listing.dir === dir ? listing : undefined
-  const content = loaded && loaded.file === file ? loaded.content : undefined
 
   React.useEffect(() => {
-    if (!ready || file) return
+    if (!ready) return
     const controller = new AbortController()
     const target = dir
     void api.workspaceFiles(id, target, controller.signal)
@@ -231,30 +237,11 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         setError(errorMessage(err))
       })
     return () => controller.abort()
-  }, [id, ready, dir, file, completedTurn, reload])
-
-  React.useEffect(() => {
-    if (!ready || !file) return
-    const controller = new AbortController()
-    const target = file
-    void api.workspaceFile(id, target, controller.signal)
-      .then(result => {
-        if (controller.signal.aborted) return
-        setLoaded({ file: target, content: result })
-        setError("")
-      })
-      .catch(err => {
-        if (controller.signal.aborted) return
-        setLoaded(current => current?.file === target ? undefined : current)
-        setError(errorMessage(err))
-      })
-    return () => controller.abort()
-  }, [id, ready, file, completedTurn, reload])
+  }, [id, ready, dir, completedTurn, reload])
 
   if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
   const segments = dir === "." ? [] : dir.split("/")
   const navigate = (nextDir: string) => {
-    setFile(undefined)
     setError("")
     setDir(nextDir)
     setReload(value => value + 1)
@@ -264,7 +251,6 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
     ...segments.map((part, index) => (
       <button type="button" key={index} onClick={() => navigate(segments.slice(0, index + 1).join("/"))}>{part}</button>
     )),
-    ...(file ? [<span key="file">{file.split("/").at(-1)}</span>] : []),
   ]
   return (
     <div className="workspace-body">
@@ -272,10 +258,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         {crumbs.flatMap((crumb, index) => index ? [<ChevronRight key={`sep-${index}`} size={12} aria-hidden />, crumb] : [crumb])}
       </nav>
       {error && <p className="workspace-error" role="alert">{error}</p>}
-      {/* A failed read hides the previous result: a deleted file must not keep its old preview. */}
-      {error ? null : file ? (
-        !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
-      ) : !entries ? <WorkspaceLoading /> : (
+      {error ? null : !entries ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
             {entries?.entries.map(entry => (
@@ -284,11 +267,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
                   onClick={() => {
                     const target = dir === "." ? entry.name : `${dir}/${entry.name}`
                     if (entry.kind === "dir") navigate(target)
-                    else {
-                      setError("")
-                      setFile(target)
-                      setReload(value => value + 1)
-                    }
+                    else onOpenFile(target)
                   }}>
                   {entry.kind === "dir" ? <Folder size={14} aria-label="Folder" />
                     : entry.kind === "symlink" ? <Link2 size={14} aria-label="Symbolic link" />
@@ -307,32 +286,6 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
   )
 }
 
-function FileView({ file, content }: { file: string; content: SessionWorkspaceFile }) {
-  const lines = React.useMemo(() => {
-    if (content.binary) return []
-    // The trailing newline ends the last line; it is not an extra blank line.
-    const split = decodeBase64Text(content.content).split("\n")
-    if (split.at(-1) === "") split.pop()
-    return split
-  }, [content])
-  return (
-    <div className="workspace-file" aria-label={file}>
-      <p className="workspace-file-meta">{formatByteSize(content.size)}{content.truncated && " · showing the first part"}{content.binary && " · binary file"}</p>
-      {content.binary
-        ? <p className="workspace-note">This file is not a text file, so there is no preview.</p>
-        : (
-          <div className="workspace-code">
-            {lines.map((line, index) => (
-              <div key={index} className="code-line">
-                <span className="diff-gutter" aria-hidden>{index + 1}</span>
-                <span className="diff-text">{line}</span>
-              </div>
-            ))}
-          </div>
-        )}
-    </div>
-  )
-}
 
 function WorkspaceLoading() {
   return <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading…</p>

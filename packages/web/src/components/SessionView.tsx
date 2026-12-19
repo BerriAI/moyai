@@ -6,6 +6,8 @@ import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef 
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
+import { ArtifactPanel } from "./ArtifactPanel"
+import { tabFromHash, tabKey, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
@@ -126,6 +128,19 @@ export function SessionView({
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
   const [filesOpen, setFilesOpen] = React.useState(false)
   const [filesExpanded, setFilesExpanded] = React.useState(false)
+  const [tabs, setTabs] = React.useState<ArtifactTab[]>([])
+  const [activeTab, setActiveTab] = React.useState<string>()
+  const publishedTabs = React.useMemo(() => timeline.items.flatMap((item): ArtifactTab[] =>
+    item.kind === "artifact" ? [{ kind: "artifact", ...item.artifact }]
+      : item.kind === "preview" ? [{ kind: "preview", ...item.preview }] : []), [timeline.items])
+  const active = tabs.find(tab => tabKey(tab) === activeTab)
+  const displayTabs = tabs.map(tab => publishedTabs.find(published => tabKey(published) === tabKey(tab)) ?? tab)
+  const selectTab = (tab: ArtifactTab) => {
+    if (computer.open) computer.show(false)
+    setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
+    setActiveTab(tabKey(tab))
+    setFilesOpen(true)
+  }
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -188,6 +203,19 @@ export function SessionView({
   React.useEffect(() => {
     setFilesOpen(false)
     setFilesExpanded(false)
+    setTabs([])
+    setActiveTab(undefined)
+    if (!session?.id) return
+    const openLinkedTab = () => {
+      const tab = tabFromHash(window.location.hash)
+      if (!tab) return
+      setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
+      setActiveTab(tabKey(tab))
+      setFilesOpen(true)
+    }
+    openLinkedTab()
+    window.addEventListener("hashchange", openLinkedTab)
+    return () => window.removeEventListener("hashchange", openLinkedTab)
   }, [session?.id])
 
   // The desktop and workspace share the side panel; the desktop takes precedence when it opens.
@@ -447,7 +475,7 @@ export function SessionView({
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
-                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} onOpenTab={selectTab} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
               <div className="backlog-draft-header">
@@ -463,9 +491,21 @@ export function SessionView({
         {session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
           onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
-        {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
-          completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
-          onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
+        {filesOpen && !computer.open && (active
+          ? <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
+              expanded={filesExpanded} onSelect={selectTab} onAdd={() => setActiveTab(undefined)}
+              onRemove={tab => {
+                const remaining = tabs.filter(open => tabKey(open) !== tabKey(tab))
+                setTabs(remaining)
+                if (activeTab === tabKey(tab)) setActiveTab(remaining.length ? tabKey(remaining[remaining.length - 1]) : undefined)
+              }}
+              onExpand={() => setFilesExpanded(!filesExpanded)} onClose={() => { setFilesOpen(false); setFilesExpanded(false) }}
+              onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} />
+          : <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+              completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
+              startInFiles={tabs.length > 0} onOpenFile={file => selectTab({ kind: "workspace", id: file, name: file.split("/").at(-1) ?? file })}
+              openTabs={displayTabs} onSelectTab={selectTab}
+              onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />)}
       </div>
     </div>
   )

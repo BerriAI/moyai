@@ -241,6 +241,7 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
   /** Optional cross-process push notification when a user's session list changes. */
@@ -1424,6 +1425,13 @@ export class PostgresStore implements Store {
     }))
   }
 
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
+      SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
+        AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
+    return event?.payload
+  }
+
   async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
@@ -2098,6 +2106,9 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
+  }
   private folders = new Map<string, SessionFolder & { userId: string }>()
 
   async listFolders(userId: string) {
