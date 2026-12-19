@@ -188,6 +188,8 @@ export class GoalManager {
         return { ...summary({ ...base, state: "done" }), reminder: "Goal completed. Report the evidence to the owner in your reply." }
       }
       if (goal.state === "expired") {
+        // The wrap-up note still lands so status surfaces show the final state.
+        await tx.saveGoal(base)
         return { ...summary(base), reminder: "This goal is expired. Report the final state to the owner; no further checks will run." }
       }
       if (params.status === "blocked") {
@@ -197,6 +199,11 @@ export class GoalManager {
         if (next.state === "blocked") await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
         return { ...summary(next), reminder: next.state === "blocked" ? "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send !goal resume." : "Blocker recorded; the goal stays paused by the owner." }
       }
+      if (goal.state === "paused") {
+        // A pause always wins: record the report without spending ticks or budget.
+        await tx.saveGoal(base)
+        return { ...summary(base), nextCheckAt: null, reminder: "Note recorded; the goal is paused by the owner, so no tick was spent and no check was scheduled." }
+      }
       const interval = clampInterval(params.nextCheckSeconds, goal.intervalSeconds)
       if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
         || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
@@ -204,13 +211,13 @@ export class GoalManager {
         await tx.saveGoal({ ...base, state: "expired" })
         return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
       }
-      const next: Goal = { ...base, state: goal.state === "paused" ? "paused" : "active", ticks: base.ticks + 1, intervalSeconds: interval }
+      const next: Goal = { ...base, state: "active", ticks: base.ticks + 1, intervalSeconds: interval }
       await tx.saveGoal(next)
-      if (next.state === "active") await this.arm(tx, next, new Date(now.getTime() + interval * 1000))
+      await this.arm(tx, next, new Date(now.getTime() + interval * 1000))
       return {
         ...summary(next),
-        nextCheckAt: next.state === "active" ? new Date(now.getTime() + interval * 1000).toISOString() : null,
-        reminder: next.state === "active" ? "Next check scheduled. Finish your turn." : "Goal is paused by the owner; no check was scheduled.",
+        nextCheckAt: new Date(now.getTime() + interval * 1000).toISOString(),
+        reminder: "Next check scheduled. Finish your turn.",
       }
     })
     this.changed(caller.userId)
@@ -304,6 +311,9 @@ export class GoalManager {
           }
           const grace = Math.max(2 * live.intervalSeconds * 1000, MIN_GRACE_MS)
           if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
+          // Restart the grace clock so a turn that keeps dying before goal_update
+          // costs one re-arm per grace period, not one per sweep.
+          await tx.saveGoal({ ...live, lastTickAt: now.toISOString(), updatedAt: now.toISOString() })
           await this.arm(tx, live, now)
         })
         if (expiredGoal) this.changed(expiredGoal.userId)

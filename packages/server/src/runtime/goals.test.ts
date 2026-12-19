@@ -132,6 +132,14 @@ it("re-arms a tick whose turn died without reporting, once the grace period pass
   const [wake] = await store.sessionWakes({ sessionId: session.id })
   assert.equal(wake.dueAt, clock.now().toISOString())
   assert.equal(wake.goalId, session.id)
+  // A re-armed turn that keeps dying costs one re-arm per grace period, not one per sweep.
+  await store.removeWake(session.id, goalWakeId(session.id))
+  clock.advance(60_000)
+  await goals.sweep()
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [], "the re-arm restarted the grace clock")
+  clock.advance(10 * 60_000)
+  await goals.sweep()
+  assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1)
 })
 
 it("pause removes the pending check; cancel closes the goal for good", async () => {
@@ -160,6 +168,35 @@ it("pause removes the pending check; cancel closes the goal for good", async () 
 async function fixtureSession(store: Store) {
   return fixture(store).createSession({ userId: randomUUID() })
 }
+
+it("a pause always wins over the budget: a late continue report spends no ticks and cannot expire a paused goal", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const goals = new GoalManager(store, clockFrom("2026-01-01T00:00:00Z"))
+  await goals.create(session, run, { ...params, maxTicks: 2 })
+  await goals.update(session, run, { status: "continue", note: "tick two" })
+  await goals.pause(session)
+  const report = await goals.update(session, run, { status: "continue", note: "late report at the budget edge" })
+  assert.equal(report.state, "paused")
+  assert.equal(report.ticks, 2, "no tick is spent while paused")
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+  const resumed = await goals.resume(session)
+  assert.equal(typeof resumed === "object" && resumed?.state, "active", "the pause never became a permanent expiry")
+})
+
+it("an expired goal still records the wrap-up note for status surfaces", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, { ...params, maxTicks: 2 })
+  await goals.update(session, run, { status: "continue", note: "tick two" })
+  await goals.update(session, run, { status: "continue", note: "tick three" })
+  assert.equal((await store.sessionGoal(session.id))?.state, "expired")
+  const final = await goals.update(session, run, { status: "continue", note: "final state: CI green, PR unmerged" })
+  assert.match(final.reminder ?? "", /expired/)
+  assert.equal((await store.sessionGoal(session.id))?.note, "final state: CI green, PR unmerged")
+})
 
 it("a pause always wins: a late blocked report never re-arms a paused goal", async () => {
   const store = new MemoryStore()
