@@ -80,6 +80,15 @@
 /* Keep absolutely positioned status labels inside the list's scroll area. */
 .session-list { position: relative; min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-top: 10px; }
 .session-list p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
+.sidebar-goals { margin-bottom: 10px; }
+.sidebar-goals-heading { padding: 6px 10px 4px; color: var(--ui-muted); font-size: 12px; font-weight: 520; }
+.sidebar-goal-link { width: 100%; justify-content: flex-start; gap: 7px; padding-inline: 10px; overflow: hidden; }
+.sidebar-goal-link .goal-icon { flex: none; color: var(--ui-muted); }
+.sidebar-goal-objective { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.sidebar-goal-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sidebar-goal-meta .goal-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ui-muted); }
+.sidebar-goal-meta[data-state=active] .goal-dot { background: var(--ui-success); }
+.sidebar-goal-meta[data-state=blocked] .goal-dot { background: var(--ui-danger); }
 .session-day + .session-day { margin-top: 12px; }
 .session-day summary {
   display: flex; align-items: center; gap: 4px; padding: 8px 10px; list-style: none;
