@@ -42,8 +42,10 @@ const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, re
 
 function textResult(data: unknown, errorClass?: OrchestrationToolErrorClass) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) },
-      ...(errorClass ? [toolErrorContent(errorClass, "")] : [])],
+    content: [
+      ...(errorClass ? [toolErrorContent(errorClass, "")] : []),
+      { type: "text" as const, text: JSON.stringify(data, null, 2) },
+    ],
     ...(errorClass ? { isError: true } : {}),
   }
 }
