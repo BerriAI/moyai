@@ -41,6 +41,7 @@ import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
+import { startMemoryMonitor } from "./memory-monitor.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
@@ -201,9 +202,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
   })
   // Harness processes inherit the runner environment, so installing here puts
   // the moyai-oidc CLI on PATH for every shell in the sandbox.
@@ -245,6 +252,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   }
 
   app.addHook("preClose", async () => {
+    memoryMonitor?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
