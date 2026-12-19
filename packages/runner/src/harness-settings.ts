@@ -133,7 +133,7 @@ function parseAppliedState(raw: string | undefined): AppliedState {
 async function rewriteTarget(
   root: string, relPath: string,
   change: (existing: unknown) => Record<string, unknown>,
-): Promise<[relPath: string, content: string] | undefined> {
+): Promise<{ write?: [relPath: string, content: string]; untouched?: true }> {
   let existing: unknown
   const raw = await readFile(resolve(root, relPath), "utf8").catch(() => undefined)
   if (raw !== undefined) {
@@ -142,12 +142,12 @@ async function rewriteTarget(
     } catch {
       // Leave a hand-edited, unparseable file alone rather than clobbering
       // content the merge cannot preserve.
-      return undefined
+      return { untouched: true }
     }
   }
   const changed = change(existing)
-  if (existing !== undefined && deepEqual(existing, changed)) return undefined
-  return [relPath, JSON.stringify(changed, null, 2) + "\n"]
+  if (existing !== undefined && deepEqual(existing, changed)) return {}
+  return { write: [relPath, JSON.stringify(changed, null, 2) + "\n"] }
 }
 
 /**
@@ -162,7 +162,14 @@ export async function harnessSettingsWrites(
   relPath: string | undefined, settings: Record<string, unknown> | undefined,
 ): Promise<[relPath: string, content: string][]> {
   const root = resolve(workspaceRoot)
-  const state = parseAppliedState(await readFile(resolve(root, APPLIED_SETTINGS_STATE), "utf8").catch(() => undefined))
+  // The state file gets the same containment as the settings target: a
+  // workspace that replaced `.moyai` or the state file with a symlink must not
+  // make the runner read or write through it. Settings still apply; only the
+  // unapply bookkeeping is skipped in such a workspace.
+  const stateTarget = await containedTarget(root, root, APPLIED_SETTINGS_STATE)
+  const state = stateTarget
+    ? parseAppliedState(await readFile(resolve(root, stateTarget), "utf8").catch(() => undefined))
+    : {}
   const previous = state[harnessId]
   const next = relPath && settings && Object.keys(settings).length > 0 ? settings : undefined
   if (!previous && !next) return []
@@ -175,28 +182,30 @@ export async function harnessSettingsWrites(
   // Unapply the old document where the new one no longer reaches: a cleared
   // document, a harness that stopped supporting settings, or a moved target.
   if (previous && previousTarget && previousTarget !== target) {
-    const entry = await rewriteTarget(root, previousTarget, existing =>
+    const result = await rewriteTarget(root, previousTarget, existing =>
       isPlainObject(existing) ? stripSettings(existing, previous.settings, {}) : {})
-    if (entry) writes.push(entry)
-    applied = undefined
+    if (result.write) writes.push(result.write)
+    // A file hand-edited into unparseable JSON keeps its record: the applied
+    // values are still in it, and a later turn can strip them once it parses.
+    if (!result.untouched) applied = undefined
   }
   if (previous && !previousTarget) applied = undefined
 
   if (next && target) {
     const under = previous && previousTarget === target ? previous.settings : {}
-    const entry = await rewriteTarget(root, target, existing =>
+    const result = await rewriteTarget(root, target, existing =>
       mergeSettings(isPlainObject(existing) ? stripSettings(existing, under, next) : existing, next))
-    if (entry) writes.push(entry)
-    applied = { file: target, settings: next }
-  } else if (!next) {
-    applied = undefined
+    if (result.write) writes.push(result.write)
+    // Record the document as applied only when the file now reflects it; a
+    // skipped write (unparseable target) keeps the previous record instead.
+    if (!result.untouched) applied = { file: target, settings: next }
   }
 
   const nextState = { ...state }
   if (applied) nextState[harnessId] = applied
   else delete nextState[harnessId]
-  if (!deepEqual(state, nextState)) {
-    writes.push([APPLIED_SETTINGS_STATE, JSON.stringify(nextState, null, 2) + "\n"])
+  if (stateTarget && !deepEqual(state, nextState)) {
+    writes.push([stateTarget, JSON.stringify(nextState, null, 2) + "\n"])
   }
   return writes
 }
