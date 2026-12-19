@@ -95,7 +95,8 @@ export class GitHubCredentials {
   async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
     const parsed = parseRepository(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
-    if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
+    const isProbe = body?.length === 4 && body.toString("latin1") === "0000"
+    if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -107,6 +108,8 @@ export class GitHubCredentials {
     if (!await active(this.store)) return
     const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch)
     if (!token || !await active(this.store)) return
+    // Git probes before a chunked receive-pack POST. Only the actual update consumes the grant.
+    if (isProbe) return new Response("")
     if (body) {
       let admitted = false
       await this.store.updateGatewayGrant(`git-write-used:${grant.nonce}`, async (raw, tx) => {

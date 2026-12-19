@@ -122,6 +122,13 @@ test("the Git receive-pack relay uses the principal token server-side and consum
   })
   const signal = AbortSignal.timeout(2_000)
   assert.equal(await broker.github.gitWrite(capability, "org/other", pack, signal), undefined)
+  const probe = Buffer.from("0000")
+  assert.equal(await broker.github.gitWrite(capability, "org/other", probe, signal), undefined)
+  assert.equal(await broker.github.gitWrite(capability, input.repository, Buffer.from("0000x"), signal), undefined)
+  const probeResult = await broker.github.gitWrite(capability, input.repository, probe, signal)
+  assert.equal(probeResult?.status, 200)
+  assert.ok(probeResult.body)
+  assert.equal(await probeResult.text(), "")
   assert.equal(fetch.mock.callCount(), 0)
   const writes = await Promise.all([broker.github.gitWrite(capability, input.repository, pack, signal),
     broker.github.gitWrite(capability, input.repository, pack, signal)])
@@ -129,6 +136,7 @@ test("the Git receive-pack relay uses the principal token server-side and consum
   assert.equal(fetch.mock.callCount(), 1)
   await finish(run.id)
   assert.equal(await broker.github.gitWrite(capability, input.repository, undefined, signal), undefined)
+  assert.equal(await broker.github.gitWrite(capability, input.repository, probe, signal), undefined)
   assert.equal(fetch.mock.callCount(), 1)
 })
 
