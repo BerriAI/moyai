@@ -270,6 +270,8 @@
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
+  .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
+  .header-controls > button { padding-inline: 8px; }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }

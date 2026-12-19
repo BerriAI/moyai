@@ -136,6 +136,7 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
@@ -145,6 +146,11 @@ export const api = {
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
   passwordSignIn: (email: string, password: string) =>
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
+  changeGatewayKey: (accountId: string, revision: string, token?: string) =>
+    req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
+      method: "PUT", body: JSON.stringify({ action: token ? "save" : "remove", accountId, token, revision }),
+    }),
   team: () => req<TeamView>("/api/settings/team"),
   saveModelPreference: (accountId: string, modelId: string) =>
     req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId }), keepalive: true }),

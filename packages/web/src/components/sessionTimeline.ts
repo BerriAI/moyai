@@ -165,6 +165,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const turns = new Map<string | null, Turn>()
   const cards = new Map<string, { turn: Turn; callId: string }>()
   const paths = new Set<string>()
+  const artifacts = new Map<string, string>()
+  const mentioned = new Map<string, string>()
   let filesTruncated = false
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
@@ -207,6 +209,16 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     items.set(activityKey(activityId), { ...entry, tools: entry.tools.map(old => old.id === step.id ? step : old) })
   }
 
+  function collectLinks(parts: string[], event: SessionEvent) {
+    // Older sessions only have links. Use the same completed segments as the transcript.
+    for (const text of parts) {
+      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
+        const id = match[1].toLowerCase()
+        if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
+      }
+    }
+  }
+
   function finishMessages(turn: Turn, event: SessionEvent, reasoningTokens?: number) {
     const messages = turn.messages.filter(message => {
       if (message.text.trim()) return true
@@ -217,7 +229,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const atTail = messages.length > 0 && tail === messageKey(messages.at(-1)!.event.id)
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
-    const slots = messageSlots(finalParts(event, messages, atTail, streamed), messages)
+    const parts = finalParts(event, messages, atTail, streamed)
+    collectLinks(parts, event)
+    const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
     for (const [index, parts] of slots.entries()) {
@@ -261,7 +275,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -279,6 +293,13 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (!turn || (turnId === null && kind === "user_message")) {
       turn = { activities: [], messages: [], segmentStart: 0, tools: new Map() }
       turns.set(turnId, turn)
+    }
+    if (kind === "gateway_artifact" && typeof payload.artifactId === "string") {
+      const id = payload.artifactId.toLowerCase()
+      mentioned.delete(id)
+      artifacts.delete(id)
+      artifacts.set(id, event.id)
+      return true
     }
     if (kind === "generated_image") {
       const name = GeneratedImageName.safeParse(payload.name)
@@ -410,6 +431,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
         finishMessages(turn, event, turn.activities.length ? undefined : count)
         return true
       }
+      collectLinks(turn.messages.map(message => message.text), event)
     } else if (kind === "status") {
       // Runner notices such as an unavailable adapter don't end the turn.
       if (!text.trim()) return clearedCompaction || Boolean(runId && queueState)
@@ -428,7 +450,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    return { items: visible, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

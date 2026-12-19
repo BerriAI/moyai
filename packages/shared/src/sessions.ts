@@ -121,6 +121,7 @@ export const SessionEventKindSchema = z.enum([
   "generated_image",
   "artifact_published",
   "preview_published",
+  "gateway_artifact",
   "approval_request",
   "approval_decision",
   "approval_expired",
