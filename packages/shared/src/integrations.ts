@@ -151,6 +151,9 @@ export const AutomationTriggerFilterSchema = z.object({
   channelId: z.string().trim().min(1).optional(),
   eventType: z.string().trim().min(1).optional(),
   textContains: z.string().trim().min(1).optional(),
+  // Dot-separated JSON path (e.g. "issue.key") into the delivery body. Its value
+  // correlates deliveries: repeats for the same entity reuse one session.
+  correlationField: z.string().trim().min(1).optional(),
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 

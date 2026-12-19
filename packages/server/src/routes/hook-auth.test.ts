@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { AutomationScheduler } from "./automations.js"
-import { matchesAutomationTrigger, registerIntegrationRoutes } from "./integrations.js"
+import { extractCorrelationValue, hookCorrelationKey, matchesAutomationTrigger, registerIntegrationRoutes } from "./integrations.js"
 import { AutomationService } from "../runtime/automation-service.js"
 
 const slackSecret = "slack-test-signing-secret"
@@ -283,6 +283,88 @@ describe("inbound trigger verification", () => {
       assert.equal(scopedAfterShared.json().deduplicated, false)
       assert.deepEqual(triggered, ["auto-webhook", "auto-hook-a"])
     } finally { await app.close() }
+  })
+
+  it("derives webhook correlation keys from the header or the triggerFilter path", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const token = randomBytes(16).toString("hex")
+    const calls: Array<{ id: string; operationKey: string | undefined }> = []
+    const scheduler = {
+      trigger: async (auto: Automation, _context?: string, operationKey?: string) => {
+        calls.push({ id: auto.id, operationKey })
+        return `session-${auto.id}`
+      },
+    } as unknown as AutomationScheduler
+    const app = Fastify()
+    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-plain", name: "Plain", ownerId: "user-dev", triggerType: "webhook",
+      webhookProvider: "webhook", prompt: "Handle event", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-field", name: "Field", ownerId: "user-dev", triggerType: "webhook", webhookProvider: "webhook",
+      triggerFilter: { correlationField: "issue.key" }, prompt: "Handle issue", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-scoped", name: "Scoped", ownerId: "user-dev", triggerType: "webhook", webhookProvider: "webhook",
+      webhookToken: token, triggerFilter: { correlationField: "issue.key" },
+      prompt: "Handle scoped issue", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    try {
+      // No header and no matching path: both automations keep today's fresh-session behavior.
+      await app.inject({ method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": "corr-0" }, payload: { event: "ping" } })
+      assert.deepEqual(calls.map(call => call.operationKey), [undefined, undefined])
+      calls.length = 0
+
+      // The triggerFilter path correlates only the automation that configured it.
+      await app.inject({
+        method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": "corr-1" },
+        payload: { issue: { key: "LIT-12173" }, action: "created" },
+      })
+      assert.deepEqual(calls, [
+        { id: "auto-plain", operationKey: undefined },
+        { id: "auto-field", operationKey: "hook-correlation:auto-field:LIT-12173" },
+      ])
+      calls.length = 0
+
+      // An explicit header wins over the extracted field and applies to every matched automation.
+      await app.inject({
+        method: "POST", url: "/hooks/webhook",
+        headers: { "x-webhook-id": "corr-2", "x-moyai-correlation-key": "ticket-42" },
+        payload: { issue: { key: "LIT-12173" } },
+      })
+      assert.deepEqual(calls, [
+        { id: "auto-plain", operationKey: "hook-correlation:auto-plain:ticket-42" },
+        { id: "auto-field", operationKey: "hook-correlation:auto-field:ticket-42" },
+      ])
+      calls.length = 0
+
+      // The per-automation scoped endpoint correlates the same way.
+      await app.inject({
+        method: "POST", url: "/hooks/automations/auto-scoped",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "corr-3" },
+        payload: { issue: { key: "LIT-12173" } },
+      })
+      assert.deepEqual(calls, [{ id: "auto-scoped", operationKey: "hook-correlation:auto-scoped:LIT-12173" }])
+    } finally { await app.close() }
+  })
+
+  it("extracts correlation values only from primitive leaves and ignores blank headers", () => {
+    const auto = AutomationSchema.parse({
+      id: "auto-x", name: "X", ownerId: "alice", triggerType: "webhook", webhookProvider: "webhook",
+      triggerFilter: { correlationField: "issue.key" }, prompt: "Handle", createdAt: timestamp, updatedAt: timestamp,
+    })
+    assert.equal(extractCorrelationValue({ issue: { key: "ABC-1" } }, "issue.key"), "ABC-1")
+    assert.equal(extractCorrelationValue({ issue: { key: 17 } }, "issue.key"), "17")
+    assert.equal(extractCorrelationValue({ issue: { key: " " } }, "issue.key"), undefined)
+    assert.equal(extractCorrelationValue({ issue: { key: { nested: true } } }, "issue.key"), undefined)
+    assert.equal(extractCorrelationValue({ issue: ["key"] }, "issue.key"), undefined)
+    assert.equal(extractCorrelationValue({}, "issue.key"), undefined)
+    assert.equal(hookCorrelationKey(auto, { issue: { key: "ABC-1" } }, undefined), "hook-correlation:auto-x:ABC-1")
+    assert.equal(hookCorrelationKey(auto, {}, "  "), undefined)
+    assert.equal(hookCorrelationKey(auto, {}, ["first", "second"]), "hook-correlation:auto-x:first")
+    assert.equal(hookCorrelationKey({ ...auto, triggerFilter: null }, { issue: { key: "ABC-1" } }, undefined), undefined)
   })
 
   it("matches textContains only against string values, not JSON keys", () => {

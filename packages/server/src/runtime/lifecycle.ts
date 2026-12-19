@@ -930,13 +930,34 @@ export class SessionOrchestrator {
           throw taskError(409, "Task key already used with different create_session parameters.")
         }
         const run = await store.findRunByOperationKey(previous.id, key)
-        if (run) {
+        if (run && (input.prepared || run.prompt === input.prompt)) {
           // Concurrent activations share the prepared task key. startWebTurn
           // checks the client message key after this transaction releases its lock.
-          if (!input.prepared && run.prompt !== input.prompt) throw taskError(409, "Task key already used for a different request.")
           if (!input.prepared) await this.checkUploadRetry(store, run, input)
           return { session: previous, run, deduplicated: true }
         }
+        // A correlated trigger reuses the entity's session: a later delivery
+        // becomes a follow-up turn, serialized by the usual SessionBusy rules.
+        if (input.correlated && automation && previous.automationId === automation.id && previous.userId === userId) {
+          const followupKey = run
+            ? `${key}:${createHash("sha256").update(input.prompt).digest("hex")}`
+            : key
+          const followup = await this.enqueueTurn(store, previous, {
+            sessionId: previous.id, prompt: input.prompt, operationKey: followupKey,
+            userId, teamId, background: true,
+          }, undefined, undefined, automation.ownerId)
+          if (!followup.deduplicated) {
+            await store.recordAutomationOutcome(automation.id, {
+              lastRunAt: new Date().toISOString(),
+              lastRunSessionId: previous.id,
+              attempt: input.automationAttempt,
+              lastRunStatus: "running",
+              lastRunError: null,
+            })
+          }
+          return { session: previous, ...followup }
+        }
+        if (run) throw taskError(409, "Task key already used for a different request.")
         if (!input.child && previous.id !== input.prepared?.id) throw taskError(409, "Task key already used.")
       }
       if ((input.prepared || previous) && (!previous || previous.userId !== userId || previous.teamId !== teamId ||
@@ -1964,7 +1985,10 @@ export class SessionOrchestrator {
     await store.expirePendingApprovals(run.id)
     if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
     const task = await store.getSession(sessionId)
-    if (task?.automationId && task.taskKey === run.operationKey) {
+    // Correlated webhook follow-up turns run under "<taskKey>:<delivery hash>",
+    // and their outcome is the automation's latest run outcome too.
+    if (task?.automationId && task.taskKey &&
+      (task.taskKey === run.operationKey || run.operationKey.startsWith(`${task.taskKey}:`))) {
       const completed = status === "completed"
       const reason = text || (status === "interrupted" ? "Run interrupted" : "Run failed")
       await store.recordAutomationOutcome(task.automationId, {

@@ -230,6 +230,7 @@ export function IntegrationsPanel({
             <a className="integration-doc-link" href={SLACK_DOCS} target="_blank" rel="noreferrer">Slack Events API <ExternalLink size={13} /></a>
           </> : <>
             <p>New webhook automations created in chat receive a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token returned at creation time. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
+            <p>To keep every delivery about one entity (an issue, a PR, a ticket) in a single session, send an <code>x-moyai-correlation-key</code> header, or set the automation’s <code>triggerFilter.correlationField</code> to a JSON path in the delivery body such as <code>issue.key</code>. Later deliveries with the same value continue that entity’s session as follow-up turns; without a key each delivery starts a fresh session.</p>
             {endpoint && <CopyValue label="Example request" value={webhookExample} multiline />}
           </>}
           <details className="management-details">

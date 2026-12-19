@@ -112,6 +112,34 @@ export function matchesAutomationTrigger(
   }
   return true
 }
+
+// Walks a dot-separated path ("issue.key") through the delivery body. Only a
+// primitive leaf correlates; objects and arrays do not identify one entity.
+export function extractCorrelationValue(body: Record<string, unknown>, path: string): string | undefined {
+  let current: unknown = body
+  for (const segment of path.split(".")) {
+    if (!isRecord(current)) return undefined
+    current = current[segment]
+  }
+  if (typeof current === "string") return current.trim() || undefined
+  if (typeof current === "number" || typeof current === "boolean") return String(current)
+  return undefined
+}
+
+/**
+ * Correlation key for a webhook delivery: the x-moyai-correlation-key header
+ * when the sender supplies one, else the automation triggerFilter's
+ * correlationField value from the body. Repeat deliveries for the same entity
+ * then land in that entity's existing session; without a key every delivery
+ * keeps today's fresh-session behavior.
+ */
+export function hookCorrelationKey(auto: Automation, body: Record<string, unknown>, header: unknown): string | undefined {
+  const sent = Array.isArray(header) ? header[0] : header
+  const value = (typeof sent === "string" && sent.trim())
+    || (auto.triggerFilter?.correlationField ? extractCorrelationValue(body, auto.triggerFilter.correlationField) : undefined)
+  return value ? `hook-correlation:${auto.id}:${value}` : undefined
+}
+
 export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -340,7 +368,8 @@ export function registerIntegrationRoutes(
         if (parsedProvider.data === "webhook" && auto.webhookToken) continue
         if (matchesAutomationTrigger(auto, parsedProvider.data, body)) {
           try {
-            const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+            const sessionId = await scheduler.trigger(
+              auto, JSON.stringify(body), hookCorrelationKey(auto, body, request.headers["x-moyai-correlation-key"]), false, true)
             if (sessionId) triggered.push(sessionId)
           } catch (error) {
             app.log.error({ err: error, automationId: auto.id }, "Webhook automation trigger failed")
@@ -377,7 +406,8 @@ export function registerIntegrationRoutes(
         return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
       }
       try {
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+        const sessionId = await scheduler.trigger(
+          auto, JSON.stringify(body), hookCorrelationKey(auto, body, request.headers["x-moyai-correlation-key"]), false, true)
         if (!sessionId) {
           await store.deleteWebhookDelivery(deliveryKey)
           return reply.status(503).send({

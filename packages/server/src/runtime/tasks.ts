@@ -17,6 +17,8 @@ export interface TaskRequest {
   initiator?: { source: "web"; userId: string }
   operationKey?: string
   scheduled?: boolean
+  /** Correlated trigger: a repeat of the same operationKey appends a follow-up turn to the entity's existing task session instead of failing. */
+  correlated?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
   modelId?: string
