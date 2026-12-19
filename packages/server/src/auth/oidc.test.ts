@@ -563,7 +563,9 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
     const { id: userId } = await oidc.identify(cookie)
     const session = await server.orchestrator.createSession({ userId })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: userId, initiatorSource: "web",
       id: "live", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
