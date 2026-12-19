@@ -20,22 +20,30 @@ describe("enforceSudoPolicy", () => {
     }
   })
 
-  it("strips sudo and passes when escalation then fails", () => {
-    const { exec, calls } = recording([true, false])
+  it("strips sudo across absolute paths and passes when escalation then fails", () => {
+    const calls: string[][] = []
+    const exec: SudoExec = (file, args) => {
+      calls.push([file, ...args])
+      return args.includes("/bin/sh") && file === "/usr/bin/sudo"
+    }
     enforceSudoPolicy({ MOYAI_ALLOW_SUDO: "false" }, exec)
-    assert.equal(calls.length, 2)
-    assert.equal(calls[0]?.[0], "sudo")
-    assert.match(calls[0]?.join(" ") ?? "", /chmod u-s/)
-    assert.deepEqual(calls[1], ["sudo", "-n", "true"])
+    assert.ok(calls.some(c => c[0] === "/usr/bin/sudo" && c.join(" ").includes("chmod u-s")))
+    assert.ok(calls.some(c => c[0] === "/usr/bin/sudo" && c[1] === "-n" && c[2] === "true"))
+    assert.ok(calls.some(c => c[0] === "/usr/bin/sudo" && c[1] === "-n" && c[2] === "-l"))
   })
 
   it("passes when the image has no usable sudo at all", () => {
-    const { exec } = recording([false, false])
+    const { exec } = recording([])
     enforceSudoPolicy({ MOYAI_ALLOW_SUDO: "false" }, exec)
   })
 
   it("throws when sudo still elevates after the strip attempt", () => {
-    const { exec } = recording([true, true])
+    const exec: SudoExec = (file, args) => file === "/usr/bin/sudo" && args[1] === "true"
+    assert.throws(() => enforceSudoPolicy({ MOYAI_ALLOW_SUDO: "false" }, exec), /refusing to start/)
+  })
+
+  it("throws when a command-specific NOPASSWD sudoers rule remains even if true and /bin/sh fail", () => {
+    const exec: SudoExec = (file, args) => file === "/usr/bin/sudo" && args[1] === "-l"
     assert.throws(() => enforceSudoPolicy({ MOYAI_ALLOW_SUDO: "false" }, exec), /refusing to start/)
   })
 })

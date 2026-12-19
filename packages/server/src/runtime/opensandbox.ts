@@ -523,13 +523,13 @@ export class OpenSandboxProvider implements SandboxProvider {
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),
+        ...blueprint.env,
         ...(blueprint.computerUseEnabled !== undefined
           ? { MOYAI_COMPUTER_ENABLED: String(blueprint.computerUseEnabled) }
           : {}),
         ...(blueprint.security !== undefined
           ? { MOYAI_ALLOW_SUDO: String(blueprint.security.allowSudo) }
           : {}),
-        ...blueprint.env,
         MOYAI_PUBLIC_URL: this.config.publicUrl,
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),

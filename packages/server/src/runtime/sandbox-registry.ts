@@ -237,7 +237,7 @@ export class SandboxRegistry {
       ...(input.network && { network: { ...loaded.manifest.network, ...input.network } }),
       ...(input.lifecycle && { lifecycle: { ...loaded.manifest.lifecycle, ...input.lifecycle } }),
     }
-    const existing = this.custom.get(id)
+    const existing = (await this.store.getSandboxPlugin(id)) ?? this.custom.get(id)
     const now = new Date().toISOString()
     const resolved = resolveSandboxPluginManifest(manifest, base, {
       source: "custom",
