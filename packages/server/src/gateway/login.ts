@@ -6,6 +6,7 @@ import { z } from "zod"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import type { GatewayAppOptions } from "./app-options.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 import { SubjectIndex } from "./subject-index.js"
 
@@ -213,7 +214,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   private readonly subjects: SubjectIndex
   private cached?: { registration: Registration; until: number }
 
-  constructor(config: AppConfig, private readonly store: Store) {
+  constructor(config: AppConfig, private readonly store: Store, private readonly options?: GatewayAppOptions) {
     if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
     this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
@@ -262,6 +263,16 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   get gatewayUiRoot() { return this.issuer }
 
   private async registration(): Promise<Registration> {
+    const saved = await this.options?.loginRegistration()
+    if (saved) {
+      const registration = Registration.parse(JSON.parse(saved))
+      const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
+      if (registration.gateway !== this.root || registration.callback !== this.callback
+        || registration.authorize !== `${issuer}/authorize`) {
+        throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
+      }
+      return registration
+    }
     if (this.configured) return this.configured
     if (this.cached && this.cached.until > Date.now()) return this.cached.registration
     const discovery = await fetch(`${this.root}/.well-known/litellm-cli-auth`, {
