@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises"
-import { resolve } from "node:path"
+import { relative, resolve, sep } from "node:path"
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -20,18 +20,22 @@ export function mergeSettings(existing: unknown, overrides: Record<string, unkno
 }
 
 /**
- * The workspace file write that applies an admin harness settings document,
- * or undefined when the harness has no settings file (the catalog's
- * settingsFile), the document is empty, or the existing file is not valid
- * JSON (left untouched rather than clobbering content the merge cannot
- * preserve).
+ * The workspace file write (path relative to the workspace root) that applies
+ * an admin harness settings document inside settingsRoot, the directory the
+ * harness starts in. Undefined when the harness has no settings file (the
+ * catalog's settingsFile), the document is empty, the target escapes the
+ * workspace, or the existing file is not valid JSON (left untouched rather
+ * than clobbering content the merge cannot preserve).
  */
 export async function harnessSettingsEntry(
-  workspaceRoot: string, relPath: string | undefined, settings: Record<string, unknown> | undefined,
+  workspaceRoot: string, settingsRoot: string, relPath: string | undefined, settings: Record<string, unknown> | undefined,
 ): Promise<[relPath: string, content: string] | undefined> {
   if (!relPath || !settings || Object.keys(settings).length === 0) return undefined
+  const root = resolve(workspaceRoot)
+  const target = resolve(settingsRoot, relPath)
+  if (!target.startsWith(root + sep)) return undefined
   let existing: unknown
-  const raw = await readFile(resolve(workspaceRoot, relPath), "utf8").catch(() => undefined)
+  const raw = await readFile(target, "utf8").catch(() => undefined)
   if (raw !== undefined) {
     try {
       existing = JSON.parse(raw)
@@ -39,5 +43,5 @@ export async function harnessSettingsEntry(
       return undefined
     }
   }
-  return [relPath, JSON.stringify(mergeSettings(existing, settings), null, 2) + "\n"]
+  return [relative(root, target), JSON.stringify(mergeSettings(existing, settings), null, 2) + "\n"]
 }

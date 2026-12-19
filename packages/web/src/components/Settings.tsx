@@ -468,12 +468,12 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
     setDraft(JSON.stringify(harness.settings ?? {}, null, 2))
   }
 
-  async function saveSettings(settings: Record<string, unknown> | null) {
-    if (!editing) return
+  async function saveSettings(settings: Record<string, unknown> | null, harnessId = editing) {
+    if (!harnessId) return
     setBusy(true); setSaveError(""); setSaved(false)
     try {
-      setData(await api.saveHarnessConfig(editing, settings))
-      setEditing(null)
+      setData(await api.saveHarnessConfig(harnessId, settings))
+      if (harnessId === editing) setEditing(null)
       setSaved(true)
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
@@ -522,6 +522,11 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
                   {configured ? "Edit settings" : "Add settings"}
                 </Button>
                 {configured && <small className="management-muted">Customized</small>}
+              </div> : configured ? <div className="settings-person">
+                <Button variant="destructive" size="sm" disabled={busy} onClick={() => void saveSettings(null, harness.id)}>
+                  Remove settings
+                </Button>
+                <small className="management-muted">No longer applied</small>
               </div> : <small className="management-muted">Not configurable yet</small>}
             </td>
           </tr>
