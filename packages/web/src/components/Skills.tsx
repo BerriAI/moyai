@@ -1,11 +1,12 @@
 import React from "react"
-import { ArrowLeft, BookOpen, ExternalLink, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
+import { ArrowLeft, BookOpen, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
 import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { SkillEditor, SkillOptions, SkillSubmissions } from "./SkillManagement"
 import { useGatewayActions } from "./gatewayActions"
+import { SkillComposer } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
 import "./skills.css"
 
@@ -27,11 +28,13 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
     setMessage(message)
     setManaging(undefined)
     setAdding(false)
+    setImporting(false)
     setSubmissions(false)
     onPreviewChange(null)
     refresh()
   }
   const [adding, setAdding] = React.useState(false)
+  const [importing, setImporting] = React.useState(false)
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
@@ -44,22 +47,15 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
           {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
-          {actions ? actions.includes("upload") && <Button onClick={() => setAdding(true)}><Plus />Add skill</Button> :
-          <Button aria-expanded={adding} aria-controls={adding ? "add-skill" : undefined} onClick={() => setAdding(!adding)}>
+          {actions?.includes("upload") && <Button variant="outline" onClick={() => setImporting(true)}>Import</Button>}
+          {(!actions || actions.includes("upload")) && <Button aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <Plus />Add skill
           </Button>}
         </PanelHeader>
         {actions && submissions && <SkillSubmissions actions={actions} done={done} close={() => setSubmissions(false)} />}
-        {actions && adding && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setAdding(false)} />}
-        {!actions && adding && <section id="add-skill" className="skill-setup">
-          <div>
-            <p>Register a ZIP with <code>SKILL.md</code> at the root or import a URL in LiteLLM Skills Hub.</p>
-            <small>Internal users need admin approval. Refresh after publication.</small>
-          </div>
-          {hubUrl && <Button asChild variant="outline">
-            <a href={hubUrl} target="_blank" rel="noreferrer">Open Skills Hub <ExternalLink /></a>
-          </Button>}
-        </section>}
+        {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
+        {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
+          onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
         <div className="management-toolbar">
           <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
           <span className="management-muted">Type / in chat</span>
