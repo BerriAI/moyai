@@ -227,7 +227,7 @@ export class LiteLLMGateway {
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
-          ? login.seal("run-management", { ...access, teamId: user.teamId ?? null, personalKey: !user.subject }) : undefined,
+          ? login.seal("run-management", { ...runAccess, teamId: user.teamId ?? null, personalKey: !user.subject }) : undefined,
       } : undefined,
       teamId: user.teamId,
     }

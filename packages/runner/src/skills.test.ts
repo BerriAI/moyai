@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { readFile, stat } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { it } from "node:test"
 import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
+import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
 
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
@@ -108,6 +109,7 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
     const body = request.body as { group: string }
     if (body.group === "discover") return { skills: allowed, mcp }
     calls.push(body)
+    if (allowed.includes("download")) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -153,6 +155,16 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
   assert.ok((await invoke()).isError)
   assert.deepEqual(calls, [{ group: "skills", operation }])
+  allowed = ["download"]
+  const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
+  const text = (result.content as { text: string }[])[0].text
+  const path = /^Downloaded to (.+) for this turn\.$/.exec(text)?.[1]
+  assert.ok(path)
+  assert.deepEqual(await readFile(path), archive)
+  assert.equal((await stat(dirname(path))).mode & 0o777, agentDirectoryMode)
+  assert.equal((await stat(path)).mode & 0o777, agentFileMode)
   allowed = []
   assert.equal(await schema(), undefined)
+  await skills.end()
+  await assert.rejects(stat(path), { code: "ENOENT" })
 })

@@ -250,13 +250,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               (!owner.botId || (current?.personal === true && (!mcpEnabled || !Array.isArray(current.bot.mcpAccess))))
           }
           if (!await permitted()) return refuseInactive("management_access")
+          const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+          if (revision === null) return refuseInactive("grant")
           return manageGateway(request.body,
-            (path, init) => login.connectorRequest(access.userId, path, init, access.revision), reply, permitted, {
+            (path, init) => login.connectorRequest(access.userId, path, init, revision), reply, permitted, {
               enabled: mcpEnabled,
               team: Boolean(access.teamId), personalKey: access.personalKey,
               tools: async id => {
-                if (!await gateway.connectedMcpScope(access.userId, access.revision, id)) return []
-                return gateway.listMcpTools(access.userId, id, access.revision)
+                if (!await gateway.connectedMcpScope(access.userId, revision, id)) return []
+                return gateway.listMcpTools(access.userId, id, revision)
               },
             })
         }
@@ -295,12 +297,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           // every invocation, including changes since discovery.
           // A gateway can allow /mcp without exposing its management API.
           // Keep its own authenticated discovery and any bot restrictions then.
+          const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+          if (revision === null) return refuseInactive("grant")
           try {
-            const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
-            if (revision === null) return refuseInactive("grant")
             servers = await gateway.connectedMcpScope(access.userId, revision, servers)
           } catch {
-            if (!await login.hasActiveGrant(access.userId, access.revision)) return refuseInactive("grant")
+            if (!await login.hasActiveGrant(access.userId, revision)) return refuseInactive("grant")
           }
           if (servers === "") return reply.header("cache-control", "no-store").send({
             jsonrpc: "2.0", id: rpc.id, result: { tools: [] },
