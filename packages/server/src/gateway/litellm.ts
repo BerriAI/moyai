@@ -175,7 +175,7 @@ export class LiteLLMGateway {
   }
 
   async runnerAccess(
-    userId: string, runId: string, traceparent: string, interactive = false,
+    userId: string | null, runId: string, traceparent: string, interactive = false,
     loginRevision?: string, skills?: SkillRef[], mcp?: "task" | { connectorId: string },
   ) {
     const connection = await this.settings?.current()
@@ -185,28 +185,48 @@ export class LiteLLMGateway {
     const login = this.login
     if (!login && skills) throw new SignInRequired()
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
+    const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
+    if (userId === null) {
+      return {
+        gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
+        gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
+      }
+    }
     const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
+    const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
-    if (interactive || mcp === "task") {
-      gatewayMcpToken = login.seal("run-mcp", { ...access, task: mcp === "task" })
+    if (mcp === "task") {
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, task: true, teamId: user.teamId })
+    } else if (interactive) {
+      gatewayMcpToken = login.seal("run-mcp", runAccess)
     } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
-      gatewayMcpToken = login.seal("run-mcp", { ...access, connectorId: mcp.connectorId })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, connectorId: mcp.connectorId })
     }
-    const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
+    const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
-      gatewayApiKey: login.seal("run", { ...access, runRevision }),
+      gatewayApiKey: login.seal("run", runAccess),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: interactive && user.subject ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayScriptToken: interactive && user.subject && connection?.method !== "service-account"
-        ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
+      gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
+        ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
       skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,
     }
+  }
+
+  async serviceModelRequest(path: string, init: RequestInit) {
+    const connection = await this.settings?.current()
+    if (connection?.token) return this.settings!.request(connection, path, init)
+    if (!this.config.litellmApiKey) throw new AccountError("No model service credential is configured for turns without a linked account.", 503)
+    const base = stripTrailingSlashes(this.baseUrl).replace(/\/v1$/, "")
+    const headers = new Headers(init.headers)
+    headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
@@ -228,8 +248,9 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async modelMetadata(userId?: string, revision?: string) {
-    if (this.login && (!userId || !revision)) return new Map<string, ModelCapabilities>()
+  private async modelMetadata(userId?: string | null, revision?: string) {
+    const service = userId === null
+    if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
     const credential = connection?.token ?? this.config.litellmApiKey
@@ -240,7 +261,10 @@ export class LiteLLMGateway {
     if (cached && cached.until > now) return cached.result
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) this.metadata.delete(this.metadata.keys().next().value!)
-    const result = this.catalog(userId, "/model/info", revision).then(async response => {
+    const request = service
+      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(1000) })
+      : this.catalog(userId, "/model/info", revision)
+    const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
         return new Map<string, ModelCapabilities>()
@@ -253,7 +277,7 @@ export class LiteLLMGateway {
     return result
   }
 
-  async modelPolicy(modelId: string, userId?: string, revision?: string): Promise<ModelPolicy | undefined> {
+  async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
     return policyFor((await this.modelMetadata(userId, revision)).get(modelId))
   }
 

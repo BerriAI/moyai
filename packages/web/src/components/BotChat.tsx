@@ -29,13 +29,18 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const [error, setError] = React.useState("")
   const [botError, setBotError] = React.useState("")
   const [loadingMore, setLoadingMore] = React.useState(false)
-  const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack(search) ? "settings" : null)
+  const [view, setView] = React.useState<BotView | null>(null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
   const workPages = React.useRef(1)
   const previousWorkCount = React.useRef<number>(undefined)
   const loadedWorkCount = React.useRef(0)
   const select = (next: BotView | null) => { interacted.current = true; setView(next) }
+  React.useEffect(() => {
+    if (!botId || !returningFromSlack(search)) return
+    interacted.current = true
+    setView("settings")
+  }, [botId, search])
   const refresh = React.useCallback(async (loadMore = false) => {
     if (!botId) return
     if (loadMore) workPages.current++

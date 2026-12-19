@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -9,12 +9,14 @@ import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeade
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
+import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
@@ -24,13 +26,17 @@ const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
+  profiles?: SessionProfiles
+  profileError: string
+  onProfilesChange: (profiles: SessionProfiles) => void
+  onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
@@ -60,8 +66,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
-    { label: "Account", items: admin ? [["profile", "Profile", UserRound]] : [
-      ["profile", "Profile", UserRound], ["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github],
+    { label: "Account", items: [
+      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
+      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -83,6 +90,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "secrets" && <PersonalSecrets />}
+        {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
+          onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
@@ -117,6 +127,50 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>
     </div>
   </div>
+}
+
+function PersonalSecrets() {
+  const [names, setNames] = React.useState<string[]>([])
+  const [error, setError] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const [loader] = React.useState(() => personalSecretNamesLoader(api.secretNames, setNames, () => {
+    setError("Could not load secrets.")
+  }))
+  React.useEffect(() => {
+    void loader.reload()
+    return loader.invalidate
+  }, [loader])
+  async function save(name: string, value: string | null, reset?: () => void) {
+    setError("")
+    setBusy(true)
+    try {
+      await savePersonalSecret(api.changeSecret, name, value, reset, loader.reload)
+    } catch {
+      setError("Could not update the secret.")
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section className="settings-section">
+    <PanelHeader title="Secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
+    {error && <p role="alert">{error}</p>}
+    {names.length > 0 && <div className="settings-card"><table className="settings-table">
+      <thead><tr><th>Name</th><th>Action</th></tr></thead>
+      <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
+      </td></tr>)}</tbody>
+    </table></div>}
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const data = new FormData(form)
+      void save(String(data.get("name")), String(data.get("value")), () => form.reset())
+    }}>
+      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
+      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
+      <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
+    </form>
+  </section>
 }
 
 function Person({ user, you }: { user: Pick<MoyaiUser, "name" | "email">; you?: boolean }) {
@@ -414,19 +468,19 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
 
   return <section className="settings-section">
     <PanelHeader title="Harnesses"
-      description="Choose which coding agents people can use. A disabled agent disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one agent stays enabled." />
+      description="Choose which harnesses people can use. A disabled harness disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one harness stays enabled." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
       <table className="settings-table">
-        <thead><tr><th>Agent</th><th>Status</th></tr></thead>
+        <thead><tr><th>Harness</th><th>Status</th></tr></thead>
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
             <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
               <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
             <td>
-              <label className="management-check" title={lastEnabled ? "At least one agent must stay enabled." : undefined}>
+              <label className="management-check" title={lastEnabled ? "At least one harness must stay enabled." : undefined}>
                 <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
                   aria-label={`Enable ${harness.name}`} onChange={event => void toggle(harness.id, !event.target.checked)} />
                 {harness.disabled ? "Disabled" : "Enabled"}
@@ -436,7 +490,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
         })}</tbody>
       </table>
     </div>}
-    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled agent can no longer run turns." : ""}</span>
+    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled harness can no longer run turns." : ""}</span>
   </section>
 }
 

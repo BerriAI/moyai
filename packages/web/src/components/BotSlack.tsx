@@ -42,10 +42,24 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     const back = appRouteUrl({ tab: "sessions", sessionId }, location, ["bot_slack", "bot_slack_error"])
     navigate(back, { replace: true })
   }, [location, navigate, sessionId])
+  React.useEffect(() => {
+    if (!status?.migrating || busy || picker) return
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    function poll() {
+      void api.botSlack(bot.id, true).then(next => {
+        if (active) setData(next)
+      }).catch(() => {
+        if (active) timer = setTimeout(poll, 1000)
+      })
+    }
+    timer = setTimeout(poll, 1000)
+    return () => { active = false; clearTimeout(timer) }
+  }, [status, busy, picker, bot.id, setData])
 
   const access = status?.access
   const name = status?.name || bot.name
-  const ready = !!access && !status?.needsUpdate
+  const ready = !!access && !status?.needsUpdate && !status.migrating
   const shared = access?.members.length ?? 0
   const allowed = access?.allowedChannels.length ?? 0
   const ownerOnly = access?.audience === "owner"
@@ -67,7 +81,7 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     setData(current => current && { ...current, access: saved })
   }
   const failure = error || loadError
-  const review = <button className="bot-slack-link" onClick={() => setPicker("members")} disabled={!ready || busy}>Review access</button>
+  const review = <button className="bot-slack-link" onClick={() => setPicker("members")} disabled={!access || busy}>Review access</button>
   const authorization = !status?.available ? status?.workspaceId ? "Ask an admin to enable HTTPS for Moyai." : "Ask an admin to connect Slack in Settings."
     : !status.linked ? "Link your Slack account to continue." : "Allow Moyai to create and install Slack apps."
   return <section className="bot-slack" aria-label="Slack settings">
@@ -87,15 +101,15 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
         </> : `Install @${name}${status.workspace ? ` in ${status.workspace}` : " as its own Slack app"}.`}>
           {ready ? <Button variant="outline" disabled={!status.authorized || busy} aria-label={`Edit Slack name, ${name}`}
             onClick={() => { setError(""); setRename(true) }}>{name}<Pencil size={14} /></Button>
-            : <Button variant="outline" disabled={!status.authorized || busy || !status.available}
-              onClick={() => void run(() => connect("install"))}><Slack size={15} />{busy ? "Connecting…" : status.needsUpdate ? "Update app" : "Add to Slack"}</Button>}
+            : <Button variant="outline" disabled={!status.authorized || busy || status.migrating || !status.available}
+              onClick={() => void run(() => connect("install"))}><Slack size={15} />{status.migrating ? "Updating…" : busy ? "Connecting…" : status.needsUpdate ? "Update app" : "Add to Slack"}</Button>}
         </SlackRow>
         <SlackRow step={3} done={status.hasJoined} title="Select channels" description="Add the bot to specific channels.">
           <Button variant="outline" disabled={!ready || busy} onClick={() => setPicker("join")}>Select channels</Button>
         </SlackRow>
         <SlackRow step={4} done={shared > 0 && !ownerOnly} title="Share with workspace members"
           description={shared ? `${shared} ${shared === 1 ? "member" : "members"} selected${ownerOnly ? " · Only you can message" : ""}` : "Only you can use this bot until you share it."}>
-          <Button variant="outline" disabled={!ready || busy} onClick={() => setPicker("members")}>Choose</Button>
+          <Button variant="outline" disabled={!access || busy} onClick={() => setPicker("members")}>Choose</Button>
         </SlackRow>
       </div>
       {status.available && !status.authorized && status.redirectUrl && <details className="management-details">
@@ -107,7 +121,7 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
       <h3>Permissions</h3>
       <div className="bot-slack-card">
         <SlackRow title="Who can message" description={<>{ownerOnly ? "Only you can DM or mention this bot." : "Only people you share with can DM the bot, mention it or continue their threads."} {review}</>}>
-          <SearchSelect compact label="Who can message" disabled={!ready || busy} value={access?.audience ?? "shared"}
+          <SearchSelect compact label="Who can message" disabled={!access || busy} value={access?.audience ?? "shared"}
             options={[{ value: "shared", label: "People with access" }, { value: "owner", label: "Only me" }]}
             onChange={audience => { if (access) void run(() => save({ ...access, audience })) }} />
         </SlackRow>
@@ -173,16 +187,16 @@ function SlackPicker({ botId, kind, access, save, onClose }: {
   // A previously selected member or channel may disappear from Slack's directory.
   // Keep its ID visible so the owner can still revoke access.
   const options = React.useMemo<typeof data>(() => {
-    if (!data || joining) return data
-    const known = new Set(data.map(item => item.id))
+    if (joining || (!data && !loadError)) return data
+    const known = new Set(data?.map(item => item.id))
     const missing = access[kind].filter(id => !known.has(id)).map(id => ({ id, name: id }))
-    return [...missing, ...data]
-  }, [data, access, kind, joining])
+    return [...missing, ...data ?? []]
+  }, [data, access, kind, joining, loadError])
   const choices = options?.filter(item => `${item.name} ${item.id}`.toLowerCase().includes(search.trim().toLowerCase()))
   return <ManagementDialog open title={pickers[kind]} description={description} onOpenChange={open => { if (!open && !busy) onClose() }}
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
-      <Button disabled={!data || busy || (joining && !selected.length)} onClick={() => void submit()}>
+      <Button disabled={!options?.length || busy || (joining && !selected.length)} onClick={() => void submit()}>
         {busy ? "Saving…" : joining ? newChannels ? "Allow and join" : "Join channels" : "Save"}
       </Button>
     </>}>

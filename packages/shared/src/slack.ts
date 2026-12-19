@@ -2,7 +2,8 @@ import { z } from "zod"
 import type { Session } from "./sessions.js"
 
 export const managerCallback = "/api/integrations/slack/bots/callback"
-export const slackManagerScopes = ["app_configurations:write", "managed_apps:install"]
+export const slackManifestReadScope = "app_configurations:read"
+export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 export const BotSlackSetup = z.object({
   sessionId: z.string().min(1),
   action: z.enum(["authorize", "install"]).optional(),
@@ -27,6 +28,9 @@ export interface BotSlackStatus {
   authorized?: boolean
   owner?: boolean
   name?: string | null
+  appId?: string | null
+  reauthorize?: boolean
+  migrating?: boolean
   needsUpdate?: boolean
   hasJoined?: boolean
   access?: BotSlackAccess
@@ -46,9 +50,16 @@ const channelScopes = ["channels:read", "groups:read"] as const
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write"]
-export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join"] as const
+export const slackCustomizeScope = "chat:write.customize"
+export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join", slackCustomizeScope] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
+export const slackManagedBotEvents = slackBotEvents
+export const slackEventsPath = "/hooks/slack/events"
+
+export function slackManagedEventsUrl(publicUrl: string, botId: string) {
+  return `${publicUrl}${slackEventsPath}?bot=${encodeURIComponent(botId)}`
+}
 const strings = z.array(z.string()).default([])
 
 // Only inspect the fields Moyai uses. Preserve other app features and permissions on export.
@@ -231,19 +242,19 @@ export function slackVisibleText(text: string, botUserId?: string) {
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding agent as a prompt: " +
-  "`!model` (show current agent and model, with a dropdown plus Save button), " +
+  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
+  "`!model` (show current harness and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn), " +
-  "`!agent` (pick an agent from a dropdown and tap Save to switch; alias `!harness`), " +
-  "`!agent <agent> [model-id]` (switch coding agent into a linked session; alias `!harness`), " +
-  "`!profile` (saved agent × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
+  "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
+  "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!flag <what you expected>` (flag this session for admin review; alias `!feedback`), and " +
   "`!help` (list commands; alias `!commands`). " +
   "Send `@Moyai sleep` to pause replies in this thread; the bot confirms with a 💤 reaction on that message. Mention the bot again to resume. " +
-  "In a thread without a session yet, mentioning the bot with `!model`, `!agent <agent> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +
-  "Only the session owner can change the model, agent, or steering access; the owner can also switch models or agents in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <agent>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
+  "In a thread without a session yet, mentioning the bot with `!model`, `!harness <harness> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +
+  "Only the session owner can change the model, harness, or steering access; the owner can also switch models or harnesses in plain English (for example, `@Moyai switch model to <model>` or `@Moyai use <harness>`), and send `link` or `unlink` in a DM to manage Slack profile linking."
 
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
   const url = `https://slack.com/archives/${encodeURIComponent(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`

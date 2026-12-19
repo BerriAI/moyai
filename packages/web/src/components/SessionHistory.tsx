@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitBranch, Link2, MessageSquare, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, Link2, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -70,22 +70,26 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
 function SessionRow({ row: { session, title, preview, isSlack, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
-  const Source = child ? GitBranch : isSlack ? Slack : MessageSquare
+  const showSlackSource = isSlack && !child
   const status = sessionStatus[session.status]
   const quiet = session.status === "paused" || session.status === "idle"
+  const state = quiet ? <span className="sr-only">{status}</span> :
+    <span className="session-state" data-status={session.status}>{status}</span>
+  const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
+  const timestamp = <time dateTime={session.lastUserMessage?.at ?? session.createdAt}
+    aria-label={`${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{clock}</time>
   return <div className="sidebar-session">
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, preview, status, day, clock].filter(Boolean).join(" · ")}>
-      <span className="session-byline">
-        <Source size={11} aria-hidden />{child ? "Child" : isSlack ? "Slack" : "Commit"}
-        {session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />}
-        {quiet ? <span className="sr-only">{status}</span> :
-          <span className="session-state" data-status={session.status}>{status}</span>}
-        <time dateTime={session.lastUserMessage?.at ?? session.createdAt}
-          aria-label={`${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{clock}</time>
+      {showSlackSource && <span className="session-byline">
+        <Slack size={11} aria-hidden />Slack{linked}{state}{timestamp}
+      </span>}
+      <span className="sidebar-session-heading">
+        <span className="session-title">{title}</span>
+        {!showSlackSource && <>{linked}{timestamp}</>}
       </span>
-      <span className="session-title">{title}</span>
+      {!showSlackSource && (quiet ? state : <span className="session-byline">{state}</span>)}
       {preview && <span className="session-preview">{preview}</span>}
     </button>
     <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}

@@ -24,6 +24,7 @@ import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -304,6 +305,7 @@ export function registerSessionRoutes(
           interactive: true, uploads,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
+          initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
@@ -426,7 +428,7 @@ export function registerSessionRoutes(
 
     const selection = await skills.select(user.id, input.content, input.mentions)
     const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
-    const steered = !uploads && !input.mentions?.length && await orchestrator.steerWebTurn({
+    const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId, onQueued: shared?.onQueued,
     })
@@ -442,6 +444,7 @@ export function registerSessionRoutes(
       interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      initiator: { source: "web", userId: user.id },
       onQueued: shared?.onQueued,
       ...selection,
       modelId: input.modelId,
@@ -502,14 +505,16 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SwitchHarnessInputSchema.parse(request.body)
-    const linked = await orchestrator.switchHarness({
+    const session = await orchestrator.switchHarness({
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      preserveBotChat: true,
     })
-    return reply.status(201).send({ session: linked })
+    return reply.status(session.id === id ? 200 : 201).send({ session })
   })
 
   /**
