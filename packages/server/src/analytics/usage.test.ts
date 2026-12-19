@@ -496,6 +496,7 @@ describe("GitHubWebhookHandler merged PR status", () => {
     const webhooks = new GitHubWebhookHandler(store, {
       appSlug: async () => "moyai",
       isRegisteredGitHubLogin: async () => true,
+      sessionPullRequestDetails: async () => assert.fail("A merge needs no GitHub lookup"),
     })
 
     const mergedResult = await webhooks.handleWebhook("pull_request", {

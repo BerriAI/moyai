@@ -2,6 +2,7 @@ import { z } from "zod"
 import type { OpenSessionPullRequest, Session } from "@moyai/shared"
 import type { WatchEvent } from "./session-wakes.js"
 import type { Store } from "../db/store.js"
+import { GitHubAccessError } from "../github.js"
 
 const DETAIL_CHAR_LIMIT = 4_000
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"])
@@ -87,7 +88,7 @@ function truncate(text: string): string {
 export class GitHubWebhookHandler {
   constructor(
     private readonly store: Store,
-    private readonly github: Pick<PullRequestGateway, "appSlug" | "isRegisteredGitHubLogin">,
+    private readonly github: PullRequestGateway,
     private readonly watches?: { notify(event: WatchEvent): Promise<Set<string>> },
   ) {}
 
@@ -109,7 +110,7 @@ export class GitHubWebhookHandler {
     if (event === "issue_comment" || event === "pull_request_review" || event === "pull_request_review_comment") {
       return this.handleCommentEvent(event, payload, deliveryId)
     }
-    if (event === "check_run" || event === "check_suite") return this.handleCheckEvent(payload, deliveryId)
+    if (event === "check_run" || event === "check_suite") return this.handleCheckEvent(event, payload, deliveryId)
     return { handled: false }
   }
 
@@ -118,15 +119,31 @@ export class GitHubWebhookHandler {
     if (!parsed.success) return { handled: false }
     const { action, repository, pull_request: pr } = parsed.data
     const repo = repository.full_name.toLowerCase()
-    const row = await this.store.getSessionPullRequest(repo, pr.number)
-
-    if (action === "closed") {
-      if (row) {
-        await this.store.updateSessionPullRequest(repo, pr.number, {
-          status: pr.merged ? "merged" : "closed",
-          headSha: pr.head.sha,
-        })
+    if (action !== "closed" && action !== "reopened" && action !== "synchronize") return { handled: false }
+    let row = await this.store.getSessionPullRequest(repo, pr.number)
+    const merged = action === "closed" && pr.merged
+    if (row && merged) {
+      // A merge is final, even if the session no longer has GitHub access.
+      await this.store.updateSessionPullRequest(repo, pr.number, { status: "merged", headSha: pr.head.sha })
+    } else if (row) {
+      // Revalidate out-of-order deliveries, including a close received after
+      // a reopen. Retry if another delivery won the race during the lookup.
+      const status = action === "closed" ? "closed" : "open"
+      while (row) {
+        if (row.status === "merged") return { handled: false }
+        const session = await this.store.getSession(row.sessionId)
+        const live = session && await this.github.sessionPullRequestDetails(session.userId, repo, pr.number)
+          .catch(error => {
+            if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
+            throw error
+          })
+        // A signed close can still retire watches after the owner disconnects.
+        if (live ? live.state !== status || live.headSha !== pr.head.sha : status !== "closed") return { handled: false }
+        if (await this.store.updateSessionPullRequest(repo, pr.number, { headSha: pr.head.sha, status }, row)) break
+        row = await this.store.getSessionPullRequest(repo, pr.number)
       }
+    }
+    if (action === "closed") {
       const woke = (await this.watches?.notify({
         repository: repo,
         prNumber: pr.number,
@@ -138,15 +155,7 @@ export class GitHubWebhookHandler {
       return { handled: Boolean(row) || woke > 0 }
     }
 
-    if (!row) return { handled: false }
-    if (action === "opened" || action === "reopened" || action === "synchronize") {
-      await this.store.updateSessionPullRequest(repo, pr.number, {
-        headSha: pr.head.sha,
-        status: "open",
-      })
-      return { handled: true }
-    }
-    return { handled: false }
+    return { handled: Boolean(row) }
   }
 
   private async handleCommentEvent(event: string, payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
@@ -180,17 +189,17 @@ export class GitHubWebhookHandler {
     return { handled: woke > 0, woke: woke > 0 }
   }
 
-  private async handleCheckEvent(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
+  private async handleCheckEvent(event: string, payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {
     const parsed = CheckEvent.safeParse(payload)
     if (!parsed.success || parsed.data.action !== "completed") return { handled: false }
-    const isSuite = Boolean(parsed.data.check_suite && !parsed.data.check_run)
-    const check = parsed.data.check_run ?? parsed.data.check_suite
-    if (!check) return { handled: false }
+    const isSuite = event === "check_suite"
+    const check = isSuite ? parsed.data.check_suite : parsed.data.check_run
+    if (!check?.conclusion || (!isSuite && !check.name)) return { handled: false }
 
     const repo = parsed.data.repository.full_name.toLowerCase()
     const checkName = isSuite ? undefined : check.name
     const label = check.name ?? check.app?.name ?? (isSuite ? "CI" : "Check")
-    const detail = `${label} concluded ${check.conclusion ?? "completed"}`
+    const detail = `${label} concluded ${check.conclusion}`
     let woke = 0
     if (check.pull_requests.length) {
       for (const pr of check.pull_requests) {

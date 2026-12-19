@@ -1922,7 +1922,10 @@ export class PostgresStore implements Store {
       .set({ ...patch, updatedAt: new Date() })
       .where(and(eq(sessionPullRequestsTable.repository, repository.toLowerCase()), eq(sessionPullRequestsTable.prNumber, prNumber),
         expected && eq(sessionPullRequestsTable.headSha, expected.headSha),
-        expected && eq(sessionPullRequestsTable.status, expected.status)))
+        // Legacy "clean" rows are returned as open by mapSessionPullRequest.
+        expected && (expected.status === "open"
+          ? inArray(sessionPullRequestsTable.status, ["open", "clean"])
+          : eq(sessionPullRequestsTable.status, expected.status))))
       .returning()
     if (row && patch.status !== undefined) {
       const session = await this.getSession(row.sessionId)

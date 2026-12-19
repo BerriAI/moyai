@@ -15,7 +15,6 @@ export type Watch = {
 }
 export type WatchEvent = {
   repository: string; prNumber?: number; event: Watch["event"] | "closed"
-  trackedSessionId?: string
   head?: string; checkName?: string; detail: string; deliveryId: string
 }
 export type SessionWake = {
@@ -194,7 +193,6 @@ export class SessionWakes {
     })
   }
 
-  // The existing GitHub handler filters signatures, contributors and stale reviews.
   // Coalesce per head. A late event from a superseded commit must never
   // erase a current event while the session is busy.
   async notify(event: WatchEvent) {
@@ -208,10 +206,6 @@ export class SessionWakes {
     const matching = candidates.filter(row => event.event === "closed" ||
       (row.watch?.event === event.event && row.watch.checkName === event.checkName))
     const key = (sessionId: string) => `watch:${sessionId}:${event.prNumber ?? "fork"}:${event.deliveryId}`
-    // A one-shot watch might already be gone when the outer webhook retries.
-    if (event.trackedSessionId && await this.store.hasWebhookDelivery(key(event.trackedSessionId))) {
-      matched.add(event.trackedSessionId)
-    }
     const ids = new Set(matching.map(row => row.id))
     for (const sessionId of new Set(matching.map(row => row.sessionId))) {
       await this.store.withSession(sessionId, async (tx, current) => {

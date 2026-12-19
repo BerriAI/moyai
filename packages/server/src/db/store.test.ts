@@ -37,6 +37,18 @@ it("upserts session pull requests and updates status on new head commits", { ski
   const replaced = await store.upsertSessionPullRequest({ ...base, headSha: nextSha })
   assert.equal(replaced.headSha, nextSha)
   assert.equal(replaced.status, "open")
+
+  await t.test("conditionally updates legacy clean rows as open while rejecting stale snapshots", async () => {
+    await pool.query("UPDATE session_pull_requests SET status = 'clean' WHERE repository = $1 AND pr_number = $2",
+      [replaced.repository, base.prNumber])
+    const snapshot = await store.getSessionPullRequest(repository, base.prNumber)
+    assert.ok(snapshot)
+    assert.equal(snapshot.status, "open")
+    assert.equal(await store.updateSessionPullRequest(repository, base.prNumber, { status: "closed" }, inserted), null)
+    const merged = await store.updateSessionPullRequest(repository, base.prNumber, { status: "merged" }, snapshot)
+    assert.equal(merged?.status, "merged")
+    assert.equal(await store.updateSessionPullRequest(repository, base.prNumber, { status: "open" }, snapshot), null)
+  })
 })
 
 it("links an SSO sign-in to the password account with the same email in Postgres", { skip: !databaseUrl }, async t => {
