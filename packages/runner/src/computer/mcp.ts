@@ -6,7 +6,7 @@ import { errors } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
 import { failedTool, type ComputerErrorClass } from "../tool-errors.js"
-import type { Computer } from "./computer.js"
+import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
 const text = (value: string): CallToolResult => ({ content: [{ type: "text", text: value }] })
@@ -91,7 +91,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
   if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return BROWSER_TIMEOUT_MESSAGE
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") return "Invalid browser URL."
-  if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return "Desktop control unavailable."
+  if (error instanceof DesktopConflict) return error.message
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
@@ -110,13 +110,9 @@ function browserFailureType(error: unknown, signal: AbortSignal) {
   return "UnknownError"
 }
 
-function desktopBusy(error: unknown) {
-  return error instanceof Error && "statusCode" in error && error.statusCode === 409
-}
-
 function computerFailure(error: unknown, signal: AbortSignal, fallback: ComputerErrorClass, message: string) {
   if (signal.aborted && error === signal.reason) return failedTool("computer.cancelled", "Computer call cancelled.")
-  if (desktopBusy(error)) return failedTool("computer.desktop_busy", "Desktop control unavailable. Inspect the screen when control returns.")
+  if (error instanceof DesktopConflict) return failedTool(error.errorClass, error.message)
   return failedTool(fallback, message)
 }
 
@@ -263,7 +259,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       return computerFailure(error, signal, "computer.handoff_failed", "Could not start the computer handoff.")
     }
     if (!confirmed) {
-      return text("The user cancelled. Do not assume success or repeat the action.")
+      return failedTool("computer.cancelled", "The user cancelled. Do not assume success or repeat the action.")
     }
     const button = signIn ? "I’m signed in" : "Done, continue"
     return text(`The user explicitly confirmed this handoff by clicking “${button}” in Moyai. ` +

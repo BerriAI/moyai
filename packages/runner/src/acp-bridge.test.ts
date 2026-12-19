@@ -2659,6 +2659,25 @@ describe("ACP process reuse", () => {
     assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
   })
 
+  it("records safe computer failures when a later ACP update identifies the call", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const req = request()
+    const result = { isError: true, content: [{ type: "text", text: "Moyai tool error: computer.cancelled\nPrivate result" }] }
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify([
+      { name: "Tool", terminal: { title: "mcp__computer__request_handoff", rawOutput: { result } } },
+      { name: "Tool", terminal: { rawOutput: { result } } },
+    ]) } })
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.deepEqual(spans.map(span => [
+      span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
+    ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
+    assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
+  })
+
   it("streams redacted agent_thought_chunk and plan updates", async t => {
     const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
     t.after(() => bridge.close())

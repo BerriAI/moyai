@@ -14,6 +14,7 @@ const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
   "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
+  "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
 ] as const
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
