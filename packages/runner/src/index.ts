@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
+import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
@@ -537,6 +538,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return { ok: true }
     } catch (error) {
       if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
       pushing = false
