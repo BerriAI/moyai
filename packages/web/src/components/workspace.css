@@ -1,5 +1,5 @@
 @media (min-width: 1001px) {
-  .workspace:not(.files-expanded):has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+  .workspace:not(.files-expanded):has(> .workspace-panel) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
 }
 .workspace.files-expanded .chat { display: none; }
 
