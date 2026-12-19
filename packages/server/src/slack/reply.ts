@@ -29,6 +29,7 @@ export interface Destination {
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
+  longWaitThrough?: number
   pendingDirection?: number
   legacyOffset?: number
 }
@@ -150,7 +151,8 @@ export async function replyInPlace(
   const outgoing = messages.filter(message => message.final || replies.get(message.seq) === "answered" || message === opening)
     .map(({ seq, index, text }) => ({ seq, index, text, status: false }))
   for (const event of events) {
-    if (event.kind === "status" && event.payload.code === "long_wait" && typeof event.payload.message === "string") {
+    if (event.kind === "status" && event.payload.code === "long_wait" &&
+      event.seq > (watch.longWaitThrough ?? 0) && typeof event.payload.message === "string") {
       outgoing.push({ seq: event.seq, index: undefined, text: event.payload.message, status: true })
     }
   }
@@ -192,7 +194,10 @@ export async function replyInPlace(
         throw error
       }
     }
-    if (status) continue
+    if (status) {
+      watch.longWaitThrough = seq
+      continue
+    }
     if (index === undefined) {
       // A direction can precede the delivery cursor when the opening was
       // already streaming. Preserve it until a later message answers it.

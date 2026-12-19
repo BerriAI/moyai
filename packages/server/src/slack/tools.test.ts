@@ -458,7 +458,7 @@ test("a long wait posts a live status even after a silent tool, without replacin
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
-  const { runId } = await start()
+  const { runId, sessionId } = await start()
   emit({ type: "tool_call", callId: "start", name: "Bash", input: {} })
   const message = "I’m waiting for the background task to finish."
   emit({ type: "status", code: "long_wait", message })
@@ -466,6 +466,9 @@ test("a long wait posts a live status even after a silent tool, without replacin
   assert.equal((await store.getRun(runId))?.status, "running")
   assert.deepEqual(notices, [message])
   await workspace.recover()
+  await workspace.recover()
+  assert.equal((await store.listEvents(sessionId, 0)).filter(event =>
+    event.runId === runId && event.kind === "conversation_changed" && event.payload.mirrored).length, 1)
   emit({ type: "delta", text: "Done." })
   emit({ type: "message", text: "Done." })
   emit({ type: "complete", text: "Done." })
