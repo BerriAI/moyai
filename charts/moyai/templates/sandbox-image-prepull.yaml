@@ -12,6 +12,16 @@ metadata:
     {{- include "moyai.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-image-prepull
 spec:
+  {{- $strategy := $prepull.updateStrategy | default dict }}
+  {{- $strategyType := $strategy.type | default "RollingUpdate" }}
+  updateStrategy:
+    type: {{ $strategyType }}
+    {{- if eq $strategyType "RollingUpdate" }}
+    {{- with $strategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" . | nindent 6 }}

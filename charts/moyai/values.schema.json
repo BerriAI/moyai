@@ -1,6 +1,27 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
+  "definitions": {
+    "daemonSetUpdateStrategy": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["RollingUpdate", "OnDelete"] },
+        "rollingUpdate": {
+          "type": "object",
+          "properties": {
+            "maxUnavailable": { "$ref": "#/definitions/nonNegativeIntOrPercent" },
+            "maxSurge": { "$ref": "#/definitions/nonNegativeIntOrPercent" }
+          }
+        }
+      }
+    },
+    "nonNegativeIntOrPercent": {
+      "anyOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "pattern": "^[0-9]+%$" }
+      ]
+    }
+  },
   "properties": {
     "a2a": {
       "type": "object",
@@ -47,7 +68,8 @@
     "sandboxImagePrepull": {
       "type": "object",
       "properties": {
-        "pauseImage": { "type": "string" }
+        "pauseImage": { "type": "string" },
+        "updateStrategy": { "$ref": "#/definitions/daemonSetUpdateStrategy" }
       }
     },
     "testServices": {
