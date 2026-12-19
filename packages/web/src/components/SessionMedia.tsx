@@ -65,6 +65,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
         </section>}
         {media.length > 0 && <section aria-label="Screenshots and recordings">
           <h2>Screenshots and recordings</h2>
+          <p className="management-muted">Download anything you want to keep before pausing this session.</p>
           <ul className="session-media-list">
             {media.slice().reverse().map(item => {
               const src = mediaUrl(session.id, item)
