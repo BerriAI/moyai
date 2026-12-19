@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHash } from "node:crypto"
+import { createHash, generateKeyPairSync } from "node:crypto"
 import { Readable } from "node:stream"
 import test from "node:test"
 import { DEFAULT_BLUEPRINTS, DEFAULT_CHECKPOINT_MAX_BYTES, DEFAULT_SANDBOX_IDLE_TIMEOUT_SECONDS } from "@moyai/shared"
@@ -25,7 +25,11 @@ const stubSandboxes: SandboxProvider = {
 }
 
 test("RuntimeSettings persists overrides across instances and resets back to defaults", async () => {
-  const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+  const runnerKeys = generateKeyPairSync("ed25519")
+  const config = loadConfig({
+    MOYAI_AUTH_MODE: "dev",
+    MOYAI_RUNNER_BIND_PRIVATE_KEY: runnerKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+  })
   const store = new MemoryStore()
   const settings = new RuntimeSettings(config, store)
 
@@ -69,9 +73,14 @@ test("RuntimeSettings persists overrides across instances and resets back to def
   assert.deepEqual(bp.effective.prepareCommands, ["npm ci"])
 
   const reloaded = new RuntimeSettings(config, store)
+  let notified = 0
+  reloaded.onChange(() => { notified++ })
   const effective = await reloaded.load()
+  assert.equal(notified, 1)
   assert.equal(effective.sandboxIdleTimeoutSeconds, 420)
   assert.equal(effective.blueprints.get("portable-default")?.cpuLimit, "4")
+  // Public Blueprint catalog does not expose admin prepareCommands.
+  assert.deepEqual(effective.blueprints.get("portable-default")?.prepareCommands, [])
   assert.deepEqual(effective.blueprintPrepareCommands["portable-default"], ["npm ci"])
   assert.equal(effective.blueprintIdleTimeouts["portable-default"], 0)
 
@@ -90,6 +99,10 @@ test("RuntimeSettings rejects invalid warm pool bounds, CPU requests above limit
   await assert.rejects(() => settings.save({ blueprints: { "portable-default": { cpu: "1", cpuRequest: "2" } } }), RuntimeSettingsError)
   await assert.rejects(() => settings.save({ blueprints: { "portable-default": { memory: "not-a-qty" } } }), RuntimeSettingsError)
   await assert.rejects(() => settings.save({ checkpointMaxBytes: DEFAULT_CHECKPOINT_MAX_BYTES + 1 }), RuntimeSettingsError)
+  await assert.rejects(
+    () => settings.save({ blueprints: { "portable-default": { prepareCommands: ["npm ci"] } } }),
+    RuntimeSettingsError,
+  )
 })
 
 test("PostgresCheckpointStore applies live checkpointMaxBytes changes", async () => {
