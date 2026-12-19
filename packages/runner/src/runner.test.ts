@@ -1404,7 +1404,7 @@ setInterval(() => {}, 1000)
     assert.equal(afterFinish.statusCode, 409)
     assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
     assert.deepEqual([stale.json().reason, ...checkoutReasons, afterInterrupt.json().reason, afterFinish.json().reason],
-      ["stale_writer", "checkout_changed", "checkout_changed", "run_inactive", "run_inactive"])
+      ["stale_writer", "checkout_origin", "checkout_origin", "run_inactive", "run_inactive"])
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {

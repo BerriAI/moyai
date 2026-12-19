@@ -68,7 +68,7 @@ export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward",
+  "checkout_changed", "checkout_path", "checkout_origin", "checkout_branch", "checkout_head", "non_fast_forward",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
 
