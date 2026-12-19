@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -9,6 +9,7 @@ import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeade
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
@@ -26,13 +27,17 @@ const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
+  profiles?: SessionProfiles
+  profileError: string
+  onProfilesChange: (profiles: SessionProfiles) => void
+  onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
@@ -64,7 +69,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
-      ["profile", "Profile", UserRound], ["secrets", "Secrets", KeyRound],
+      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
@@ -88,6 +93,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "secrets" && <PersonalSecrets />}
+        {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
+          onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />

@@ -196,22 +196,23 @@ export class LiteLLMGateway {
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
+    const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
     if (mcp === "task") {
-      gatewayMcpToken = login.seal("run-mcp", { ...access, task: true, teamId: user.teamId })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, task: true, teamId: user.teamId })
     } else if (interactive) {
-      gatewayMcpToken = login.seal("run-mcp", access)
+      gatewayMcpToken = login.seal("run-mcp", runAccess)
     } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
-      gatewayMcpToken = login.seal("run-mcp", { ...access, connectorId: mcp.connectorId })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, connectorId: mcp.connectorId })
     }
     const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
-      gatewayApiKey: login.seal("run", { ...access, runRevision }),
+      gatewayApiKey: login.seal("run", runAccess),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
-        ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
+        ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
       skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
       teamId: user.teamId,

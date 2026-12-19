@@ -84,3 +84,48 @@ export function createSessionRecovery(cooldownMs = REDIRECT_COOLDOWN_MS) {
   }
   return { recover, reset: clearCooldown, dispose }
 }
+
+/**
+ * Guards initial session loads against aborted navigations (e.g. leaving the tab for an API URL
+ * while `/api/auth/config` or `/api/me` is in flight) and overlapping retries so stale completions
+ * never freeze the page on the error screen in bfcache.
+ */
+export function createSessionLoader() {
+  let generation = 0
+  let controller: AbortController | null = null
+  let interrupted = false
+
+  const abort = () => {
+    if (controller !== null) interrupted = true
+    generation += 1
+    controller?.abort()
+    controller = null
+  }
+
+  const run = async (task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>): Promise<void> => {
+    controller?.abort()
+    interrupted = false
+    const next = new AbortController()
+    controller = next
+    const gen = ++generation
+    const isCurrent = () => !next.signal.aborted && gen === generation
+    try {
+      await task(next.signal, isCurrent)
+    } catch (err) {
+      if (!isCurrent()) return
+      throw err
+    } finally {
+      if (controller === next) controller = null
+    }
+  }
+
+  return { run, abort, wasInterrupted: () => interrupted }
+}
+
+export function shouldRetrySessionLoadOnPageShow(
+  persisted: boolean,
+  status: "loading" | "ready" | "login" | "setup" | "error",
+  interrupted = false,
+): boolean {
+  return persisted && (interrupted || status === "error" || status === "loading")
+}

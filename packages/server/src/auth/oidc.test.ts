@@ -1469,9 +1469,13 @@ describe("OIDC recovery during a running turn", () => {
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
     "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
     "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
-    "gateway-gemini-expired",
+    "gateway-gemini-expired", "gateway-mcp-expired", "gateway-mcp-still-expired",
+    "gateway-mcp-no-refresh", "gateway-mcp-invalid-grant", "gateway-mcp-outage",
+    "gateway-mcp-connector-401", "gateway-mcp-replay-connector-401",
+    "mcp-new-login", "mcp-revoked",
   ] as const) {
-    it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
+    const mcp = mode.startsWith("gateway-mcp-") || mode.startsWith("mcp-")
+    it(`keeps the active ${mcp ? "MCP" : "model"} request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
       let now = Date.now()
       let nonce = ""
@@ -1483,9 +1487,10 @@ describe("OIDC recovery during a running turn", () => {
       const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
       const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
       const gatewayExpires = mode.startsWith("gateway-")
+      const gatewayOutage = mode === "gateway-outage" || mode === "gateway-mcp-outage"
       const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
       const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
-      const renewable = ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
+      const renewable = (mcp && mode !== "gateway-mcp-no-refresh") || ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
         "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication
       let signIns = 0
       t.mock.method(Date, "now", () => now)
@@ -1495,9 +1500,9 @@ describe("OIDC recovery during a running turn", () => {
         if (url === `${idpIssuer}/oauth2/token`) {
           if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
             refreshes++
-            if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (mode === "rejected" || mode === "gateway-mcp-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
-            if ((mode === "gateway-outage" || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
+            if ((gatewayOutage || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
             if (mode === "gateway-outage-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (gatewayReauthentication) return Response.json({ access_token: "example-opaque" })
             // Both the optional metadata lookup and model authorization attempt renewal.
@@ -1507,16 +1512,27 @@ describe("OIDC recovery during a running turn", () => {
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
         if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
-        assert.equal(url, gatewayUrl + (gemini ? geminiOperation : "/v1/messages"))
+        assert.equal(url, gatewayUrl + (mcp ? "/mcp" : gemini ? geminiOperation : "/v1/messages"))
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
+        if (requests > 1 && (mode === "gateway-mcp-connector-401" ||
+          (mode === "gateway-mcp-replay-connector-401" && refreshes > 0))) {
+          return Response.json({ detail: "Unauthorized" }, {
+            status: 401, headers: { "www-authenticate": "Bearer" },
+          })
+        }
         if (gatewayExpires && requests > 1 && (
-          !refreshes || mode === "gateway-still-expired" ||
-          (mode === "gateway-outage" && refreshes === 1) ||
+          !refreshes || mode === "gateway-still-expired" || mode === "gateway-mcp-still-expired" ||
+          (gatewayOutage && refreshes === 1) ||
           (gatewayReauthentication && signIns === 1)
         )) {
-          return Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+          return Response.json(mcp ? { detail: "Token Expired" }
+            : { error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+        }
+        if (mcp) {
+          assert.deepEqual(JSON.parse(init?.body as string), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } })
+          return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "done" }] } })
         }
         return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
@@ -1551,7 +1567,7 @@ describe("OIDC recovery during a running turn", () => {
         sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
-      const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      const access = await gateway.runnerAccess(user.id, run.id, "trace", mcp)
       if (mode === "pending-approval") {
         await store.createApproval({
           id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
@@ -1560,13 +1576,72 @@ describe("OIDC recovery during a running turn", () => {
         assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
       }
       const post = () => app.inject({
-        method: "POST", url: "/api/internal/gateway" + (gemini ? geminiOperation : "/v1/messages"),
-        headers: { "x-api-key": access.gatewayApiKey },
-        payload: gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
+        method: "POST", url: "/api/internal/gateway" + (mcp ? "/mcp" : gemini ? geminiOperation : "/v1/messages"),
+        headers: { "x-api-key": mcp ? access.gatewayMcpToken : access.gatewayApiKey },
+        payload: mcp ? { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } }
+          : gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
+      if (mode === "mcp-new-login" || mode === "mcp-revoked") {
+        assert.equal((await post()).statusCode, 200)
+        if (mode === "mcp-revoked") await oidc.revokeGrant(cookie)
+        const signedIn = await signIn(cookie)
+        assert.equal((await oidc.identify(signedIn)).id, user.id)
+        await assert.rejects(oidc.identify(cookie), SignInRequired)
+        const response = await post()
+        if (mode === "mcp-revoked") {
+          assert.equal(response.statusCode, 401)
+          assert.equal(response.json().code, "auth_expired")
+          assert.equal(response.json().retryable, false)
+          assert.equal(requests, 1)
+        } else {
+          assert.equal(response.statusCode, 200, response.body)
+          assert.equal(response.json().result.content[0].text, "done")
+          assert.equal(requests, 2)
+        }
+        return
+      }
       if (gatewayExpires) {
         assert.equal((await post()).statusCode, 200)
         now += 60_000 // Still well before the local JWT renewal time.
+        if (mcp) {
+          const response = await post()
+          if (mode === "gateway-mcp-connector-401" || mode === "gateway-mcp-replay-connector-401") {
+            const replay = mode === "gateway-mcp-replay-connector-401"
+            assert.equal(response.statusCode, 401)
+            assert.equal(response.headers["x-moyai-mcp-error"], undefined)
+            assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+            assert.equal(refreshes, replay ? 1 : 0)
+            assert.equal(requests, replay ? 3 : 2)
+            return
+          }
+          if (mode === "gateway-mcp-outage") {
+            assert.equal(response.statusCode, 503)
+            assert.equal(response.headers["x-moyai-mcp-error"], undefined)
+            assert.equal(response.json().retryable, true)
+            assert.equal(refreshes, 1)
+            assert.equal(requests, 2)
+            const retried = await post()
+            assert.equal(retried.statusCode, 200)
+            assert.equal(retried.json().result.content[0].text, "done")
+            assert.equal(refreshes, 2)
+            assert.equal(requests, 3)
+            return
+          }
+          if (mode === "gateway-mcp-expired") {
+            assert.equal(response.statusCode, 200)
+            assert.equal(response.json().result.content[0].text, "done")
+          } else {
+            assert.equal(response.statusCode, 401)
+            assert.equal(response.headers["x-moyai-mcp-error"], "auth_expired")
+            assert.deepEqual(response.json(), {
+              error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+              code: "auth_expired", retryable: false,
+            })
+          }
+          assert.equal(refreshes, renewable ? 1 : 0)
+          assert.equal(requests, mode === "gateway-mcp-expired" || mode === "gateway-mcp-still-expired" ? 3 : 2)
+          return
+        }
         if (mode === "gateway-outage") {
           const append = store.appendEvent.bind(store)
           t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
