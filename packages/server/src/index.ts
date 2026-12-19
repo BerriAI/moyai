@@ -129,7 +129,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
   const runtimeSettings = new RuntimeSettings(config, store)
-  await runtimeSettings.load()
+  await runtimeSettings.load().catch(err => {
+    console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
+  })
   await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {

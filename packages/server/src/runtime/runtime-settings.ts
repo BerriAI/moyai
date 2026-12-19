@@ -154,26 +154,50 @@ function resolveBlueprint(
   const idleTimeoutSeconds = override?.idleTimeoutSeconds
     ?? config.blueprintIdleTimeouts?.[base.id]
     ?? base.idleTimeoutSeconds
-  const prepareCommands = override?.prepareCommands
-    ?? config.blueprintPrepareCommands?.[base.id]
-    ?? base.prepareCommands
   return {
     ...base,
     cpuLimit: cpu,
     cpuRequest,
     memoryLimit: memory,
     idleTimeoutSeconds,
-    prepareCommands,
+    // Keep admin prepareCommands out of the public Blueprint catalog returned
+    // by /api/blueprints; SessionOrchestrator reads effective.blueprintPrepareCommands.
+    prepareCommands: base.prepareCommands,
   }
+}
+
+function effectiveSignature(effective: EffectiveRuntimeSettings): string {
+  return JSON.stringify({
+    sandboxIdleTimeoutSeconds: effective.sandboxIdleTimeoutSeconds,
+    releaseTaskSandboxesAfterTurn: effective.releaseTaskSandboxesAfterTurn,
+    openSandboxWarmPoolMin: effective.openSandboxWarmPoolMin,
+    openSandboxWarmPoolMax: effective.openSandboxWarmPoolMax,
+    openSandboxWarmPoolMaxConcurrentCreates: effective.openSandboxWarmPoolMaxConcurrentCreates,
+    openSandboxWarmPoolOverflow: effective.openSandboxWarmPoolOverflow,
+    openSandboxReadyTimeoutSeconds: effective.openSandboxReadyTimeoutSeconds,
+    checkpointMaxBytes: effective.checkpointMaxBytes,
+    blueprintIdleTimeouts: effective.blueprintIdleTimeouts,
+    blueprintPrepareCommands: effective.blueprintPrepareCommands,
+    blueprints: [...effective.blueprints.values()].map(bp => ({
+      id: bp.id,
+      cpuLimit: bp.cpuLimit,
+      cpuRequest: bp.cpuRequest ?? null,
+      memoryLimit: bp.memoryLimit,
+      idleTimeoutSeconds: bp.idleTimeoutSeconds,
+    })),
+  })
 }
 
 export class RuntimeSettings {
   private cached?: { result: Promise<{ stored: StoredRuntimeSettings; updatedAt: string | null }>; until: number }
   private latest: EffectiveRuntimeSettings
+  private latestSignature: string
+  private version = 0
   private readonly listeners = new Set<(effective: EffectiveRuntimeSettings) => void>()
 
   constructor(private readonly config: AppConfig, private readonly store: Store) {
     this.latest = this.compute({})
+    this.latestSignature = effectiveSignature(this.latest)
   }
 
   onChange(listener: (effective: EffectiveRuntimeSettings) => void): () => void {
@@ -186,22 +210,40 @@ export class RuntimeSettings {
   }
 
   snapshot(): EffectiveRuntimeSettings {
+    if (!this.cached || this.cached.until <= Date.now()) {
+      void this.current().catch(() => {})
+    }
+    return this.latest
+  }
+
+  private apply(effective: EffectiveRuntimeSettings, notifyAlways = false): EffectiveRuntimeSettings {
+    const sig = effectiveSignature(effective)
+    const changed = sig !== this.latestSignature
+    this.latest = effective
+    this.latestSignature = sig
+    if (changed || notifyAlways) {
+      for (const listener of this.listeners) listener(this.latest)
+    }
     return this.latest
   }
 
   async current({ fresh = false } = {}): Promise<EffectiveRuntimeSettings> {
+    const readVersion = this.version
     const { stored } = await this.readRow(fresh)
-    this.latest = this.compute(stored)
-    return this.latest
+    const effective = this.compute(stored)
+    if (readVersion !== this.version) return this.latest
+    return this.apply(effective)
   }
 
   async view(): Promise<RuntimeSettingsView> {
+    const readVersion = this.version
     const { stored, updatedAt } = await this.readRow(true)
     const effective = this.compute(stored)
-    this.latest = effective
+    if (readVersion === this.version) this.apply(effective)
     const blueprints: BlueprintSettingsView[] = DEFAULT_BLUEPRINTS.map(base => {
       const override = stored.blueprints?.[base.id]
       const resolved = effective.blueprints.get(base.id)!
+      const effectivePrepare = effective.blueprintPrepareCommands[base.id] ?? base.prepareCommands
       return {
         id: base.id,
         name: base.name,
@@ -225,7 +267,7 @@ export class RuntimeSettings {
           cpuRequest: resolved.cpuRequest ?? null,
           memory: resolved.memoryLimit,
           idleTimeoutSeconds: resolved.idleTimeoutSeconds,
-          prepareCommands: [...resolved.prepareCommands],
+          prepareCommands: [...effectivePrepare],
         },
       }
     })
@@ -249,6 +291,7 @@ export class RuntimeSettings {
       throw new RuntimeSettingsError(parsed.error.issues[0]?.message ?? "Invalid runtime settings.")
     }
     const input = parsed.data
+    let savedEffective: EffectiveRuntimeSettings | undefined
     await this.store.withDirectoryLock(async tx => {
       const previous = this.parseStored((await tx.getSetting(RUNTIME_SETTINGS_KEY))?.value)
       const next: StoredRuntimeSettings = {
@@ -311,24 +354,33 @@ export class RuntimeSettings {
       const effective = this.compute(next)
       this.validateEffective(effective, next)
       await tx.putSetting(RUNTIME_SETTINGS_KEY, cleanStored(next))
+      savedEffective = effective
     })
+    this.version++
     this.cached = undefined
-    const view = await this.view()
-    for (const listener of this.listeners) listener(this.latest)
-    return view
+    if (savedEffective) this.apply(savedEffective, true)
+    return this.view()
   }
 
   async reset(): Promise<RuntimeSettingsView> {
-    await this.store.putSetting(RUNTIME_SETTINGS_KEY, null)
+    await this.store.withDirectoryLock(async tx => {
+      await tx.putSetting(RUNTIME_SETTINGS_KEY, null)
+    })
+    this.version++
     this.cached = undefined
-    const view = await this.view()
-    for (const listener of this.listeners) listener(this.latest)
-    return view
+    this.apply(this.compute({}), true)
+    return this.view()
   }
 
   private validateEffective(effective: EffectiveRuntimeSettings, stored: StoredRuntimeSettings): void {
     if (effective.openSandboxWarmPoolMin > effective.openSandboxWarmPoolMax) {
       throw new RuntimeSettingsError("Warm pool maximum must be at least its minimum.")
+    }
+    const hasPrepareCommands = Object.values(effective.blueprintPrepareCommands).some(cmds => cmds.length > 0)
+    if (hasPrepareCommands && !this.config.runnerBindPrivateKey) {
+      throw new RuntimeSettingsError(
+        "Blueprint prepare commands require MOYAI_RUNNER_BIND_PRIVATE_KEY to be configured on the server.",
+      )
     }
     for (const base of DEFAULT_BLUEPRINTS) {
       const override = stored.blueprints?.[base.id]

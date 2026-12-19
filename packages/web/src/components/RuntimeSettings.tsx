@@ -56,6 +56,11 @@ function RuntimeSettingsForm({ settings, saved, onEdit, onChange }: {
   onEdit: () => void
   onChange: (next: RuntimeSettingsView, message: string) => void
 }) {
+  const initialCheckpointMiB = String(Math.max(1, Math.round(settings.checkpointMaxBytes / BYTES_PER_MIB)))
+  const initialBlueprints = React.useMemo(
+    () => Object.fromEntries(settings.blueprints.map(bp => [bp.id, blueprintDraftFrom(bp)])),
+    [settings],
+  )
   const [sandboxIdleTimeoutSeconds, setSandboxIdleTimeoutSeconds] = React.useState(String(settings.sandboxIdleTimeoutSeconds))
   const [releaseTaskSandboxesAfterTurn, setReleaseTaskSandboxesAfterTurn] = React.useState(settings.releaseTaskSandboxesAfterTurn)
   const [warmPoolMin, setWarmPoolMin] = React.useState(String(settings.openSandboxWarmPoolMin))
@@ -63,10 +68,8 @@ function RuntimeSettingsForm({ settings, saved, onEdit, onChange }: {
   const [warmPoolMaxConcurrentCreates, setWarmPoolMaxConcurrentCreates] = React.useState(String(settings.openSandboxWarmPoolMaxConcurrentCreates))
   const [warmPoolOverflow, setWarmPoolOverflow] = React.useState<WarmPoolOverflow>(settings.openSandboxWarmPoolOverflow)
   const [readyTimeoutSeconds, setReadyTimeoutSeconds] = React.useState(String(settings.openSandboxReadyTimeoutSeconds))
-  const [checkpointMaxMiB, setCheckpointMaxMiB] = React.useState(String(Math.round(settings.checkpointMaxBytes / BYTES_PER_MIB)))
-  const [blueprints, setBlueprints] = React.useState<Record<string, BlueprintDraft>>(() =>
-    Object.fromEntries(settings.blueprints.map(bp => [bp.id, blueprintDraftFrom(bp)])),
-  )
+  const [checkpointMaxMiB, setCheckpointMaxMiB] = React.useState(initialCheckpointMiB)
+  const [blueprints, setBlueprints] = React.useState<Record<string, BlueprintDraft>>(initialBlueprints)
   const [busy, setBusy] = React.useState(false)
   const [formError, setFormError] = React.useState("")
 
@@ -93,31 +96,52 @@ function RuntimeSettingsForm({ settings, saved, onEdit, onChange }: {
       const blueprintPayload: Record<string, BlueprintOverrideInput> = {}
       for (const bp of settings.blueprints) {
         const draft = blueprints[bp.id]
-        if (!draft) continue
-        const commands = draft.prepareCommandsText
-          .split("\n")
-          .map(line => line.trim())
-          .filter(Boolean)
-        blueprintPayload[bp.id] = {
-          cpu: draft.cpu.trim() || null,
-          cpuRequest: draft.cpuRequest.trim() || null,
-          memory: draft.memory.trim() || null,
-          idleTimeoutSeconds: draft.idleTimeoutSeconds.trim() === ""
+        const initial = initialBlueprints[bp.id]
+        if (!draft || !initial) continue
+        const patch: BlueprintOverrideInput = {}
+        if (draft.cpu.trim() !== initial.cpu.trim()) patch.cpu = draft.cpu.trim() || null
+        if (draft.cpuRequest.trim() !== initial.cpuRequest.trim()) patch.cpuRequest = draft.cpuRequest.trim() || null
+        if (draft.memory.trim() !== initial.memory.trim()) patch.memory = draft.memory.trim() || null
+        if (draft.idleTimeoutSeconds.trim() !== initial.idleTimeoutSeconds.trim()) {
+          patch.idleTimeoutSeconds = draft.idleTimeoutSeconds.trim() === ""
             ? null
-            : parseInteger(`${bp.name} idle timeout`, draft.idleTimeoutSeconds, 0),
-          prepareCommands: commands,
+            : parseInteger(`${bp.name} idle timeout`, draft.idleTimeoutSeconds, 0)
         }
+        if (draft.prepareCommandsText !== initial.prepareCommandsText) {
+          patch.prepareCommands = draft.prepareCommandsText
+            .split("\n")
+            .map(line => line.trim())
+            .filter(Boolean)
+        }
+        if (Object.keys(patch).length) blueprintPayload[bp.id] = patch
       }
-      const input: RuntimeSettingsInput = {
-        sandboxIdleTimeoutSeconds: parseInteger("Sandbox idle timeout", sandboxIdleTimeoutSeconds, 1),
-        releaseTaskSandboxesAfterTurn,
-        openSandboxWarmPoolMin: parseInteger("Warm pool min", warmPoolMin, 0),
-        openSandboxWarmPoolMax: parseInteger("Warm pool max", warmPoolMax, 0),
-        openSandboxWarmPoolMaxConcurrentCreates: parseInteger("Max concurrent creates", warmPoolMaxConcurrentCreates, 1),
-        openSandboxWarmPoolOverflow: warmPoolOverflow,
-        openSandboxReadyTimeoutSeconds: parseInteger("Sandbox ready timeout", readyTimeoutSeconds, 1),
-        checkpointMaxBytes: parseInteger("Checkpoint size limit (MiB)", checkpointMaxMiB, 1, 1024) * BYTES_PER_MIB,
-        blueprints: blueprintPayload,
+      const input: RuntimeSettingsInput = {}
+      if (sandboxIdleTimeoutSeconds.trim() !== String(settings.sandboxIdleTimeoutSeconds)) {
+        input.sandboxIdleTimeoutSeconds = parseInteger("Sandbox idle timeout", sandboxIdleTimeoutSeconds, 1)
+      }
+      if (releaseTaskSandboxesAfterTurn !== settings.releaseTaskSandboxesAfterTurn) {
+        input.releaseTaskSandboxesAfterTurn = releaseTaskSandboxesAfterTurn
+      }
+      if (warmPoolMin.trim() !== String(settings.openSandboxWarmPoolMin)) {
+        input.openSandboxWarmPoolMin = parseInteger("Warm pool min", warmPoolMin, 0)
+      }
+      if (warmPoolMax.trim() !== String(settings.openSandboxWarmPoolMax)) {
+        input.openSandboxWarmPoolMax = parseInteger("Warm pool max", warmPoolMax, 0)
+      }
+      if (warmPoolMaxConcurrentCreates.trim() !== String(settings.openSandboxWarmPoolMaxConcurrentCreates)) {
+        input.openSandboxWarmPoolMaxConcurrentCreates = parseInteger("Max concurrent creates", warmPoolMaxConcurrentCreates, 1)
+      }
+      if (warmPoolOverflow !== settings.openSandboxWarmPoolOverflow) {
+        input.openSandboxWarmPoolOverflow = warmPoolOverflow
+      }
+      if (readyTimeoutSeconds.trim() !== String(settings.openSandboxReadyTimeoutSeconds)) {
+        input.openSandboxReadyTimeoutSeconds = parseInteger("Sandbox ready timeout", readyTimeoutSeconds, 1)
+      }
+      if (checkpointMaxMiB.trim() !== initialCheckpointMiB) {
+        input.checkpointMaxBytes = parseInteger("Checkpoint size limit (MiB)", checkpointMaxMiB, 1, 1024) * BYTES_PER_MIB
+      }
+      if (Object.keys(blueprintPayload).length) {
+        input.blueprints = blueprintPayload
       }
       const next = await api.saveRuntimeSettings(input)
       onChange(next, "Runtime settings saved.")
