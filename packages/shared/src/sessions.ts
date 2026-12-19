@@ -121,6 +121,7 @@ export const SessionEventKindSchema = z.enum([
   "approval_expired",
   "sandbox_allocated",
   "sandbox_checkpointed",
+  "sandbox_checkpoint_failed",
   "sandbox_released",
   "sandbox_resumed",
   "harness_switched",

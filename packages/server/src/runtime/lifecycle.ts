@@ -3272,6 +3272,13 @@ export class SessionOrchestrator {
         !(error instanceof SandboxNotReady || error instanceof SessionBusy))) {
         await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
       }
+      if (!(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
+        let host = "unknown"
+        try { host = new URL(s.sandboxEndpoint).host || host } catch {}
+        const errorClass = error?.constructor?.name ?? "Error"
+        console.warn(`Idle sandbox checkpoint failed: sessionId=${s.id} sandboxId=${s.sandboxId} host=${host} errorClass=${errorClass}`)
+        await this.emitEvent(s.id, null, "sandbox_checkpoint_failed", { sandboxId: s.sandboxId, host, errorClass }).catch(() => {})
+      }
       return false
     }
   }
