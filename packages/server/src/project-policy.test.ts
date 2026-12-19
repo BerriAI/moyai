@@ -44,7 +44,7 @@ describe("project policy", () => {
 
   it("applies the policy of the team a project is attached to, whoever the caller is", async () => {
     const store = new MemoryStore()
-    const folder = await store.saveFolder("user-1", "Bank Leumi", undefined, "team-beta")
+    const folder = await store.saveFolder("user-1", "Software Factory", undefined, "team-beta")
     assert.ok(folder)
     await store.setAgentPolicies("team", "team-beta", "harness", ["codex"])
     // A caller from another team (or with none) still gets the project team's locks.

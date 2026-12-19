@@ -93,7 +93,7 @@ describe("governance routes", () => {
     t.after(() => store.deleteSession(allowed.json().session.id))
 
     // A project policy locks sessions created in that project without touching the rest of the team.
-    const project = (await call("POST", "/api/session-folders", member, { name: "Bank Leumi", teamId: "team-alpha" })).json().folder
+    const project = (await call("POST", "/api/session-folders", member, { name: "Software Factory", teamId: "team-alpha" })).json().folder
     assert.equal(project.teamId, "team-alpha")
     await call("PUT", "/api/admin/governance/policies", admin,
       { scopeType: "project", scopeId: project.id, kind: "sandbox_image", disabledSubjectIds: ["portable-default"] })
