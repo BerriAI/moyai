@@ -537,6 +537,7 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
+      if (String(url).includes("/skill-hub/skills")) return Response.json({ skills: [], next_offset: null })
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn: RunnerTurnRequest = JSON.parse(String(init.body))
       await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
@@ -562,7 +563,6 @@ describe("delegated LiteLLM sign-in", () => {
       if (!interactive) {
         assert.equal(turn.gatewayScriptToken, undefined)
         assert.equal(turn.gatewayImageToken, undefined)
-        assert.equal(turn.skills, undefined)
         assert.equal(turn.computerKey, undefined)
         assert.equal(turn.sessionLookup, undefined)
       }
@@ -577,21 +577,31 @@ describe("delegated LiteLLM sign-in", () => {
       headers: { authorization: `Bearer ${turn.gatewayMcpToken}` },
       payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name } },
     })
+    const searchSkills = (turn: RunnerTurnRequest) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/skills",
+      headers: { authorization: `Bearer ${turn.skills?.token}` },
+      payload: { action: "search", query: "", offset: 0 },
+    })
     const { bot } = await post("/api/bots", { name: "Reader", mcpAccess: [{ serverId: "files", tools: ["files-read"] }] })
-    return { app, store, orchestrator, scheduler, creator, userId, post, task, automate, call, bot }
+    return { app, store, orchestrator, scheduler, creator, userId, post, task, automate, call, searchSkills, bot }
   }
 
   it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
-    const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
+    const { store, orchestrator, userId, post, task, automate, call, searchSkills, bot } = await taskMcpFixture(t)
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
     assert.equal((await call(defaultTurn, "files-read")).statusCode, 200)
+    assert.ok(defaultTurn.skills?.token)
+    assert.deepEqual(defaultTurn.skills.selected, [])
+    assert.notEqual(defaultTurn.skills.token, defaultTurn.gatewayMcpToken)
+    assert.equal((await searchSkills(defaultTurn)).statusCode, 200)
     const scheduled = await automate(bot.id)
     const parent = await orchestrator.createSession({ userId })
     const { session } = await post(`/api/bots/${bot.id}/delegate`, {
       parentSessionId: parent.id, prompt: "@Files Read", mentions: [{ kind: "connector", name: "Files", start: 0 }],
     })
     const delegated = await task(session.id)
+    assert.equal(delegated.skills, undefined)
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
@@ -636,7 +646,7 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("withholds automation MCP when its creator is removed or disabled", async t => {
-    const { store, orchestrator, creator, automate, call, task } = await taskMcpFixture(t)
+    const { store, orchestrator, creator, automate, call, searchSkills, task } = await taskMcpFixture(t)
     const before = await automate()
     const auto = (await store.listAutomations())[0]
     assert.ok(auto)
@@ -647,6 +657,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(started.run.initiatorSource, "automation")
       const turn = await task(started.session.id)
       assert.equal(turn.gatewayMcpToken, undefined)
+      assert.equal(turn.skills, undefined)
       return turn
     }
     const finish = async (turn: Awaited<ReturnType<typeof task>>) => {
@@ -658,6 +669,7 @@ describe("delegated LiteLLM sign-in", () => {
     }
     await store.updateUser(directoryId(creator), { disabled: true })
     assert.equal((await call(before, "files-read")).statusCode, 403)
+    assert.equal((await searchSkills(before)).statusCode, 403)
     await finish(before)
     await finish(await next())
     await store.deleteUser(directoryId(creator))
@@ -693,6 +705,17 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
+  it("preloads the automation's selected skills on its task turn", async t => {
+    const { post, task } = await taskMcpFixture(t)
+    const { automation } = await post("/api/automations", {
+      name: "Skilled review", prompt: "Read", cronExpression: "0 9 * * *", skills: ["code-review"],
+    })
+    assert.deepEqual(automation.skills, ["code-review"])
+    const turn = await task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
+    assert.ok(turn.skills?.token)
+    assert.deepEqual(turn.skills.selected, ["code-review"])
+  })
+
   it("does not grant personal credentials to a PR-review wake addressed to the session owner", async t => {
     const { store, orchestrator, creator, task } = await taskMcpFixture(t)
     const session = await orchestrator.createSession({ userId: creator.id })
@@ -712,9 +735,10 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
-    const { store, orchestrator, task, automate, call, bot } = await taskMcpFixture(t)
+    const { store, orchestrator, task, automate, call, searchSkills, bot } = await taskMcpFixture(t)
     const initial = await automate(bot.id)
     assert.ok(initial.gatewayMcpToken)
+    assert.ok(initial.skills?.token)
     assert.equal((await call(initial, "files-read")).statusCode, 200)
     const session = await store.getSession(initial.sessionId)
     const run = await store.getRun(initial.runId)
@@ -733,7 +757,9 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await store.getRun(resumed.runId))?.status, "running")
     assert.equal(resumed.gatewayMcpToken, undefined)
     assert.equal(resumed.gatewayMcpScope, undefined)
+    assert.equal(resumed.skills, undefined)
     assert.equal((await call(initial, "files-read")).statusCode, 403)
+    assert.equal((await searchSkills(initial)).statusCode, 403)
   })
 
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {

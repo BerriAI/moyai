@@ -200,7 +200,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if (access.service && inlineMcp) return refuseInactive("service_inline_mcp")
         if (automation && !access.service &&
-          (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
+          ((!mcp && path !== skillsPath) || !access.task ||
+            (await automationMcpCreator(store, run, session))?.creator.teamId !== access.teamId || access.teamId === undefined)) {
           return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {

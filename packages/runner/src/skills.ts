@@ -158,8 +158,9 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
       const endpoint = mcp.begin(signal, () => skillsMcp(turn))
       const selected = []
       for (const skill of remote?.selected ?? []) {
+        const name = typeof skill === "string" ? skill : skill.name
         try { selected.push(await turn.load(skill)) }
-        catch { throw new Error(`Couldn’t load /${skill.name}. Select it again or send without it.`) }
+        catch { throw new Error(`Couldn’t load /${name}. Select it again or send without it.`) }
       }
       return {
         prompt: selected.length ? `${selected.join("\n\n")}\n\nUser request:\n${req.prompt}` : req.prompt,

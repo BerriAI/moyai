@@ -11,8 +11,10 @@ export const SkillRefSchema = z.object({
   digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 })
 export type SkillRef = z.infer<typeof SkillRefSchema>
-export const SkillSelection = z.array(SkillRefSchema).refine(
-  skills => new Set(skills.map(skill => skill.name)).size === skills.length,
+// Interactive turns pin the exact revision the user chose; automation turns
+// carry bare names that resolve to the owner's current revision at load time.
+export const SkillSelection = z.array(z.union([SkillName, SkillRefSchema])).refine(
+  skills => new Set(skills.map(skill => typeof skill === "string" ? skill : skill.name)).size === skills.length,
   "Select each skill once.",
 )
 
