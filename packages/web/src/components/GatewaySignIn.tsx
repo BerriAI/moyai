@@ -8,7 +8,7 @@ import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
-import { createSessionRecovery, straightToSso } from "../sessionRecovery"
+import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -60,6 +60,10 @@ export function GatewaySignIn({ children }: {
   locationRef.current = routerLocation
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
+  const statusRef = React.useRef(status)
+  statusRef.current = status
+  const loaderRef = React.useRef<ReturnType<typeof createSessionLoader> | null>(null)
+  if (!loaderRef.current) loaderRef.current = createSessionLoader()
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
@@ -68,42 +72,67 @@ export function GatewaySignIn({ children }: {
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
 
   const load = React.useCallback(async () => {
-    const config = await api.authConfig()
-    setOptions(config)
-    const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
-    const response = await fetch("/api/me").catch(() => null)
-    if (signedIn && response?.status === 401) {
-      if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
-      if (straightToSso(config, location.search)) {
-        try {
-          saveCurrentRoute()
-          return location.replace((await api.startOidcLogin()).url)
-        } catch (err) {
-          setError(errorMessage(err))
+    await loaderRef.current!.run(async (signal, isCurrent) => {
+      const config = await api.authConfig(signal)
+      if (!isCurrent()) return
+      setOptions(config)
+      const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
+      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      if (!isCurrent()) return
+      if (signedIn && response?.status === 401) {
+        if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
+        if (straightToSso(config, location.search)) {
+          try {
+            saveCurrentRoute()
+            const { url } = await api.startOidcLogin(signal)
+            if (!isCurrent()) return
+            return location.replace(url)
+          } catch (err) {
+            if (!isCurrent()) return
+            setError(errorMessage(err))
+          }
         }
+        return setStatus("login")
       }
-      return setStatus("login")
-    }
-    if (signedIn && !response?.ok) throw new Error()
-    if (response?.ok) {
-      const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
-      setAccount({
-        ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
-        gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
-        canSignOut: config.mode === "accounts" || config.mode === "litellm",
-      })
-    }
-    if (config.setupRequired && claimsSetup(config.mode)) {
-      setStatus("setup")
-      return
-    }
-    const pendingRoute = consumePendingRoute(locationRef.current.pathname)
-    if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
-    setStatus("ready")
+      if (signedIn && !response?.ok) throw new Error()
+      if (response?.ok) {
+        const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        if (!isCurrent()) return
+        setAccount({
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
+          canSignOut: config.mode === "accounts" || config.mode === "litellm",
+        })
+      }
+      if (config.setupRequired && claimsSetup(config.mode)) {
+        setStatus("setup")
+        return
+      }
+      const pendingRoute = consumePendingRoute(locationRef.current.pathname)
+      if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
+      setStatus("ready")
+    })
   }, [routerNavigate])
 
   React.useEffect(() => {
-    void load().catch(() => setStatus("error"))
+    const loader = loaderRef.current!
+    const runLoad = () => {
+      void load().catch(() => setStatus("error"))
+    }
+    runLoad()
+    const onPageHide = () => loader.abort()
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
+      setStatus("loading")
+      runLoad()
+    }
+    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("pageshow", onPageShow)
+    return () => {
+      loader.abort()
+      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("pageshow", onPageShow)
+    }
   }, [load])
 
   React.useEffect(() => {
