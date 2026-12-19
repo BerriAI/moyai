@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
+import { AutomationSchema, BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -1789,6 +1789,72 @@ describe("@moyai/server end-to-end lifecycle", () => {
       gatewayServer.close()
       await rm(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  it("correlates webhook deliveries for one entity into a single automation session", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
+    })
+    t.after(() => server.close())
+    // Complete each admitted run through the real finalization path without a sandbox.
+    const internals = server.orchestrator as unknown as {
+      executeRun(run: unknown, actor: unknown): Promise<void>
+      finishRun(store: Store, run: unknown, status: string, text: string): Promise<unknown>
+    }
+    internals.executeRun = async run => { await internals.finishRun(server.store, run, "completed", "Triage recorded") }
+    const createdAt = new Date().toISOString()
+    await server.store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-correlated", name: "Issue triage", ownerId: "user-dev", triggerType: "webhook",
+      webhookProvider: "webhook", triggerFilter: { correlationField: "issue.key" },
+      prompt: "Triage the issue", createdAt, updatedAt: createdAt,
+    }))
+    const deliver = async (id: string, payload: Record<string, unknown>) => {
+      const res = await server.app.inject({ method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": id }, payload })
+      assert.equal(res.statusCode, 200)
+      return res.json() as { triggeredSessions: string[] }
+    }
+    const settle = async (sessionId: string) => {
+      for (let i = 0; i < 200; i++) {
+        const runs = await server.store.listRuns(sessionId)
+        if (runs.length && runs.every(run => run.finishedAt) && (await server.store.getSession(sessionId))?.status === "idle") return runs
+        await delay(50)
+      }
+      return assert.fail("Correlated automation runs did not finish")
+    }
+
+    // The first delivery for ISSUE-7 starts a fresh session.
+    const first = await deliver("corr-d1", { issue: { key: "ISSUE-7" }, action: "created" })
+    assert.equal(first.triggeredSessions.length, 1)
+    const sessionId = first.triggeredSessions[0]
+    await settle(sessionId)
+
+    // A later delivery for the same entity continues that session as a follow-up turn.
+    const second = await deliver("corr-d2", { issue: { key: "ISSUE-7" }, action: "updated" })
+    assert.deepEqual(second.triggeredSessions, [sessionId])
+    assert.equal((await settle(sessionId)).length, 2)
+    const automation = await server.store.getAutomation("auto-correlated")
+    assert.equal(automation?.lastRunStatus, "succeeded")
+    assert.equal(automation?.lastRunSessionId, sessionId)
+
+    // An identical payload redelivered under a new webhook id deduplicates instead of enqueuing a turn.
+    const replay = await deliver("corr-d3", { issue: { key: "ISSUE-7" }, action: "updated" })
+    assert.deepEqual(replay.triggeredSessions, [sessionId])
+    assert.equal((await server.store.listRuns(sessionId)).length, 2)
+
+    // A different entity gets its own session.
+    const other = await deliver("corr-d4", { issue: { key: "OTHER-1" }, action: "created" })
+    assert.equal(other.triggeredSessions.length, 1)
+    assert.notEqual(other.triggeredSessions[0], sessionId)
+    await settle(other.triggeredSessions[0])
+
+    // While the entity's session has an unfinished run, a correlated delivery is
+    // refused by the usual SessionBusy rule rather than queued.
+    const template = (await server.store.listRuns(sessionId))[0]
+    await server.store.createRun({ ...template, id: "corr-busy-run", operationKey: "corr-busy", status: "queued", finishedAt: null, error: null })
+    const busy = await deliver("corr-d5", { issue: { key: "ISSUE-7" }, action: "closed" })
+    assert.deepEqual(busy.triggeredSessions, [])
+    assert.equal((await server.store.listRuns(sessionId)).length, 3)
+    assert.match((await server.store.getAutomation("auto-correlated"))?.lastRunError ?? "", /busy/i)
   })
 
   it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
