@@ -211,6 +211,13 @@ export const appSettingsTable = pgTable("app_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
+export const sandboxPluginsTable = pgTable("sandbox_plugins", {
+  id: text("id").primaryKey(),
+  plugin: jsonb("plugin").notNull().$type<Record<string, unknown>>(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
 // Each statement runs in its own implicit transaction. A single multi-statement
 // batch would hold every acquired lock until the whole batch commits; its
 // ALTER/CREATE INDEX statements then deadlock against application transactions
@@ -608,6 +615,12 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS sandbox_plugins (
+  id TEXT PRIMARY KEY,
+  plugin JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE TABLE IF NOT EXISTS webhook_deliveries (

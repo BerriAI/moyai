@@ -38,7 +38,9 @@ export function slackHistory(
           // Only the first load renders progressively. A retry after a failed
           // refresh must retain the last good snapshot until all pages arrive.
           if (!cursor || initial) {
-            current = { ...page, turns: page.turns ?? current?.turns, messages: [...messages.values()] }
+            current = { ...page, turns: page.turns ?? current?.turns,
+              users: page.users || current?.users ? { ...current?.users, ...page.users } : undefined,
+              messages: [...messages.values()] }
             publish(current, false)
           }
         } while (cursor)
