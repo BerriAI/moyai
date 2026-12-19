@@ -4,6 +4,8 @@ import { resolve } from "node:path"
 import { describe, it } from "node:test"
 import {
   DEFAULT_SANDBOX_PLUGINS,
+  SANDBOX_PLUGIN_ID_PATTERN,
+  SandboxPluginIdSchema,
   parseSandboxPluginYaml,
   resolveSandboxPluginManifest,
   sandboxPluginToBlueprint,
@@ -12,6 +14,22 @@ import {
 const repoRoot = resolve(import.meta.dirname, "../../..")
 
 describe("sandbox-plugins manifest & resolution", () => {
+  it("uses the same plugin ID rules with the browser pattern flag and the API schema", () => {
+    const browserPattern = new RegExp(`^(?:${SANDBOX_PLUGIN_ID_PATTERN})$`, "v")
+    for (const [value, valid] of [
+      ["a1", true],
+      ["finance-", true],
+      ["a".repeat(63), true],
+      ["a".repeat(64), false],
+      ["a", false],
+      ["-finance", false],
+      ["Finance", false],
+    ] as const) {
+      assert.equal(browserPattern.test(value), valid, value)
+      assert.equal(SandboxPluginIdSchema.safeParse(value).success, valid, value)
+    }
+  })
+
   it("parses and validates the shipped ubuntu-dev, ubuntu-restricted, and starter-template manifests", () => {
     for (const rel of [
       "sandboxes/ubuntu-dev/sandbox.yaml",

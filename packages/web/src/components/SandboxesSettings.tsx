@@ -1,6 +1,6 @@
 import React from "react"
 import { Box, GitBranch, Play, Plus, RefreshCw, Shield, Trash2 } from "lucide-react"
-import type { SandboxPlugin } from "@moyai/shared"
+import { SANDBOX_PLUGIN_ID_PATTERN, type SandboxPlugin } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
@@ -277,7 +277,7 @@ function CreateSandboxDialog({ open, templates, onClose, onCreated }: {
     <form id="create-sandbox-plugin" className="management-form" onSubmit={submit}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <Field label="Plugin ID" hint="Lowercase letters, numbers, and hyphens (e.g. finance-restricted).">
-        <input autoFocus required pattern="[a-z0-9][a-z0-9-]{1,62}" placeholder="finance-restricted" value={id} onChange={e => setId(e.target.value)} />
+        <input autoFocus required pattern={SANDBOX_PLUGIN_ID_PATTERN} placeholder="finance-restricted" value={id} onChange={e => setId(e.target.value)} />
       </Field>
       <Field label="Display name">
         <input required placeholder="Finance (Non-Root)" value={name} onChange={e => setName(e.target.value)} />

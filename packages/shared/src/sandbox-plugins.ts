@@ -2,9 +2,11 @@ import { parse as parseYaml } from "yaml"
 import { z } from "zod"
 import { PrepareCommands, RuntimeProfileSchema, type Blueprint } from "./catalog.js"
 
+export const SANDBOX_PLUGIN_ID_PATTERN = "[a-z0-9][a-z0-9\\-]{1,62}"
+
 export const SandboxPluginIdSchema = z.string()
   .trim()
-  .regex(/^[a-z0-9][a-z0-9-]{1,62}$/, "Use 2-63 lowercase letters, numbers, or hyphens.")
+  .regex(new RegExp(`^${SANDBOX_PLUGIN_ID_PATTERN}$`), "Use 2-63 lowercase letters, numbers, or hyphens.")
 
 export const SandboxSecuritySchema = z.object({
   runAsRoot: z.boolean().default(false),
