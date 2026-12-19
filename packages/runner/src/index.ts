@@ -10,6 +10,7 @@ import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
+  RunnerLocalHandoff,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -43,7 +44,7 @@ import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
-import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, exportLocalHandoff, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   initRunnerTelemetry,
@@ -472,6 +473,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     assertCurrentWorkspace()
     return result
   }
+
+  app.post("/git/handoff", async (request, reply) => {
+    const parsed = RunnerLocalHandoff.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid local handoff request." })
+    const { sessionId, writerEpoch } = parsed.data
+    try {
+      const patch = await fencedWorkspaceRead(sessionId, writerEpoch, () => exportLocalHandoff(resolve(workspaceDir), parsed.data))
+      return { patch: patch.toString("base64") }
+    } catch (error) {
+      if (error instanceof GitPatchError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
 
   app.get("/git/changes", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }

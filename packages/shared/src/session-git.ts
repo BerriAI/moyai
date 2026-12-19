@@ -79,6 +79,15 @@ export const SessionGitFilePatch = z.object({
 })
 export type SessionGitFilePatch = z.infer<typeof SessionGitFilePatch>
 
+export const LocalHandoffInput = selection.extend({
+  path: z.string().min(1).max(1024),
+  branch: z.string().min(1).max(1024),
+  base: commitId,
+})
+export type LocalHandoffInput = z.infer<typeof LocalHandoffInput>
+export const RunnerLocalHandoff = SessionGitBinding.merge(LocalHandoffInput)
+export type LocalHandoff = Omit<LocalHandoffInput, "path"> & { runId: string }
+
 const workspacePath = z.string().min(1).max(1024)
 
 export const SESSION_WORKSPACE_LIMITS = {

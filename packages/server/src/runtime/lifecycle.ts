@@ -19,6 +19,7 @@ import {
   type Blueprint,
   type Bot,
   type HarnessEntry,
+  type LocalHandoffInput,
   type RunnerActivity,
   type RunnerStreamEvent,
   type Run,
@@ -1513,6 +1514,43 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("The session workspace returned an invalid file patch.")
     }
     return patch
+  }
+
+  localHandoffUrl(sessionId: string, runId: string): string {
+    return new URL(`/api/sessions/${encodeURIComponent(sessionId)}/git/handoffs/${encodeURIComponent(runId)}`, this.config.publicUrl).href
+  }
+
+  async exportLocalHandoff(run: Run, input: LocalHandoffInput): Promise<string> {
+    const session = await this.store.getSession(run.sessionId)
+    if (!session?.sandboxId || !session.sandboxEndpoint || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
+      throw new GitHubAccessError("The session workspace changed. Confirm the current checkout and try again.", 409)
+    }
+    if (await this.store.getRunAuthor(session.id, run.id) !== session.userId) {
+      throw new GitHubAccessError("Only a turn started by the session owner can export a local handoff.", 403)
+    }
+    const body = await this.gitRequest(session, "/git/handoff", {
+      method: "POST",
+      body: JSON.stringify({ ...input, sessionId: session.id, writerEpoch: run.writerEpoch }),
+    })
+    const result = SessionGitFilePatch.safeParse(body)
+    const bytes = result.success ? Buffer.from(result.data.patch, "base64") : null
+    if (!bytes?.length || bytes.length > SESSION_GIT_PATCH_LIMITS.maxBytes || bytes.toString("base64") !== result.data?.patch) {
+      throw new GitHubAccessError("The workspace returned an invalid patch. No local handoff was saved.", 502)
+    }
+    const { repository, branch, base, commit } = input
+    await this.store.withSession(session.id, async (store, current) => {
+      const active = await store.getRun(run.id)
+      if (!active || active.finishedAt || !["running", "waiting_approval"].includes(active.status) ||
+          active.writerEpoch !== run.writerEpoch || active.sandboxId !== session.sandboxId ||
+          current.userId !== session.userId || current.writerEpoch !== run.writerEpoch || current.sandboxId !== session.sandboxId) {
+        throw new GitHubAccessError("The run or workspace changed before the patch could be saved.", 409)
+      }
+      const saved = await store.saveLocalHandoff(session.id, { runId: run.id, repository, branch, base, commit }, bytes)
+      if (saved.repository !== repository || saved.branch !== branch || saved.base !== base || saved.commit !== commit) {
+        throw new GitHubAccessError("This turn already has a different saved patch. Start a new turn to export another handoff.", 409)
+      }
+    })
+    return this.localHandoffUrl(session.id, run.id)
   }
 
   private async workspaceRead<T>(session: Session, path: string, schema: { safeParse(body: unknown): { success: boolean; data?: T } }): Promise<T> {

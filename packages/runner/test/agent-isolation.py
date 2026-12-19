@@ -171,7 +171,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { openAttachment } from "/app/packages/runner/dist/attachments.js"
-import { checkoutChanges, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { checkoutChanges, exportLocalHandoff, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
 import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
 const root = process.argv[1]
 const exec = promisify(execFile)
@@ -184,6 +184,22 @@ assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty,
 assert.ok(await checkoutChanges(root, "repo"))
 assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
 const checkout = join(root, "repo")
+const gitInCheckout = (...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/git", ...args], { cwd: checkout })
+const base = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const branch = (await gitInCheckout("branch", "--show-current")).stdout.trim()
+await gitInCheckout("add", "tracked")
+await gitInCheckout("-c", "user.name=Example", "-c", "user.email=example@example.test", "commit", "-qm", "local change")
+const commit = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const objects = join(checkout, ".git", "objects")
+await agent("/usr/bin/chmod", "0700", objects)
+try {
+  await assert.rejects(readFile(join(objects, commit.slice(0, 2), commit.slice(2))), { code: "EACCES" })
+  const patch = await exportLocalHandoff(root, { path: "repo", repository: "example/repo", branch, base, commit })
+  const lines = patch.toString().split(String.fromCharCode(10))
+  assert.ok(lines.includes("-initial") && lines.includes("+changed-again"))
+} finally {
+  await agent("/usr/bin/chmod", "0755", objects)
+}
 const privateDir = join(root, "runner-only")
 await mkdir(privateDir, { mode: 0o700 })
 const privateFile = join(privateDir, "file")
