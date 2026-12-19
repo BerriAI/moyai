@@ -78,24 +78,20 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session-link[aria-current] { font-weight: 500; }
 .sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
-  margin-bottom: 1px; color: var(--ui-muted); flex-wrap: wrap; position: relative;
+  color: var(--ui-muted); flex-wrap: wrap; position: relative;
   font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
 }
 .sidebar-session-heading time {
-  color: var(--ui-muted); font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
+  margin-left: auto; color: var(--ui-muted); font-size: 11px; line-height: 16px;
+  font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
-:is(.sidebar-session-heading, .session-byline) time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .session-state { gap: 5px; }
 .session-byline > svg ~ .session-state { margin-left: 4px; }
 .session-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .session-state[data-status="running"]::before { background: var(--ui-accent); }
 .session-state[data-status="waiting_approval"]::before { background: var(--ui-warning); }
 .session-state[data-status="failed"]::before { background: var(--ui-danger); }
-.session-preview {
-  color: var(--ui-muted); font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-}
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
 .sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }

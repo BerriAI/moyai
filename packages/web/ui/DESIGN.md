@@ -48,7 +48,8 @@ Geist for text, Geist Mono for code, paths, branches and commands. Base is `400 
 | Message body, user prompt | 14 / 1.65 (bubble 1.6) | 400 | foreground |
 | Sidebar row title | 14 / 20 | 500 | foreground |
 | Details row label | 13 | 500 | foreground at 84% |
-| Byline, time, status word, preview, counts | 12 / 16 | 400 | muted, tabular numbers |
+| Byline, status word, counts | 12 / 16 | 400 | muted, tabular numbers |
+| Row timestamp | 11 / 16 | 400 | muted, tabular numbers |
 | Tabs in docked panels | 12 | 500 | muted; selected is foreground |
 | Section labels ("Today", "Child sessions") | 11 | 500, `+0.01em` | muted, sentence case |
 | Diff and code blocks | 12 / 20 mono | 400 | foreground |
@@ -90,10 +91,10 @@ At 1180px and wider, the reading column reserves room for the details card so it
 
 Groups ("Today", "Yesterday", folders) use 11px muted labels with a small chevron. Each session row:
 
-1. A 12px byline when there is a source (Slack mark, bot, repo).
-2. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 12px muted.
-3. A status line: 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). Omit the line when the session is simply ready.
-4. A 12px muted preview, one line.
+1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
+2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). Omit the line when there is no source and the session is simply ready.
+
+The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 
 Child sessions indent under their parent with a hairline guide on the left. Hover is `--ui-hover`. The current row is `--ui-selection` in dark; in light it is white with a 1px `--ui-border` ring, so it reads as lifted off the pane.
 
