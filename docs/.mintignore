@@ -1,0 +1,3 @@
+# Plain Markdown guides linked from the README and scripts/install.sh.
+# They stay on GitHub; the Mintlify site covers the same topics.
+*.md

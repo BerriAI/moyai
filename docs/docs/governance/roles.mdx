@@ -1,0 +1,74 @@
+---
+title: "Admin and member roles in LiteLLM Commit"
+sidebarTitle: "Roles"
+description: "See exactly what LiteLLM Commit admins and members can do, how the first admin is created, and how roles relate to LiteLLM team permissions."
+keywords:
+  - "roles"
+  - "rbac"
+  - "admin"
+  - "member"
+  - "permissions"
+---
+
+<NavStyle />
+
+LiteLLM Commit has two roles: admin and member. Roles live in LiteLLM Commit's user directory in every sign-in mode. Model and tool access comes from the user's LiteLLM team.
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Roles and permissions page with a table of permissions for admins and members"
+    src="/images/settings-roles.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Roles and permissions page with a table of permissions for admins and members"
+    src="/images/dark/settings-roles.png"
+  />
+</Frame>
+
+| Permission | Admin | Member |
+| --- | :-: | :-: |
+| Start sessions and chat with bots | ✓ | ✓ |
+| Use the team's LiteLLM models and MCP tools | ✓ | ✓ |
+| Create bots and automations | ✓ | ✓ |
+| See their team and its members | ✓ | ✓ |
+| Add, edit, disable and remove users | ✓ |  |
+| Change anyone's role | ✓ |  |
+| Configure single sign-on | ✓ |  |
+| Connect the Slack workspace | ✓ |  |
+
+Admins also manage the AI gateway, agents, session defaults and GitHub connection in **Settings**.
+
+## How people get a role
+
+- **First admin**: the first person to complete setup (or, with SSO configured at install, the first to sign in).
+- **New SSO or LiteLLM users**: join as members.
+- **Password accounts**: an admin picks the role when adding them.
+- At least one active admin always remains.
+
+## Within Slack
+
+- Only the session owner can change a session's agent or model, or post to another channel.
+- Teammates who steer your session use your enabled tools. You keep control of approvals.
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

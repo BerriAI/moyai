@@ -1,0 +1,204 @@
+---
+title: "Configure LiteLLM Commit sandboxes and warm pools"
+sidebarTitle: "Sandboxes"
+description: "Size sandboxes per blueprint, keep warm pools and ready reserves, pre-pull the runner image, run setup commands, and ship a custom runner image or ACP harness."
+keywords:
+  - "sandbox"
+  - "blueprint"
+  - "warm pool"
+  - "prepull"
+  - "runner image"
+  - "custom acp"
+  - "idle timeout"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Every session runs in a sandbox created from a blueprint. You control how big sandboxes are, how many stay warm, how long idle ones live, and what image they run.
+
+## Blueprints
+
+| Blueprint | Profile | Default CPU | Default memory | Idle timeout |
+| --- | --- | --- | --- | --- |
+| `portable-default` | Kubernetes Pod | 1 (requests 500m) | 4Gi | 900 s |
+| `fast-sandbox-kvm` | Firecracker microVM | 2 | 4Gi | 300 s |
+
+Check the live values with `GET /api/blueprints` (`cpuLimit`, `cpuRequest`, `memoryLimit`).
+
+## Size sandboxes
+
+```yaml
+opensandbox:
+  blueprintResources:
+    portable-default:
+      cpu: "4"
+      memory: 32Gi
+    fast-sandbox-kvm:
+      memory: 16Gi
+```
+
+- CPU in cores or millicores (`500m`), memory with a unit (`512Mi`, `16Gi`).
+- Omitted fields keep the blueprint defaults.
+- Memory always requests its full limit.
+- Setting `cpu` reserves the full limit. Add `cpuRequest` (at most `cpu`) to reserve less and keep bursting:
+
+```yaml
+opensandbox:
+  blueprintResources:
+    portable-default:
+      cpu: "2"
+      cpuRequest: 500m
+```
+
+Existing sandboxes pick up a new size on their next allocation.
+
+## Idle timeout
+
+```yaml
+opensandbox:
+  blueprintIdleTimeouts:
+    portable-default: 0
+```
+
+- Seconds a session keeps its sandbox after going idle. `0` checkpoints and releases right after each turn; the next turn restores into a new sandbox.
+- Outside Helm: `MOYAI_BLUEPRINT_IDLE_TIMEOUTS` as JSON.
+- Does not affect how long unclaimed warm sandboxes stay in the pool.
+
+## Warm pool
+
+| Value | Default | Range |
+| --- | --- | --- |
+| `opensandbox.warmPoolMin` | 2 | 0 to 10 |
+| `opensandbox.warmPoolMax` | 10 | 0 to 10 |
+| `opensandbox.warmPoolMaxConcurrentCreates` | 3 per replica | 1 to 10 |
+
+- Only the default blueprint prewarms. Others start on demand.
+- Set both min and max to `0` to disable prewarming.
+- The refill target rises by one per default-blueprint allocation in the last minute, up to the max, and falls as demand drops.
+- Replicas sharing PostgreSQL and `MOYAI_INTERNAL_URL` share pool demand and capacity.
+
+## Ready reserve
+
+`opensandbox.readyReserve` keeps a fixed reserve of ready runners for the default blueprint (17 to 100).
+
+- New rollouts wait for the new image's reserve before taking traffic, so budget for two reserves during an upgrade.
+- Turns over capacity queue until a warm runner is free instead of cold-creating.
+- Example: a 20-runner reserve and a 16-turn burst needs 56 sandboxes during a rollout, which is 224 GiB of requests at 4 GiB each.
+
+## Pre-pull the runner image
+
+```yaml
+sandboxImagePrepull:
+  enabled: true
+  nodeSelector:
+    karpenter.sh/nodepool: opensandbox-sandboxes
+```
+
+- Set `nodeSelector`, `affinity` and `tolerations` to match where sandbox Pods run. With none set, it targets the reference NodePool `opensandbox-sandboxes` and tolerates the `workload.litellm.ai/opensandbox` taint.
+- Prefer an immutable tag or a digest-pinned `opensandbox.sandboxImage`. Republishing a mutable tag does not trigger a rollout.
+- `sandboxImagePrepull.extraImages` keeps other images cached, such as the previous release during a rollback window.
+- `sandboxImagePrepull.imagePullSecrets` for private registries.
+
+**Gate new nodes until the image is cached**: if your provisioner adds a `NoSchedule` startup taint (for example Karpenter `startupTaints`), set `sandboxImagePrepull.startupTaintKey`. The DaemonSet pulls the image, waits for the node to be Ready, then removes the taint, so sandboxes never land on a cold node. This creates a ServiceAccount and a ClusterRole with `get` and `patch` on nodes.
+
+## Run setup commands
+
+```yaml
+opensandbox:
+  blueprintPrepareCommands:
+    portable-default:
+      - mkdir -p "$HOME/.cache/build-tools"
+```
+
+- Runs in Bash from the workspace root before the agent starts.
+- Needs a runner binding key (see [Sandbox security](/docs/governance/sandbox-security)).
+- Two-minute total timeout. Stops on the first failure, but the agent still starts.
+- Skipped after success on a live workspace. Runs again on a restored workspace.
+- Add only trusted commands. Never put secrets in the list.
+- Repositories are not cloned automatically. The Git credential helper is available if a command needs to clone.
+
+## Runner image
+
+- The chart uses one image for the server and runners. Runners follow `image.repository` and `image.tag` by default.
+- Set `opensandbox.sandboxImage` only for a custom image.
+- Static runner Pods you manage yourself use the same image with `node /app/packages/runner/dist/index.js` and `HOME=/workspace`.
+
+## Bring your own agent
+
+To offer **Custom ACP Harness**, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH`, then point `opensandbox.sandboxImage` at that image.
+
+- LiteLLM Commit launches it with no arguments on each turn.
+- Turn IDs and trace context are in the process environment.
+- Selecting Custom ACP in the UI does not install anything.

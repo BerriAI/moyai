@@ -1,0 +1,80 @@
+---
+title: "LiteLLM Commit limits and defaults"
+sidebarTitle: "Limits"
+description: "Rate limits, checkpoint sizes, transfer limits, warm pool ranges, setup timeouts, sandbox defaults and retention windows built into LiteLLM Commit."
+keywords:
+  - "limits"
+  - "rate limits"
+  - "quotas"
+  - "defaults"
+  - "timeouts"
+icon: "gauge"
+---
+
+<NavStyle />
+
+## API rate limits
+
+| Caller | Limit per minute |
+| --- | --- |
+| Authenticated user: turn submissions | 120 |
+| Authenticated user: event-stream requests | 1,200 |
+| Authenticated user: other API requests | 2,400 |
+| Unauthenticated, per IP | 600 (lower on some sign-in routes) |
+
+## Checkpoints
+
+| Item | Limit |
+| --- | --- |
+| PostgreSQL archive size | 1 GiB (configurable lower) |
+| Local archive size | 64 MiB |
+| PostgreSQL transfer duration | 5 minutes |
+| Concurrent PostgreSQL transfers per server | 4 |
+| Retention sweep | Every 10 minutes, up to 250 unreferenced archives older than 24 hours |
+
+## Sandboxes
+
+| Item | Default |
+| --- | --- |
+| `portable-default` CPU | 500m request, 1 limit |
+| `portable-default` memory | 4Gi |
+| `portable-default` idle timeout | 900 s |
+| `fast-sandbox-kvm` CPU and memory | 2 CPU, 4Gi |
+| Warm pool | 2 to 10, range 0 to 10 |
+| Concurrent background creates | 3 per replica, range 1 to 10 |
+| Ready reserve | 17 to 100 |
+| Setup commands timeout | 2 minutes total |
+| Sandbox ready timeout | 180 s |
+| Turn output retained by the runner | 8 MiB |
+
+## Sessions and sign-in
+
+| Item | Value |
+| --- | --- |
+| Password length | 12 characters minimum |
+| Session secret length | 32 characters minimum |
+| LiteLLM sign-in lifetime | 7 days |
+| Runner model credential | Up to 1 hour |
+| Slack link code | 5 minutes |
+| HTTP drain on shutdown | 45 s |
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
