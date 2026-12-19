@@ -4,7 +4,7 @@ import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
-import { canSyncTo, postWebMessage } from "./sync.js"
+import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 
@@ -209,7 +209,7 @@ export async function shareWebMessages(
     try {
       const bot = await workspace.botClient(installation)
       const workspaceId = (await workspace.current())?.workspaceId
-      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
+      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
         || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
         return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
       }
