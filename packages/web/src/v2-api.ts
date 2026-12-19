@@ -73,7 +73,11 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean }>
+  harnesses: Array<{
+    id: string; name: string; description: string; disabled: boolean
+    settings: Record<string, unknown> | null
+    settingsFile: string | null
+  }>
   disabledHarnessIds: string[]
 }
 
@@ -186,6 +190,9 @@ export const api = {
   harnessSettings: () => req<HarnessSettingsView>("/api/admin/settings/harnesses"),
   saveHarnessSettings: (disabledHarnessIds: string[]) =>
     req<HarnessSettingsView>("/api/admin/settings/harnesses", { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  saveHarnessConfig: (harnessId: string, settings: Record<string, unknown> | null) =>
+    req<HarnessSettingsView>(`/api/admin/settings/harnesses/${encodeURIComponent(harnessId)}/settings`,
+      { method: "PUT", body: JSON.stringify({ settings }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),

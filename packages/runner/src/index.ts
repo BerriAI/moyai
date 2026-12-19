@@ -38,8 +38,9 @@ import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { harnessSettingsEntry } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
-import { AcpBridge } from "./acp-bridge.js"
+import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
@@ -898,10 +899,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
-          if (files.length > 0) {
+          const writeWorkspaceFiles = async (entries: [string, string][]) => {
             await withRunnerSpan(
               "moyai.runner.workspace_files",
-              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": entries.length },
               async () => {
                 if (agentIsolation) {
                   const writer = isolatedHarness(process.execPath, ["-e", `
@@ -917,10 +918,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                       cwd: wsRoot, env: {}, signal: controller.signal,
                     }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
                     child.stdin?.on("error", reject)
-                    child.stdin?.end(JSON.stringify(files))
+                    child.stdin?.end(JSON.stringify(entries))
                   })
                 } else {
-                  for (const [relPath, content] of files) {
+                  for (const [relPath, content] of entries) {
                     const fullPath = resolve(wsRoot, relPath)
                     await mkdir(dirname(fullPath), { recursive: true })
                     await writeFile(fullPath, content, "utf8")
@@ -929,9 +930,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          // After preparation so the settings land in the directory the
+          // harness will actually start in (a lone repository checkout once
+          // cloned, otherwise the workspace root).
+          if (parsed.harness.settingsFile && parsed.harnessSettings) {
+            const settingsEntry = await harnessSettingsEntry(
+              wsRoot, await repositoryCwd(wsRoot), parsed.harness.settingsFile, parsed.harnessSettings)
+            if (settingsEntry) await writeWorkspaceFiles([settingsEntry])
+          }
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
             ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
