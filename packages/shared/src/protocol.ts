@@ -14,6 +14,16 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+export const GATEWAY_MCP_ERROR_HEADER = "x-moyai-mcp-error"
+export const GATEWAY_MCP_AUTH_EXPIRED = {
+  error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+  code: "auth_expired", retryable: false,
+} as const
+export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
+  error: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+  code: "credential_rejected", retryable: false,
+} as const
+export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
 // The script relay exposes only inference, never the gateway's administration API.
 export const SCRIPT_GATEWAY_PATHS = [
   "models", "chat/completions", "responses", "messages", "embeddings",
