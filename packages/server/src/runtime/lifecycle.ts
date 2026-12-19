@@ -1498,7 +1498,7 @@ export class SessionOrchestrator {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
         onPushConflict(reason.data)
-        throw new GitHubAccessError(`${message} (${reason.data})`, 409)
+        throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
     throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
@@ -1602,30 +1602,30 @@ export class SessionOrchestrator {
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-      throw new GitHubAccessError("Session workspace is not active.", 409)
+      throw new GitHubAccessError("Session workspace is not active.", 409, "workspace_inactive")
     }
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
-      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
+      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
+    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
-      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
+      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
     }
     await assertActive()
     if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
-      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
     }
-    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403)
+    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
     if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
-      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
+      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
       if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403)
-        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
+        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
+        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
-        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
+        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
         const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
         if (action.created) {
           await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
@@ -1634,10 +1634,10 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
-    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403, "handoff_only_turn")
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
-      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
+      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
       input = consumed
     }
     const mode = scope === "legacy" ? "linked-user" : "user-or-app"
@@ -1646,7 +1646,7 @@ export class SessionOrchestrator {
       span?.setAttribute("moyai.pull_request.stage", "push")
       const current = await this.store.getSession(session.id)
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
       }
       await this.gitRequest(session, "/git/push", {
         method: "POST",

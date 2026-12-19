@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { SpanStatusCode } from "@opentelemetry/api"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -18,6 +18,25 @@ import { registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+const prInputFields = new Set([
+  "path", "repository", "branch", "commit", "title", "body", "baseBranch", "draft",
+  "asOriginalRequester", "handoffId", "updateDescription",
+])
+const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
+
+function delegationToolCall(body: unknown): { name: string; arguments: unknown } | undefined {
+  if (!body || typeof body !== "object") return
+  const payload = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } }
+  if (payload.method !== "tools/call" || typeof payload.params?.name !== "string") return
+  return { name: payload.params.name, arguments: payload.params.arguments }
+}
+
+function recordDelegationRejection(reason: string, toolName?: string) {
+  const span = trace.getActiveSpan()
+  if (!span) return
+  span.setAttribute("moyai.delegation.failure_reason", reason)
+  if (toolName && knownDelegationTools.has(toolName)) span.setAttribute("moyai.delegation.tool", toolName)
+}
 
 function pushRequestErrorCode(error: unknown) {
   if (error instanceof Error && "code" in error && typeof error.code === "string" && prErrorCodes.has(error.code)) {
@@ -28,14 +47,41 @@ function pushRequestErrorCode(error: unknown) {
 export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
+    const toolCall = delegationToolCall(request.body)
     const grant = internalMcpGrant(config, "delegation", runId, request.headers.authorization)
-    if (!grant) return reply.code(401).send()
+    if (!grant) {
+      recordDelegationRejection("invalid_grant", toolCall?.name)
+      return reply.code(401).send()
+    }
     const live = await activeCredentialGrant(store, grant)
-    if (!live) return reply.code(403).send()
+    if (!live) {
+      recordDelegationRejection("inactive_grant", toolCall?.name)
+      return reply.code(403).send()
+    }
     const { run, session: parent } = live
-    if (!parent || !run.initiatorUserId) return reply.code(403).send()
+    if (!parent || !run.initiatorUserId) {
+      recordDelegationRejection("missing_principal", toolCall?.name)
+      return reply.code(403).send()
+    }
 
-    if (usesDirectory(config) && !await isActiveDirectoryUser(store, run.initiatorUserId)) return reply.code(403).send()
+    if (usesDirectory(config) && !await isActiveDirectoryUser(store, run.initiatorUserId)) {
+      recordDelegationRejection("inactive_directory_user", toolCall?.name)
+      return reply.code(403).send()
+    }
+
+    if (toolCall?.name === "open_pull_request") {
+      const checked = OpenSessionPullRequest.safeParse(toolCall.arguments)
+      if (!checked.success) {
+        const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
+        await withSpan("moyai.open_pull_request", {
+          "moyai.pull_request.stage": "validate",
+          "moyai.pull_request.failure_reason": "invalid_arguments",
+          ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
+        }, async span => {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
+        })
+      }
+    }
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
 
@@ -61,11 +107,16 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
         const result = await sessions.openPullRequestFromRun(run, parsed, scope)
-        if ("code" in result) return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
-          content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+        if ("code" in result) {
+          span.setAttribute("moyai.pull_request.failure_reason", result.code)
+          span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
+          return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
+            content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+        }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
         if (error instanceof GitHubAccessError) {
+          span.setAttribute("moyai.pull_request.failure_reason", error.reason ?? `http_${error.statusCode}`)
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
           return { isError: true, content: [{ type: "text", text: error.message }] }
         }
@@ -73,6 +124,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
         const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
         const message = `Unexpected pull request error (${name})`
+        span.setAttribute("moyai.pull_request.failure_reason", code ? `unexpected_error:${code}` : "unexpected_error")
         span.setStatus({ code: SpanStatusCode.ERROR, message })
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
         return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
