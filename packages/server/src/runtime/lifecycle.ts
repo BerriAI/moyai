@@ -2790,7 +2790,8 @@ export class SessionOrchestrator {
         if (fork) throw new Error("The workspace is unavailable for a fresh checkpoint. Resume the session before switching harnesses.")
         await this.store.withSession(sessionId, async (tx, current) => {
           if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
-              current.sandboxId !== session.sandboxId || current.latestEventSeq !== session.latestEventSeq) {
+              current.sandboxId !== session.sandboxId ||
+              await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
             throw new SessionBusy()
           }
           if (idleReap && await tx.hasUnfinishedRun(sessionId)) throw new SessionHasUnfinishedRun()
@@ -2811,7 +2812,7 @@ export class SessionOrchestrator {
       const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
-            current.latestEventSeq !== session.latestEventSeq) {
+            await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
           throw new SessionBusy()
         }
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
@@ -2875,9 +2876,8 @@ export class SessionOrchestrator {
           sandboxEndpoint: null,
           status: "paused",
         }, fork && (async (store, current) => {
-          if (current.latestEventSeq !== session.latestEventSeq) {
-            const events = await store.listEvents(session.id, session.latestEventSeq)
-            if (events.some(event => event.kind !== "task_result" || !event.payload.followup)) throw new SessionBusy()
+          if (await hasBlockingEventsSince(store, session.id, session.latestEventSeq, current.latestEventSeq, true)) {
+            throw new SessionBusy()
           }
           await fork.publish(store, current, checkpointKey)
         }))
@@ -3046,7 +3046,8 @@ export class SessionOrchestrator {
       const fork = async (store: Store, current: Session) => {
         const existing = await existingSwitch(store)
         if (existing) return existing
-        if (source.status !== current.status || source.latestEventSeq !== current.latestEventSeq ||
+        if (source.status !== current.status ||
+            await hasBlockingEventsSince(store, source.id, source.latestEventSeq, current.latestEventSeq) ||
             current.sandboxId || source.latestCheckpointKey !== current.latestCheckpointKey ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (!current.latestCheckpointKey && current.writerEpoch > 0) {
@@ -3276,8 +3277,19 @@ export class SessionOrchestrator {
         let host = "unknown"
         try { host = new URL(s.sandboxEndpoint).host || host } catch {}
         const errorClass = error?.constructor?.name ?? "Error"
-        console.warn(`Idle sandbox checkpoint failed: sessionId=${s.id} sandboxId=${s.sandboxId} host=${host} errorClass=${errorClass}`)
-        await this.emitEvent(s.id, null, "sandbox_checkpoint_failed", { sandboxId: s.sandboxId, host, errorClass }).catch(() => {})
+        const latest = await this.store.getSession(s.id)
+          .then(current => current && current.latestEventSeq > 0
+            ? this.store.listEvents(s.id, current.latestEventSeq - 1, 1).then(events => events[0])
+            : undefined)
+          .catch(() => undefined)
+        const alreadyRecorded = latest?.kind === "sandbox_checkpoint_failed" &&
+          latest.payload.sandboxId === s.sandboxId &&
+          latest.payload.host === host &&
+          latest.payload.errorClass === errorClass
+        if (!alreadyRecorded) {
+          console.warn(`Idle sandbox checkpoint failed: sessionId=${s.id} sandboxId=${s.sandboxId} host=${host} errorClass=${errorClass}`)
+          await this.emitEvent(s.id, null, "sandbox_checkpoint_failed", { sandboxId: s.sandboxId, host, errorClass }).catch(() => {})
+        }
       }
       return false
     }
@@ -3292,6 +3304,22 @@ export class SessionOrchestrator {
     }
     return released
   }
+}
+
+async function hasBlockingEventsSince(
+  store: Store,
+  sessionId: string,
+  sinceSeq: number,
+  currentSeq: number,
+  allowFollowupTaskResult = false,
+): Promise<boolean> {
+  if (currentSeq === sinceSeq) return false
+  if (currentSeq < sinceSeq) return true
+  const events = await store.listEvents(sessionId, sinceSeq)
+  return events.some(event =>
+    event.kind !== "sandbox_checkpoint_failed" &&
+    (!allowFollowupTaskResult || event.kind !== "task_result" || !event.payload.followup),
+  )
 }
 
 /**

@@ -956,7 +956,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const warn = t.mock.method(console, "warn", () => {})
 
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
-    assert.equal(attempts, 1)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
     const current = await server.store.getSession(sessionId)
     assert.equal(current?.status, "idle")
     assert.equal(current?.latestCheckpointKey, null)
@@ -971,6 +972,35 @@ describe("@moyai/server end-to-end lifecycle", () => {
       warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
       failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
     })
+  })
+
+  it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { checkActivity: (endpoint: string, headers: Record<string, string>) => Promise<unknown> }
+    }
+    const checkActivity = orchestrator.sandboxes.checkActivity.bind(orchestrator.sandboxes)
+    let injected = false
+    orchestrator.sandboxes.checkActivity = async (endpoint, headers) => {
+      const activity = await checkActivity(endpoint, headers)
+      if (!injected) {
+        injected = true
+        await server.store.appendEvent(sessionId, null, "sandbox_checkpoint_failed", {
+          sandboxId: session.sandboxId, host: new URL(session.sandboxEndpoint!).host, errorClass: "Error",
+        })
+      }
+      return activity
+    }
+
+    const linked = await server.orchestrator.switchHarness({
+      sessionId,
+      userId: session.userId,
+      harnessId: "codex",
+    })
+    assert.equal(linked.linkedFromSessionId, sessionId)
+    assert.equal(injected, true)
   })
 
   it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
