@@ -47,8 +47,25 @@ async function fixture() {
     if (token === "invalid") throw new Error("Invalid service account")
     return reader
   })
-  return { secrets, store, session, run, field, reader }
+  return { config, secrets, store, session, run, field, reader }
 }
+
+test("the saved connection survives a broker restart and a replacement with no vaults", async () => {
+  const { config, secrets, store, session, run, field, reader } = await fixture()
+  const token = randomUUID()
+  await secrets.change(token)
+  const restarted = new OnePasswordSecrets(config, store, new SecretBox(config.sessionSecret), async auth => {
+    if (auth === token) return reader
+    return { ...reader, vaults: { list: async () => [] } }
+  })
+  assert.equal(await restarted.change(randomUUID()), undefined)
+  assert.deepEqual(await restarted.status(), { vaults: vaults.map(v => v.title) })
+  const grant = await restarted.forTurn(session, run)
+  assert.ok(grant)
+  assert.deepEqual(await restarted.request(grant, lookup), { value: field.value })
+  await secrets.change(null)
+  assert.equal(await restarted.request(grant, lookup), undefined)
+})
 
 test("one connection lists five vaults, only reveals the requested field, and sees rotation", async () => {
   const { secrets, store, session, run, field, reader } = await fixture()

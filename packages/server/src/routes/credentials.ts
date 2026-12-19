@@ -6,6 +6,7 @@ import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { CredentialBroker } from "../credentials/broker.js"
 import { GitHubAccessError } from "../github.js"
+import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
@@ -26,7 +27,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           const status = await broker.onePassword.change(body.data.token)
           if (!status) return reply.code(400).send({ error: "Give the service account read access to at least one vault." })
           return status
-        } catch {
+        } catch (error) {
+          if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
           return reply.code(502).send({ error: "Could not update 1Password. Check the service account token and vault access." })
         }
       })

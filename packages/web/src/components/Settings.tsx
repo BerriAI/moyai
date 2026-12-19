@@ -135,17 +135,28 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
 
 function OnePasswordSettings() {
   const { data, setData, error, refresh } = useLoad(api.onePassword)
+  const [dialog, setDialog] = React.useState<"token" | "disconnect" | null>(null)
   const [failure, setFailure] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const connected = Boolean(data?.vaults.length)
-  const form = React.useRef<HTMLFormElement>(null)
+  const disconnecting = dialog === "disconnect"
+  const action = connected ? "Replace token" : "Connect 1Password"
+  const submitLabel = disconnecting ? "Disconnect" : connected ? "Replace token" : "Connect"
+  const pendingLabel = disconnecting ? "Disconnecting…" : "Verifying…"
 
-  async function change(token: string | null) {
+  function close() {
+    setFailure("")
+    setDialog(null)
+  }
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const token = disconnecting ? null : String(new FormData(event.currentTarget).get("token")).trim()
     setBusy(true)
     setFailure("")
     try {
       setData(await api.changeOnePassword(token))
-      form.current?.reset()
+      close()
     } catch (err) {
       setFailure(errorMessage(err))
     } finally {
@@ -154,25 +165,36 @@ function OnePasswordSettings() {
   }
 
   return <section className="settings-section">
-    <PanelHeader title="1Password" description="Everyone in this organization can use all items in the connected vaults in chat. In 1Password, give the service account read-only access to the vaults you want to share." />
+    <PanelHeader title="1Password" description="Everyone in your organization can use all items in the connected vaults in chat.">
+      {connected && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
+      {data && <Button onClick={() => setDialog("token")}>{action}</Button>}
+    </PanelHeader>
     {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
-    {data && <form ref={form} className="settings-card" onSubmit={event => {
-      event.preventDefault()
-      void change(String(new FormData(event.currentTarget).get("token")).trim())
-    }}>
-      {connected && <div role="status">
-        <strong>Connected vaults</strong>
-        <p>{data.vaults.join(", ")}</p>
-      </div>}
-      <Field label={connected ? "Replacement service account token" : "Service account token"}>
-        <input name="token" type="password" required maxLength={12000} autoComplete="new-password" disabled={busy} />
-      </Field>
-      {failure && <p role="alert">{failure}</p>}
-      <footer className="settings-card-footer">
-        {connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change(null)}>Disconnect</Button>}
-        <Button type="submit" disabled={busy}>{connected ? "Replace token" : "Connect 1Password"}</Button>
-      </footer>
-    </form>}
+    {connected && <div role="status">
+      <strong>Connected vaults</strong>
+      <p>{data?.vaults.join(", ")}</p>
+    </div>}
+    {dialog && <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
+      title={disconnecting ? "Disconnect 1Password?" : action}
+      description={disconnecting
+        ? "This stops new requests to 1Password for everyone in your organization."
+        : "Give a 1Password service account read-only access to the vaults you want to share. Everyone in your organization can use all items in those vaults."}
+      footer={<>
+        <Button variant="outline" disabled={busy} onClick={close}>Cancel</Button>
+        <Button type="submit" form="onepassword-connection" disabled={busy}>{busy ? pendingLabel : submitLabel}</Button>
+      </>}>
+      <form id="onepassword-connection" className="management-form" onSubmit={submit}>
+        {!disconnecting && <>
+          <Field label="Service account token" hint="The server verifies and encrypts the token before saving it.">
+            <input name="token" type="password" required maxLength={12000} autoComplete="new-password" autoFocus disabled={busy} />
+          </Field>
+          <a className="underline" href="https://developer.1password.com/docs/service-accounts/get-started/" target="_blank" rel="noreferrer">
+            How to create a 1Password service account
+          </a>
+        </>}
+        {failure && <ErrorNotice>{failure}</ErrorNotice>}
+      </form>
+    </ManagementDialog>}
   </section>
 }
 
