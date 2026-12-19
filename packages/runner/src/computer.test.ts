@@ -130,7 +130,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
 
   const missingRef = await call("click")
   const hint = "Use a ref from the current browser snapshot."
-  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })
+  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_action_failed\n" + hint }], isError: true })
   assert.deepEqual(missingRef.browser.status, { code: SpanStatusCode.ERROR, message: hint })
 
   failure = new errors.TimeoutError([
@@ -194,7 +194,7 @@ it("bounds a stalled browser call without running a late fill or releasing deskt
   try {
     t.mock.timers.tick(25_000)
     const result = await Promise.race([fill, new Promise<void>(resolve => setImmediate(resolve))])
-    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." }], isError: true })
     assert.equal(computer.busy, true)
   } finally {
     release("text")
@@ -234,7 +234,7 @@ it("bounds switch_tab when Playwright bringToFront stalls", async t => {
   try {
     t.mock.timers.tick(25_000)
     const result = await Promise.race([switched, new Promise<void>(resolve => setImmediate(resolve))])
-    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." }], isError: true })
     assert.equal(computer.busy, true)
   } finally {
     release()

@@ -10,14 +10,24 @@ const imageClasses = new Set<string>([
   ...Object.keys(imageFailureReasons), ...imageLocalReasons,
 ].map(reason => "image." + reason))
 
+const computerErrorClasses = [
+  "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
+  "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
+  "computer.browser_action_failed", "computer.handoff_failed",
+] as const
+export type ComputerErrorClass = typeof computerErrorClasses[number]
+const computerClasses = new Set<string>(computerErrorClasses)
+
 const toolClasses = new Map([
+  ...["Computer", ...["browser", "desktop", "capture", "request_handoff"].map(tool => "Computer · " + tool)]
+    .map(name => [name, computerClasses] as const),
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
 ])
 
 const prefix = "Moyai tool error: "
 
-export function failedTool(errorClass: ImageErrorClass, message: string) {
+export function failedTool(errorClass: ImageErrorClass | ComputerErrorClass, message: string) {
   return { isError: true, content: [{ type: "text" as const, text: prefix + errorClass + "\n" + message }] }
 }
 
