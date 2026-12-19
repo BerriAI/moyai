@@ -16,6 +16,8 @@ import type {
   LiveSessionWake,
   ManualBoardStage,
   Run,
+  RuntimeSettingsInput,
+  RuntimeSettingsView,
   Session,
   SessionProfile,
   SessionProfiles,
@@ -189,6 +191,10 @@ export const api = {
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
+  runtimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime"),
+  saveRuntimeSettings: (body: RuntimeSettingsInput) =>
+    req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "PUT", body: JSON.stringify(body) }),
+  resetRuntimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {

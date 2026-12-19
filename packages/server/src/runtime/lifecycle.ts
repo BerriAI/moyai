@@ -52,6 +52,7 @@ import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
+import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -371,9 +372,10 @@ export class SessionOrchestrator {
     private readonly github: GitHubAccess = new GitHubAccess(config, fetch, Date.now, store),
     workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
+    private readonly runtimeSettings?: RuntimeSettings,
   ) {
+    this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
-      this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
       if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
@@ -425,12 +427,30 @@ export class SessionOrchestrator {
     return h
   }
 
+  private runtime(): Pick<
+    EffectiveRuntimeSettings,
+    | "sandboxIdleTimeoutSeconds"
+    | "releaseTaskSandboxesAfterTurn"
+    | "blueprintPrepareCommands"
+    | "blueprintIdleTimeouts"
+    | "blueprints"
+  > {
+    if (this.runtimeSettings) return this.runtimeSettings.snapshot()
+    return {
+      sandboxIdleTimeoutSeconds: this.config.sandboxIdleTimeoutSeconds,
+      releaseTaskSandboxesAfterTurn: this.config.releaseTaskSandboxesAfterTurn,
+      blueprintPrepareCommands: this.config.blueprintPrepareCommands ?? {},
+      blueprintIdleTimeouts: this.config.blueprintIdleTimeouts ?? {},
+      blueprints: this.blueprints,
+    }
+  }
+
   listBlueprints(): Blueprint[] {
-    return [...this.blueprints.values()]
+    return [...this.runtime().blueprints.values()]
   }
 
   getBlueprint(id = "portable-default"): Blueprint {
-    const b = this.blueprints.get(id)
+    const b = this.runtime().blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
   }
@@ -1786,7 +1806,7 @@ export class SessionOrchestrator {
   }
 
   private prepareCommands(blueprint: Blueprint): string[] {
-    return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
+    return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
   private async runnerRequest(
@@ -2234,7 +2254,7 @@ export class SessionOrchestrator {
             }
             await withSpan("moyai.sandbox.lease_renew",
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
-              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.config)))
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.runtime())))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -2943,7 +2963,7 @@ export class SessionOrchestrator {
           // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
           // sandbox mid-checkpoint. Never shorten the regular lease.
           const seconds = Math.max(
-            leaseSeconds(this.getBlueprint(session.blueprintId), this.config),
+            leaseSeconds(this.getBlueprint(session.blueprintId), this.runtime()),
             Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
           )
           // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
@@ -3431,12 +3451,15 @@ export class SessionOrchestrator {
   }
 
   private releasesSandboxAfterTurn(session: Session): boolean {
-    return (this.config.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
-      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0
+    const runtime = this.runtime()
+    return (runtime.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
+      runtime.blueprintIdleTimeouts?.[session.blueprintId] === 0
   }
 
   private async reapAfterTurn(sessionId: string): Promise<void> {
-    if (!this.config.releaseTaskSandboxesAfterTurn && !this.config.blueprintIdleTimeouts) return
+    await this.runtimeSettings?.current().catch(() => {})
+    const runtime = this.runtime()
+    if (!runtime.releaseTaskSandboxesAfterTurn && !runtime.blueprintIdleTimeouts) return
     try {
       const session = await this.store.getSession(sessionId)
       if (session && this.releasesSandboxAfterTurn(session)) {
@@ -3449,9 +3472,10 @@ export class SessionOrchestrator {
 
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
-    const blueprint = this.blueprints.get(s.blueprintId)
-    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
-      blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
+    const runtime = this.runtime()
+    const blueprint = runtime.blueprints.get(s.blueprintId)
+    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
+      blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
@@ -3466,7 +3490,7 @@ export class SessionOrchestrator {
         }
       } else if (blueprint && (error instanceof SessionHasUnfinishedRun ||
         !(error instanceof SandboxNotReady || error instanceof SessionBusy))) {
-        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
+        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
       }
       if (!(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         let host = "unknown"
