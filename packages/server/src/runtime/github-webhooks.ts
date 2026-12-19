@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises"
 import { z } from "zod"
 import type { OpenSessionPullRequest, Session } from "@moyai/shared"
 import type { WatchEvent } from "./session-wakes.js"
@@ -114,6 +115,20 @@ export class GitHubWebhookHandler {
     return { handled: false }
   }
 
+  private async livePullRequest(userId: string, repo: string, number: number, closing: boolean) {
+    // Failed deliveries require manual redelivery. Retry transient reads for
+    // pushes and reopens. A signed close is sufficient if GitHub is unavailable.
+    for (const delay of [250, 1_000, 0]) {
+      try {
+        return await this.github.sessionPullRequestDetails(userId, repo, number)
+      } catch (error) {
+        if (closing || (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode))) return null
+        if (!delay) throw error
+        await sleep(delay)
+      }
+    }
+  }
+
   private async handlePullRequestEvent(payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean }> {
     const parsed = PullRequestEvent.safeParse(payload)
     if (!parsed.success) return { handled: false }
@@ -132,14 +147,15 @@ export class GitHubWebhookHandler {
       while (row) {
         if (row.status === "merged") return { handled: false }
         const session = await this.store.getSession(row.sessionId)
-        const live = session && await this.github.sessionPullRequestDetails(session.userId, repo, pr.number)
-          .catch(error => {
-            if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
-            throw error
-          })
-        // A signed close can still retire watches after the owner disconnects.
-        if (live ? live.state !== status || live.headSha !== pr.head.sha : status !== "closed") return { handled: false }
-        if (await this.store.updateSessionPullRequest(repo, pr.number, { headSha: pr.head.sha, status }, row)) break
+        const live = session && await this.livePullRequest(session.userId, repo, pr.number, status === "closed")
+        if (status === "closed") {
+          // A reopened PR invalidates a close. Moving its branch does not.
+          if (live?.state === "open") return { handled: false }
+        } else if (live?.state !== "open" || live.headSha !== pr.head.sha) {
+          return { handled: false }
+        }
+        const headSha = live?.headSha ?? row.headSha
+        if (await this.store.updateSessionPullRequest(repo, pr.number, { headSha, status }, row)) break
         row = await this.store.getSessionPullRequest(repo, pr.number)
       }
     }

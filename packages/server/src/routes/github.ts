@@ -199,9 +199,9 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
         const result = await webhooks.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
-        // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.
+        // Release the claim so a manual redelivery can be processed.
         await store.deleteWebhookDelivery(deliveryKey).catch(() => {})
-        return reply.status(503).send({ error: "The webhook could not be processed. GitHub retries the delivery." })
+        return reply.status(503).send({ error: "The webhook could not be processed. Redeliver the event from GitHub." })
       }
     })
   })
