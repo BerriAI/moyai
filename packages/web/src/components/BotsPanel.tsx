@@ -12,6 +12,7 @@ import "./bots.css"
 
 const templates = [
   [botTemplates.engineer, "Build and test product changes."],
+  [botTemplates.issues, "Tell the bot which repositories and issue events to watch."],
   [botTemplates.reviewer, "Catch regressions in pull requests."],
   [botTemplates.ci, "Diagnose failing tests and builds."],
   [botTemplates.account, "Prepare for a customer call."],

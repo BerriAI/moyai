@@ -35,6 +35,19 @@ To enable GitHub watches and pull request review updates, open **Settings > Orga
 
 Subscriptions are off by default and tied to the repository and installation IDs. After reinstalling the app, select the repositories again. If the list is empty, check the installation, Issues permission and repository selection. Archived repositories are excluded.
 
+### Run a bot on matching issues
+
+In **Bots**, create a bot from **GitHub Issues**. In your private bot chat, say “Watch newly opened and reopened bugs labeled bug in Example/project. Reproduce them and report the results.” Review the saved instructions in the bot details. You can also edit the instructions directly, putting each rule on its own line.
+
+```text
+Watch GitHub issues in Example/project when opened, reopened with label "bug"
+Watch GitHub issues in Example/tools when labeled with label "needs triage"
+```
+
+Choose any combination of `opened`, `reopened`, `edited`, `labeled`, `unlabeled`, `assigned`, `unassigned` and `closed`. Omit the label clause for all labels. Label changes match the label added or removed. Other events match the labels present on the issue. Additional instructions guide the bot after a session starts.
+
+Each matching bot starts one background task per delivery under its owner's account, subject to repository access and bot concurrency limits. Look in the bot's activity for the session. The template asks the bot to request approval before changes and publication. These instructions guide bot behavior and the usual workspace permissions apply. Disable the bot or remove the watch line to stop future sessions.
+
 ## Optional deployment overrides
 
 Leave the Helm `github` values empty to configure your existing app in Settings. Existing deployments can retain these optional overrides:

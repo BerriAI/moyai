@@ -194,8 +194,11 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
   return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
 }
 
-/** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections): void {
+/** Signed GitHub App deliveries for issue bots and pull request reviews. */
+export function registerGitHubHook(
+  app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections,
+  onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -219,13 +222,16 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       if (typeof event !== "string" || !event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
       }
+      if (event === "issues" && !secret) return reply.code(503).send({ error: "Configure GitHub webhook signing first." })
       const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
       const deliveryKey = `github:${deliveryId}`
       if (!await store.recordWebhookDelivery(deliveryKey, "github")) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        const result = event === "issues" && onIssue
+          ? { handled: await onIssue(body, deliveryId) }
+          : await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
         // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.
