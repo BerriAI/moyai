@@ -44,7 +44,9 @@ export interface SkillPage {
 // The hub addresses skills by this slug, so the editor derives it from the
 // draft title the same way on both sides and shows it before saving.
 export function skillNameFromTitle(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64).replace(/-+$/, "")
+  // Collapsing runs of non-alphanumerics first means at most one "-" can sit
+  // at either end, so the trims only ever remove a single character (linear).
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-/, "").replace(/-$/, "").slice(0, 64).replace(/-$/, "")
 }
 
 export const SkillDraftSchema = z.object({
