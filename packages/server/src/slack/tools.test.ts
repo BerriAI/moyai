@@ -2344,10 +2344,16 @@ for (const origin of ["channel", "dm"] as const) {
       }),
     }, true)
     controls.stream = [{ type: "complete", text: "Checked." }]
-    controls.question = "Schedule a check and send the results to <#C5>."
+    controls.question = origin === "dm" ? "Schedule a check for <#C5>." : "Schedule a check for <#C6>."
     const first = await start()
     assert.ok(first.slackToken)
     const session = (await store.getSession(first.sessionId))!
+    if (origin === "channel") {
+      const { source } = (await store.turnStart(session.id, first.runId))!
+      await store.appendEvent(session.id, first.runId, "user_message", {
+        source: { ...source as Record<string, string>, ts: "1700.125" }, text: "Send the results to <#C5> instead.",
+      })
+    }
     await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Send results to <#C6> and <@U3>", { delaySeconds: 30 })
     await complete()
     let finish!: () => void

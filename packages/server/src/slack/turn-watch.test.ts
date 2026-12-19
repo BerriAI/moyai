@@ -17,7 +17,7 @@ const config = loadConfig({
 const box = new SecretBox(config.sessionSecret)
 const installation = "inst-1"
 
-async function fixture(channel: string, link: Record<string, unknown> | null) {
+async function fixture(channel: string, link: Record<string, unknown> | null, correction?: Partial<Record<string, string>>) {
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
     createCheckpointStorage(config), new LiteLLMGateway(config))
@@ -35,6 +35,9 @@ async function fixture(channel: string, link: Record<string, unknown> | null) {
       kind: "slack", channel, senderId: "U2", linkId, delivery: channel.startsWith("D") ? "dm" : "thread",
       botUserId: "U1", ts: "1700.1", ...(channel.startsWith("D") ? {} : { threadTs: "1700.1" }),
     },
+  })
+  if (correction) await store.appendEvent(session.id, run.id, "user_message", {
+    text: "Post to <#C5>", source: { kind: "slack", senderId: "U2", linkId, channel, threadTs: "1700.1", ...correction },
   })
   await store.updateGatewayGrant("slack:workspace", async () =>
     box.seal("slack:workspace", { installation, revision: "1", botToken: "bot-token", botUserId: "U1" }))
@@ -67,4 +70,15 @@ test("a relinked, missing or foreign Slack profile never carries tools into a wa
   assert.equal(foreign?.ownerTools, false)
   const otherTeam = await fixture("C1", { account: { userId: "owner", teamId: "other" }, allowChannelTools: true })
   assert.equal(otherTeam?.ownerTools, false)
+})
+
+test("a correction can select recipients only for the same Slack owner and thread", async () => {
+  const owner = { account: { userId: "owner", teamId: "team" }, allowChannelTools: true }
+  const corrected = await fixture("C1", owner, { ts: "1700.2" })
+  assert.equal(corrected?.ownerText, "Post to <#C5>")
+  assert.equal(corrected?.message.source.ts, "1700.2")
+  for (const change of [{ senderId: "U3" }, { channel: "C2" }, { threadTs: "1700.3" }, { linkId: "other" }]) {
+    const wake = await fixture("C1", owner, change)
+    assert.equal(wake?.ownerText, "Scheduled Slack task.")
+  }
 })
