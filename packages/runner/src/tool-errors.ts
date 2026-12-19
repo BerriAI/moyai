@@ -1,4 +1,5 @@
-import { imageFailureReasons } from "@moyai/shared"
+import { imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent,
+  PLATFORM_TOOLS_CATALOG, orchestrationToolErrorClasses } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -15,10 +16,16 @@ const toolClasses = new Map([
   ["images: generate_image", imageClasses],
 ])
 
-const prefix = "Moyai tool error: "
+const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
+for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
+  for (const { name } of feature.tools) {
+    toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
+    toolClasses.set("orchestration: " + name, orchestrationClasses)
+  }
+}
 
 export function failedTool(errorClass: ImageErrorClass, message: string) {
-  return { isError: true, content: [{ type: "text" as const, text: prefix + errorClass + "\n" + message }] }
+  return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
 export function readToolErrorClass(name: string, text: string | undefined) {
