@@ -221,6 +221,7 @@ describe("pull request events", () => {
       await deliver(app, "pull_request", prEvent("closed", nextSha))
       await tick()
       assert.equal((await read())?.status, "closed")
+      await tick()
       assert.equal((await watches()).length, 0)
     } finally { await app.close() }
   })

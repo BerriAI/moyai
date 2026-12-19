@@ -274,21 +274,21 @@ export class SessionWakes {
           if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
           throw error
         })
-      if (!live) {
-        // Only the individual watch owners may still have access to verify it.
-        await this.notify({
-          repository, prNumber, event: "verify_closed", detail: "",
-          deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
-        })
-        await this.store.updateSessionPullRequest(repository, prNumber, { closeCheckAt: null }, row)
-      } else if (live.state === "open") {
+      if (live?.state === "open") {
         await this.store.updateSessionPullRequest(repository, prNumber, {
           status: live.headSha === row.headSha && row.status === "clean" ? "clean" : "open",
           headSha: live.headSha, closeCheckAt: null,
         }, row)
-      } else {
-        await this.store.confirmPullRequestClose(row, live.headSha)
+        return
       }
+      // A reopen can precede its webhook. Persist a fresh check for each watch
+      // before clearing this retry, even when the tracking owner has lost access.
+      await this.notify({
+        repository, prNumber, event: "verify_closed", detail: "",
+        deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
+      })
+      await this.store.updateSessionPullRequest(repository, prNumber,
+        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
         closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),

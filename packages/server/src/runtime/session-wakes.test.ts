@@ -224,6 +224,7 @@ it("retires parked watches when a later tracked check confirms closure", async (
   const row = await store.getSessionPullRequest(pr.repository, pr.prNumber)
   assert.equal(row?.status, "closed")
   assert.equal(row?.closeCheckAt, null)
+  await wakes.tick(later)
   assert.deepEqual(await rows(), [])
 })
 

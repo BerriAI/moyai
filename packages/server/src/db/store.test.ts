@@ -4,6 +4,7 @@ import { it } from "node:test"
 import pg from "pg"
 import { SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore } from "./store.js"
+import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 
@@ -51,7 +52,7 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
   })
 
-  it(`removes only matching watches when a PR close is confirmed (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+  it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
     const repository = `example/confirm-${randomUUID()}`
@@ -80,33 +81,41 @@ for (const backend of ["memory", "postgres"]) {
     await store.saveWake({ ...wake, id: randomUUID(), prompt: "other PR", watch: { ...watch, prNumber: 2 } })
     await store.saveWake({ ...wake, id: randomUUID(), prompt: "other repo", watch: { ...watch, repository: repository + "-other" } })
     const prompts = async () => (await store.sessionWakes({ userId })).map(row => row.prompt).sort()
-    const pending = await store.upsertSessionPullRequest({
-      repository, prNumber: 1, sessionId: sessions[0], branch: "feature", headSha: "a".repeat(40), status: "open", closeCheckAt: now,
+    const headSha = "a".repeat(40)
+    await store.upsertSessionPullRequest({
+      repository, prNumber: 1, sessionId: sessions[0], branch: "feature", headSha, status: "open", closeCheckAt: now,
     })
-    const head = "b".repeat(40)
-    const reopened = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, pending)
-    assert.ok(reopened)
-    assert.equal(await store.confirmPullRequestClose(pending, head), false)
-    assert.deepEqual(await store.getSessionPullRequest(repository, 1), reopened)
-    assert.deepEqual(await prompts(), ["ci", "comment", "other PR", "other repo"])
+    let reopened = false
+    const worker = () => new SessionWakes(store, {
+      async sessionPullRequestDetails() {
+        // The PR reopens and another watch is saved while the original closed response is in flight.
+        if (!reopened) {
+          reopened = true
+          await store.saveWake({ ...wake, id: randomUUID(), prompt: "new", watch })
+          return { state: "closed", headSha, mergeable: false, mergeableState: "dirty" }
+        }
+        return { state: "open", headSha, mergeable: true, mergeableState: "clean" }
+      },
+    }, async () => assert.fail("Verifying a close must not start a turn"))
+    await worker().tick()
+    assert.equal((await store.getSessionPullRequest(repository, 1))?.status, "closed")
+    // A restarted worker must still check the watches, even before the reopened webhook arrives.
+    await worker().tick()
+    const all = ["ci", "comment", "new", "other PR", "other repo"]
+    assert.deepEqual(await prompts(), all)
+    assert.ok((await store.sessionWakes({ userId })).every(row => row.dueAt === null))
+    await store.updateSessionPullRequest(repository, 1, { status: "open" })
 
-    const current = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: "2026-01-01T00:01:00.000Z" }, reopened)
-    assert.ok(current)
-    if (store instanceof PostgresStore) {
-      await assert.rejects(store.withSession(sessions[0], async tx => {
-        assert.equal(await tx.confirmPullRequestClose(current, head), true)
-        assert.deepEqual(await tx.sessionWakes({ pullRequest: repository + "#1" }), [])
-        throw new Error("Roll back confirmed close")
-      }), /Roll back confirmed close/)
-      assert.deepEqual(await store.getSessionPullRequest(repository, 1), current)
-      assert.deepEqual(await prompts(), ["ci", "comment", "other PR", "other repo"])
-    }
-    const results = await Promise.all([store.confirmPullRequestClose(current, head), store.confirmPullRequestClose(current, head)])
-    assert.deepEqual(results.sort(), [false, true])
-    const closed = await store.getSessionPullRequest(repository, 1)
-    assert.equal(closed?.status, "closed")
-    assert.equal(closed.headSha, head)
-    assert.equal(closed.closeCheckAt, null)
+    // On a genuine close, only the watches for that PR retire.
+    await store.updateSessionPullRequest(repository, 1, { closeCheckAt: new Date().toISOString() })
+    const closed = new SessionWakes(store, {
+      async sessionPullRequestDetails() {
+        return { state: "closed", headSha, mergeable: false, mergeableState: "dirty" }
+      },
+    }, async () => assert.fail("Unexpected turn"))
+    await closed.tick()
+    await closed.tick()
+    assert.equal((await store.getSessionPullRequest(repository, 1))?.status, "closed")
     assert.deepEqual(await prompts(), ["other PR", "other repo"])
   })
 

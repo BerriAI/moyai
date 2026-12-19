@@ -290,8 +290,6 @@ export interface Store {
   upsertSessionPullRequest(pr: Omit<SessionPullRequest, "updatedAt">): Promise<SessionPullRequest>
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
-  /** A newer head or reopen cancels both the close and its watch cleanup. */
-  confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean>
   duePullRequestCloses(now: string): Promise<SessionPullRequest[]>
   /** List tracked pull requests, optionally filtered to a set of session IDs. */
   listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
@@ -1947,25 +1945,6 @@ export class PostgresStore implements Store {
     return row ? mapSessionPullRequest(row) : null
   }
 
-  async confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean> {
-    if (!expected.closeCheckAt || expected.status === "merged") return false
-    const { repository, prNumber } = expected
-    const pr = repository.toLowerCase() + "#" + prNumber
-    return this.db.transaction(async tx => {
-      // Serialize with watch edits first. The conditional update then holds the
-      // PR row lock through deletion, so a reopen cannot interleave with cleanup.
-      await tx.execute(sql`SELECT id FROM sessions WHERE id IN
-        (SELECT session_id FROM session_wakeups WHERE pull_request = ${pr}) ORDER BY id FOR UPDATE`)
-      const store = new PostgresStore(this.pool, tx)
-      const closed = await store.updateSessionPullRequest(repository, prNumber, {
-        status: "closed", headSha, closeCheckAt: null,
-      }, expected)
-      if (!closed) return false
-      await tx.execute(sql`DELETE FROM session_wakeups WHERE pull_request = ${pr}`)
-      return true
-    })
-  }
-
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const pr = sessionPullRequestsTable
     const rows = await this.db.select().from(pr)
@@ -2811,10 +2790,6 @@ export class MemoryStore implements Store {
     return pr ? { ...pr } : null
   }
   async updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null> {
-    return this.patchPullRequest(repository, prNumber, patch, expected)
-  }
-
-  private patchPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot) {
     const key = `${repository.toLowerCase()}#${prNumber}`
     const existing = this.pullRequests.get(key)
     if (!existing || (expected && (existing.headSha !== expected.headSha || existing.status !== expected.status ||
@@ -2828,23 +2803,6 @@ export class MemoryStore implements Store {
     if (owner && patch.status !== undefined) this.notifyUserSessions(owner)
     return { ...next }
   }
-  async confirmPullRequestClose(expected: SessionPullRequest, headSha: string): Promise<boolean> {
-    if (!expected.closeCheckAt || expected.status === "merged") return false
-    const { repository, prNumber } = expected
-    const matches = (w: SessionWake) => w.watch?.repository === repository.toLowerCase() && w.watch.prNumber === prNumber
-    const ids = [...new Set([...this.wakes.values()].filter(matches).map(w => w.sessionId))].sort()
-    const commit = async (index: number): Promise<boolean> => {
-      const id = ids[index]
-      if (id !== undefined) return this.withSession(id, () => commit(index + 1))
-      // No await between the snapshot check, update and watch deletion.
-      const closed = this.patchPullRequest(repository, prNumber, { status: "closed", headSha, closeCheckAt: null }, expected)
-      if (!closed) return false
-      for (const [id, wake] of this.wakes) if (matches(wake)) this.wakes.delete(id)
-      return true
-    }
-    return commit(0)
-  }
-
   async duePullRequestCloses(now: string): Promise<SessionPullRequest[]> {
     const cutoff = new Date(now).toISOString()
     return [...this.pullRequests.values()]
