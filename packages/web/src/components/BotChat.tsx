@@ -210,7 +210,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         </div> : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
-        </div> : activeTab === "Slack" ? <BotSlack botId={bot.id} sessionId={session.id} owner={owner} />
+        </div> : activeTab === "Slack" ? <BotSlack bot={bot} sessionId={session.id} owner={owner} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
     {edit && bot && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}

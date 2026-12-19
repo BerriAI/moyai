@@ -10,6 +10,7 @@ import {
 } from "@moyai/shared"
 import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
+import { agentFileMode } from "./agent-isolation.js"
 
 type Emit = (event: RunnerStreamEvent) => void
 
@@ -82,7 +83,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
       try {
         const image = new Uint8Array(await response.arrayBuffer())
         active.throwIfAborted()
-        await writeFile(path, image, { flag: "wx", mode: 0o600, signal: active })
+        await writeFile(path, image, { flag: "wx", mode: agentFileMode, signal: active })
       } catch {
         return failure("The image is in Moyai, but the workspace copy failed. Don’t regenerate it.")
       }
