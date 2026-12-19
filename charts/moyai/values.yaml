@@ -112,6 +112,7 @@ runnerBind:
 sandboxImagePrepull:
   enabled: false
   # Allow 25% of the target nodes (rounded up) to update at a time.
+  # For RollingUpdate, exactly one of maxUnavailable and maxSurge must be non-zero.
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:

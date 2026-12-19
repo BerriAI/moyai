@@ -18,6 +18,11 @@ spec:
     type: {{ $strategyType }}
     {{- if eq $strategyType "RollingUpdate" }}
     {{- with $strategy.rollingUpdate }}
+    {{- $unavailableIsZero := regexMatch "^0+%?$" (dig "maxUnavailable" 1 . | toString) }}
+    {{- $surgeIsZero := regexMatch "^0+%?$" (dig "maxSurge" 0 . | toString) }}
+    {{- if eq $unavailableIsZero $surgeIsZero }}
+    {{- fail (printf "%s: exactly one of rollingUpdate.maxUnavailable and rollingUpdate.maxSurge must be non-zero" $entry.name) }}
+    {{- end }}
     rollingUpdate:
       {{- toYaml . | nindent 6 }}
     {{- end }}

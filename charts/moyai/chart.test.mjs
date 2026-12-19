@@ -192,11 +192,24 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
         ["type", "Recreate"],
         ["rollingUpdate.maxUnavailable", "-1"],
         ["rollingUpdate.maxUnavailable", "many%"],
+        ["rollingUpdate.maxUnavailable", "101%"],
         ["rollingUpdate.maxSurge", "-1"],
+        ["rollingUpdate.maxSurge", "101%"],
       ]) {
         assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.updateStrategy.${property}=${value}`]),
           /values don't meet the specifications/)
       }
+    }
+  })
+
+  it("requires exactly one non-zero rolling update limit in shared and pool strategies", () => {
+    for (const pool of [false, true]) {
+      const sets = pool ? [enabled, "sandboxImagePrepull.pools[0].name=amd64"] : [enabled]
+      const prefix = `sandboxImagePrepull${pool ? ".pools[0]" : ""}.updateStrategy.rollingUpdate`
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.maxSurge=1`]),
+        /exactly one of rollingUpdate\.maxUnavailable and rollingUpdate\.maxSurge must be non-zero/)
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.maxUnavailable=0%`]),
+        /exactly one of rollingUpdate\.maxUnavailable and rollingUpdate\.maxSurge must be non-zero/)
     }
   })
 
