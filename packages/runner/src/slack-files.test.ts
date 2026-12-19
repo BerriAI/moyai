@@ -62,6 +62,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const calls: unknown[] = []
   let status = 200
   let uploadError: string | undefined
+  let refusal: string | undefined
   api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
   api.post("/download", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
@@ -76,6 +77,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   })
   api.post("/upload", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
+    if (refusal) reply.header("x-moyai-slack-refusal", refusal)
     if (status === 403) return reply.code(403).send()
     const length = Number(request.headers["x-moyai-upload-length"])
     const body = await buffer(request.body as Readable)
@@ -150,6 +152,14 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(recheck.isError, true)
   assert.match(JSON.stringify(recheck), /Could not recheck Slack channel permissions\. No file was shared\./)
   uploadError = undefined
+  status = 403
+  refusal = encodeURIComponent("Check the latest correction. If it asks to post here, include its message ts as requestTs.")
+  const redirected = await send()
+  assert.equal(redirected.isError, true)
+  assert.match(JSON.stringify(redirected), /include its message ts as requestTs\. No file was shared\./)
+  refusal = "%E0%A4%A"
+  assert.match(JSON.stringify(await send()), /Check Slack access/, "a malformed refusal falls back")
+  refusal = undefined
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })
   assert.equal(invalid.isError, true)

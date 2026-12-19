@@ -56,6 +56,11 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
   if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
+  // send_message shows destination refusals to the agent. Do the same for
+  // files so it can recover, for example by retrying with requestTs.
+  if (error instanceof WorkspaceError && error.statusCode === 403) {
+    reply.header("x-moyai-slack-refusal", encodeURIComponent(error.message))
+  }
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
 }
 
@@ -257,8 +262,10 @@ async function upload(
   access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
 ) {
   const input = await readMetadata(stream, length)
-  const { filename, requestId, text, ...target } = input
-  const { bot, channel, threadTs } = await access.resolve(target)
+  const { filename, requestId, text, topLevel, requestTs, ...target } = input
+  if (topLevel && target.threadTs) throw new WorkspaceError("Choose topLevel or threadTs, not both.")
+  const destination = () => topLevel ? access.topLevelTarget(target.channel) : access.resolve(target)
+  const { bot, channel, threadTs } = await destination()
   const span = trace.getActiveSpan()
   span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
@@ -288,11 +295,13 @@ async function upload(
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.
     span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
-    const current = await access.resolve({ channel, threadTs }).catch(error => {
+    const current: { bot: WebClient; threadTs?: string; sessionLink?: string } = await (topLevel
+      ? destination().then(async next => { await access.checkPost(next.bot, channel, requestTs); return next })
+      : access.resolve({ channel, threadTs })).catch(error => {
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
-    await access.checkThread(current)
+    await access.checkThread({ channel, threadTs })
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
@@ -311,7 +320,7 @@ async function upload(
       span?.setAttribute("moyai.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
-  })
+  }, topLevel ? () => access.checkPost(bot, channel, requestTs) : undefined)
 
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.

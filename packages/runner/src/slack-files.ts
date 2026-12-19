@@ -24,6 +24,11 @@ async function failure(response: Response, upload = false) {
     if (response.status === 502 && reason === "permission_check_failed") {
       return result("Could not recheck Slack channel permissions. No file was shared.", true)
     }
+    const refusal = response.status === 403 && response.headers.get("x-moyai-slack-refusal")
+    if (refusal) {
+      const text = (() => { try { return decodeURIComponent(refusal).slice(0, 300) } catch { return "" } })()
+      if (text) return result(`${text} No file was shared.`, true)
+    }
   }
   switch (response.status) {
     case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
@@ -92,7 +97,11 @@ function fileMcp(
 
   server.registerTool("send_file", {
     description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
-    inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
+    inputSchema: {
+      ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
+      topLevel: SlackUpload.shape.topLevel.describe("Post as a new top-level message in the channel instead of a thread reply. Use only when asked to post in the main channel."),
+      requestTs: SlackUpload.shape.requestTs.describe("Message ts of the latest Slack request, as for send_message."),
+    },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     const meta = SlackUpload.safeParse({ ...target, filename: basename(path), requestId: extra.requestId })
