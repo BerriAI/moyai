@@ -292,7 +292,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
-        if (access.perUser && rpc?.method === "tools/list") {
+        if (access.perUser && !access.connectorId && rpc?.method === "tools/list") {
           // Scope only discovery. LiteLLM enforces the calling user's grants on
           // every invocation, including changes since discovery.
           // A gateway can allow /mcp without exposing its management API.

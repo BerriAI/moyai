@@ -303,8 +303,20 @@ describe("internal sandbox callback URL", () => {
     const sso = { ...login, account: async () => ({ revision: "rev", user: { subject: "member" } }) } as unknown as DelegatedGatewayLogin
     const settings = { current: async () => ({ method: "personal-key" }) } as unknown as GatewaySettings
     const gateway = new LiteLLMGateway(config, sso, settings)
-    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "task"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "automation"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "task"), { statusCode: 403 })
     await assert.rejects(gateway.runnerAccess("member", "run", "trace", true), { statusCode: 403 })
+  })
+
+  it("keeps personal-key connector wakes scoped to the requested server", async () => {
+    const settings = { current: async () => ({ method: "personal-key" }), personal: async () => ({}) } as unknown as GatewaySettings
+    const account = { ...login, seal: (purpose: string, value: unknown) => purpose === "run-mcp" ? JSON.stringify(value) : purpose }
+    const gateway = new LiteLLMGateway({ ...config, authMode: "accounts" }, account, settings)
+    const wake = await gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, { connectorId: "calendar" })
+    const grant = JSON.parse(wake.gatewayMcpToken!)
+    assert.equal(grant.connectorId, "calendar")
+    assert.equal(grant.perUser, true)
+    assert.equal(wake.skills, undefined)
   })
 
   it("never offers image generation with a deployment key", async () => {
