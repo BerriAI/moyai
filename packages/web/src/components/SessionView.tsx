@@ -217,6 +217,15 @@ export function SessionView({
     setMediaExpanded(false)
   }, [session?.id])
 
+  // Pausing releases the sandbox. Keep the panel only if it still has PRs.
+  const hasSessionItems = Boolean(computer.state?.media?.length || session?.pullRequests?.length)
+  React.useEffect(() => {
+    if (!hasSessionItems) {
+      setMediaOpen(false)
+      setMediaExpanded(false)
+    }
+  }, [hasSessionItems])
+
   // The desktop, workspace and media share the side panel; the desktop takes precedence when it opens.
   React.useEffect(() => {
     if (computer.open) {
@@ -520,7 +529,7 @@ export function SessionView({
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
           onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
-        {mediaOpen && !computer.open && !filesOpen && <SessionMediaPanel key={`media-${session.id}`}
+        {mediaOpen && !computer.open && !filesOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
           media={computer.state?.media ?? []} session={session}
           expanded={mediaExpanded} onExpand={setMediaExpanded}
           onClose={() => { setMediaOpen(false); setMediaExpanded(false) }} />}

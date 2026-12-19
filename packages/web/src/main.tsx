@@ -834,7 +834,12 @@ function App({ account, onAccountChange }: {
           <SessionView
             key={activeSessionId}
             slackDestination={slackDestination}
-            session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
+            session={activeSession && listed ? {
+              ...activeSession,
+              // Only the sidebar response includes pull request summaries.
+              pullRequests: listed.pullRequests,
+              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+            } : activeSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
