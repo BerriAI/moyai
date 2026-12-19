@@ -150,6 +150,11 @@ export class HindsightSettings {
         tokenSealed = this.box.seal(this.entryKey(input.userId, input.botId), { token: input.token })
       } else if (existing?.tokenSealed) {
         tokenSealed = existing.tokenSealed
+      } else if (this.config.hindsightMcp?.[input.userId]?.[input.botId]?.token) {
+        tokenSealed = this.box.seal(
+          this.entryKey(input.userId, input.botId),
+          { token: this.config.hindsightMcp[input.userId]![input.botId]!.token },
+        )
       } else {
         throw new HindsightSettingsError("A bearer token is required when adding a Hindsight memory endpoint.")
       }
