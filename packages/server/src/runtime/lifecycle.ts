@@ -934,6 +934,11 @@ export class SessionOrchestrator {
         : account ? account.user.teamId : input.teamId ?? null
       const key = input.prepared?.taskKey ?? taskKey({ ...input, userId })
       if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")
+      const receipt = input.webhookDelivery
+      if (receipt && await store.hasWebhookDelivery(receipt.key)) {
+        receipt.result = "duplicate"
+        return null
+      }
       const previous = await store.findTask(key)
       if (previous) {
         if (input.child && !sameChildSettings(previous, input.child)) {
@@ -956,7 +961,14 @@ export class SessionOrchestrator {
       const admission = await admitTask(store, { ...input, userId, teamId })
       if (admission !== "admitted") {
         if (admission === "concurrency" && automation) {
+          if (receipt) {
+            await store.recordWebhookDelivery(receipt.key, "automation_webhook")
+            receipt.result = "skipped"
+          }
+          const current = await store.getAutomation(automation.id)
+          const pending = current?.lastRunStatus === "running" || current?.lastRunStatus === "skipped_concurrency"
           await store.recordAutomationOutcome(automation.id, {
+            lastRunSessionId: pending ? current.lastRunSessionId : null,
             attempt: input.automationAttempt,
             lastRunStatus: "skipped_concurrency",
             lastRunError: "Skipped because a previous run is still active.",
@@ -1028,6 +1040,11 @@ export class SessionOrchestrator {
           lastRunStatus: "running",
           lastRunError: null,
         })
+      }
+      // The receipt and task commit together under the automation lock.
+      if (receipt) {
+        await store.recordWebhookDelivery(receipt.key, "automation_webhook")
+        receipt.result = "started"
       }
       return { session, run, event, actor, deduplicated: false }
     })
