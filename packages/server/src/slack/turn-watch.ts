@@ -22,7 +22,8 @@ export async function watchTurn(tx: Store, box: SecretBox, runId: string, watch:
 export async function slackContinuation(store: Store, box: SecretBox, parent: Session, parentRunId?: string, scheduled?: string) {
   const managedBotId = parent.botId
   if ((!managedBotId && !scheduled) || parent.isBotChat || parent.taskKey || !parentRunId) return
-  const origin = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
+  const start = await store.turnStart(parent.id, parentRunId)
+  const origin = start?.source as Record<string, string> | undefined
   if (origin?.kind !== "slack" || !origin.linkId || !origin.channel || !origin.senderId || origin.ownerId) return
   if (origin.delivery !== "thread" || !origin.threadTs) {
     if (managedBotId || origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
@@ -46,8 +47,12 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
   const ownerTools = link?.linkId === linkId && link.account?.userId === parent.userId
     && link.account.teamId === parent.teamId
     && Boolean(channel.startsWith("D") ? link.allowTools : link.allowChannelTools)
+  // Slack authorizes cross-posts from the authenticated message, never the
+  // model's saved instructions. A later correction invalidates the original tags.
+  const request = ownerTools && scheduled ? await store.latestUserMessage(parent.id, parentRunId) : undefined
+  const ownerText = request && request.seq === start?.seq ? request.text : "Scheduled Slack task."
   return {
-    ownerTools,
+    ownerTools, ownerText,
     message: { text: scheduled ?? "Continue after the delegated task result.", source },
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
       installation: settings.installation, target: { channel, threadTs, senderId },

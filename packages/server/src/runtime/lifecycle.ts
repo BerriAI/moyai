@@ -3011,7 +3011,7 @@ export class SessionOrchestrator {
       wake.cron ? "The schedule already repeats. Do not create another copy." : "",
       wake.prompt,
     ].filter(Boolean).join("\n\n")
-    if (continuation) continuation.message.text = prompt
+    if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
     const queued = await this.enqueueTurn(tx, session, {
       sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive,
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,

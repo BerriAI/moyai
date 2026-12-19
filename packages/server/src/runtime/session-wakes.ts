@@ -25,7 +25,7 @@ export type SessionWake = {
   teamId: string | null
   originRunId: string
   connectorId?: string
-  slack: false | { linkId: string; senderId: string }
+  slack: false | { linkId: string; senderId: string; channel?: string; threadTs?: string }
   prompt: string
   dueAt: string | null
   cron?: string
@@ -110,7 +110,9 @@ export class SessionWakes {
       // An owner in the web chat can also stop their Slack timers. Neither
       // a Slack turn nor an unattended turn may reach across destinations.
       const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
-      const slack = source ? { linkId: source.linkId, senderId: source.senderId } : false
+      const slack = source ? {
+        linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
+      } : false
       // Background wakes and delegated followups may schedule timers, but only a
       // turn the owner started can mint a timer that keeps the owner's access.
       const authorized = !!turn && !turn.background && !turn.taskOrigin
@@ -121,7 +123,16 @@ export class SessionWakes {
         if (!slack || !w.slack) return !slack && !w.slack
         return w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
       })
-      return fn(tx, visible, slack, authorized)
+      if (!slack) return fn(tx, visible, slack, authorized)
+      const sameThread: SessionWake[] = []
+      for (const wake of visible) {
+        // Older timers only stored the link and sender. Resolve their original
+        // destination before allowing a duplicate, cancellation or upgrade.
+        const target = wake.slack && wake.slack.channel ? wake.slack
+          : (await tx.turnStart(current.id, wake.originRunId))?.source as Record<string, string> | undefined
+        if (target && target.channel === slack.channel && target.threadTs === slack.threadTs) sameThread.push(wake)
+      }
+      return fn(tx, sameThread, slack, authorized)
     })
   }
 

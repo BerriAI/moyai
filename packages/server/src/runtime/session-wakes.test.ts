@@ -87,14 +87,14 @@ it("lets the owner manage Slack tasks on web without exposing private tasks to S
   const { sessions, session, run } = await setup(store)
   const web = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
   await store.appendEvent(session.id, web.id, "user_message", { userId: session.userId, text: "My timers" })
-  const source = { kind: "slack", senderId: "U1", linkId: randomUUID(), delivery: "thread", threadTs: "1.1" }
+  const source = { kind: "slack", senderId: "U1", linkId: randomUUID(), delivery: "thread", channel: "C1", threadTs: "1.1" }
   await store.appendEvent(session.id, run.id, "user_message", { text: "Check today", source })
   const { wakes } = sessions
   const repeat = { cron: "0 9 * * *" }
   const shared = await wakes.schedule(session, run, "Check today", repeat)
   const personal = await wakes.schedule(session, web, "Check today", repeat)
   assert.notEqual(personal.id, shared.id)
-  for (const identity of [{ senderId: "U2" }, { linkId: randomUUID() }]) {
+  for (const identity of [{ senderId: "U2" }, { linkId: randomUUID() }, { channel: "C2" }, { threadTs: "1.2" }]) {
     const other = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
     await store.appendEvent(session.id, other.id, "user_message", { text: "Check today", source: { ...source, ...identity } })
     assert.deepEqual((await wakes.list(session, other)).tasks, [])
