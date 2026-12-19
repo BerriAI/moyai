@@ -5,6 +5,7 @@ import { signInBlock, type WorkspaceReply } from "../workspace/messages.js"
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
+export const slackInteractionBodyLimit = 1_048_576
 const slackTs = /^\d+\.\d+$/
 // Slack caps each suggestion response at 100 options and option values at 150 characters.
 const selectOptionLimit = 100
@@ -36,7 +37,7 @@ const saveButton: Button = {
 
 function picker(
   block: keyof typeof pickers, threadTs: string, active: PlainTextOption | undefined, hint: string,
-  choices?: Pick<StaticSelect, "options" | "option_groups">,
+  choices?: Pick<StaticSelect, "options" | "option_groups"> & { show_search_input?: boolean },
 ): KnownBlock[] {
   const { select, kind } = pickers[block]
   const common = {
@@ -102,6 +103,15 @@ function modelProvider(models: ReadonlyMap<string, string>, id: string) {
   return slash > 0 ? id.slice(0, slash) : models.get(id) || "models"
 }
 
+function optionGroups(label: string, options: PlainTextOption[]) {
+  const groups = []
+  for (let i = 0; i < options.length; i += selectOptionLimit) {
+    const name = options.length <= selectOptionLimit ? label : `${label} (${i / selectOptionLimit + 1})`
+    groups.push({ label: plainText(name), options: options.slice(i, i + selectOptionLimit) })
+  }
+  return groups
+}
+
 function modelGroups(models: ReadonlyMap<string, string>, ids: string[]) {
   const providers = new Map<string, PlainTextOption[]>()
   for (const id of ids) {
@@ -109,14 +119,7 @@ function modelGroups(models: ReadonlyMap<string, string>, ids: string[]) {
     if (!providers.has(provider)) providers.set(provider, [])
     providers.get(provider)!.push(modelOption(id))
   }
-  return [...providers].flatMap(([provider, options]) => {
-    const groups = []
-    for (let i = 0; i < options.length; i += selectOptionLimit) {
-      const label = options.length <= selectOptionLimit ? provider : `${provider} (${i / selectOptionLimit + 1})`
-      groups.push({ label: plainText(label), options: options.slice(i, i + selectOptionLimit) })
-    }
-    return groups
-  })
+  return [...providers].flatMap(([provider, options]) => optionGroups(provider, options))
 }
 
 export function modelOptions(models: ReadonlyMap<string, string>, query: string) {
@@ -202,12 +205,21 @@ export function modelPickerReply(
   const ids = [...models.keys()].filter(selectable)
   if (!ids.length) return { text }
   const active = selectable(current.modelId) && models.has(current.modelId) ? modelOption(current.modelId) : undefined
-  const groups = modelGroups(models, ids)
+  const providerGroups = modelGroups(models, ids)
+  const packed = providerGroups.length > selectOptionLimit
+  const groups = packed ? optionGroups("Models", ids.map(id => option(id))) : providerGroups
   const hint = "Search by provider or model, then tap Save to switch on the next turn."
-  return { text, blocks: [
-    nowRunning(current, harnessName),
-    ...picker(pickModelBlock, threadTs, active, hint, groups.length <= selectOptionLimit ? { option_groups: groups } : undefined),
-  ] }
+  const running = nowRunning(current, harnessName)
+  if (groups.length <= selectOptionLimit) {
+    const selected = packed && active ? option(current.modelId) : active
+    const blocks = [running, ...picker(pickModelBlock, threadTs, selected, hint, {
+      option_groups: groups, show_search_input: true,
+    })]
+    // Save echoes the blocks in a form-encoded payload. Leave room for Slack's envelope.
+    const echoed = new URLSearchParams({ payload: JSON.stringify({ message: { blocks } }) }).toString()
+    if (echoed.length <= slackInteractionBodyLimit - 128 * 1024) return { text, blocks }
+  }
+  return { text, blocks: [running, ...picker(pickModelBlock, threadTs, active, hint)] }
 }
 
 interface ClickBase {
