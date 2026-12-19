@@ -30,7 +30,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
         <PanelHeader title="Skills">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
-          <Button aria-expanded={adding} aria-controls={adding ? "add-skill" : undefined} onClick={() => setAdding(!adding)}>
+          <Button aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <Plus />Add skill
           </Button>
         </PanelHeader>

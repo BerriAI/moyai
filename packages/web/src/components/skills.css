@@ -1,7 +1,7 @@
 .skills-panel .skill-back { align-self: flex-start; margin-left: -12px; color: var(--ui-muted); }
 .skill-saved { color: var(--ui-muted); animation: appear 140ms ease-out; }
-.skill-composer { display: flex; flex-direction: column; gap: 12px; animation: appear 140ms ease-out; }
-.skill-composer-page { position: relative; border: 1px solid var(--ui-border); border-radius: 12px; padding: 24px 28px 32px; }
+.skill-composer { display: flex; flex-direction: column; gap: 12px; }
+.skill-composer-page { position: relative; padding: 4px 2px 16px; }
 .skill-composer [contenteditable] { outline: none; }
 .skill-composer [contenteditable]:empty::before { content: attr(data-placeholder); color: var(--ui-muted); opacity: .6; }
 .skill-composer-title { font-size: 26px; font-weight: 700; line-height: 1.2; }
@@ -20,8 +20,7 @@
 .skill-composer-menu button.active, .skill-composer-menu button:hover { background: var(--ui-secondary); }
 .skill-composer-menu button span { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
   border-radius: 5px; background: var(--ui-secondary); color: var(--ui-muted); font-size: 11px; }
-.skill-composer footer { display: flex; align-items: center; gap: 10px; }
-.skill-composer footer small { flex: 1; color: var(--ui-muted); }
+.skill-composer-footnote { flex: 1; color: var(--ui-muted); }
 .skill-library > p[role=status] { padding: 16px 0; color: var(--ui-muted); }
 .skill-library > button { display: flex; margin: 16px auto; }
 .skill-row button > svg { color: var(--ui-muted); margin-inline-start: 7px; vertical-align: -1px; }

@@ -3,7 +3,7 @@ import { ExternalLink } from "lucide-react"
 import { skillNameFromTitle } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, errorMessage } from "./ManagementUI"
+import { ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
 
 interface SkillComposerProps {
   hubUrl?: string
@@ -20,8 +20,8 @@ const blocks = [
   { label: "Divider", hint: "—", tag: "hr" },
 ] as const
 
-// An inline Notion-style draft: a titled page with markdown shortcuts and a
-// slash menu, saved to the LiteLLM Skills Hub as SKILL.md on ⌘S or Save.
+// A Notion-style draft in a modal dialog: a titled page with markdown shortcuts
+// and a slash menu, saved to the LiteLLM Skills Hub as SKILL.md on ⌘S or Save.
 export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps) {
   const pageRef = React.useRef<HTMLDivElement>(null)
   const titleRef = React.useRef<HTMLDivElement>(null)
@@ -31,8 +31,6 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
   const [menu, setMenu] = React.useState<{ block: Element; index: number } | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [error, setError] = React.useState("")
-
-  React.useEffect(() => titleRef.current?.focus(), [])
 
   const save = async () => {
     const title = titleRef.current?.textContent?.trim() ?? ""
@@ -60,8 +58,6 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault()
       if (!saving) void save()
-    } else if (event.key === "Escape" && !menu) {
-      onCancel()
     }
   }
 
@@ -86,9 +82,6 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
       } else if (event.key === "Enter") {
         event.preventDefault()
         applyBlock(menu.index)
-      } else if (event.key === "Escape") {
-        event.stopPropagation()
-        setMenu(null)
       }
       return
     }
@@ -107,35 +100,40 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
     else if (menu && (block !== menu.block || !block?.textContent?.startsWith("/"))) setMenu(null)
   }
 
-  return <section id="add-skill" className="skill-composer" onKeyDown={onKeyDown}>
-    <div ref={pageRef} className="skill-composer-page">
-      <div ref={titleRef} className="skill-composer-title" contentEditable suppressContentEditableWarning
-        role="textbox" aria-label="Skill title" data-placeholder="Untitled skill"
-        onInput={event => setName(skillNameFromTitle(event.currentTarget.textContent ?? ""))} />
-      <div ref={descriptionRef} className="skill-composer-description" contentEditable suppressContentEditableWarning
-        role="textbox" aria-label="Skill description" data-placeholder="Add a one-line description…" />
-      <div ref={bodyRef} className="skill-composer-body" contentEditable suppressContentEditableWarning
-        role="textbox" aria-label="Skill instructions" aria-multiline="true"
-        data-placeholder="Write the instructions… Type / for blocks, # for a heading, - for a list"
-        onKeyDown={onBodyKeyDown} onKeyUp={onBodyKeyUp}><p /></div>
-      {menu && <div className="skill-composer-menu" role="menu" style={menuPosition(pageRef.current, menu.block)}>
-        {blocks.map((item, index) => <button key={item.tag} type="button" role="menuitem"
-          className={index === menu.index ? "active" : undefined}
-          onMouseDown={event => { event.preventDefault(); applyBlock(index) }}>
-          <span aria-hidden>{item.hint}</span>{item.label}
-        </button>)}
-      </div>}
-    </div>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    <footer>
-      <small>{name ? <>Saves as <code>{name}</code></> : "Saved to your LiteLLM account"}</small>
+  return <ManagementDialog open onOpenChange={next => { if (!next) onCancel() }} wide
+    title="New skill" description="Write it like a doc. Type / for blocks."
+    onOpenAutoFocus={event => { event.preventDefault(); titleRef.current?.focus() }}
+    onEscapeKeyDown={event => { if (menu) { event.preventDefault(); setMenu(null) } }}
+    footer={<>
+      <small className="skill-composer-footnote">{name ? <>Saves as <code>{name}</code></> : "Saved to your account"}</small>
       {hubUrl && <Button asChild variant="ghost" size="sm">
         <a href={hubUrl} target="_blank" rel="noreferrer">Skills Hub <ExternalLink /></a>
       </Button>}
       <Button variant="ghost" onClick={onCancel}>Cancel</Button>
       <Button onClick={() => void save()} disabled={saving}>{saving ? "Saving…" : "Save"}</Button>
-    </footer>
-  </section>
+    </>}>
+    <section className="skill-composer" onKeyDown={onKeyDown}>
+      <div ref={pageRef} className="skill-composer-page">
+        <div ref={titleRef} className="skill-composer-title" contentEditable suppressContentEditableWarning
+          role="textbox" aria-label="Skill title" data-placeholder="Untitled skill"
+          onInput={event => setName(skillNameFromTitle(event.currentTarget.textContent ?? ""))} />
+        <div ref={descriptionRef} className="skill-composer-description" contentEditable suppressContentEditableWarning
+          role="textbox" aria-label="Skill description" data-placeholder="Add a one-line description…" />
+        <div ref={bodyRef} className="skill-composer-body" contentEditable suppressContentEditableWarning
+          role="textbox" aria-label="Skill instructions" aria-multiline="true"
+          data-placeholder="Write the instructions… Type / for blocks, # for a heading, - for a list"
+          onKeyDown={onBodyKeyDown} onKeyUp={onBodyKeyUp}><p /></div>
+        {menu && <div className="skill-composer-menu" role="menu" style={menuPosition(pageRef.current, menu.block)}>
+          {blocks.map((item, index) => <button key={item.tag} type="button" role="menuitem"
+            className={index === menu.index ? "active" : undefined}
+            onMouseDown={event => { event.preventDefault(); applyBlock(index) }}>
+            <span aria-hidden>{item.hint}</span>{item.label}
+          </button>)}
+        </div>}
+      </div>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+    </section>
+  </ManagementDialog>
 }
 
 function menuPosition(page: HTMLElement | null, block: Element): React.CSSProperties {
