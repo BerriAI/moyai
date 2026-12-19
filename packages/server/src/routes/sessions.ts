@@ -16,6 +16,7 @@ import {
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { imageType } from "../image-type.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
@@ -407,6 +408,20 @@ export function registerSessionRoutes(
     const query = WorkspaceFileQuery.parse(request.query)
     reply.header("cache-control", "private, no-store")
     return orchestrator.workspaceFile(session, query.file)
+  })
+
+  app.get("/api/sessions/:id/workspace/image", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.code(404).send()
+    const query = WorkspaceFileQuery.parse(request.query)
+    const file = await orchestrator.workspaceFile(session, query.file)
+    if (file.truncated) return reply.code(404).send()
+    const bytes = Buffer.from(file.content, "base64")
+    const mediaType = imageType(bytes)
+    if (!mediaType) return reply.code(404).send()
+    return reply.type(mediaType).header("cache-control", "private, no-store")
+      .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {

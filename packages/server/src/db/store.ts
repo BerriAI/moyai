@@ -242,6 +242,10 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  previewSessionId(id: string, ownerId: string): Promise<string | undefined>
+  previewIdByName(sessionId: string, name: string): Promise<string | undefined>
+  consumePreviewTicket(nonce: string, expires: number): Promise<boolean>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
   /** Optional cross-process push notification when a user's session list changes. */
@@ -1457,6 +1461,28 @@ export class PostgresStore implements Store {
     }))
   }
 
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
+      SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
+        AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
+    return event?.payload
+  }
+
+  async previewSessionId(id: string, ownerId: string) {
+    const { rows: [event] } = await this.db.execute<{ session_id: string }>(sql`
+      SELECT event.session_id FROM session_events event JOIN sessions session ON session.id = event.session_id
+      WHERE event.kind = 'preview_published' AND event.payload->>'id' = ${id} AND session.user_id = ${ownerId}
+      LIMIT 1`)
+    return event?.session_id
+  }
+
+  async previewIdByName(sessionId: string, name: string) {
+    const { rows: [event] } = await this.db.execute<{ id: string }>(sql`
+      SELECT payload->>'id' AS id FROM session_events WHERE session_id = ${sessionId} AND kind = 'preview_published'
+        AND lower(payload->>'name') = ${name.toLowerCase()} ORDER BY seq DESC LIMIT 1`)
+    return event?.id
+  }
+
   async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
@@ -2034,6 +2060,22 @@ export class PostgresStore implements Store {
     return row ? mapUser(row) : null
   }
 
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const result = await this.db.execute(sql`
+      WITH expired AS (
+        DELETE FROM consumed_preview_tickets WHERE nonce IN (
+          SELECT nonce FROM consumed_preview_tickets
+          WHERE expires_at <= now() ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED
+        )
+      )
+      INSERT INTO consumed_preview_tickets (nonce, expires_at)
+      SELECT ${nonce}, ${new Date(expires).toISOString()}::timestamptz
+      WHERE ${new Date(expires).toISOString()}::timestamptz > now()
+      ON CONFLICT DO NOTHING RETURNING nonce
+    `)
+    return result.rows.length === 1
+  }
+
   async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(sql`${grantId} = ANY(${usersTable.grantIds})`).limit(1)
     return row ? mapUser(row) : null
@@ -2151,6 +2193,19 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
+  }
+  async previewSessionId(id: string, ownerId: string) {
+    for (const [sessionId, events] of this.events) {
+      if (this.sessions.get(sessionId)?.userId === ownerId && events.some(event => event.kind === "preview_published" && event.payload.id === id)) return sessionId
+    }
+  }
+  async previewIdByName(sessionId: string, name: string) {
+    const id = this.events.get(sessionId)?.findLast(event => event.kind === "preview_published" &&
+      typeof event.payload.name === "string" && event.payload.name.toLowerCase() === name.toLowerCase())?.payload.id
+    return typeof id === "string" ? id : undefined
+  }
   private folders = new Map<string, SessionFolder & { userId: string }>()
 
   async listFolders(userId: string) {
@@ -2921,6 +2976,18 @@ export class MemoryStore implements Store {
 
   private users = new Map<string, DirectoryUser>()
   private settings = new Map<string, StoredSetting>()
+  private consumedPreviewTickets = new Map<string, number>()
+
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const now = Date.now()
+    if (expires <= now) return false
+    for (const [key, deadline] of this.consumedPreviewTickets) {
+      if (deadline <= now) this.consumedPreviewTickets.delete(key)
+    }
+    if (this.consumedPreviewTickets.has(nonce)) return false
+    this.consumedPreviewTickets.set(nonce, expires)
+    return true
+  }
 
   async getUser(id: string): Promise<DirectoryUser | null> {
     const user = this.users.get(id)

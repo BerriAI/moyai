@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
@@ -34,6 +35,8 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { publicationsPath, registerPublications } from "./publications.js"
+import { registerRunnerPreview } from "./preview.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
@@ -111,6 +114,7 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   uploadToken?: string
+  publication?: { token: string; previewKey?: string }
   sessionLookup?: { token?: string }
   orchestration?: { token?: string }
   hindsight?: { token?: string }
@@ -140,6 +144,10 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.uploadToken) secrets.push(req.uploadToken)
+  if (req.publication) {
+    secrets.push(req.publication.token)
+    if (req.publication.previewKey) secrets.push(req.publication.previewKey)
+  }
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
@@ -158,7 +166,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -181,6 +189,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     },
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
+  void app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const activity = new ActivityTracker()
   const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
@@ -210,6 +219,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const publications = registerPublications(app, workspaceDir)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -406,6 +416,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
+  const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
   app.get("/git", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
@@ -958,6 +969,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
+          const publicationServer = publications.begin(parsed, controller.signal)
+          if (publicationServer) additionalServers.publications = publicationServer
+          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
+          delete parsed.publication
           const waitServer = waits.begin(controller.signal)
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
@@ -983,6 +998,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => publications.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {

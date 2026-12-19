@@ -10,9 +10,10 @@ import "./details.css"
 type Computer = ReturnType<typeof useComputer>
 
 /** Icon toggles at the right of the session top bar. */
-export function SessionToggles({ details, onDetails, workspace, onWorkspace, computer, onComputer }: {
+export function SessionToggles({ details, onDetails, workspace, workspaceButton, onWorkspace, computer, onComputer }: {
   details: boolean; onDetails: () => void
-  workspace?: boolean; onWorkspace?: () => void
+  workspace?: boolean; onWorkspace?: React.MouseEventHandler<HTMLButtonElement>
+  workspaceButton?: React.Ref<HTMLButtonElement>
   computer?: Computer
   onComputer?: () => void
 }) {
@@ -20,7 +21,7 @@ export function SessionToggles({ details, onDetails, workspace, onWorkspace, com
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
       <SquareMenu size={16} />
     </button>
-    {onWorkspace && <button type="button" aria-label="Files and diff" title="Files and diff" aria-pressed={workspace} onClick={onWorkspace}>
+    {onWorkspace && <button ref={workspaceButton} type="button" aria-label="Files and diff" title="Files and diff" aria-pressed={workspace} onClick={onWorkspace}>
       <PanelRight size={16} />
     </button>}
     {computer?.supported && computer.state?.available && onComputer && <button type="button" aria-label="Computer" title={computer.state.request ? "Computer: action needed" : "Computer"}
@@ -43,7 +44,7 @@ export function SessionDetails({ session, sessions, computer, files, filesTrunca
   desktopBusy: boolean
   showGit: boolean
   onComputer: () => void
-  onWorkspace: () => void
+  onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
 }) {
