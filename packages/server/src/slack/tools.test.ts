@@ -2689,6 +2689,7 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(avatar.rawPayload.readUInt32BE(16), 512)
   assert.equal(avatar.rawPayload.readUInt32BE(20), 512)
   const { data: pixels, info: pixelInfo } = await sharp(avatar.rawPayload).raw().toBuffer({ resolveWithObject: true })
+  assert.equal(pixelInfo.channels, 3)
   const insetPixel = (60 * pixelInfo.width + 60) * pixelInfo.channels
   assert.deepEqual(Array.from(pixels.subarray(insetPixel, insetPixel + 3)), [0xb7, 0xa4, 0xeb])
   const forged = new URL(image)
