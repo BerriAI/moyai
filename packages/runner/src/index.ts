@@ -10,6 +10,7 @@ import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
+  RunnerGitRebase,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -44,7 +45,7 @@ import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
-import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   initRunnerTelemetry,
@@ -194,7 +195,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (target === undefined && !requireSandboxId) return
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
-    if (route === "/git/push") {
+    if (route === "/git/push" || route === "/git/rebase") {
       return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
         reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
     }
@@ -539,6 +540,35 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (error) {
       if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
+    } finally {
+      pushing = false
+      activity.finishRun(operation)
+    }
+  })
+
+  app.post("/git/rebase", async (request, reply) => {
+    const parsed = RunnerGitRebase.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch rebase request." })
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
+      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (runId !== undefined && !activity.isRunActive(runId)) {
+      return conflict("run_inactive", "This run is no longer active.")
+    }
+    if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
+      return conflict("desktop_in_use", "A person is using the desktop. Wait for them to finish and try again.")
+    }
+    pushing = true
+    const operation = "git-rebase"
+    activity.startRun(operation)
+    try {
+      const commit = await rebaseWorkspaceBranch(resolve(workspaceDir), parsed.data)
+      return { ok: true, commit }
+    } catch (error) {
+      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      return reply.status(502).send({ error: "The workspace branch could not be rebased." })
     } finally {
       pushing = false
       activity.finishRun(operation)

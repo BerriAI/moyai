@@ -50,8 +50,12 @@ const installation = {
   permissions: { contents: "write", pull_requests: "write" },
 }
 
-async function makeRunnerServer(pushError?: { error: string; reason?: string }) {
+async function makeRunnerServer(
+  pushError?: { error: string; reason?: string; attempts?: number },
+  rebaseResult?: { status?: number; body: Record<string, unknown> },
+) {
   const pushBodies: unknown[] = []
+  const rebaseBodies: unknown[] = []
   const server = createServer((req, res) => {
     if (req.url?.startsWith("/git?") && req.method === "GET") {
       const { path, repository, branch, commit } = prInput
@@ -67,9 +71,22 @@ async function makeRunnerServer(pushError?: { error: string; reason?: string }) 
       req.on("data", chunk => { body += chunk })
       req.on("end", () => {
         pushBodies.push(JSON.parse(body))
-        const conflict = pushBodies.length === 1 && pushError
+        const failLimit = pushError?.attempts ?? 1
+        const conflict = pushError && pushBodies.length <= failLimit
+          ? { error: pushError.error, reason: pushError.reason }
+          : false
         res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
         res.end(JSON.stringify(conflict || { ok: true }))
+      })
+      return
+    }
+    if (req.url === "/git/rebase" && req.method === "POST" && rebaseResult) {
+      let body = ""
+      req.on("data", chunk => { body += chunk })
+      req.on("end", () => {
+        rebaseBodies.push(JSON.parse(body))
+        res.writeHead(rebaseResult.status ?? 200, { "content-type": "application/json" })
+        res.end(JSON.stringify(rebaseResult.body))
       })
       return
     }
@@ -79,7 +96,7 @@ async function makeRunnerServer(pushError?: { error: string; reason?: string }) 
   server.listen(0)
   await once(server, "listening")
   const port = (server.address() as AddressInfo).port
-  return { server, endpoint: `http://localhost:${port}`, pushBodies }
+  return { server, endpoint: `http://localhost:${port}`, pushBodies, rebaseBodies }
 }
 
 async function setup(options: {
@@ -92,7 +109,8 @@ async function setup(options: {
   matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
-  pushError?: { error: string; reason?: string }
+  pushError?: { error: string; reason?: string; attempts?: number }
+  rebaseResult?: { status?: number; body: Record<string, unknown> }
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
@@ -100,7 +118,7 @@ async function setup(options: {
   const githubCalls: string[] = []
   const patchBodies: Array<{ number: number; body: unknown }> = []
 
-  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
+  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies, rebaseBodies } = await makeRunnerServer(options.pushError, options.rebaseResult)
 
   const store = new MemoryStore()
   await store.createUser({
@@ -228,7 +246,7 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { config, sessions, run, session, store, github, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { config, sessions, run, session, store, github, githubCalls, pushBodies, rebaseBodies, patchBodies, runnerServer }
 }
 
 it("honors old delegation grants for OAuth PRs only, including at git relay redemption", async t => {
@@ -528,4 +546,98 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   assert.equal(pushBodies.length, 1, "must push exactly once")
   assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
   assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
+})
+
+it("rebases and retries with a fresh relay capability when a push fails with non_fast_forward", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const rebasedCommit = "c".repeat(40)
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.json().result.content[0].text, "https://github.com/Example/project/pull/42")
+  assert.equal(rebaseBodies.length, 1)
+  assert.equal(pushBodies.length, 2)
+  const firstPush = pushBodies[0] as { commit: string; relay: { capability: string } }
+  const secondPush = pushBodies[1] as { commit: string; relay: { capability: string } }
+  assert.equal(firstPush.commit, prInput.commit)
+  assert.equal(secondPush.commit, rebasedCommit)
+  assert.notEqual(secondPush.relay.capability, firstPush.relay.capability)
+  assert.ok(githubCalls.includes("pr-create"))
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.rebased"], true)
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], undefined)
+})
+
+it("surfaces rebase_conflict without retrying push when automatic rebase hits conflicts", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { status: 409, body: { error: "Automatic rebase hit conflicts.", reason: "rebase_conflict" } },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.json().result.isError, true)
+  assert.match(response.json().result.content[0].text, /rebase_conflict/)
+  assert.equal(pushBodies.length, 1)
+  assert.equal(rebaseBodies.length, 1)
+  assert.ok(!githubCalls.includes("pr-create"))
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], "rebase_conflict")
+})
+
+it("caps non_fast_forward rebase retries and also rebases browser PR pushes", async t => {
+  const rebasedCommit = "d".repeat(40)
+  const capped = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward", attempts: 10 },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => capped.runnerServer.close())
+  await assert.rejects(capped.sessions.openPullRequestFromRun(capped.run, prInput), /non_fast_forward/)
+  assert.equal(capped.rebaseBodies.length, 2)
+  assert.equal(capped.pushBodies.length, 3)
+
+  const browser = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => browser.runnerServer.close())
+  const result = await browser.sessions.openPullRequest(browser.session, prInput)
+  assert.equal(result.url, "https://github.com/Example/project/pull/42")
+  assert.equal(browser.rebaseBodies.length, 1)
+  assert.equal(browser.pushBodies.length, 2)
 })
