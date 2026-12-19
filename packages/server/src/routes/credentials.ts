@@ -84,7 +84,12 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           if (!token) return reply.code(401).send()
           const rawUrl = request.raw.url ?? ""
           const prefix = "/api/internal/github/api"
-          const apiPath = rawUrl.startsWith(prefix) ? rawUrl.slice(prefix.length) || "/" : `/${request.params["*"]}`
+          const headerPath = typeof request.headers["x-moyai-github-path"] === "string"
+            ? request.headers["x-moyai-github-path"].trim()
+            : ""
+          const apiPath = headerPath.startsWith("/")
+            ? headerPath
+            : rawUrl.startsWith(prefix) ? rawUrl.slice(prefix.length) || "/" : `/${request.params["*"]}`
           const headers: Record<string, string> = {}
           for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
             const value = request.headers[key]

@@ -413,7 +413,6 @@ export class GitHubCredentialLease {
       chmodSync(this.apiRelayCert, agentFileMode)
     }
     const base = new URL(relay.baseUrl)
-    const basePrefix = base.pathname.endsWith("/") ? base.pathname : `${base.pathname}/`
     const server = createHttpsServer({
       key: readFileSync(this.apiRelayKey),
       cert: readFileSync(this.apiRelayCert),
@@ -432,23 +431,20 @@ export class GitHubCredentialLease {
           res.end(JSON.stringify({ message: "Invalid GitHub API relay path" }))
           return
         }
-        const target = new URL(base.origin)
-        target.pathname = `${basePrefix}${rawSegments.map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/")}`
-        target.search = incoming.search
-        if (target.origin !== base.origin || !target.pathname.startsWith(basePrefix)) {
-          res.writeHead(400, { "content-type": "application/json" })
-          res.end(JSON.stringify({ message: "Invalid GitHub API relay target" }))
-          return
-        }
+        const baseHref = base.href
+        const safePath = `/${rawSegments.map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/")}${incoming.search}`
         const chunks: Buffer[] = []
         for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
         const body = chunks.length ? Buffer.concat(chunks) : undefined
-        const headers: Record<string, string> = { authorization: `Bearer ${relay.token}` }
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${relay.token}`,
+          "x-moyai-github-path": safePath,
+        }
         for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
           const val = req.headers[key]
           if (typeof val === "string") headers[key] = val
         }
-        const upstream = await fetch(target.href, {
+        const upstream = await fetch(baseHref, {
           method: req.method || "GET",
           headers,
           body: req.method !== "GET" && req.method !== "HEAD" && body?.length ? new Uint8Array(body) : undefined,
