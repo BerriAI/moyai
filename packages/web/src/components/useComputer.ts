@@ -153,7 +153,10 @@ export function useComputer(session: Session | null, supported = true) {
   }, [state?.running, state?.controlled, state?.request?.id, state?.recording, state?.media?.at(-1)?.id])
 
   useEffect(() => {
-    if (supported && state?.running && active && window.innerWidth > 1000) setOpen(true)
+    if (!supported) {
+      setOpen(false)
+      setExpanded(false)
+    } else if (state?.running && active && window.innerWidth > 1000) setOpen(true)
   }, [supported, state?.running, active])
 
   useEffect(() => {
@@ -168,5 +171,5 @@ export function useComputer(session: Session | null, supported = true) {
     if (value && !state?.running) void sync({ action: "open" })
   }
 
-  return { state, supported, open: !!id && open, show, expanded, setExpanded, sync, error, busy }
+  return { state, supported, open: supported && !!id && open, show, expanded, setExpanded, sync, error, busy }
 }

@@ -218,7 +218,9 @@ export function SessionView({
   }, [session?.id])
 
   // Pausing releases the sandbox. Keep the panel only if it still has PRs.
-  const hasSessionItems = Boolean(computer.state?.media?.length || session?.pullRequests?.length)
+  // A writer change clears the computer state until the first poll completes.
+  const loadingMedia = Boolean(session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
+  const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   React.useEffect(() => {
     if (!hasSessionItems) {
       setMediaOpen(false)

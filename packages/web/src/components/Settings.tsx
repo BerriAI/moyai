@@ -89,7 +89,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     </SidebarPane>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
-        {active === "profile" && account?.personalGateway && <PersonalGateway />}
+        {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "secrets" && <PersonalSecrets />}
         {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
@@ -107,7 +107,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         }} />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
-          <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
+          <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
@@ -666,7 +666,7 @@ function FeedbackSettings() {
   </section>
 }
 
-function PersonalGateway() {
+function PersonalGateway({ accountId }: { accountId: string }) {
   const { data, error } = useLoad(api.personalGateway)
   const [busy, setBusy] = React.useState(false)
   const [problem, setProblem] = React.useState("")
@@ -677,7 +677,7 @@ function PersonalGateway() {
     setBusy(true)
     setProblem("")
     try {
-      await api.changeGatewayKey(data.revision, value)
+      await api.changeGatewayKey(accountId, data.revision, value)
       // Drop all catalog and session data associated with the previous key.
       window.location.reload()
     } catch (e) {
@@ -707,7 +707,8 @@ function PersonalGateway() {
   </section>
 }
 
-function GatewaySettings({ onSave, signedInWithSso }: {
+function GatewaySettings({ accountId, onSave, signedInWithSso }: {
+  accountId: string
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
 }) {
@@ -718,7 +719,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
       {settings?.url && <span className="management-status active">Configured</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway key={settings.updatedAt} />}
+    {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
   </section>
