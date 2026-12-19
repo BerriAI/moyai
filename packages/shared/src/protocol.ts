@@ -265,7 +265,15 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
-  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
+  z.object({
+    type: z.literal("complete"),
+    text: z.string(),
+    segments: z.array(z.string()).optional(),
+    usage: z.record(z.number()).optional(),
+    // The turn ended on a dropped invisible-only segment: an intentionally
+    // blank reply. Without it the previous visible segment looks final.
+    blankFinal: z.boolean().optional(),
+  }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>

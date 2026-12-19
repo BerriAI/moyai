@@ -2182,9 +2182,14 @@ export class AcpBridge {
               flushThought(true)
               flushUnfinishedTools()
               const hasFinalSegment = hasVisibleText(currentSegment)
+              const blankFinal = Boolean(currentSegment) && !hasFinalSegment
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
-              emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
+              emit({
+                type: "complete", text,
+                ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}),
+                ...(blankFinal ? { blankFinal } : {}), usage,
+              })
               return true
             } catch (error) {
               flushThought(true)
