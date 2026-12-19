@@ -520,14 +520,16 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SwitchHarnessInputSchema.parse(request.body)
-    const linked = await orchestrator.switchHarness({
+    const session = await orchestrator.switchHarness({
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      preserveBotChat: true,
     })
-    return reply.status(201).send({ session: linked })
+    return reply.status(session.id === id ? 200 : 201).send({ session })
   })
 
   /**

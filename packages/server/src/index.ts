@@ -34,6 +34,9 @@ import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
+import { ProfileStore } from "./profiles.js"
+import { registerProfileRoutes } from "./routes/profiles.js"
+import { SecretBox } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
@@ -227,8 +230,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
   let drainingHttp = false
-  app.addHook("onSend", async (_request, reply, payload) => {
+  app.addHook("onSend", async (request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
+    const path = request.url.split("?", 1)[0]
+    if ((path === "/api" || path.startsWith("/api/")) && reply.getHeader("cache-control") === undefined) {
+      reply.header("cache-control", "no-store")
+    }
     return payload
   })
   if (checkpoints) {
@@ -281,6 +288,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
+  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)

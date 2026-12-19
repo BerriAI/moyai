@@ -14,6 +14,16 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+export const GATEWAY_MCP_ERROR_HEADER = "x-moyai-mcp-error"
+export const GATEWAY_MCP_AUTH_EXPIRED = {
+  error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+  code: "auth_expired", retryable: false,
+} as const
+export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
+  error: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+  code: "credential_rejected", retryable: false,
+} as const
+export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
 // The script relay exposes only inference, never the gateway's administration API.
 export const SCRIPT_GATEWAY_PATHS = [
   "models", "chat/completions", "responses", "messages", "embeddings",
@@ -161,6 +171,7 @@ export function workspacePreparationPayload(
 }
 
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
+export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
@@ -199,6 +210,7 @@ export const RunnerActivitySchema = z.object({
   writerEpoch: z.number().int().min(0),
   sessionId: z.string().nullable(),
   sandboxId: z.string().optional(),
+  bootId: z.string().uuid().optional(),
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),

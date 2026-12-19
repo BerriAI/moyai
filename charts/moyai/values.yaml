@@ -29,10 +29,18 @@ a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
 
+global:
+  # Registry host or mirror prefix (host/path) for built-in and unqualified images.
+  imageRegistry: ""
+
 image:
-  repository: ghcr.io/berriai/moyai
+  # Optional repository override. Defaults to ghcr.io/berriai/moyai, with global.imageRegistry replacing the host when set.
+  repository: ""
   tag: "2.0.0"
   pullPolicy: IfNotPresent
+
+# Existing registry Secrets in the release namespace, as a list of name mappings.
+imagePullSecrets: []
 
 service:
   type: ClusterIP
@@ -64,7 +72,7 @@ opensandbox:
   protocol: http
   # Existing Kubernetes Secret with key OPENSANDBOX_API_KEY
   apiKeyExistingSecret: ""
-  # Optional sandbox image ref override; empty uses image.repository:image.tag.
+  # Optional sandbox image ref override; empty uses the resolved server image.
   sandboxImage: ""
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
@@ -103,7 +111,9 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
-  # Existing registry Secrets in the release namespace, as a list of name mappings.
+  # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1, with global.imageRegistry replacing the host when set.
+  pauseImage: ""
+  # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.
   imagePullSecrets: []
   # Set placement to match sandbox Pods, not the Moyai server. When enabled with no
   # nodeSelector, affinity, or tolerations, the DaemonSet defaults to the reference

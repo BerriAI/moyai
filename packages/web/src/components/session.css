@@ -122,6 +122,46 @@
   border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-background); box-shadow: var(--ui-shadow);
 }
 .changed-files li { padding-block: 4px; }
+.session-media-panel { background: var(--ui-background); border-left: 1px solid var(--ui-border); }
+.session-media-toolbar { padding: 10px 14px; border-bottom: 1px solid var(--ui-border); background: var(--ui-subtle); }
+.session-media-toolbar strong { margin-right: auto; }
+.session-media-body { display: grid; grid-auto-rows: max-content; gap: 26px; align-content: start; padding: 20px 22px 28px; }
+.session-media-body h2 { margin: 0 0 12px; font-size: 15px; font-weight: 550; letter-spacing: -.01em; }
+.session-media-body section > ul { margin: 0; padding: 0; list-style: none; }
+.session-media-prs { display: grid; grid-auto-rows: max-content; gap: 2px; }
+.session-media-prs a {
+  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 8px; margin: 0 -8px;
+  border-radius: 8px; font-size: 14px; color: var(--ui-foreground);
+}
+.session-media-prs a:hover { background: var(--ui-hover); }
+.session-media-prs svg { flex: none; color: var(--ui-muted); }
+.session-media-pr-name { font-weight: 500; white-space: nowrap; }
+.session-media-prs small { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--ui-font-mono); font-size: 12px; color: var(--ui-muted); }
+.session-media-pr-status { flex: none; font-size: 12px; color: var(--ui-muted); text-transform: capitalize; }
+.session-media-pr-status[data-status="open"] { color: var(--ui-success); }
+.session-media-list { display: grid; grid-auto-rows: max-content; gap: 20px; }
+.session-media-item { flex: none; }
+.session-media-card {
+  border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-background); overflow: hidden;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 6px 18px rgb(0 0 0 / 5%);
+}
+.session-media-card > button { display: block; width: 100%; padding: 0; cursor: zoom-in; }
+.session-media-card :is(img, video) { display: block; width: 100%; height: auto; background: var(--ui-secondary); }
+.session-media-file {
+  display: inline-flex; align-items: center; gap: 8px; margin-top: 9px; max-width: 100%;
+  font-size: 13px; font-weight: 450; color: var(--ui-foreground); overflow-wrap: anywhere;
+}
+.session-media-file:hover { color: var(--ui-accent); }
+.session-media-file svg { flex: none; color: var(--ui-muted); }
+.session-media-file:hover svg { color: inherit; }
+.session-media-panel dialog {
+  margin: auto; color: inherit; background: var(--ui-subtle);
+  border: 1px solid var(--ui-border); border-radius: 12px; max-width: 94vw;
+}
+.session-media-panel dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.session-media-panel dialog img { max-height: 78dvh; max-width: 92vw; }
+.session-media-preview-bar { display: flex; align-items: center; gap: 4px; padding: 10px 12px; }
+.session-media-preview-bar > span { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
 .child-sessions ul { padding: 6px; }
 .child-sessions li { padding-block: 0; }
 .child-sessions li button {

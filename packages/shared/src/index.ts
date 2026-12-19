@@ -1,6 +1,7 @@
 export * from "./catalog.js"
 export * from "./feedback.js"
 export * from "./sessions.js"
+export * from "./profiles.js"
 export * from "./uploads.js"
 export * from "./publications.js"
 export * from "./session-git.js"
