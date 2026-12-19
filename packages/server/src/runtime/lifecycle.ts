@@ -128,6 +128,8 @@ type RunFinalization = [
   },
 ]
 
+type PullRequestScope = string[] | "legacy" | "handoff-only"
+
 interface Recovery {
   workerId: string
   signal: AbortSignal
@@ -1571,8 +1573,8 @@ export class SessionOrchestrator {
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
   async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest) {
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope) {
     const span = trace.getActiveSpan()
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
@@ -1589,10 +1591,15 @@ export class SessionOrchestrator {
       if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
     }
     await assertActive()
-    if (input.asOriginalRequester) {
+    if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+    }
+    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403)
+    if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
       if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
       if (original.initiatorUserId !== run.initiatorUserId) {
+        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403)
         if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
         if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
@@ -1604,11 +1611,13 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
       input = consumed
     }
+    const mode = scope === "legacy" ? "linked-user" : "user-or-app"
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
@@ -1620,12 +1629,12 @@ export class SessionOrchestrator {
         method: "POST",
         body: JSON.stringify({
           sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run),
+          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run, mode),
           runId: run.id,
         }),
       }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
       span?.setAttribute("moyai.pull_request.stage", "publish")
-    }, assertActive)
+    }, assertActive, mode)
     if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
@@ -1898,7 +1907,10 @@ export class SessionOrchestrator {
     const canRequestHandoff = originalRequester && originalRequester !== userId
     const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
-      ? internalMcpAccess(this.config, "delegation", toolBinding) : undefined
+      ? internalMcpAccess(this.config, "delegation", {
+        ...toolBinding, repositories: repositories.repositories ?? [],
+        ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
+      }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
