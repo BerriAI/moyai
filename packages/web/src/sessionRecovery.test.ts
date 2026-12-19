@@ -1,7 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AuthOptions } from "@moyai/shared"
-import { createSessionRecovery, recoverEndedSession, straightToSso, type SessionRecoveryDeps } from "./sessionRecovery"
+import {
+  createSessionLoader,
+  createSessionRecovery,
+  recoverEndedSession,
+  shouldRetrySessionLoadOnPageShow,
+  straightToSso,
+  type SessionRecoveryDeps,
+} from "./sessionRecovery"
 
 const ssoOptions: AuthOptions = { mode: "accounts", setupRequired: false, passwordSignIn: true, ssoSignIn: true }
 
@@ -115,4 +122,50 @@ test("concurrent session-ended events only start one OIDC sign-in flow and allow
   await pending
   assert.deepEqual(overlapCheck.calls.replaced, ["https://idp.example.test/authorize?state=only"])
   guarded.dispose()
+})
+
+test("session loader ignores aborted navigation fetches and propagates real failures", async () => {
+  const loader = createSessionLoader()
+  let aborted = false
+  const inFlight = loader.run(async signal => {
+    await new Promise<void>((_, reject) => {
+      signal.addEventListener("abort", () => {
+        aborted = true
+        reject(new DOMException("Aborted", "AbortError"))
+      })
+    })
+  })
+  loader.abort()
+  await inFlight
+  assert.equal(aborted, true)
+
+  await assert.rejects(
+    loader.run(async () => { throw new Error("server down") }),
+    { message: "server down" },
+  )
+})
+
+test("session loader supersedes an older load when a retry starts", async () => {
+  const loader = createSessionLoader()
+  let resolveFirst!: () => void
+  const applied: string[] = []
+  const first = loader.run(async (_signal, isCurrent) => {
+    await new Promise<void>(resolve => { resolveFirst = resolve })
+    if (isCurrent()) applied.push("first")
+  })
+  const second = loader.run(async (_signal, isCurrent) => {
+    if (isCurrent()) applied.push("second")
+  })
+  resolveFirst()
+  await Promise.all([first, second])
+  assert.deepEqual(applied, ["second"])
+})
+
+test("bfcache pageshow retries only stuck loading or error session states", () => {
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "error"), true)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "loading"), true)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "ready"), false)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "login"), false)
+  assert.equal(shouldRetrySessionLoadOnPageShow(true, "setup"), false)
+  assert.equal(shouldRetrySessionLoadOnPageShow(false, "error"), false)
 })

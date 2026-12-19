@@ -351,12 +351,19 @@ describe("built web delivery", () => {
   it("does not apply static caching or compression to API responses and live event streams", async t => {
     const { server } = await fixture(t)
     const headers = { "accept-encoding": "br, gzip" }
-    for (const [url, status] of [["/api/health", 200], ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404]] as const) {
+    for (const [url, status] of [
+      ["/api/health", 200], ["/api/auth/config", 200], ["/api/me", 200],
+      ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404],
+    ] as const) {
       const response = await server.app.inject({ url, headers })
-      assert.equal(response.statusCode, status)
+      assert.equal(response.statusCode, status, url)
       assert.match(String(response.headers["content-type"]), /^application\/json/)
       assert.equal(response.headers["content-encoding"], undefined)
-      assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      if (url.startsWith("/api")) {
+        assert.equal(response.headers["cache-control"], "no-store", url)
+      } else {
+        assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      }
       assert.doesNotMatch(String(response.headers.vary), /accept-encoding/i)
     }
 

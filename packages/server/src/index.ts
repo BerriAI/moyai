@@ -224,8 +224,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
   let drainingHttp = false
-  app.addHook("onSend", async (_request, reply, payload) => {
+  app.addHook("onSend", async (request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
+    const path = request.url.split("?", 1)[0]
+    if ((path === "/api" || path.startsWith("/api/")) && reply.getHeader("cache-control") === undefined) {
+      reply.header("cache-control", "no-store")
+    }
     return payload
   })
   if (checkpoints) {
