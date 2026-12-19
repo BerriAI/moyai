@@ -366,7 +366,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir)
+    await registerStaticWeb(app, staticDir, config.previewDomain)
   }
 
   let closing: Promise<void> | undefined

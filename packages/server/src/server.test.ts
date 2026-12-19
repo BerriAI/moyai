@@ -204,7 +204,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext) {
+  async function fixture(t: TestContext, previewDomain?: string) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -225,6 +225,7 @@ describe("built web delivery", () => {
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
       }) })
       t.after(async () => {
         await server.close()
@@ -244,6 +245,7 @@ describe("built web delivery", () => {
       assert.equal(response.statusCode, 200)
       assert.equal(response.body, html)
       assert.equal(response.headers["cache-control"], "no-cache")
+      assert.equal(response.headers["content-security-policy"], "frame-src 'none'")
       assert.equal(response.headers.vary, "Origin, Accept-Encoding")
       assert.equal(response.headers["content-encoding"], undefined)
       const { etag, "last-modified": modified } = response.headers
@@ -264,6 +266,14 @@ describe("built web delivery", () => {
     const appearance = await server.app.inject({ url: "/assets/appearance.js" })
     assert.equal(appearance.statusCode, 200)
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("allows frames only from the configured preview subdomains", async t => {
+    const { server } = await fixture(t, "preview.example.test")
+    const response = await server.app.inject({ url: "/sessions/sess-example", headers: { "accept-encoding": "br" } })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.headers["content-encoding"], "br")
+    assert.equal(response.headers["content-security-policy"], "frame-src https://*.preview.example.test")
   })
 
   it("negotiates precompressed bytes without exposing alternate file URLs", async t => {
