@@ -60,11 +60,12 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
         {repositories.length > 1 && <SearchSelect compact label="Repository" value={repo.path}
           options={repositories.map(item => ({ value: item.path, label: `${item.repository} (${item.path})` }))}
           onChange={setPath} />}
-        <Button variant="ghost" size="sm" title={`${fullSummary}\nClick to refresh Git status`}
+        <Button variant="ghost" size="sm" className="session-git-summary" data-dirty={repo.dirty || undefined}
+          title={`${fullSummary}\nClick to refresh Git status`}
           disabled={!ready} onClick={refreshStatus}>
-          <GitBranch size={15} /><span className="max-w-32 truncate">{repo.repository}</span>
-          <span aria-hidden>·</span><span className="max-w-32 truncate">{branch}</span>
-          <span aria-hidden>·</span><span>{worktree}</span>
+          <GitBranch size={15} /><span className="max-w-32 truncate session-git-detail">{repo.repository}</span>
+          <span aria-hidden className="session-git-detail">·</span><span className="max-w-32 truncate">{branch}</span>
+          <span aria-hidden className="session-git-detail">·</span><span className="session-git-detail">{worktree}</span>
           {(failed || truncated) && <span>· {failed ? "Stale" : "Partial"}</span>}
         </Button>
         {matchingPR && <Button asChild variant="ghost" size="sm">
