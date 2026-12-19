@@ -2,7 +2,7 @@
 
 How the interface should look. For layout, page structure and interaction patterns, see [../DESIGN.md](../DESIGN.md). Tokens live in [theme.css](theme.css); change them there, not per component.
 
-The target is a quiet, light-first workspace in the style of modern agent tools: near-white surfaces, hairline borders instead of filled panels, one restrained accent, and content that carries the hierarchy. Chrome should recede until you look for it.
+The target is a quiet, dense workspace: near-black (dark) or white (light) surfaces with a cool tint, hairline borders instead of filled panels, one accent in LiteLLM blue, and content that carries the hierarchy. Chrome should recede until you look for it. The left side keeps the rail and Sessions pane; the right side is a floating details card plus docked Files and Computer panels.
 
 ## Principles
 
@@ -15,24 +15,24 @@ The target is a quiet, light-first workspace in the style of modern agent tools:
 
 | Surface | Token | Target feel |
 | --- | --- | --- |
-| Workspace canvas | `--ui-canvas` | Pure white in light mode; deep neutral in dark |
-| Side panes, rail | `--ui-subtle` | Barely off the canvas — closer to `#fafafa` than a gray block |
-| Inputs, bubbles, preview wells | `--ui-secondary` | A soft gray fill, no border needed inside it |
-| Borders | `--ui-border` | Hairline, low contrast (`#ececf0`-range in light); legibility comes from spacing, not line weight |
-
-When retuning tokens, move light mode toward softer values than the current ones: lighter borders, a fainter `--ui-subtle`, and hover/selection states only one step apart. Dark mode mirrors the same relationships.
+| Workspace canvas | `--ui-canvas` | White in light mode; cool near-black (`#0b0c10`) in dark |
+| Side panes, rail | `--ui-subtle` | One step off the canvas: `#f7f8fa` light, darker than the canvas in dark |
+| Raised surfaces (composer, popovers, details card) | `--ui-background` | White in light with `--ui-shadow`; one step lighter than the canvas in dark, border only |
+| Inputs, bubbles, preview wells | `--ui-secondary` | A soft cool fill, no border needed inside it |
+| Borders | `--ui-border` | Hairline. In dark mode it is white at 8% alpha so it works on every surface |
+| Hover, selection | `--ui-hover`, `--ui-selection` | Alpha white in dark (6% / 10%); a faint blue-gray in light. Selected rows in light are white with a hairline ring |
 
 ## Shape
 
 - Controls and list rows: `--ui-radius` (8px).
-- Cards and preview wells: 12px.
-- Chat bubbles, the composer and large search fields: 16px. These are the biggest shapes on screen and set the tone — keep them generously padded (12px vertical, 16px horizontal minimum).
-- Avatars and the send button are circles or near-circles.
+- Cards, preview wells and the details card: 12–14px.
+- The composer: 16px. The user bubble: 14px with a 4px bottom-right corner that points at the sender.
+- Avatars and the 32px send button are circles.
 
 ## Type
 
-- Geist for text, Geist Mono for code, paths and commands. 14px base, 15px row titles, 13px supporting text, 12px section labels.
-- Names and row titles are medium (500), never bold. Timestamps, counts and section headers ("Pinned", "Recent 30+") are 12–13px `--ui-muted`.
+- Geist for text, Geist Mono for code, paths and commands. 14px for body, messages, prompts and row titles; 12px for bylines, times and counts; 11px for section labels.
+- Names and row titles are medium (500), never bold. Timestamps and counts use tabular numbers in `--ui-muted`.
 - Keyboard hints render as small bordered `kbd` chips in `--ui-muted`, right-aligned in their row.
 
 ## Status color
@@ -41,17 +41,20 @@ Pair every color with a word or icon; color alone never carries state.
 
 - `--ui-success` (green): finished, PR is ready.
 - `--ui-warning` (amber): waiting on the user — choose next step, review, approve.
-- `--ui-accent` (blue): unread/activity dot, focus ring, links, active nav icon.
+- `--ui-accent` (LiteLLM blue, `#0117be` light, lifted to `#8794ff` in dark): running sessions, focus ring, links, active nav icon, the primary Git action.
+- `--ui-primary` is the brand blue fill for primary buttons and the send button; a disabled send is a quiet gray circle.
 - `--ui-danger` (red): failures only.
 
 ## Component recipes
 
-- **Session row**: 15px medium title, one 13px status line under it in the semantic color above (or muted for timestamps), a small trailing blue dot when unread. Hover is `--ui-hover`, selection `--ui-selection`, radius 8px, no border.
+- **Session row**: a 12px byline (harness logo, repo or source, status dot and word, time), a 14px medium title, a 12px muted preview. Hover is `--ui-hover`, selection `--ui-selection`, radius 8px.
 - **Chat bubble**: `--ui-secondary` fill, 16px radius, no border or shadow, max-width around 75% of the column. Sender name (medium) and muted timestamp sit above the bubble, not inside it.
-- **Activity disclosure**: tool runs collapse to one closed row per turn — chevron plus a short muted summary ("Worked for a bit"). No box around it.
+- **Activity disclosure**: tool runs collapse to one closed row per turn, a chevron plus a short muted summary ("Worked for a bit"). No box around it.
 - **Utility rows** (Changes, Files, Terminal…): icon, 14px label, trailing kbd chip. Flat rows with hover state only; no card per row.
 - **Preview well** (Computer, screenshots): a 12px-radius container with a hairline border and `--ui-secondary` interior; media inside gets its own smaller radius.
-- **Composer**: a single bordered 16px-radius field on the canvas. Placeholder in `--ui-muted`; attach on the left; mode label, mic and a circular `--ui-primary` send button on the right. It grows with content and never gains a shadow.
+- **Composer**: a single bordered 16px-radius field, 14px text. Attach on the left; harness, model and a 32px circular send button on the right. Focus tints the border toward the accent with a soft 3px ring.
+- **Details card**: 280px, 12px from the top right of the session canvas, translucent `--ui-background` with blur. Sections split by hairlines; 32px rows (icon, label, muted trailing value); 11px muted section labels. Child sessions show the harness logo with a status dot.
+- **Docked panel** (Files, Computer): canvas background, hairline left border, 44px toolbar with 26px tabs and 28px icon buttons. Computer's stage is edge to edge on a faint well.
 - **Search field**: rounded `--ui-secondary` fill, leading magnifier, trailing kbd chip, no visible border until focus.
 
 ## Avoid
@@ -63,4 +66,4 @@ Pair every color with a word or icon; color alone never carries state.
 
 ## Review a change against this doc
 
-Check light mode first at laptop width: borders should be barely visible, panes should read as one continuous surface, and the brightest things on screen should be the user's content, the unread dots and the primary action. Then confirm dark mode keeps the same relationships.
+Check light and dark at laptop width with the details card open, then with Files and Computer open. Borders should be barely visible, the brightest things on screen should be the user's content, status dots and the primary action, and blue should appear only where it means something.

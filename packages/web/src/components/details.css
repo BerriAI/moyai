@@ -1,0 +1,67 @@
+/* Top bar panel toggles: bare 28px icon buttons, pressed state is a quiet fill. */
+.session-toggles { display: flex; align-items: center; gap: 2px; margin-left: 4px; }
+.session-toggles button {
+  position: relative; display: grid; place-items: center; width: 28px; height: 28px;
+  border-radius: var(--ui-radius); color: var(--ui-muted);
+}
+.session-toggles button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.session-toggles button[aria-pressed="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
+.toggle-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-danger); box-shadow: 0 0 0 2px var(--ui-canvas); }
+.toggle-dot[data-tone="warning"] { background: var(--ui-warning); }
+
+/* Floating card at the top right of the session canvas. */
+.workspace.details-open { position: relative; }
+.session-details {
+  position: absolute; z-index: 20; top: 12px; right: 12px; width: var(--ui-details-width);
+  max-height: calc(100% - 24px); overflow: auto; scrollbar-width: thin;
+  border-radius: 14px; background: color-mix(in srgb, var(--ui-background) 92%, transparent);
+  border: 1px solid var(--ui-border); backdrop-filter: blur(12px);
+  font-size: 13px;
+}
+html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border-color: transparent; }
+.session-details section { padding: 6px; }
+.session-details section + section { border-top: 1px solid var(--ui-border); }
+.session-details h3 {
+  display: flex; align-items: center; min-height: 28px; padding: 0 10px;
+  font-size: 11px; font-weight: 500; letter-spacing: .01em; color: var(--ui-muted);
+}
+.session-details ul { margin: 0; padding: 0; list-style: none; }
+.details-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 10px;
+  border-radius: var(--ui-radius); text-align: left; font-weight: 500;
+  color: color-mix(in srgb, var(--ui-foreground) 84%, transparent);
+}
+.details-row > svg { flex: none; color: var(--ui-muted); }
+.details-row:hover:enabled, a.details-row:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.details-row[aria-pressed="true"] { background: var(--ui-selection); }
+.details-row:disabled { color: var(--ui-muted); }
+.details-row > span:first-of-type:not(.details-harness), .details-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.details-trail { margin-left: auto; }
+.details-value { flex: none; margin-left: auto; font-size: 12px; font-weight: 400; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+.details-repo { color: var(--ui-muted); font-weight: 400; }
+.details-repo::after { content: " / "; }
+/* Primary git action carries the one accent in the card. */
+.details-action:enabled { color: var(--ui-accent); }
+.details-action:enabled > svg { color: currentColor; }
+.details-select { padding: 2px 4px 4px; }
+.session-details .session-git-note { padding: 2px 10px 6px 36px; font-size: 12px; line-height: 1.4; color: var(--ui-muted); }
+.details-harness { position: relative; display: inline-flex; flex: none; }
+.details-harness::after {
+  content: ""; position: absolute; right: -3px; bottom: -3px; width: 8px; height: 8px; border-radius: 50%;
+  border: 2px solid var(--ui-background); background: var(--ui-muted);
+}
+.details-harness[data-status="running"]::after { background: var(--ui-accent); }
+.details-harness[data-status="waiting_approval"]::after { background: var(--ui-warning); }
+.details-harness[data-status="idle"]::after { background: var(--ui-success); }
+.details-harness[data-status="failed"]::after { background: var(--ui-danger); }
+
+/* Keep the chat lane clear of the card when there is room; otherwise it floats over the transcript. */
+@media (min-width: 1180px) {
+  .workspace.details-open .chat { padding-right: calc(var(--ui-details-width) + 12px); }
+}
+@media (max-width: 1179px) {
+  .session-details { box-shadow: var(--ui-shadow); }
+}
+@media (max-width: 720px) {
+  .session-details { left: 12px; right: 12px; width: auto; }
+}
