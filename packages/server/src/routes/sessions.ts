@@ -293,6 +293,7 @@ export function registerSessionRoutes(
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
+      effort: input.effort,
       folderId,
       boardStage: input.boardStage ?? null,
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
@@ -308,6 +309,7 @@ export function registerSessionRoutes(
           initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
+          effort: input.effort,
           operationKey: input.operationKey,
           userId: user.id,
           teamId: user.teamId,
@@ -430,7 +432,7 @@ export function registerSessionRoutes(
     const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId, onQueued: shared?.onQueued,
+      modelId: input.modelId, effort: input.effort, onQueued: shared?.onQueued,
     })
     if (steered) {
       if (steered.outcome === "injected") {
@@ -448,6 +450,7 @@ export function registerSessionRoutes(
       onQueued: shared?.onQueued,
       ...selection,
       modelId: input.modelId,
+      effort: input.effort,
       operationKey,
       userId: user.id,
       teamId: user.teamId,
@@ -509,6 +512,7 @@ export function registerSessionRoutes(
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      effort: input.effort,
       blueprintId: input.blueprintId,
       userId: user.id,
     })

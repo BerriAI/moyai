@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
+import { EffortSchema } from "./model-policy.js"
 import { RuntimeProfileSchema } from "./catalog.js"
 import { UploadIds } from "./uploads.js"
 
@@ -44,6 +45,7 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
 export const SessionSchema = z.object({
+  effort: EffortSchema.nullish(),
   id: z.string(),
   title: z.string(),
   titleEdited: z.boolean().optional(),
@@ -85,6 +87,7 @@ export const SessionSchema = z.object({
 export type Session = z.infer<typeof SessionSchema>
 
 export const RunSchema = z.object({
+  effort: EffortSchema.optional(),
   id: z.string(),
   sessionId: z.string(),
   operationKey: z.string(),
@@ -161,6 +164,7 @@ export const CreateSessionInputSchema = z.object({
   harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
+  effort: EffortSchema.optional(),
   folderId: z.string().nullable().optional(),
   boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
@@ -174,12 +178,14 @@ export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
+  effort: EffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
 })
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 
 export const SwitchHarnessInputSchema = z.object({
+  effort: EffortSchema.nullish(),
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
   blueprintId: z.string().optional(),

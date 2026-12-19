@@ -189,6 +189,7 @@ function App({ account, onAccountChange }: {
     setDefaults(result.defaults)
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
+  const [effort, setEffort] = React.useState<Run["effort"]>()
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
   // A new session starts on the model this person last picked, while their gateway still offers it.
   const draft = resolveDraftChoice(models, draftChoice, account?.preferredModelId)
@@ -242,7 +243,10 @@ function App({ account, onAccountChange }: {
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     setActiveSession(detail.session)
-    initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
+    initializeSessionChoice(initializedSessionSelection, detail.session, choice => {
+      setSessionChoice(choice)
+      setEffort(detail.session.effort ?? undefined)
+    })
     setRuns(detail.runs)
     setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
     return detail
@@ -384,6 +388,7 @@ function App({ account, onAccountChange }: {
     setSessionLoadError("")
     if (!activeSessionId) {
       initializedSessionSelection.current = null
+      setEffort(undefined)
       setActiveSession(null)
       setTimeline(emptyTimeline)
       setRuns([])
@@ -598,7 +603,7 @@ function App({ account, onAccountChange }: {
       }
       return
     }
-    const res = await api.switchHarness(activeSessionId, target.id, modelId ?? modelFor(target.id))
+    const res = await api.switchHarness(activeSessionId, target.id, modelId ?? modelFor(target.id), effort ?? null)
     await refreshSessions()
     navigateSession(res.session.id)
     setFeedbackNotice(`Switched to ${target.name} with model ${res.session.modelId} in a linked session.`)
@@ -646,7 +651,7 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draft, defaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
-        prompt, mentions,
+        prompt, mentions, effort,
         ...options,
         folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
@@ -668,7 +673,8 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
-        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads))
+        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel,
+          mentions, uploads, undefined, activeSession?.isBotChat ? undefined : effort))
     }
   }
 
@@ -771,6 +777,7 @@ function App({ account, onAccountChange }: {
             modelsLoading={modelsLoading}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
+            effort={effort} onChangeEffort={setEffort}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
@@ -797,7 +804,8 @@ function App({ account, onAccountChange }: {
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
-                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel))
+                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel,
+                  activeSession?.isBotChat ? undefined : effort))
             }}
             onInterrupt={async () => {
               const sessionId = activeSessionId
@@ -828,7 +836,7 @@ function App({ account, onAccountChange }: {
             }}
             onSwitchHarness={async (harnessId) => {
               if (!activeSessionId) return
-              const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
+              const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId), effort ?? null)
               await refreshSessions()
               navigateSession(res.session.id)
             }}

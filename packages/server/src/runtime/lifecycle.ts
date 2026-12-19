@@ -70,6 +70,7 @@ import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisab
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
+  effort?: Session["effort"]
   userId: string
   teamId?: string | null
   title?: string
@@ -93,6 +94,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
+  effort?: Run["effort"]
   initiator?: { source: "web" | "slack"; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
@@ -871,6 +873,7 @@ export class SessionOrchestrator {
       harnessId: harness.id,
       blueprintId: blueprint.id,
       modelId: params.modelId,
+      effort: params.effort,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -991,6 +994,7 @@ export class SessionOrchestrator {
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
+        effort: input.effort,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
@@ -1066,9 +1070,11 @@ export class SessionOrchestrator {
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
-    if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+    const effortChanged = params.initiator?.source === "web" && params.effort !== (session.effort ?? undefined)
+    if (modelId !== session.modelId || effortChanged || clearStage || session.backlogDraft) {
       await store.updateSession(session.id, {
         modelId,
+        ...(effortChanged && { effort: params.effort ?? null }),
         ...(clearStage && { boardStage: null }),
         ...(session.backlogDraft && { backlogDraft: null }),
       })
@@ -1076,7 +1082,7 @@ export class SessionOrchestrator {
     const initiator = !params.background && !params.followup && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-      prompt: params.prompt, harnessId: session.harnessId, modelId,
+      prompt: params.prompt, harnessId: session.harnessId, modelId, effort: params.effort,
       initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
       initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
@@ -1394,12 +1400,12 @@ export class SessionOrchestrator {
     userAuthored?: boolean
     onQueued?: TurnInput["onQueued"]
     sessionId: string; userId: string; teamId: string | null;
-    operationKey: string; prompt: string; modelId?: string;
+    operationKey: string; prompt: string; modelId?: string; effort?: Run["effort"];
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
     const turn = await this.store.openTurn(params.sessionId)
     if (!turn || turn.run.status !== "running") return
     const modelId = params.modelId ?? (await this.store.getSession(params.sessionId))?.modelId
-    if (modelId !== turn.run.modelId) return
+    if (modelId !== turn.run.modelId || params.effort !== turn.run.effort) return
     const outcome = await steer(
       this.store, this.box,
       { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
@@ -1791,7 +1797,10 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     await repositories.revalidate?.()
-    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    const metadata = await this.gateway.directModelMetadata(run.modelId)
+    const gatewayModelMetadata = run.effort && !this.gateway.login
+      ? { nonChat: metadata?.nonChat ?? [], policy: { ...metadata?.policy, selectedEffort: run.effort } }
+      : metadata
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
@@ -1911,6 +1920,7 @@ export class SessionOrchestrator {
         ...blueprint.env,
         ...bundle.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
+        ...(harness.id === "claude-code" && run.effort && { CLAUDE_CODE_EFFORT_LEVEL: run.effort }),
         ...testServices,
       },
     })
@@ -2984,6 +2994,7 @@ export class SessionOrchestrator {
    * compatibility across different native harness runtimes.
    */
   async switchHarness(params: {
+    effort?: Session["effort"]
     sessionId: string
     harnessId: string
     modelId?: string
@@ -3006,6 +3017,7 @@ export class SessionOrchestrator {
       harnessId: params.harnessId,
       blueprintId: params.blueprintId ?? source.blueprintId,
       modelId: params.modelId ?? source.modelId,
+      effort: params.effort === undefined ? source.effort : params.effort,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })

@@ -80,3 +80,15 @@ it("applies the Gemini output ceiling without forwarding caller routing fields",
   assert.deepEqual(applyModelPolicy(path, { generationConfig: { maxOutputTokens: 128 } }, policy),
     { generationConfig: { maxOutputTokens: 128 } })
 })
+
+it("overrides adapter effort without losing output preferences or exceeding budgets", () => {
+  const policy = { selectedEffort: "max", reasoningEffort: "medium" } as const
+  assert.deepEqual(applyModelPolicy("chat/completions", { reasoning_effort: "low" }, policy), { reasoning_effort: "xhigh" })
+  assert.deepEqual(applyModelPolicy("messages", { thinking: { type: "adaptive" }, output_config: { effort: "low", format: {} } }, policy),
+    { thinking: { type: "adaptive" }, output_config: { effort: "max", format: {} } })
+  assert.deepEqual(applyModelPolicy("messages", { thinking: { type: "enabled", budget_tokens: 1024 }, max_tokens: 2048 }, policy),
+    { thinking: { type: "enabled", budget_tokens: 2047 }, max_tokens: 2048 })
+  assert.deepEqual(applyModelPolicy("gemini/streamGenerateContent", {
+    generationConfig: { temperature: 1, thinkingConfig: { thinkingBudget: 1024, includeThoughts: true } },
+  }, policy), { generationConfig: { temperature: 1, thinkingConfig: { thinkingLevel: "HIGH", includeThoughts: true } } })
+})

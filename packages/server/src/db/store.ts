@@ -2960,6 +2960,7 @@ function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { sessionI
 function mapSession(r: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
+    effort: r.effort as Session["effort"],
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
     lastActiveAt: toIso(r.lastActiveAt),
@@ -2971,6 +2972,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 function mapRun(r: typeof runsTable.$inferSelect): Run {
   return {
     ...r,
+    effort: (r.effort ?? undefined) as Run["effort"],
     status: r.status as Run["status"],
     startedAt: toIso(r.startedAt),
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
