@@ -71,6 +71,15 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   return room
 }
 
+// Match a standalone name with optional quotes and sentence punctuation.
+// A name embedded in a URL, path, email or mention is not a destination.
+function namedIn(text: string, room: Room) {
+  const name = room.name?.toLowerCase()
+  if (!name) return false
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?:^|\\s)[("'“‘\`*~]*#?${escaped}[.,!?:;)"'”’\`*~]*(?=\\s|$)`, "i").test(text)
+}
+
 async function personalChat(store: Store, session: Session) {
   if (session.botId) return (await botContext(store, session))?.personal === true
   return !session.botId && !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
@@ -158,8 +167,8 @@ export class SlackTools {
         ? "For the message above or recent channel context, call read_channel_history with no arguments. It and search_messages default to this channel."
         : "Use list_channels to find shared channels.",
       !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
-      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. No tag or extra confirmation needed.",
-      grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
+      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. After any live follow-up, recheck the destination and include the latest message ts as requestTs when posting here.",
+      grant.nativeReply && "For other destinations use send_message with a channel tagged or named in the request (for example “post in team-eng”; post without asking, but ask if the name is ambiguous), or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
       "When you have a screenshot, recording, or artifact that proves a UI change or PR, upload it with send_file instead of only describing it.",
@@ -318,7 +327,10 @@ export class SlackToolAccess {
 
   // Only the latest authenticated input can select a destination. The run
   // prompt may also contain other people's messages and attachment metadata.
-  private async requireDestination(channel: string, requestTs?: string) {
+  // An untagged channel may still be named in the request ("post in team-eng").
+  // Before Slack I/O there is no room name yet, so that first pass defers; the
+  // pass after membership checks must find the name.
+  private async requireDestination(channel: string, requestTs?: string, room?: Room) {
     if (this.wake && channel !== this.origin?.channel) throw originOnly()
     const { sessionId, runId } = this.grant
     if (await steeringPending(this.store, this.box, sessionId, runId)) {
@@ -332,20 +344,23 @@ export class SlackToolAccess {
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
     if (channel === this.origin.channel) {
-      // A channel tag may be context. After a redirect, distinguish a fresh
-      // local post from one planned before the new request arrived.
-      if (!mentions.length || tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      // A channel tag or name may be context. A correction can also redirect
+      // by naming a channel without a tag, so after any mid-turn correction,
+      // distinguish a fresh local post from one planned before it arrived.
+      if (tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      if (!mentions.length && (!room || namedIn(latest.text, room))) return
       throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
     if (/^[UW]/.test(channel)) {
-      // DMs stay owner-selected. Channel cross-posts only need an authorized
-      // requester's tag: membership in the target is still required for all.
+      // DMs stay owner-selected. Channel cross-posts require membership for all.
       if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
       const users = latest.text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
       if (channel === this.binding.senderId || [...users].some(match => match[1] === channel)) return
       throw new WorkspaceError("Choose the owner or a teammate tagged in their request.", 403)
     }
-    if (!tagged) throw new WorkspaceError("Choose this channel or a channel tagged in the request.", 403)
+    if (tagged) return
+    if (!mentions.length && (room ? namedIn(latest.text, room) : true)) return
+    throw new WorkspaceError("Choose this channel or a channel tagged or named in the request.", 403)
   }
 
   async postTarget(target: Partial<Target>) {
@@ -367,14 +382,15 @@ export class SlackToolAccess {
     await this.requireDestination(channel, requestTs)
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
+    let room: Room | undefined
     if (/^[UW]/.test(channel)) {
       if (channel === this.binding.botUserId || !await localTeammate(bot, this.binding.workspaceId, channel)) throw denied()
     } else {
-      const room = await this.memberRoom(bot, channel)
+      room = await this.memberRoom(bot, channel)
       if (!localRoom(room, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
-    await this.requireDestination(channel, requestTs)
+    await this.requireDestination(channel, requestTs, room)
   }
 
   // Files and explicit replies on older turns stay in the original Slack conversation.
