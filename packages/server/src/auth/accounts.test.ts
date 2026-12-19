@@ -304,11 +304,11 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(initial.json(), {
       disabledHarnessIds: [],
       harnesses: [
-        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false },
-        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false },
-        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false },
-        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false },
-        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false },
+        { id: "claude-code", name: "Claude Code", description: "Anthropic Claude Code via Zed ACP v1 stdio adapter", disabled: false, settings: null },
+        { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false, settings: null },
+        { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false, settings: null },
+        { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false, settings: null },
+        { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false, settings: null },
       ],
     })
 
@@ -332,6 +332,33 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: [] })).statusCode, 200)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
     assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 5)
+  })
+
+  it("lets only admins save, replace and clear per-harness settings documents", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/harnesses/claude-code/settings"
+    const settings = { extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } } } }
+    assert.equal((await call("PUT", path, {}, { settings })).statusCode, 401)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", path, member, { settings })).statusCode, 403)
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses/warp/settings", admin, { settings })).statusCode, 404)
+    assert.equal((await call("PUT", path, admin, { settings: ["not", "an", "object"] })).statusCode, 400)
+
+    const saved = await call("PUT", path, admin, { settings })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json().harnesses.find((harness: { id: string }) => harness.id === "claude-code").settings, settings)
+    assert.deepEqual((await store.getSetting("harness_settings"))?.value, { "claude-code": { settings } })
+    const listed = await call("GET", "/api/admin/settings/harnesses", admin)
+    assert.deepEqual(listed.json().harnesses.find((harness: { id: string }) => harness.id === "claude-code").settings, settings)
+
+    await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: { model: "gpt-5.4-codex" } })
+    assert.deepEqual(Object.keys((await store.getSetting("harness_settings"))!.value as object).sort(), ["claude-code", "codex"])
+    assert.equal((await call("PUT", path, admin, { settings: null })).statusCode, 200)
+    assert.deepEqual((await store.getSetting("harness_settings"))?.value, { codex: { settings: { model: "gpt-5.4-codex" } } })
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses/codex/settings", admin, { settings: {} })).statusCode, 200)
+    assert.equal(await store.getSetting("harness_settings"), null)
   })
 
   it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {

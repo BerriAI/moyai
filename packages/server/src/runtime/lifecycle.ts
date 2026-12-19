@@ -66,7 +66,7 @@ import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
+import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
@@ -1899,7 +1899,8 @@ export class SessionOrchestrator {
         cloudAccessHint, pendingHint, connectorHint, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
-      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
+      modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,

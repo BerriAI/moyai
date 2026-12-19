@@ -37,6 +37,7 @@ import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { harnessSettingsEntry } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
@@ -888,6 +889,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
+          const settingsEntry = await harnessSettingsEntry(wsRoot, parsed.harness.id, parsed.harnessSettings)
+          if (settingsEntry) files.push(settingsEntry)
           if (files.length > 0) {
             await withRunnerSpan(
               "moyai.runner.workspace_files",

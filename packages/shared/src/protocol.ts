@@ -109,6 +109,9 @@ export const RunnerTurnRequestSchema = z.object({
   // must not also be given the history.
   priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
+  // Admin-managed settings document deep-merged into the harness's native
+  // config file in the workspace before the harness starts.
+  harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),

@@ -444,8 +444,11 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
+  const [editing, setEditing] = React.useState<string | null>(null)
+  const [draft, setDraft] = React.useState("")
   const rows = data?.harnesses ?? []
   const enabledCount = rows.filter(harness => !harness.disabled).length
+  const editingRow = rows.find(harness => harness.id === editing)
 
   async function toggle(id: string, disabled: boolean) {
     const next = rows.map(harness => harness.id === id ? { ...harness, disabled } : harness)
@@ -459,16 +462,41 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
+  function openEditor(harness: { id: string; settings: Record<string, unknown> | null }) {
+    setSaveError(""); setSaved(false)
+    setEditing(harness.id)
+    setDraft(JSON.stringify(harness.settings ?? {}, null, 2))
+  }
+
+  async function saveSettings(settings: Record<string, unknown> | null) {
+    if (!editing) return
+    setBusy(true); setSaveError(""); setSaved(false)
+    try {
+      setData(await api.saveHarnessConfig(editing, settings))
+      setEditing(null)
+      setSaved(true)
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  function submitDraft() {
+    let parsed: unknown
+    try { parsed = JSON.parse(draft.trim() || "{}") } catch { return setSaveError("Settings must be valid JSON.") }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return setSaveError("Settings must be a JSON object.")
+    const settings = parsed as Record<string, unknown>
+    void saveSettings(Object.keys(settings).length ? settings : null)
+  }
+
   return <section className="settings-section">
     <PanelHeader title="Harnesses"
-      description="Choose which harnesses people can use. A disabled harness disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one harness stays enabled." />
+      description="Choose which harnesses people can use, and give a harness deployment-wide settings. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
       <table className="settings-table">
-        <thead><tr><th>Harness</th><th>Status</th></tr></thead>
+        <thead><tr><th>Harness</th><th>Status</th><th>Settings</th></tr></thead>
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
+          const configured = harness.settings && Object.keys(harness.settings).length > 0
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
             <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
               <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
@@ -479,11 +507,33 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
                 {harness.disabled ? "Disabled" : "Enabled"}
               </label>
             </td>
+            <td>
+              <div className="settings-person">
+                <Button variant="outline" size="sm" disabled={busy} onClick={() => openEditor(harness)}>
+                  {configured ? "Edit settings" : "Add settings"}
+                </Button>
+                {configured && <small className="management-muted">Customized</small>}
+              </div>
+            </td>
           </tr>
         })}</tbody>
       </table>
     </div>}
-    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled harness can no longer run turns." : ""}</span>
+    {editingRow && <div className="settings-card">
+      <PanelHeader title={`${editingRow.name} settings`}
+        description="A JSON object merged over the harness's default settings file in each sandbox workspace. Saving an empty object removes the customization." />
+      <Field label="Settings JSON">
+        <textarea rows={12} value={draft} spellCheck={false}
+          aria-label={`${editingRow.name} settings JSON`} disabled={busy}
+          onChange={event => setDraft(event.target.value)} />
+      </Field>
+      <div className="management-actions">
+        <Button disabled={busy} onClick={submitDraft}>{busy ? "Saving…" : "Save settings"}</Button>
+        <Button variant="outline" disabled={busy} onClick={() => { setEditing(null); setSaveError("") }}>Cancel</Button>
+        <Button variant="destructive" disabled={busy || !editingRow.settings} onClick={() => void saveSettings(null)}>Remove</Button>
+      </div>
+    </div>}
+    <span role="status" className="management-muted">{saved ? "Harness settings saved. New turns pick them up; running turns keep the settings they started with." : ""}</span>
   </section>
 }
 
