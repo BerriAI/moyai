@@ -119,6 +119,15 @@ export class BotPolicy {
     return this.kind === "owner-thread" && this.isOwnerActing(principal)
   }
 
+  /**
+   * A timer the owner set from their own chat or thread replays with the
+   * owner's access, like a timer in any of their non-bot sessions. The wake
+   * itself must still be authorized by the owner's live turn.
+   */
+  get keepsOwnerAccessOnScheduledWake() {
+    return this.kind === "private-chat" || this.kind === "owner-thread"
+  }
+
   /** The gateway grant for an admitted task turn under this bot. */
   taskMcpMode(principal: string | null | undefined): "task" | "owner-task" {
     return this.canDelegateOwnerAccess(principal) ? "owner-task" : "task"

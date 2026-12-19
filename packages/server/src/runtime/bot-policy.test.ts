@@ -82,20 +82,21 @@ describe("BotPolicy", () => {
       images: policy.canGenerateImages,
       manage: policy.canManageGateway,
       memory: policy.hasMemory,
+      wake: policy.keepsOwnerAccessOnScheduledWake,
     })
     const none = { tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
     assert.deepEqual(grants(chat, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, memory: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, memory: true, wake: true,
     })
     assert.deepEqual(grants(thread, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, memory: false,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, memory: false, wake: true,
     })
-    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, memory: true })
-    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, memory: false })
+    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, memory: true, wake: false })
+    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, memory: false, wake: false })
     // A different or missing principal never gets the owner's grants.
     for (const policy of [chat, thread]) {
       for (const principal of [teammate, null]) {
-        const { images, manage, memory, ...rest } = grants(policy, principal)
+        const { images, manage, memory, wake, ...rest } = grants(policy, principal)
         assert.deepEqual(rest, none)
       }
     }

@@ -3033,7 +3033,7 @@ export class SessionOrchestrator {
     // timers minted by background turns or system wakes carry no owner authority,
     // so those wakes stay restricted.
     const personal = !session.taskKey && !session.automationId && !session.parentSessionId
-      && (session.botId ? (await BotPolicy.load(tx, session))?.isPrivateChat === true : !session.isBotChat)
+      && (session.botId ? (await BotPolicy.load(tx, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
