@@ -30,9 +30,14 @@ export function registerCatalogRoutes(
     }
   })
 
-  app.get("/api/blueprints", async () => ({
-    blueprints: orchestrator.listBlueprints(),
-  }))
+  app.get("/api/blueprints", async (request) => {
+    await orchestrator.sandboxRegistry.refreshIfStale()
+    const user = getRequestUser(request, config)
+    const teamId = user?.role === "admin" ? undefined : (user?.teamId ?? null)
+    return {
+      blueprints: orchestrator.listBlueprints(teamId),
+    }
+  })
 
   app.get("/api/models", async (request) => ({
     models: await gateway.listModels(getRequestUser(request, config)?.id),

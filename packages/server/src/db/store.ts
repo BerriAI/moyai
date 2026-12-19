@@ -7,21 +7,24 @@ import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
-import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
-import type {
-  Approval,
-  Automation,
-  Bot,
-  Connection,
-  FeedbackStatus,
-  UserRole,
-  Run,
-  Session,
-  SessionEvent,
-  SessionEventKind,
-  SessionFeedback,
-  SessionFeedbackSummary,
-  SessionPullRequestSummary,
+import {
+  SandboxPluginSchema,
+  slackVisibleText,
+  summarizeFeedback,
+  type Approval,
+  type Automation,
+  type Bot,
+  type Connection,
+  type FeedbackStatus,
+  type SandboxPlugin,
+  type UserRole,
+  type Run,
+  type Session,
+  type SessionEvent,
+  type SessionEventKind,
+  type SessionFeedback,
+  type SessionFeedbackSummary,
+  type SessionPullRequestSummary,
 } from "@moyai/shared"
 import {
   approvalsTable,
@@ -31,6 +34,7 @@ import {
   botsTable,
   connectionsTable,
   runsTable,
+  sandboxPluginsTable,
   sessionEventsTable,
   sessionPullRequestsTable,
   sessionsTable,
@@ -329,6 +333,11 @@ export interface Store {
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
+
+  listSandboxPlugins(): Promise<SandboxPlugin[]>
+  getSandboxPlugin(id: string): Promise<SandboxPlugin | null>
+  upsertSandboxPlugin(plugin: SandboxPlugin): Promise<SandboxPlugin>
+  deleteSandboxPlugin(id: string): Promise<boolean>
 }
 
 function toIso(d: Date | string | null | undefined): string {
@@ -2148,6 +2157,45 @@ export class PostgresStore implements Store {
     if (!stored) throw new Error(`Setting ${key} could not be initialized.`)
     return stored
   }
+
+  async listSandboxPlugins(): Promise<SandboxPlugin[]> {
+    const rows = await this.db.select().from(sandboxPluginsTable).orderBy(asc(sandboxPluginsTable.id))
+    const plugins: SandboxPlugin[] = []
+    for (const row of rows) {
+      const parsed = SandboxPluginSchema.safeParse(row.plugin)
+      if (parsed.success) {
+        plugins.push(parsed.data)
+      } else {
+        console.warn(`Skipping invalid sandbox plugin row '${row.id}': ${parsed.error.issues[0]?.message ?? "invalid schema"}`)
+      }
+    }
+    return plugins
+  }
+
+  async getSandboxPlugin(id: string): Promise<SandboxPlugin | null> {
+    const [row] = await this.db.select().from(sandboxPluginsTable).where(eq(sandboxPluginsTable.id, id))
+    return row ? SandboxPluginSchema.parse(row.plugin) : null
+  }
+
+  async upsertSandboxPlugin(plugin: SandboxPlugin): Promise<SandboxPlugin> {
+    const parsed = SandboxPluginSchema.parse(plugin)
+    const now = new Date()
+    await this.db.insert(sandboxPluginsTable).values({
+      id: parsed.id,
+      plugin: parsed as unknown as Record<string, unknown>,
+      createdAt: new Date(parsed.createdAt),
+      updatedAt: now,
+    }).onConflictDoUpdate({
+      target: sandboxPluginsTable.id,
+      set: { plugin: parsed as unknown as Record<string, unknown>, updatedAt: now },
+    })
+    return parsed
+  }
+
+  async deleteSandboxPlugin(id: string): Promise<boolean> {
+    const removed = await this.db.delete(sandboxPluginsTable).where(eq(sandboxPluginsTable.id, id)).returning({ id: sandboxPluginsTable.id })
+    return removed.length > 0
+  }
 }
 
 export class MemoryStore implements Store {
@@ -2289,6 +2337,7 @@ export class MemoryStore implements Store {
   private bots = new Map<string, Bot>()
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
+  private sandboxPlugins = new Map<string, SandboxPlugin>()
   private webhooks = new Set<string>()
   private sessionListListeners = new Map<string, Set<() => void>>()
 
@@ -3022,6 +3071,27 @@ export class MemoryStore implements Store {
       this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     }
     return (await this.getSetting(key))!
+  }
+
+  async listSandboxPlugins(): Promise<SandboxPlugin[]> {
+    return [...this.sandboxPlugins.values()]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map(plugin => structuredClone(plugin))
+  }
+
+  async getSandboxPlugin(id: string): Promise<SandboxPlugin | null> {
+    const plugin = this.sandboxPlugins.get(id)
+    return plugin ? structuredClone(plugin) : null
+  }
+
+  async upsertSandboxPlugin(plugin: SandboxPlugin): Promise<SandboxPlugin> {
+    const parsed = SandboxPluginSchema.parse(plugin)
+    this.sandboxPlugins.set(parsed.id, structuredClone(parsed))
+    return parsed
+  }
+
+  async deleteSandboxPlugin(id: string): Promise<boolean> {
+    return this.sandboxPlugins.delete(id)
   }
 }
 
