@@ -49,7 +49,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal
-      || (caller.botId && !(await BotPolicy.load(store, caller))?.isPrivateChat)) return reply.code(403).send()
+      || (caller.botId && !(await BotPolicy.load(store, caller))?.canSearchSessions)) return reply.code(403).send()
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
     server.registerTool("search_sessions", {

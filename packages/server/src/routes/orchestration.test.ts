@@ -689,7 +689,7 @@ describe("bot child sessions", () => {
     const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
     const userId = "user-dev"
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
-      name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 2,
+      name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     // A managed-bot Slack thread: the owner's bot session that is not a private chat.
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
@@ -736,6 +736,17 @@ describe("bot child sessions", () => {
       assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
       assert.equal(access.mock.calls[2]?.arguments[6], undefined)
     }
+    // A worker the thread prepares first and starts later gets the same grant.
+    const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
+    assert.equal(prepared.run, null)
+    const count = turns.length
+    const sent = await invoke("send_message", { sessionId: prepared.session.id, prompt: "Compare models", operationKey: "first" })
+    assert.equal(parseJson(sent.result).delivery, "started")
+    await wait(() => turns.length === count + 1)
+    const preparedTurn = turns[count]
+    assert.equal(preparedTurn.sessionId, prepared.session.id)
+    assert.equal((await store.getRun(preparedTurn.runId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
     for (const finish of pending.values()) finish()
     await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
   })

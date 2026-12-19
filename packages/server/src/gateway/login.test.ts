@@ -784,11 +784,13 @@ describe("delegated LiteLLM sign-in", () => {
       assert.notEqual(resumed.runId, first.runId)
       assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
       assert.ok(resumed.gatewayMcpToken)
-      assert.ok(resumed.gatewayImageToken)
       assert.ok(resumed.gatewayScriptToken)
       assert.ok(resumed.skills?.token)
       assert.ok(resumed.computerKey)
-      assert.ok(resumed.sessionLookup)
+      // Images and session search stay in private sessions (BotPolicy.canGenerateImages, canSearchSessions).
+      const personal = kind === "personal session"
+      assert.equal(!!resumed.gatewayImageToken, personal)
+      assert.equal(!!resumed.sessionLookup, personal)
       // A timer minted by the background wake turn itself carries no owner authority.
       const chained = await orchestrator.wakes.schedule(
         (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })

@@ -81,24 +81,36 @@ describe("BotPolicy", () => {
       mode: policy.taskMcpMode(principal),
       images: policy.canGenerateImages,
       manage: policy.canManageGateway,
+      lookup: policy.canSearchSessions,
       memory: policy.hasMemory,
       wake: policy.keepsOwnerAccessOnScheduledWake,
     })
     const none = { tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
     assert.deepEqual(grants(chat, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, memory: true, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, memory: true, wake: true,
     })
     assert.deepEqual(grants(thread, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, memory: false, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, memory: false, wake: true,
     })
-    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, memory: true, wake: false })
-    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, memory: false, wake: false })
+    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, lookup: false, memory: true, wake: false })
+    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, memory: false, wake: false })
     // A different or missing principal never gets the owner's grants.
     for (const policy of [chat, thread]) {
       for (const principal of [teammate, null]) {
-        const { images, manage, memory, wake, ...rest } = grants(policy, principal)
+        const { images, manage, lookup, memory, wake, ...rest } = grants(policy, principal)
         assert.deepEqual(rest, none)
       }
     }
+  })
+
+  it("withholds issued credentials that the relay would refuse", async () => {
+    const { store, base, session } = await setup()
+    const access = { gatewayApiKey: "key", gatewayImageToken: "images", skills: { token: "skills", management: "manage" } }
+    const thread = (await BotPolicy.load(store, base))!
+    assert.deepEqual(thread.withholdUnusable(access), {
+      gatewayApiKey: "key", gatewayImageToken: undefined, skills: { token: "skills", management: undefined },
+    })
+    const chat = (await BotPolicy.load(store, await session({ isBotChat: true })))!
+    assert.deepEqual(chat.withholdUnusable(access), access)
   })
 })

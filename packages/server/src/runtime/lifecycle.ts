@@ -1151,17 +1151,24 @@ export class SessionOrchestrator {
     return (await this.admitTurn(params))!
   }
 
-  async startWebTurn(params: TurnInput & { operationKey: string; parentRunId?: string }) {
+  async startWebTurn(params: TurnInput & {
+    operationKey: string
+    parentRunId?: string
+    /** The owner's grant for a prepared bot task, from BotPolicy.canDelegateOwnerAccess. */
+    ownerDelegation?: Pick<TaskRequest, "delegateMcp" | "initiator">
+  }) {
     const session = await this.store.getSession(params.sessionId)
     if (session?.taskKey && session.parentSessionId && session.botId && !session.automationId) {
       let initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
       if (!initial) {
         const bot = await this.store.getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
+        const { ownerDelegation, ...turn } = params
         const result = await this.startTask({
-          ...params, bot, prepared: session, parentSessionId: session.parentSessionId,
+          ...turn, bot, prepared: session, parentSessionId: session.parentSessionId,
           initiator: params.initiator?.source === "web" && params.initiator.userId === params.userId
             ? { source: "web", userId: params.userId } : undefined,
+          ...ownerDelegation,
         })
         if (!result) throw taskError(429, "This bot has reached its background task limit.")
         if (!result.deduplicated) return result
@@ -1826,7 +1833,7 @@ export class SessionOrchestrator {
     // turnContext completes; run them concurrently to cut wall-clock time.
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
-    const [workspace, access, handoff] = await Promise.all([
+    const [workspace, granted, handoff] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
           this.credentials.slack.forTurn(session, run, actor, source))),
@@ -1839,6 +1846,7 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
+    const access = policy ? policy.withholdUnusable(granted) : granted
     if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         !session.botId && run.harnessId === "claude-code") {
       attachMcp?.({
@@ -1913,7 +1921,7 @@ export class SessionOrchestrator {
         ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
       }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
-    const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)

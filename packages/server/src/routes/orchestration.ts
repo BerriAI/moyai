@@ -487,6 +487,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // A worker the owner's thread prepared starts with the same grant as one started immediately.
+          ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)

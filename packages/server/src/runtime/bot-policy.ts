@@ -110,6 +110,23 @@ export class BotPolicy {
     return this.isPrivateChat
   }
 
+  /** Searching and reading the owner's other sessions stays limited to the private chat. */
+  get canSearchSessions() {
+    return this.isPrivateChat
+  }
+
+  /**
+   * Drops gateway credentials this session cannot use, so a runner never holds
+   * a token that the relay would refuse. Issue and check from the same policy.
+   */
+  withholdUnusable<T extends { gatewayImageToken?: string; skills?: { management?: string } }>(access: T): T {
+    return {
+      ...access,
+      ...(!this.canGenerateImages && { gatewayImageToken: undefined }),
+      ...(!this.canManageGateway && access.skills && { skills: { ...access.skills, management: undefined } }),
+    }
+  }
+
   /**
    * The owner's thread passes the owner's principal to tasks it starts, so
    * workers get the bot-filtered MCP grant and other models. Private-chat
