@@ -1,72 +1,137 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
-import { harnessSettingsEntry, mergeSettings } from "./harness-settings.js"
+import { APPLIED_SETTINGS_STATE, harnessSettingsWrites, mergeSettings, stripSettings } from "./harness-settings.js"
+
+const marketplace = { source: { source: "git", url: "https://git.example.test/plugins.git" } }
+
+async function workspace(t: { after: (fn: () => Promise<void>) => void }) {
+  const root = await mkdtemp(join(tmpdir(), "moyai-harness-settings-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const apply = async (writes: [string, string][]) => {
+    for (const [relPath, content] of writes) {
+      await mkdir(dirname(join(root, relPath)), { recursive: true })
+      await writeFile(join(root, relPath), content, "utf8")
+    }
+  }
+  return { root, apply }
+}
 
 describe("harness settings", () => {
   it("deep-merges objects and replaces arrays and scalars with the admin value", () => {
     const existing = {
       model: "claude-opus-5-5",
       permissions: { allow: ["Bash(npm:*)"], deny: ["WebFetch"] },
-      extraKnownMarketplaces: { legacy: { source: { source: "git", url: "https://git.example.test/old.git" } } },
+      extraKnownMarketplaces: { legacy: marketplace },
     }
     const overrides = {
       permissions: { allow: ["Bash(git:*)"] },
-      extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } } },
+      extraKnownMarketplaces: { internal: marketplace },
     }
     assert.deepEqual(mergeSettings(existing, overrides), {
       model: "claude-opus-5-5",
       permissions: { allow: ["Bash(git:*)"], deny: ["WebFetch"] },
-      extraKnownMarketplaces: {
-        legacy: { source: { source: "git", url: "https://git.example.test/old.git" } },
-        internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } },
-      },
+      extraKnownMarketplaces: { legacy: marketplace, internal: marketplace },
     })
     assert.deepEqual(mergeSettings(undefined, overrides), overrides)
     assert.deepEqual(mergeSettings("not an object", { a: 1 }), { a: 1 })
   })
 
-  it("builds the settings file write, merging over an existing workspace file", async t => {
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-harness-settings-"))
-    t.after(() => rm(workspace, { recursive: true, force: true }))
-    const settings = { extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } } } }
-
-    assert.equal(await harnessSettingsEntry(workspace, workspace, undefined, settings), undefined)
-    assert.equal(await harnessSettingsEntry(workspace, workspace, ".claude/settings.json", undefined), undefined)
-    assert.equal(await harnessSettingsEntry(workspace, workspace, ".claude/settings.json", {}), undefined)
-
-    const fresh = await harnessSettingsEntry(workspace, workspace, ".claude/settings.json", settings)
-    assert.equal(fresh?.[0], ".claude/settings.json")
-    assert.deepEqual(JSON.parse(fresh![1]), settings)
-
-    await mkdir(join(workspace, ".claude"), { recursive: true })
-    await writeFile(join(workspace, ".claude/settings.json"), JSON.stringify({ model: "claude-opus-5-5" }), "utf8")
-    const merged = await harnessSettingsEntry(workspace, workspace, ".claude/settings.json", settings)
-    assert.deepEqual(JSON.parse(merged![1]), { model: "claude-opus-5-5", ...settings })
-
-    // An unparseable existing file is left alone rather than clobbered.
-    await writeFile(join(workspace, ".claude/settings.json"), "{ not json", "utf8")
-    assert.equal(await harnessSettingsEntry(workspace, workspace, ".claude/settings.json", settings), undefined)
+  it("strips previously applied values but keeps ones the user changed", () => {
+    const applied = { permissions: { allow: ["Bash(npm:*)"] }, extraKnownMarketplaces: { internal: marketplace } }
+    const existing = {
+      model: "claude-opus-5-5",
+      permissions: { allow: ["Bash(npm:*)"], deny: ["WebFetch"] },
+      extraKnownMarketplaces: { internal: marketplace },
+    }
+    assert.deepEqual(stripSettings(existing, applied, {}), {
+      model: "claude-opus-5-5",
+      permissions: { deny: ["WebFetch"] },
+    })
+    // A value the user edited after it was applied is preserved.
+    const edited = { ...existing, extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://elsewhere.test" } } } }
+    assert.deepEqual(stripSettings(edited, applied, {}).extraKnownMarketplaces, { internal: { source: { source: "git", url: "https://elsewhere.test" } } })
   })
 
-  it("targets the harness working directory and never escapes the workspace", async t => {
-    const workspace = await mkdtemp(join(tmpdir(), "moyai-harness-settings-"))
-    t.after(() => rm(workspace, { recursive: true, force: true }))
+  it("applies, re-applies, and unapplies the document across turns", async t => {
+    const { root, apply } = await workspace(t)
+    const settings = { extraKnownMarketplaces: { internal: marketplace }, permissions: { allow: ["Bash(npm:*)"] } }
+
+    assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", undefined, settings), [])
+    assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", undefined), [])
+    assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", {}), [])
+
+    await mkdir(join(root, ".claude"), { recursive: true })
+    await writeFile(join(root, ".claude/settings.json"), JSON.stringify({ model: "claude-opus-5-5" }), "utf8")
+    const first = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", settings)
+    assert.deepEqual(first.map(([relPath]) => relPath), [".claude/settings.json", APPLIED_SETTINGS_STATE])
+    assert.deepEqual(JSON.parse(first[0][1]), { model: "claude-opus-5-5", ...settings })
+    await apply(first)
+
+    // Unchanged document: nothing to write.
+    assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", settings), [])
+
+    // A key removed from the document is unapplied; the user's own keys stay.
+    const narrowed = { permissions: { allow: ["Bash(npm:*)"] } }
+    const second = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", narrowed)
+    assert.deepEqual(JSON.parse(second[0][1]), { model: "claude-opus-5-5", ...narrowed })
+    await apply(second)
+
+    // Clearing the document unapplies the rest and clears the state.
+    const cleared = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", undefined)
+    assert.deepEqual(JSON.parse(cleared[0][1]), { model: "claude-opus-5-5" })
+    assert.deepEqual(JSON.parse(cleared[1][1]), {})
+    await apply(cleared)
+    assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", undefined), [])
+  })
+
+  it("targets the harness working directory and leaves an unparseable file alone", async t => {
+    const { root, apply } = await workspace(t)
     const settings = { permissions: { allow: ["Bash(npm:*)"] } }
-    const checkout = join(workspace, "repositories/acme/app")
+    const checkout = join(root, "repositories/acme/app")
     await mkdir(checkout, { recursive: true })
 
-    // Single repository checkout: the settings file lands inside it, as a
-    // workspace-root-relative path for the writer.
-    const scoped = await harnessSettingsEntry(workspace, checkout, ".claude/settings.json", settings)
-    assert.equal(scoped?.[0], join("repositories/acme/app", ".claude/settings.json"))
-    assert.deepEqual(JSON.parse(scoped![1]), settings)
+    const scoped = await harnessSettingsWrites(root, checkout, "claude-code", ".claude/settings.json", settings)
+    assert.equal(scoped[0][0], join("repositories/acme/app", ".claude/settings.json"))
+    assert.deepEqual(JSON.parse(scoped[0][1]), settings)
+    await apply(scoped)
 
-    // Escapes are dropped: absolute targets and traversal out of the workspace.
-    assert.equal(await harnessSettingsEntry(workspace, workspace, "/etc/passwd", settings), undefined)
-    assert.equal(await harnessSettingsEntry(workspace, workspace, "../outside.json", settings), undefined)
-    assert.equal(await harnessSettingsEntry(workspace, checkout, "../../../../outside.json", settings), undefined)
+    // When the checkout disappears (fresh workspace), the old target is
+    // unapplied and the new one written.
+    const moved = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", settings)
+    assert.deepEqual(moved.map(([relPath]) => relPath).sort(), [
+      ".claude/settings.json", APPLIED_SETTINGS_STATE, join("repositories/acme/app", ".claude/settings.json"),
+    ].sort())
+
+    await writeFile(join(root, "repositories/acme/app/.claude/settings.json"), "{ not json", "utf8")
+    const skipped = await harnessSettingsWrites(root, checkout, "claude-code", ".claude/settings.json", settings)
+    assert.deepEqual(skipped.filter(([relPath]) => relPath !== APPLIED_SETTINGS_STATE), [])
+  })
+
+  it("never escapes the workspace, lexically or through symlinks", async t => {
+    const { root } = await workspace(t)
+    const outside = await mkdtemp(join(tmpdir(), "moyai-outside-"))
+    t.after(() => rm(outside, { recursive: true, force: true }))
+    const settings = { permissions: { allow: ["Bash(npm:*)"] } }
+
+    for (const relPath of ["/etc/passwd", "../outside.json", "../../../../outside.json"]) {
+      const writes = await harnessSettingsWrites(root, root, "claude-code", relPath, settings)
+      assert.deepEqual(writes.filter(([target]) => target !== APPLIED_SETTINGS_STATE), [])
+    }
+
+    // A repository shipping .claude as a symlink out of the workspace.
+    await symlink(outside, join(root, ".claude"))
+    const linkedDir = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", settings)
+    assert.deepEqual(linkedDir.filter(([target]) => target !== APPLIED_SETTINGS_STATE), [])
+
+    // A symlinked settings file itself.
+    await rm(join(root, ".claude"))
+    await mkdir(join(root, ".claude"))
+    await writeFile(join(outside, "victim.json"), "{}", "utf8")
+    await symlink(join(outside, "victim.json"), join(root, ".claude/settings.json"))
+    const linkedFile = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", settings)
+    assert.deepEqual(linkedFile.filter(([target]) => target !== APPLIED_SETTINGS_STATE), [])
   })
 })

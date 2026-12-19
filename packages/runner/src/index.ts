@@ -37,7 +37,7 @@ import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
-import { harnessSettingsEntry } from "./harness-settings.js"
+import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { registerAcpServer } from "./acp-server.js"
@@ -927,12 +927,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           controller.signal.throwIfAborted()
           // After preparation so the settings land in the directory the
           // harness will actually start in (a lone repository checkout once
-          // cloned, otherwise the workspace root).
-          if (parsed.harness.settingsFile && parsed.harnessSettings) {
-            const settingsEntry = await harnessSettingsEntry(
-              wsRoot, await repositoryCwd(wsRoot), parsed.harness.settingsFile, parsed.harnessSettings)
-            if (settingsEntry) await writeWorkspaceFiles([settingsEntry])
-          }
+          // cloned, otherwise the workspace root). Runs even without a
+          // document so a cleared one gets unapplied from this workspace.
+          const settingsWrites = await harnessSettingsWrites(
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+          if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
             ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
