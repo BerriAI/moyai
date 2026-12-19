@@ -810,7 +810,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
@@ -1020,7 +1020,8 @@ function App({ account, onAccountChange }: {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
-                  skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
+                  personalGateway: settings.method === "personal-key" && !account?.subject,
+                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}

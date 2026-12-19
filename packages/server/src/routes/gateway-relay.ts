@@ -28,6 +28,7 @@ interface RunAccess extends LoginRef {
   service?: boolean
   task?: boolean
   perUser?: boolean
+  personalKey?: boolean
   runRevision?: string
   teamId?: string | null
   runId: string
@@ -254,7 +255,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return manageGateway(request.body,
             (path, init) => login.connectorRequest(access.userId, path, init, revision), reply, permitted, {
               enabled: mcpEnabled,
-              team: Boolean(access.teamId),
+              team: Boolean(access.teamId), personalKey: access.personalKey,
               tools: async id => {
                 if (!await gateway.connectedMcpScope(access.userId, revision, id)) return []
                 return gateway.listMcpTools(access.userId, id, revision)
@@ -291,7 +292,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
-        if (access.perUser && rpc?.method === "tools/list") {
+        if (access.perUser && !access.connectorId && rpc?.method === "tools/list") {
           // Scope only discovery. LiteLLM enforces the calling user's grants on
           // every invocation, including changes since discovery.
           // A gateway can allow /mcp without exposing its management API.

@@ -6,6 +6,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
@@ -135,7 +136,7 @@ export function registerIntegrationRoutes(
       if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
       return { mcps, ...await gateway.endpoints() }
     } catch (error) {
-      if (error instanceof SignInRequired) throw error
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })
@@ -156,7 +157,7 @@ export function registerIntegrationRoutes(
         }
         return { tools: await gateway.listMcpTools(user.id, serverId) }
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired || error instanceof AccountError) throw error
         return reply.status(502).send({ error: "Couldn’t load this connector’s tools. Check your connection and retry." })
       }
     })
@@ -176,7 +177,7 @@ export function registerIntegrationRoutes(
         return await reply.redirect(await connectorFlow.begin(user.id, serverId))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
@@ -206,7 +207,7 @@ export function registerIntegrationRoutes(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
-        const known = error instanceof ConnectorOAuthError
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return sendError(known ? error.statusCode : 502,
           known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
       }

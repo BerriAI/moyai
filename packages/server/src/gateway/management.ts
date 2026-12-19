@@ -1,3 +1,4 @@
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
@@ -14,12 +15,13 @@ const profile = z.object({
 })
 
 interface McpContext {
+  personalKey?: boolean
   team: boolean
   enabled: boolean
   tools(id: string): Promise<readonly unknown[]>
 }
 
-async function permissions(send: Send, mcp: McpContext) {
+export async function gatewayPermissions(send: Send, mcp: Omit<McpContext, "tools">) {
   // The lightweight admin response omits the gateway-wide key list. We only
   // need the signed-in user row, never the installed LiteAdmin tool catalog.
   const signal = AbortSignal.timeout(5000)
@@ -35,13 +37,30 @@ async function permissions(send: Send, mcp: McpContext) {
   }
   const result = profile.safeParse(await response.json())
   if (!result.success) return
+  let team = mcp.team
+  if (mcp.personalKey) {
+    // A key can be narrower than its owner's dashboard role. Don't advertise
+    // management on model-only or unrecognized custom route grants.
+    const info = await send("/key/info", { signal })
+    if (!info.ok) {
+      await info.body?.cancel()
+      return
+    }
+    const parsed = z.object({ info: z.object({
+      user_id: z.string(), team_id: z.string().nullish(), allowed_routes: z.array(z.string()).nullish(),
+    }) }).safeParse(await info.json())
+    if (!parsed.success || parsed.data.info.user_id !== result.data.user_info.user_id) return
+    const key = parsed.data.info
+    if (key.allowed_routes?.length && !key.allowed_routes.includes("management_routes")) return
+    team = Boolean(key.team_id)
+  }
   const role = result.data.user_info.user_role
   const access: GatewayRole | undefined = role === "proxy_admin" ? "admin"
     : ["internal_user", "org_admin", "team"].includes(role) ? "member"
     : ["proxy_admin_viewer", "internal_user_viewer"].includes(role) ? "viewer" : undefined
   if (access) return {
     skills: skillActions(access),
-    mcp: mcp.enabled ? mcpActions(access, mcp.team, role === "proxy_admin_viewer") : [],
+    mcp: mcp.enabled ? mcpActions(access, team, role === "proxy_admin_viewer") : [],
   }
 }
 
@@ -64,7 +83,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
   const input = request.safeParse(body)
   if (!input.success) return reply.code(400).send({ error: "Invalid management action." })
   try {
-    const allowed = await permissions(send, mcp)
+    const allowed = await gatewayPermissions(send, mcp)
     if (!allowed) return reply.code(403).send({ error: "Gateway permissions unavailable." })
     if (input.data.group === "discover") return allowed
     const { group, operation } = input.data
@@ -105,6 +124,12 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     const text = await response.text()
     if (!text) return { status: response.status === 202 ? "accepted" : "success" }
     const data = JSON.parse(text)
+    if (group === "mcp" && operation.action === "submissions" && Array.isArray(data?.items)) {
+      for (const item of data.items) {
+        const url = typeof item?.url === "string" ? URL.parse(item.url) : null
+        if (item && typeof item === "object") item.host = url?.protocol === "https:" ? url.host : undefined
+      }
+    }
     if (group === "mcp" && (operation.action === "create" || operation.action === "approve")) {
       // Admin registration can succeed while a team-scoped session has no grant.
       return reply.type("application/json").send(JSON.stringify({
@@ -120,6 +145,7 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     }
     return reply.type("application/json").send(JSON.stringify(data, group === "mcp" ? mcpResult : publicResult))
   } catch (error) {
+    if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
     if (error instanceof SignInRequired) return reply.code(401).send({ error: "Sign in again." })
     return reply.code(502).send({ error: "Gateway request failed. Check current state before retrying." })
   }

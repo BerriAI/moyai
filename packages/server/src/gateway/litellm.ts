@@ -180,7 +180,7 @@ export class LiteLLMGateway {
 
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
-    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | { connectorId: string },
+    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "automation" | { connectorId: string },
   ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
@@ -199,16 +199,23 @@ export class LiteLLMGateway {
     const { revision, user, runRevision } = await withSpan("moyai.gateway.login_account",
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
+    if (user.subject && connection?.method === "personal-key") {
+      // Automation can still run with its service credential, without the owner's MCP tools.
+      if (mcp === "automation") throw new SignInRequired()
+      throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+    }
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
-    const perUser = !!user.subject && this.config.authMode === "accounts" && connection?.method === "token-exchange"
+    const perUser = this.config.authMode === "accounts" && (user.subject
+      ? connection?.method === "token-exchange"
+      : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
-    if (mcp === "task") {
+    if (mcp === "task" || mcp === "automation") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
-    } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
-      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, connectorId: mcp.connectorId })
+    } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
     const delegatedTools = interactive && !!user.subject
     return {
@@ -222,7 +229,7 @@ export class LiteLLMGateway {
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
-          ? login.seal("run-management", { ...runAccess, teamId: user.teamId ?? null }) : undefined,
+          ? login.seal("run-management", { ...runAccess, teamId: user.teamId ?? null, personalKey: !user.subject }) : undefined,
       } : undefined,
       teamId: user.teamId,
     }
@@ -509,6 +516,7 @@ export class LiteLLMGateway {
                 id,
                 name,
                 ...(rec.url ? { url: String(rec.url) } : {}),
+                ...(rec.is_byok === true ? { byok: true } : {}),
                 ...(rec.transport ? { transport: String(rec.transport) } : {}),
                 ...(rec.description ? { description: String(rec.description) } : {}),
                 ...(logoUrl ? { logoUrl } : {}),
@@ -517,7 +525,7 @@ export class LiteLLMGateway {
               } satisfies GatewayMcpServer
             })
           } catch (error) {
-            if (error instanceof SignInRequired) throw error
+            if (error instanceof SignInRequired || error instanceof AccountError) throw error
             // Try the alternate endpoint without exposing gateway response details.
           }
         }
