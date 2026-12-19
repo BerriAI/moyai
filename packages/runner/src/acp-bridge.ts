@@ -2188,7 +2188,7 @@ export class AcpBridge {
               emit({
                 type: "complete", text,
                 ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}),
-                ...(blankFinal ? { blankFinal } : {}), usage,
+                blankFinal, usage,
               })
               return true
             } catch (error) {
@@ -2371,7 +2371,7 @@ export class AcpBridge {
       reader.releaseLock()
     }
 
-    emit({ type: "complete", text: fullText })
+    emit({ type: "complete", text: fullText, blankFinal: Boolean(fullText) && !hasVisibleText(fullText) })
   }
 }
 

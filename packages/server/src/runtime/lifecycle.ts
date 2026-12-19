@@ -2382,11 +2382,10 @@ export class SessionOrchestrator {
                 // A normal terminal result also covers runners that fell back to a fresh adapter.
                 cancelPreparedMcp = undefined
                 let { text, segments } = event
-                // Older runners do not send blankFinal. Recover it from the
-                // streamed deltas: with personal secrets those are never
-                // stored, so without the mark the previous visible segment
-                // would read as the final answer.
-                const blankFinal = event.blankFinal ?? (Boolean(currentSegment) && !hasVisibleText(currentSegment))
+                // Legacy runners omit blankFinal. A replay after a saved cursor can
+                // start with just the trailing whitespace of a visible answer.
+                const partialReplay = recovery?.submitted && recovery.cursor > 0
+                const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
                   const hasFinalSegment = hasVisibleText(currentSegment)
                   if (currentSegment) streamedSegments.push(currentSegment)
