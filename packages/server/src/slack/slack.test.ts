@@ -244,6 +244,18 @@ test("Slack puts the session link after a multiline reply without changing artif
   ])
 })
 
+test("Slack never posts a reply whose only content is invisible characters", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  // Slack strips zero-width characters on chat.postMessage, so these would
+  // deliver as an empty message holding only the session link.
+  await deliverSlackReply("bot-oauth-token", target, "​", link)
+  await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
+  assert.equal(calls.mock.callCount(), 0)
+  assert.equal(formatSlackReply("​", link), link)
+})
+
 async function webChat(t: import("node:test").TestContext) {
   const ctx = await setup()
   const { workspace, sessions, login, store, signIn, send, link } = ctx

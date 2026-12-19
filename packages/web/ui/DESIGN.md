@@ -1,66 +1,168 @@
 # Moyai visual direction
 
-How the interface should look. For layout, page structure and interaction patterns, see [../DESIGN.md](../DESIGN.md). Tokens live in [theme.css](theme.css); change them there, not per component.
+How the interface should look, precisely enough to rebuild a screen from this page. For layout, page structure and interaction patterns, see [../DESIGN.md](../DESIGN.md). Tokens live in [theme.css](theme.css); change them there, not per component. When a value here and a component disagree, fix the component or update this page in the same change.
 
-The target is a quiet, light-first workspace in the style of modern agent tools: near-white surfaces, hairline borders instead of filled panels, one restrained accent, and content that carries the hierarchy. Chrome should recede until you look for it.
+## The look in one paragraph
+
+A dense, quiet workspace for watching agents work. Near-black (dark) or white (light) surfaces with a faint cool tint. Regions are split by hairlines, never by fills. Type is small (14px body, 12px detail, 11px labels) and medium weight carries hierarchy, not bold. There is one accent, LiteLLM blue, and it only appears where something is live or actionable. The left side is navigation (rail and Sessions pane). The middle is one narrow reading column. The right side is session state: a floating details card, or a docked Files/diff or Computer panel.
 
 ## Principles
 
-- Separate regions with hairline borders and whitespace, not background fills. A pane may sit one step off the canvas at most.
-- One accent (blue) and it means something: focus, links, unread, active. Everything else is neutral or a semantic status color paired with a word.
-- Prefer medium weight and muted color over bold and black for hierarchy. Reserve true foreground for the content someone came to read.
-- No shadow on anything that doesn't float. Popovers, dialogs and drag previews get `--ui-shadow`; cards and panes get a border.
+1. **Content is the brightest thing on screen.** The user's prompt, the agent's answer and code are full foreground. Chrome is `--ui-muted` until hovered.
+2. **Hairlines, not fills.** A pane may sit one step off the canvas at most. Dark borders are alpha white so they work on every surface.
+3. **One accent, and it means something.** Blue marks running work, focus, links, the active nav item, the primary Git action and the send button. Never decoration.
+4. **State lives on the right.** Sandbox, branch, PR, changes and child sessions go in the details card, not in the top bar or the transcript.
+5. **Small and tight, but never cramped.** Rows are 32px, toolbars 44px, the top bar 52px. Touch targets grow to 44px at phone width.
+6. **Shadows only on things that float.** Popovers, dialogs and the details card in light mode. Panes, rows and buttons get none.
 
-## Surfaces
+## Color tokens
 
-| Surface | Token | Target feel |
-| --- | --- | --- |
-| Workspace canvas | `--ui-canvas` | Pure white in light mode; deep neutral in dark |
-| Side panes, rail | `--ui-subtle` | Barely off the canvas — closer to `#fafafa` than a gray block |
-| Inputs, bubbles, preview wells | `--ui-secondary` | A soft gray fill, no border needed inside it |
-| Borders | `--ui-border` | Hairline, low contrast (`#ececf0`-range in light); legibility comes from spacing, not line weight |
+| Token | Dark | Light | Use |
+| --- | --- | --- | --- |
+| `--ui-canvas` | `#0b0c10` | `#fff` | Session canvas, docked panels |
+| `--ui-subtle` | `#08090c` | `#f7f8fa` | Rail and Sessions pane |
+| `--ui-background` | `#121319` | `#fff` | Raised surfaces: composer, details card, popovers |
+| `--ui-secondary` | `#1a1c23` | `#f0f1f5` | User bubble, inputs, preview wells, inline code |
+| `--ui-hover` | white 6% | `#eceef3` | Row and icon hover |
+| `--ui-selection` | white 10% | `#e4e8f3` | Pressed toggles, active tab, current row |
+| `--ui-border` | white 8% | `#e5e7ec` | Every hairline |
+| `--ui-foreground` | `#eef0f6` | `#16181d` | Content |
+| `--ui-muted` | `#9a9eab` | `#6b7080` | Icons, times, labels, secondary text |
+| `--ui-accent` | `#8794ff` | `#0117be` | Running, links, focus, active nav, primary Git action |
+| `--ui-primary` | `#3a4cff` | `#0117be` | Filled primary buttons, send button |
+| `--ui-success` | `#34d399` | `#047857` | Finished, ready, diff additions |
+| `--ui-warning` | `#fbbf24` | `#b45309` | Needs the user: approval, review |
+| `--ui-danger` | `#f87171` | `#b91c1c` | Failed, diff deletions |
 
-When retuning tokens, move light mode toward softer values than the current ones: lighter borders, a fainter `--ui-subtle`, and hover/selection states only one step apart. Dark mode mirrors the same relationships.
+`#0117be` is the LiteLLM brand blue. Dark mode lifts it to `#8794ff` for text and dots so it passes contrast on near-black, and uses `#3a4cff` for fills. Do not introduce other blues, purples or gradients.
 
-## Shape
-
-- Controls and list rows: `--ui-radius` (8px).
-- Cards and preview wells: 12px.
-- Chat bubbles, the composer and large search fields: 16px. These are the biggest shapes on screen and set the tone — keep them generously padded (12px vertical, 16px horizontal minimum).
-- Avatars and the send button are circles or near-circles.
+Status colors always travel with a word or icon. Color alone never carries state.
 
 ## Type
 
-- Geist for text, Geist Mono for code, paths and commands. 14px base, 15px row titles, 13px supporting text, 12px section labels.
-- Names and row titles are medium (500), never bold. Timestamps, counts and section headers ("Pinned", "Recent 30+") are 12–13px `--ui-muted`.
-- Keyboard hints render as small bordered `kbd` chips in `--ui-muted`, right-aligned in their row.
+Geist for text, Geist Mono for code, paths, branches and commands. Base is `400 14px/1.5`, letter-spacing `-0.008em`.
 
-## Status color
+| Role | Size / line height | Weight | Color |
+| --- | --- | --- | --- |
+| Session title (top bar) | 14 / 21 | 500 | foreground; parent crumb muted |
+| Message body, user prompt | 14 / 1.65 (bubble 1.6) | 400 | foreground |
+| Sidebar row title | 14 / 20 | 500 | foreground |
+| Details row label | 13 | 500 | foreground at 84% |
+| Byline, status word, counts | 12 / 16 | 400 | muted, tabular numbers |
+| Row timestamp | 11 / 16 | 400 | muted, tabular numbers |
+| Tabs in docked panels | 12 | 500 | muted; selected is foreground |
+| Section labels ("Today", "Child sessions") | 11 | 500, `+0.01em` | muted, sentence case |
+| Diff and code blocks | 12 / 20 mono | 400 | foreground |
+| Diff hunk header | 11 | 400 | foreground at 50% |
 
-Pair every color with a word or icon; color alone never carries state.
+Never bold for emphasis in chrome. Headings inside agent answers may be 600. No uppercase labels.
 
-- `--ui-success` (green): finished, PR is ready.
-- `--ui-warning` (amber): waiting on the user — choose next step, review, approve.
-- `--ui-accent` (blue): unread/activity dot, focus ring, links, active nav icon.
-- `--ui-danger` (red): failures only.
+## Shape and spacing
 
-## Component recipes
+- Radii: rows, toggles and buttons 8px (`--ui-radius`); docked-panel tabs 6px; rail buttons 10px; details card 14px; composer 16px; user bubble `14px 14px 4px 14px` (the small corner points at the sender); send button, avatars and status dots are circles.
+- Spacing scale: 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24px. Related controls sit 2–8px apart; turns in the transcript 18px apart; sections 24px apart.
+- Icons: lucide, 16px in rows and toggles, 14px in docked-panel toolbars, 18px in the rail. Stroke stays default. Icons are muted and take foreground color on hover.
 
-- **Session row**: 15px medium title, one 13px status line under it in the semantic color above (or muted for timestamps), a small trailing blue dot when unread. Hover is `--ui-hover`, selection `--ui-selection`, radius 8px, no border.
-- **Chat bubble**: `--ui-secondary` fill, 16px radius, no border or shadow, max-width around 75% of the column. Sender name (medium) and muted timestamp sit above the bubble, not inside it.
-- **Activity disclosure**: tool runs collapse to one closed row per turn — chevron plus a short muted summary ("Worked for a bit"). No box around it.
-- **Utility rows** (Changes, Files, Terminal…): icon, 14px label, trailing kbd chip. Flat rows with hover state only; no card per row.
-- **Preview well** (Computer, screenshots): a 12px-radius container with a hairline border and `--ui-secondary` interior; media inside gets its own smaller radius.
-- **Composer**: a single bordered 16px-radius field on the canvas. Placeholder in `--ui-muted`; attach on the left; mode label, mic and a circular `--ui-primary` send button on the right. It grows with content and never gains a shadow.
-- **Search field**: rounded `--ui-secondary` fill, leading magnifier, trailing kbd chip, no visible border until focus.
+## Layout sizes
+
+| Element | Size |
+| --- | --- |
+| Rail | 56px wide, 36px buttons, 17px gap |
+| Sessions pane | `clamp(218px, 18vw, 272px)`, resizable, 8px side padding |
+| Top bar | 52px (`--ui-topbar-height`), padding `0 12px 0 20px` |
+| Reading column | 46rem / 736px (`--ui-reading-width`), transcript and composer share it |
+| Details card | 280px (`--ui-details-width`), 12px from the top and right edges |
+| Files panel | `clamp(380px, 42%, 600px)` |
+| Computer panel | `clamp(420px, 50%, 760px)` |
+| Docked toolbar | 44px |
+| Rows (details card, file list) | 32px |
+
+At 1180px and wider, the reading column reserves room for the details card so it never covers the transcript. Below that the card floats over the transcript with a shadow. At 720px and below it spans the width with 12px margins.
+
+## Regions
+
+### Rail
+
+`--ui-subtle` background. Moyai mark at the top in a rounded tile (brand blue tile with white mark in light mode, white tile with dark mark in dark). Destination icons are muted; the current one gets `--ui-selection` and accent color. Appearance, Settings and the account avatar sit at the bottom. Tooltips use `--ui-primary` fill, 12px medium text.
+
+### Sessions pane
+
+`--ui-subtle` background with a hairline right border. Header row: New session (icon and 14px label), then new folder and collapse icons on the right. Below it, a borderless search row with a leading magnifier.
+
+Groups ("Today", "Yesterday", folders) use 11px muted labels with a small chevron. Each session row:
+
+1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
+2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). Omit the line when there is no source and the session is simply ready.
+
+The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
+
+Child sessions indent under their parent with a hairline guide on the left. Hover is `--ui-hover`. The current row is `--ui-selection` in dark; in light it is white with a 1px `--ui-border` ring, so it reads as lifted off the pane.
+
+### Top bar
+
+52px, no bottom border. Left: muted parent crumb, a separator, then the session title in 14px medium. Right: three 28px icon-only toggles with tooltips and `aria-pressed`: details, files and diff, Computer. Pressed is `--ui-selection` with foreground icon. A 6px dot on a toggle flags something needing attention (warning or danger). Nothing else goes in the top bar.
+
+### Transcript
+
+One centered 736px column, 20px top padding, 18px between turns.
+
+- **User prompt**: right-aligned bubble, `--ui-secondary`, max 80% of the column, padding `10px 14px`, no border or shadow.
+- **Activity**: one collapsed row per turn, 13px muted summary ("1 read, 2 commands, 2 edits") with a trailing chevron. No box.
+- **Agent answer**: plain text on the canvas, no bubble. Inline code on `--ui-secondary` with a 4px radius. Lists keep 6px between items.
+- **Response actions**: copy and similar icons, 16px, muted, under the answer.
+
+### Composer
+
+On `--ui-background`, 1px `--ui-border`, 16px radius, 12px inset, no shadow in either mode. Placeholder is muted 14px. Bottom row: attach, Skills and Connectors on the left (labels drop to icons when the column is narrow); harness picker with logo, model picker and the send button on the right. Send is a 32px circle in `--ui-primary` with a 16px arrow; disabled it is `--ui-selection` with a muted arrow. Focus tints the border 55% toward the accent and adds a 3px accent ring at 14%.
+
+### Details card
+
+Floating, 280px, 14px radius, `--ui-background` at 92% with a 12px backdrop blur. Dark: hairline border, no shadow. Light: no border, `--ui-shadow`. 13px text.
+
+Sections, each with 6px padding and a hairline between them:
+
+1. **Sandbox**: Computer (chevron), Files (chevron), Pause sandbox.
+2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count.
+3. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
+
+Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted tabular numbers. Hover `--ui-hover`. The card hides whenever a docked panel opens.
+
+### Docked panels: Files/diff and Computer
+
+Canvas background with a 1px hairline left border; no card, no radius. A 44px toolbar holds small tabs (26px high, 12px medium, 6px radius, selected on `--ui-selection`) and 28px muted icon buttons (expand, close, refresh) on the right. Expanding a panel removes the border and takes the full workspace.
+
+**Files and diff**: a 28px context line (repo and branch in 12px, foreground repo name, refresh on the right). File rows are 32px and sticky while scrolling their hunks: chevron, a status letter chip (`M` warning, `A` success, `D` danger, tinted at low alpha), the path in mono, and `+n −n` counts in 11px mono on the right. Hover adds a 3px inset edge on the left. Diff blocks sit on a faint well (canvas mixed 3% toward foreground), 8px radius, 12/20 mono. Hunk headers are a slightly stronger tint, 11px. Added and removed lines get a 16% tint of success or danger plus a 2px inset edge in the full color; gutter signs take the same color.
+
+**Computer**: the toolbar title in 13px medium, then capture and control icons. The stage runs edge to edge on a faint well; the remote screen is centered with no frame. Recording shows a small danger dot with the word "Recording".
+
+## Motion
+
+Keep it short and functional: 120–160ms ease-out for hover and pressed fills, 180ms for panels sliding in. No bounce, no animated gradients. Respect `prefers-reduced-motion`.
+
+## LiteLLM touches
+
+The brand shows up through restraint, not decoration:
+
+- LiteLLM blue is the single accent and the primary fill.
+- The Moyai mark in the rail uses the brand blue tile in light mode.
+- Dark mode is tinted cool (blue-black), never neutral gray or warm.
+- Harness logos (Claude Code, Codex, Hermes) appear wherever an agent is named, in rows, the details card and the harness picker.
 
 ## Avoid
 
-- Filled gray page sections, heavy dividers, or borders at `#d0d0d8` and darker in light mode.
-- Bold text as the default emphasis, or more than one accent hue on a screen.
+- Filled panels or cards to group things. Use a hairline or space.
+- Borders darker than `#d0d0d8` in light mode, or opaque gray borders in dark mode.
+- Bold chrome text, uppercase labels, or more than one accent hue on a screen.
+- Bordered text buttons in the top bar. Session actions belong in the details card.
 - Shadows on static cards, buttons or list rows.
-- Decorating empty space — an empty state is a short muted sentence and one action.
+- Large type. Nothing in the session view is above 14px except headings inside an agent's answer.
+- Decorating empty space. An empty state is one short muted sentence and one action.
 
 ## Review a change against this doc
 
-Check light mode first at laptop width: borders should be barely visible, panes should read as one continuous surface, and the brightest things on screen should be the user's content, the unread dots and the primary action. Then confirm dark mode keeps the same relationships.
+Check light and dark at 1440×900 in three states: details card open, Files/diff open with a file expanded, Computer open. Then check 1024px and a phone width.
+
+- Measure: top bar 52px, rows 32px, toolbars 44px, column 736px, card 280px.
+- Type: nothing in chrome above 14px; times and counts 12px tabular.
+- Color: blue appears only on running state, links, focus, the active nav item, Open PR and send. Every status color has a word or icon next to it.
+- Borders are barely visible, and the brightest things on screen are the user's content, status dots and the primary action.

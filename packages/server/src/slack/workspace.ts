@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
@@ -198,7 +198,9 @@ export function formatSlackReply(text: string, link?: string) {
   }
   if (!link) return formatted
   const body = formatted.trimEnd()
-  return body ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
+  // Slack strips zero-width characters on chat.postMessage, so an
+  // invisible-only body would deliver as a bare link. Send just the link.
+  return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
 }
 
 async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
@@ -214,6 +216,9 @@ async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send:
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
 ): Promise<string | void> {
+  // Without blocks, a reply whose text Slack would render as empty becomes a
+  // bare session-link message. Skip delivery entirely.
+  if (!blocks && !hasVisibleText(text)) return
   const client = new WebClient(botToken, slackClientOptions)
   const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
     channel: target.channel,

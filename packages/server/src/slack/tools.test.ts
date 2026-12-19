@@ -37,7 +37,7 @@ const appCredentials = { clientId: "example-id", clientSecret: "example-secret",
 
 async function fixture(
   t: TestContext, attachment?: { id: string; name: string; url_private: string }, origin: "dm" | "channel" = "channel",
-  login?: SenderLogin,
+  login?: SenderLogin, allowTools = false,
 ) {
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
@@ -116,7 +116,7 @@ async function fixture(
   })
   const link = async () => {
     await dm("link")
-    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, false)
+    await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId: actor.teamId }, allowTools, allowTools)
   }
   await link()
   async function join(runId: string, teamId = "team") {
@@ -2335,6 +2335,54 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+for (const origin of ["channel", "dm"] as const) {
+  test(`an owner-scheduled ${origin} timer retains the linked sender's tools`, async t => {
+    const { store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t, undefined, origin, {
+      hasActiveGrant: async id => id === actor.userId,
+      account: async id => ({
+        user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+      }),
+    }, true)
+    controls.stream = [{ type: "complete", text: "Checked." }]
+    controls.question = origin === "dm" ? "Schedule a check for <#C5>." : "Schedule a check for <#C6>."
+    const first = await start()
+    assert.ok(first.slackToken)
+    const session = (await store.getSession(first.sessionId))!
+    if (origin === "channel") {
+      const { source } = (await store.turnStart(session.id, first.runId))!
+      await store.appendEvent(session.id, first.runId, "user_message", {
+        source: { ...source as Record<string, string>, ts: "1700.125" }, text: "Send the results to <#C5> instead.",
+      })
+    }
+    await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Send results to <#C6> and <@U3>", { delaySeconds: 30 })
+    await complete()
+    let finish!: () => void
+    controls.body = new ReadableStream({ start(controller) {
+      finish = () => {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+        controller.close()
+      }
+    } })
+    t.after(() => finish())
+    await sessions.wakes.tick(new Date(Date.now() + 60_000))
+    for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+    const wake = turns[1]
+    assert.equal(wake.sessionId, first.sessionId)
+    assert.equal(wake.initiatorUserId, actor.userId)
+    assert.equal((await store.getRun(wake.runId))?.initiatorSource, "slack")
+    assert.ok(wake.slackToken)
+    assert.equal(wake.slackScope, first.slackScope)
+    assert.ok(wake.sessionLookup)
+    // The owner tagged C5. The saved task text cannot authorize another recipient.
+    const post = async (id: number, channel: string) =>
+      (await rpc(id, "send_message", { channel, text: "Checked." }, wake.slackToken)).json().result
+    assert.ok((await post(1, "C6")).isError)
+    assert.ok((await post(2, "U3")).isError)
+    assert.equal((await post(3, "C5")).isError, undefined)
+    assert.deepEqual(sends.map(s => s.channel), ["C5"])
+  })
+}
+
 test("a Slack channel timer waits for its destination without granting Slack tools", async t => {
   const { app, store, sessions, turns, complete, start, controls, workspace } = await fixture(t)
   const replies: string[] = []
@@ -2378,6 +2426,7 @@ test("a Slack channel timer waits for its destination without granting Slack too
   assert.equal(wakeTurn.streamMessages, true)
   assert.equal(wakeTurn.slackToken, undefined)
   assert.equal(wakeTurn.slackScope, undefined)
+  assert.ok(wakeTurn.prompt.includes("not new authorization"))
   assert.ok(wakeTurn.prompt.includes("shared thread"))
   assert.deepEqual(await store.sessionWakes({ sessionId: first.sessionId }), [])
   const listed = await app.inject({
