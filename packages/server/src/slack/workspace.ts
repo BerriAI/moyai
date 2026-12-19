@@ -3,7 +3,7 @@ import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArgu
 import { canSyncToSlack, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { definitelyRejected } from "./delivery.js"
-import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
+import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
@@ -410,13 +410,25 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
-  // The thread this session was synced to from the web, while Slack is still connected and the session still holds it.
-  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">) {
+  // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
+  // the thread it was synced to from the web, or else the thread it started in, through the owner's linked Slack profile.
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebSync | undefined> {
     const key = webSyncKey(session.id)
     const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
-    if (!sync || sync.installation !== (await this.current())?.installation) return
-    const { channel, threadTs, senderId } = sync.target
-    if (await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
+    const installation = (await this.current())?.installation
+    if (sync) {
+      if (sync.installation !== installation) return
+      const { channel, threadTs, senderId } = sync.target
+      if (await this.messages.ownsConversation(sync.installation, senderId, slackConversationId(channel, threadTs), session)) return sync
+      return
+    }
+    // A top-level DM binds the whole DM, so its messages go to the DM itself rather than a thread.
+    const thread = await this.threadFor(session)
+    if (!thread || thread.installation !== installation || (!thread.threadTs && !thread.channel.startsWith("D"))) return
+    const { channel, threadTs, senderId } = thread
+    const sender = await this.messages.linkedSender(thread.installation, session, senderId)
+    if (!sender || !await this.messages.ownsConversation(thread.installation, senderId, slackConversationId(channel, threadTs), session)) return
+    return { installation: thread.installation, linkId: sender.linkId, target: { channel, ...(threadTs && { threadTs }), senderId } }
   }
 
   // A web-synced session shares the composer's new messages. Queue the exact
