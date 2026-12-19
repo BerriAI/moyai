@@ -412,22 +412,43 @@ export class GitHubCredentialLease {
       chmodSync(this.apiRelayKey, 0o600)
       chmodSync(this.apiRelayCert, agentFileMode)
     }
+    const base = new URL(relay.baseUrl)
+    const basePrefix = base.pathname.endsWith("/") ? base.pathname : `${base.pathname}/`
     const server = createHttpsServer({
       key: readFileSync(this.apiRelayKey),
       cert: readFileSync(this.apiRelayCert),
     }, async (req, res) => {
       try {
+        const rawUrl = req.url || "/"
+        if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) {
+          res.writeHead(400, { "content-type": "application/json" })
+          res.end(JSON.stringify({ message: "Invalid GitHub API relay path" }))
+          return
+        }
+        const incoming = new URL(rawUrl, "http://127.0.0.1")
+        const rawSegments = incoming.pathname.split("/").filter(Boolean)
+        if (rawSegments.some(segment => segment === "." || segment === ".." || segment.includes("%2e") || segment.includes("%2E") || segment.includes("%2f") || segment.includes("%2F"))) {
+          res.writeHead(400, { "content-type": "application/json" })
+          res.end(JSON.stringify({ message: "Invalid GitHub API relay path" }))
+          return
+        }
+        const target = new URL(base.origin)
+        target.pathname = `${basePrefix}${rawSegments.map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/")}`
+        target.search = incoming.search
+        if (target.origin !== base.origin || !target.pathname.startsWith(basePrefix)) {
+          res.writeHead(400, { "content-type": "application/json" })
+          res.end(JSON.stringify({ message: "Invalid GitHub API relay target" }))
+          return
+        }
         const chunks: Buffer[] = []
         for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
         const body = chunks.length ? Buffer.concat(chunks) : undefined
-        const reqPath = (req.url || "/").replace(/^\/+/, "")
-        const target = new URL(reqPath, relay.baseUrl)
         const headers: Record<string, string> = { authorization: `Bearer ${relay.token}` }
         for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
           const val = req.headers[key]
           if (typeof val === "string") headers[key] = val
         }
-        const upstream = await fetch(target, {
+        const upstream = await fetch(target.href, {
           method: req.method || "GET",
           headers,
           body: req.method !== "GET" && req.method !== "HEAD" && body?.length ? new Uint8Array(body) : undefined,
