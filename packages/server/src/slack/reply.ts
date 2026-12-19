@@ -1,5 +1,5 @@
 import { ATTACHMENT_PROMPT, type Run, type Session, type SessionEvent } from "@moyai/shared"
-import { WebAPIPlatformError } from "@slack/web-api"
+import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
@@ -29,7 +29,9 @@ export interface Destination {
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
+  replyPosted?: boolean
   longWaitThrough?: number
+  longWaitRetry?: number
   pendingDirection?: number
   legacyOffset?: number
 }
@@ -158,6 +160,10 @@ export async function replyInPlace(
   }
   for (const { seq, index, text, status } of outgoing.sort((a, b) => a.seq - b.seq)) {
     if (index !== undefined && index < (watch.legacyOffset ?? 0)) continue
+    if (status && (watch.replyPosted || (watch.longWaitRetry === seq && run.finishedAt))) {
+      watch.longWaitThrough = seq
+      continue
+    }
     try {
       const refused = await postRefusal(store, workspace, session, run, watch, source)
       if (refused) {
@@ -178,16 +184,21 @@ export async function replyInPlace(
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
+      if (sent.ts && !status) watch.replyPosted = true
       if (sent.ts && target.threadTs) {
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
       }
     } catch (error) {
-      if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
-        watch.issue = "missing_scope"
-      } else if (error instanceof WorkspaceError && error.statusCode === 403) {
+      if (error instanceof WorkspaceError && error.statusCode === 403) {
         // checkMembership could not place the requester in the channel.
         await recordReplyRefusal(store, session, run.id, watch, "channel_access")
         return
+      } else if (status && (error instanceof WorkspaceError || error instanceof WebAPIPlatformError || error instanceof WebAPIRateLimitedError)) {
+        if (watch.longWaitRetry === seq) watch.longWaitThrough = seq
+        else watch.longWaitRetry = seq
+        continue
+      } else if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
+        watch.issue = "missing_scope"
       } else if (error instanceof DeliveryError) {
         watch.issue = "unavailable"
       } else {

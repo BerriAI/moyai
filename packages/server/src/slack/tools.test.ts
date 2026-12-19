@@ -438,6 +438,7 @@ test("tool discovery preserves the live opening and final answer across recovery
   emit({ type: "message", text: "Looking now." })
   emit({ type: "tool_call", callId: "test", name: "test", input: {} })
   emit({ type: "message", text: "Running tests." })
+  emit({ type: "status", code: "long_wait", message: "Waiting for tests." })
   for (let i = 0; i < 100; i++) {
     if ((await store.listEvents(sessionId)).some(e => e.payload.text === "Running tests.")) break
     await delay(5)
@@ -453,13 +454,17 @@ test("tool discovery preserves the live opening and final answer across recovery
   assert.deepEqual(notices, ["Looking now.", "Done."])
 })
 
-test("a long wait posts a live status even after a silent tool, without replacing the final answer", async t => {
+test("a long wait posts a live status after a silent tool and private narration, without replacing the final answer", async t => {
   const { store, controls, start, complete, workspace, notices } = await fixture(t)
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
   const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
   const { runId, sessionId } = await start()
   emit({ type: "tool_call", callId: "start", name: "Bash", input: {} })
+  emit({ type: "tool_result", callId: "start", output: "private results", isError: false })
+  emit({ type: "delta", text: "The task is running." })
+  emit({ type: "message", text: "The task is running." })
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
   const message = "I’m waiting for the background task to finish."
   emit({ type: "status", code: "long_wait", message })
   for (let i = 0; !notices.length && i < 100; i++) await delay(5)
@@ -476,6 +481,44 @@ test("a long wait posts a live status even after a silent tool, without replacin
   await complete()
   await workspace.recover()
   assert.deepEqual(notices, [message, "Done."])
+})
+
+test("a rejected long-wait status retries once without marking the final reply unavailable", async t => {
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const message = "Waiting for the background task."
+  const prepareReply = workspace.prepareReply.bind(workspace)
+  let attempts = 0
+  t.mock.method(workspace, "prepareReply", async (...args: Parameters<typeof workspace.prepareReply>) => {
+    const post = await prepareReply(...args)
+    return async (target: Parameters<typeof post>[0], text: string) => {
+      if (text === message) {
+        attempts++
+        throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+      }
+      return post(target, text)
+    }
+  })
+  const { runId } = await start()
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
+  emit({ type: "status", code: "long_wait", message })
+  for (let i = 0; attempts < 2 && i < 100; i++) {
+    await workspace.recover()
+    await delay(5)
+  }
+  await workspace.recover()
+  assert.equal(attempts, 2)
+  assert.equal((await store.getRun(runId))?.status, "running")
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.equal(attempts, 2)
+  assert.deepEqual(notices, ["Done."])
 })
 
 test("a live correction gets its own reply, skipping narration already in flight", async t => {

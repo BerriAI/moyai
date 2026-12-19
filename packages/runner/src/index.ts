@@ -777,9 +777,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
+    let reportedLongWait = false
     const reportLongWait = (message: string) => {
-      if (hasReply || controller.signal.aborted) return
-      hasReply = true
+      if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
+      reportedLongWait = true
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
     }
     const emit = (event: RunnerStreamEvent) => {

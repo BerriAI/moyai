@@ -30,6 +30,7 @@ const { createInterface } = require("node:readline")
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
 let slackFiles
 let delegation
+let wait
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -119,6 +120,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     slackFiles = params.mcpServers.find(server => server.name === "slack_files")?.url
     delegation = params.mcpServers.find(server => server.name === "moyai")?.url
+    wait = params.mcpServers.find(server => server.name === "wait")
     const report = basename(process.argv[1]) === "hermes" && process.env.ACP_TEST_HERMES_MODEL
     let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -500,6 +502,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
         update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
       }
       chunk("Done.")
+    } else if (text.endsWith("wait after narration")) {
+      update({ sessionUpdate: "tool_call", toolCallId: "start", title: "Start background task", status: "completed" })
+      chunk("The task is running.")
+      update({ sessionUpdate: "tool_call", toolCallId: "wait", title: "Wait for task", status: "pending" })
+      const response = await fetch(wait.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+          ...Object.fromEntries(wait.headers.map(({ name, value }) => [name, value])) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+          name: "wait_for_task", arguments: { status_file: "missing.status", timeout_seconds: 1 },
+        } }),
+      })
+      const { result } = await response.json()
+      if (JSON.parse(result.content[0].text).outcome !== "timeout") process.exit(1)
+      update({ sessionUpdate: "tool_call_update", toolCallId: "wait", status: "completed" })
+      chunk("Done.")
     } else if (text === "segmented" || text === "tool only") {
       if (text === "segmented") chunk("Running tests.")
       else chunk("  ")
@@ -621,6 +639,25 @@ describe("ACP process reuse", () => {
         assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "tool_call"))
         assert.equal(events.at(-1)?.type, "complete")
       }
+    }
+  })
+
+  it("leaves long-wait visibility to the workspace when streaming individual messages", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    await app.listen({ host: "localhost", port: 0 })
+    const req = request()
+    for (const streamMessages of [false, true]) {
+      const response = await app.inject({ method: "POST", url: "/turns",
+        payload: { ...req, runId: `wait-${streamMessages}`, prompt: "wait after narration", streamMessages } })
+      assert.equal(response.statusCode, 200)
+      const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+      const narration = events.findIndex(event => event.type === "delta" && event.text.includes("task is running"))
+      assert.ok(narration >= 0)
+      const status = events.findIndex(event => event.type === "status" && event.code === "long_wait")
+      if (streamMessages) assert.ok(status > narration)
+      else assert.equal(status, -1)
+      assert.equal(events.at(-1)?.type, "complete")
     }
   })
 
