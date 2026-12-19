@@ -63,7 +63,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
-import { GitHubWebhookHandler } from "./github-webhooks.js"
+import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
@@ -358,7 +358,7 @@ export class SessionOrchestrator {
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
-  readonly githubWebhooks: GitHubWebhookHandler
+  readonly pullRequestEvents: PullRequestEvents
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
 
@@ -379,7 +379,7 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
-    this.githubWebhooks = new GitHubWebhookHandler(store, this.github, {
+    this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
     })
     if (config.temporalEnabled) {
@@ -1562,7 +1562,7 @@ export class SessionOrchestrator {
         }),
       })
     })
-    await this.githubWebhooks.trackPullRequest(session, input, opened.url).catch(() => {})
+    await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
 
@@ -1634,7 +1634,7 @@ export class SessionOrchestrator {
       }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.githubWebhooks.trackPullRequest(session, input, opened.url).catch(() => {})
+    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
 

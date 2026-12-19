@@ -4,7 +4,7 @@ import { describe, it } from "node:test"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { GitHubAccess } from "./github.js"
-import { GitHubWebhookHandler } from "./runtime/github-webhooks.js"
+import { PullRequestEvents } from "./runtime/pr-review-loop.js"
 import { SecretBox } from "./workspace/messages.js"
 
 async function fixture() {
@@ -40,10 +40,10 @@ describe("GitHub login index upgrade", () => {
     await legacyLink("previous", "WrongClient", "old-client")
     const scans = t.mock.method(store, "listGatewayGrants")
     const github = createAccess()
-    const webhooks = new GitHubWebhookHandler(store, github, {
+    const events = new PullRequestEvents(store, github, {
       notify: async () => new Set(["watching-session"]),
     })
-    const comment = (delivery: string) => webhooks.handleWebhook("issue_comment", {
+    const comment = (delivery: string) => events.handleWebhook("issue_comment", {
       action: "created", repository: { full_name: "Example/project" }, issue: { number: 1, pull_request: {} },
       comment: { body: "Please review.", user: { login: "EXISTING" }, author_association: "MEMBER" },
     }, delivery)

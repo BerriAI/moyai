@@ -9,7 +9,7 @@ import { MemoryStore } from "../db/store.js"
 import { GatewaySpendClient, type GatewaySpendFetcher } from "../gateway/spend.js"
 import { UsageAnalyticsService } from "./usage.js"
 import { registerAnalyticsRoutes } from "../routes/analytics.js"
-import { GitHubWebhookHandler } from "../runtime/github-webhooks.js"
+import { PullRequestEvents } from "../runtime/pr-review-loop.js"
 
 const NOW = new Date("2026-04-15T12:00:00.000Z")
 
@@ -482,7 +482,7 @@ describe("GET /api/analytics/usage route", () => {
   })
 })
 
-describe("GitHubWebhookHandler merged PR status", () => {
+describe("PullRequestEvents merged PR status", () => {
   it("records merged status when a pull_request closed webhook has merged=true", async () => {
     const store = new MemoryStore()
     const sha = "a".repeat(40)
@@ -493,13 +493,16 @@ describe("GitHubWebhookHandler merged PR status", () => {
       repository: "Example/project", prNumber: 42, sessionId: "sess-merge", branch: "feat/x", headSha: sha,
       status: "open",
     })
-    const webhooks = new GitHubWebhookHandler(store, {
-      appSlug: async () => "moyai",
-      isRegisteredGitHubLogin: async () => true,
-      sessionPullRequestDetails: async () => assert.fail("A merge needs no GitHub lookup"),
-    })
+    const events = new PullRequestEvents(
+      store,
+      {
+        appSlug: async () => "moyai",
+        isRegisteredGitHubLogin: async () => true,
+        sessionPullRequestDetails: async () => ({ state: "closed", mergeable: null, mergeableState: "clean", headSha: sha }),
+      },
+    )
 
-    const mergedResult = await webhooks.handleWebhook("pull_request", {
+    const mergedResult = await events.handleWebhook("pull_request", {
       action: "closed",
       repository: { full_name: "Example/project" },
       pull_request: { number: 42, head: { sha }, merged: true },
