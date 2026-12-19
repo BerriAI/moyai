@@ -53,6 +53,9 @@ export function SessionDetails({ session, sessions, computer, files, filesTrunca
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
   const workspaceReady = Boolean(session.sandboxId) && canUseSessionGit(session.status)
   const sandbox = computer.state?.available || (showGit && session.sandboxId) || (session.sandboxId && session.status === "idle")
+  const git = showGit && (Boolean(session.sandboxId) || files.length > 0)
+  // Before a sandbox exists there is nothing to show; an empty card would read as a broken box.
+  if (!sandbox && !git && children.length === 0) return null
 
   return <aside className="session-details" aria-label="Session details">
     {sandbox && <section>
@@ -71,7 +74,7 @@ export function SessionDetails({ session, sessions, computer, files, filesTrunca
         <PauseCircle size={16} aria-hidden /><span>Pause sandbox</span>
       </button>}
     </section>}
-    {showGit && <section>
+    {git && <section>
       <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy} />
       {files.length > 0 && <button type="button" className="details-row" disabled={!workspaceReady} onClick={onWorkspace}>
         <FileDiff size={16} aria-hidden /><span>Changes</span>

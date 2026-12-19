@@ -20,7 +20,10 @@
 }
 html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border-color: transparent; }
 .session-details section { padding: 6px; }
-.session-details section + section { border-top: 1px solid var(--ui-border); }
+.session-details section:not(:empty) ~ section:not(:empty) { border-top: 1px solid var(--ui-border); }
+/* Git status can resolve to nothing (no repository); drop the section and its hairline. */
+.session-details section:empty { display: none; }
+.session-details:not(:has(> section:not(:empty))) { display: none; }
 .session-details h3 {
   display: flex; align-items: center; min-height: 28px; padding: 0 10px;
   font-size: 11px; font-weight: 500; letter-spacing: .01em; color: var(--ui-muted);
