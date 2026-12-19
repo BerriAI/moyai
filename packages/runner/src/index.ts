@@ -27,6 +27,7 @@ import {
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
+import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
@@ -1008,6 +1009,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 // Start server when run directly
 const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
+  enforceSudoPolicy()
   initRunnerTelemetry()
   const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? "0.0.0.0"
