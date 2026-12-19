@@ -58,6 +58,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
+import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
@@ -302,7 +303,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections,
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {

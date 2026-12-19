@@ -126,6 +126,7 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
     {(notice || (result === "installed" && available)) &&
       <p className="management-status active" role="status">{notice || "GitHub organization connected."}</p>}
     {admin && <GitHubWebhookSettings />}
+    {admin && <IssueSubscriptions />}
 
     <ManagementDialog wide open={open} onOpenChange={setOpen} title="GitHub repositories" description={orgs || undefined}
       footer={<>
@@ -180,6 +181,61 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
       </form>
     </ManagementDialog>
   </section>
+}
+
+function IssueSubscriptions() {
+  const [open, setOpen] = React.useState(false)
+  const [repos, setRepos] = React.useState<Awaited<ReturnType<typeof api.githubIssueSubscriptions>>["repositories"]>([])
+  const [search, setSearch] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+
+  async function show() {
+    setOpen(true)
+    setSearch("")
+    setError("")
+    setRepos([])
+    setBusy(true)
+    try { setRepos((await api.githubIssueSubscriptions()).repositories) }
+    catch (e) { setError(errorMessage(e)) }
+    finally { setBusy(false) }
+  }
+
+  async function toggle(id: string, subscribed: boolean) {
+    setBusy(true)
+    setError("")
+    setRepos(repos.map(repo => repo.id === id ? { ...repo, subscribed } : repo))
+    try {
+      await api.setGitHubIssueSubscription(id, subscribed)
+    } catch (e) {
+      setRepos(repos)
+      setError(errorMessage(e))
+    } finally { setBusy(false) }
+  }
+
+  const matches = repos.filter(repo => repo.name.toLowerCase().includes(search.trim().toLowerCase()))
+  return <>
+    <div className="management-row integration-access">
+      <FolderGit2 size={21} aria-hidden />
+      <div className="management-row-copy">
+        <h2>Issue subscriptions</h2>
+        <p>Choose which repositories can trigger bots when issues change.</p>
+      </div>
+      <Button variant="outline" disabled={busy} onClick={() => void show()}>Manage subscriptions</Button>
+    </div>
+    <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Issue subscriptions"
+      description="Enable Issues read access and the Issues event in your GitHub App. Changes save immediately.">
+      <SearchField value={search} onChange={setSearch} placeholder="Search repositories" />
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+      {matches.map(repo => <label key={repo.id} className="management-row">
+        <input type="checkbox" checked={repo.subscribed} disabled={busy}
+          onChange={event => void toggle(repo.id, event.target.checked)} />
+        <span className="management-row-copy">{repo.name}</span>
+      </label>)}
+      {!matches.length && !error && <p role="status">{busy ? "Loading repositories…" :
+        search ? "No matching repositories." : "No authorized repositories with Issues access."}</p>}
+    </ManagementDialog>
+  </>
 }
 
 const githubWebhookEvents = ["Issue comment", "Pull request", "Pull request review", "Pull request review comment", "Check suite", "Check run"]

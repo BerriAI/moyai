@@ -76,6 +76,35 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     return { ok: true }
   })
 
+  const subscriptionsPath = "/api/admin/integrations/github/issues"
+  app.get(subscriptionsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const [repos, subscriptions] = await Promise.all([github.issueRepositories(), service.issueSubscriptions()])
+    return { repositories: repos.map(({ id, name, installationId }) => ({
+      id, name, subscribed: subscriptions[id] === installationId,
+    })) }
+  })
+
+  app.put(subscriptionsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.code(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const input = z.object({ id: z.string().regex(/^[1-9]\d{0,19}$/), subscribed: z.boolean() }).safeParse(request.body)
+    if (!input.success) return reply.code(400).send({ error: "Choose a repository and subscription state." })
+    const { id, subscribed } = input.data
+    if (!subscribed) {
+      await service.subscribeToIssues(id, null)
+    } else {
+      if (!await service.webhookConfigured()) return reply.code(409).send({ error: "Set up the GitHub webhook first." })
+      const repo = (await github.issueRepositories()).find(repo => repo.id === id)
+      if (!repo) return reply.code(403).send({ error: "This repository is unavailable. Check GitHub App issue access." })
+      await service.subscribeToIssues(id, repo.installationId)
+    }
+    return { id, subscribed }
+  })
+
   app.get(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -165,8 +194,11 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
   return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
 }
 
-/** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections): void {
+/** Signed GitHub App deliveries for issue bots and pull request reviews. */
+export function registerGitHubHook(
+  app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections,
+  onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -190,13 +222,16 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       if (typeof event !== "string" || !event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
       }
+      if (event === "issues" && !secret) return reply.code(503).send({ error: "Configure GitHub webhook signing first." })
       const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
       const deliveryKey = `github:${deliveryId}`
       if (!await store.recordWebhookDelivery(deliveryKey, "github")) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        const result = event === "issues" && onIssue
+          ? { handled: await onIssue(body, deliveryId) }
+          : await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
         // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.

@@ -29,6 +29,32 @@ const installation = { id: 17, app_id: 42, account: { login: "Example", type: "O
 const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "Example" }, description: "Project code", default_branch: "main", private: true, archived: false })
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
+it("limits issue subscriptions to authorized installations and requires a configured webhook", async t => {
+  const github = new GitHubAccess(config, async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path === "/orgs/Example/installation") return json({ ...installation, permissions: { issues: "read" } })
+    if (path === "/app/installations/17/access_tokens") {
+      assert.deepEqual(JSON.parse(String(init?.body)), { permissions: { issues: "read" } })
+      return json({ token: "issues", expires_at: new Date(now + 3600000).toISOString() })
+    }
+    if (path === "/installation/repositories") return json({ repositories: [repository(1), { ...repository(2), archived: true }] })
+    throw new Error(path)
+  }, () => now)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGitHubRoutes(app, config, github)
+  const url = "/api/admin/integrations/github/issues"
+  const set = (id: string, subscribed = true) => app.inject({ method: "PUT", url, payload: { id, subscribed } })
+  assert.equal((await set("1")).statusCode, 409)
+  await github.connections.saveWebhookSecret("fixture")
+  assert.equal((await set("2")).statusCode, 403)
+  assert.equal((await set("1")).statusCode, 200)
+  assert.deepEqual(await github.connections.issueSubscriptions(), { "1": 17 })
+  assert.equal((await app.inject(url)).json().repositories[0].subscribed, true)
+  assert.equal((await set("1", false)).statusCode, 200)
+  assert.deepEqual(await github.connections.issueSubscriptions(), {})
+})
+
 describe("self-service GitHub access", () => {
   it("discovers an app installation that already existed before the admin saved credentials", async () => {
     const origin = "https://moyai.example.com"
