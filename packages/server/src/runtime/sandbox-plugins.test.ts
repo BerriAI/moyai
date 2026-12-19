@@ -8,7 +8,7 @@ import type { Blueprint, RunnerActivity } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
-import type { SandboxProvider } from "./opensandbox.js"
+import { buildPluginNetworkPolicy, type SandboxProvider } from "./opensandbox.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { CheckpointStorage } from "./storage.js"
@@ -318,5 +318,86 @@ security:
       () => registryA.update("secure-plugin", { security: { allowSudo: false, allowPrivilegeEscalation: true } }),
       /allowPrivilegeEscalation: false/,
     )
+  })
+
+  it("allows required server, gateway, and checkpoint hosts in restricted network policy", () => {
+    const store = new MemoryStore()
+    const registry = new SandboxRegistry(store)
+    const restricted = registry.getBlueprint("ubuntu-restricted")!
+    const policy = buildPluginNetworkPolicy(
+      restricted,
+      {
+        internalUrl: "http://moyai-server.internal:8787",
+        publicUrl: "https://moyai.example.com",
+        litellmApiUrl: "https://gateway.example.com",
+      },
+      ["https://checkpoints.s3.amazonaws.com", "http://moyai-server.internal:8787"],
+    )
+    assert.equal(policy?.defaultAction, "deny")
+    const targets = (policy?.egress ?? []).map(rule => rule.target)
+    assert.deepEqual(targets, [
+      "moyai-server.internal",
+      "moyai.example.com",
+      "gateway.example.com",
+      "checkpoints.s3.amazonaws.com",
+    ])
+
+    const airgapped = buildPluginNetworkPolicy(
+      { ...restricted, network: { mode: "airgapped", egressAllowlist: ["ignored.example.com"] } },
+      { internalUrl: "http://moyai-server.internal:8787", publicUrl: "https://moyai.example.com" },
+      ["https://checkpoints.s3.amazonaws.com"],
+    )
+    assert.deepEqual(airgapped, { defaultAction: "deny", egress: [] })
+  })
+
+  it("enforces plugin team access when switching harnesses on a bot chat", async () => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", PORT: "0" }),
+      store: new MemoryStore(),
+      sandboxes: makeFakeSandboxes().provider,
+      storage: noopStorage,
+    })
+    try {
+      await server.orchestrator.sandboxRegistry.create({
+        id: "team-only-sandbox",
+        name: "Team Only",
+        description: "Team-scoped sandbox",
+        version: "1.0.0",
+        enabled: true,
+        extendsTemplateId: "ubuntu-dev",
+        allowedTeamIds: ["team-secret"],
+      }, "admin-1")
+
+      const botRes = await server.app.inject({
+        method: "POST",
+        url: "/api/bots",
+        payload: { name: "Helper Bot", blueprintId: "ubuntu-dev" },
+      })
+      assert.equal(botRes.statusCode, 201)
+      const bot = (botRes.json() as { bot: { id: string } }).bot
+
+      const session = await server.orchestrator.createSession({
+        userId: "dev-user",
+        teamId: "team-other",
+        botId: bot.id,
+        harnessId: "claude-code",
+        modelId: "claude-sonnet-4-6",
+        blueprintId: "ubuntu-dev",
+      })
+
+      await assert.rejects(
+        () => server.orchestrator.switchHarness({
+          sessionId: session.id,
+          userId: "dev-user",
+          isAdmin: false,
+          harnessId: "codex",
+          blueprintId: "team-only-sandbox",
+          preserveBotChat: true,
+        }),
+        /Unknown blueprint 'team-only-sandbox'/,
+      )
+    } finally {
+      await server.close()
+    }
   })
 })

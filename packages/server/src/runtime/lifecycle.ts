@@ -367,9 +367,9 @@ export class SessionOrchestrator {
     sandboxRegistry?: SandboxRegistry,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
-    if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
-      this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
-      if (!this.preparationKey) throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+    this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
+    if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0) && !this.preparationKey) {
+      throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
@@ -1841,22 +1841,28 @@ export class SessionOrchestrator {
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
     let workspacePreparation
-    if (commands.length && this.preparationKey) {
-      let activity = admission.activity
-      if (!activity) ({ activity, restoreUrl } = await admission.probe())
-      admissionScope ??= activity.turnAdmissionScope
-      if (activity.supportsWorkspacePreparation === true && admissionScope) {
-        const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
-        const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
-        workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
-      } else {
-        const message = "Setup skipped: runner does not support workspace setup."
+    if (commands.length) {
+      const recordSkipped = async (message: string) => {
         await this.writeRun(run, recovery, async store => {
           const events = await store.listEvents(sessionId)
           if (!events.some(event => event.runId === run.id && event.kind === "status" && event.payload.message === message)) {
             await this.record(store, sessionId, run.id, "status", { message })
           }
         })
+      }
+      if (!this.preparationKey) {
+        await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
+      } else {
+        let activity = admission.activity
+        if (!activity) ({ activity, restoreUrl } = await admission.probe())
+        admissionScope ??= activity.turnAdmissionScope
+        if (activity.supportsWorkspacePreparation === true && admissionScope) {
+          const expiresAt = Date.now() + WORKSPACE_PREPARATION_TTL_MS
+          const payload = workspacePreparationPayload({ sessionId, runId: run.id, writerEpoch: session.writerEpoch }, admissionScope, commands, expiresAt)
+          workspacePreparation = { commands, expiresAt, signature: sign(null, payload, this.preparationKey).toString("base64url") }
+        } else {
+          await recordSkipped("Setup skipped: runner does not support workspace setup.")
+        }
       }
     }
     secrets.push(access.gatewayApiKey)
@@ -3032,11 +3038,12 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
-    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params)
     const account = await this.gateway.login?.account(params.userId, params.loginRevision)
     const effectiveTeamId = account ? account.user.teamId : source.teamId
+    const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
     const targetBlueprintId = params.blueprintId ?? source.blueprintId
-    this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: params.isAdmin })
+    const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
+    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params, blueprint)
     const linked = this.newSession({
       userId: params.userId,
       teamId: effectiveTeamId,
@@ -3102,10 +3109,9 @@ export class SessionOrchestrator {
 
   private async switchBotChat(source: Session, params: {
     userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
-  }) {
+  }, blueprint: Blueprint) {
     const botId = source.botId!
     const harness = this.getHarness(params.harnessId)
-    const blueprint = this.getBlueprint(params.blueprintId ?? source.blueprintId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
     const patchFor = (bot: { harnessId: string; modelId: string }) => ({

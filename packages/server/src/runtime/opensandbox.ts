@@ -196,15 +196,37 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
   }
 }
 
-function buildPluginNetworkPolicy(blueprint: Blueprint): NetworkPolicy | undefined {
+function extractHostTarget(raw?: string): string | undefined {
+  if (!raw) return undefined
+  try {
+    const host = new URL(raw).hostname.replace(/^\[|\]$/g, "")
+    return host || undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function buildPluginNetworkPolicy(
+  blueprint: Blueprint,
+  config: Pick<AppConfig, "publicUrl" | "internalUrl" | "litellmApiUrl">,
+  checkpointOrigins: readonly string[] = [],
+): NetworkPolicy | undefined {
   const network = blueprint.network
   if (!network || network.mode === "default") return undefined
   if (network.mode === "airgapped") {
     return { defaultAction: "deny", egress: [] }
   }
+  const targets = new Set<string>()
+  for (const url of [config.internalUrl, config.publicUrl, config.litellmApiUrl, ...checkpointOrigins]) {
+    const host = extractHostTarget(url)
+    if (host) targets.add(host)
+  }
+  for (const target of network.egressAllowlist) {
+    if (target) targets.add(target)
+  }
   return {
     defaultAction: "deny",
-    egress: network.egressAllowlist.map(target => ({ action: "allow" as const, target })),
+    egress: [...targets].map(target => ({ action: "allow" as const, target })),
   }
 }
 
@@ -490,7 +512,7 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
-    const networkPolicy = buildPluginNetworkPolicy(blueprint)
+    const networkPolicy = buildPluginNetworkPolicy(blueprint, this.config, origins)
     const extensions = buildPluginExtensions(blueprint)
     return {
       image: resolveBlueprintImage(this.config, blueprint),

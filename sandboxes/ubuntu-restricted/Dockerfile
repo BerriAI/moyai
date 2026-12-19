@@ -31,12 +31,16 @@ RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
     && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
 COPY --from=moyai-runner /app /app
+COPY --from=moyai-runner /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=moyai-runner /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp /usr/local/bin/codex-acp /usr/local/bin/claude /usr/local/bin/codex /usr/local/bin/
+COPY --from=moyai-runner /opt/codex-bundled-models.json /opt/codex-bundled-models.json
 
 # Non-root user with NO sudo
 RUN id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash moyai \
     && mkdir -p /workspace && chown -R 1000:1000 /workspace
 
 ENV HOME=/workspace \
+    MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json \
     MISE_DATA_DIR=/workspace/.local/share/mise \
     MISE_CACHE_DIR=/workspace/.cache/mise \
     UV_CACHE_DIR=/workspace/.cache/uv \
