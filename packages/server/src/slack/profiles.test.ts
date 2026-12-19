@@ -136,8 +136,14 @@ test("large menus browse across providers and search before applying Slack's res
     return (reply.blocks as Array<Record<string, any>>).find(block => block.type === "actions")!.elements[0]
   }
   assert.equal(picker([...ids.slice(0, 100), "x".repeat(151)]).type, "static_select")
-  assert.equal(picker(ids.slice(0, 101)).type, "external_select")
-  assert.equal(picker(ids).min_query_length, 0)
+  const browse = picker(ids)
+  assert.equal(browse.type, "static_select")
+  assert.deepEqual(browse.option_groups.map((group: { options: unknown[] }) => group.options.length), [100, 50, 2])
+  assert.deepEqual(browse.option_groups.flatMap((group: { options: Array<{ value: string }> }) =>
+    group.options.map(option => option.value)), ids)
+  const overflow = picker(Array.from({ length: 101 }, (_, i) => `provider-${i}/model`))
+  assert.equal(overflow.type, "external_select")
+  assert.equal(overflow.min_query_length, 0)
   const results = (query: string) => modelOptions(catalog(ids), query).option_groups!.flatMap(group => group.options.map(item => item.value))
   assert.equal(results("").length, 100)
   assert.ok(results("").includes("openai/gpt-5"))

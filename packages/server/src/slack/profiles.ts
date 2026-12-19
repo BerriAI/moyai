@@ -97,33 +97,44 @@ function modelOption(id: string) {
   return option(id, slash > 0 ? id.slice(slash + 1) || id : id)
 }
 
+function modelProvider(models: ReadonlyMap<string, string>, id: string) {
+  const slash = id.indexOf("/")
+  return slash > 0 ? id.slice(0, slash) : models.get(id) || "models"
+}
+
+function modelGroups(models: ReadonlyMap<string, string>, ids: string[]) {
+  const providers = new Map<string, PlainTextOption[]>()
+  for (const id of ids) {
+    const provider = modelProvider(models, id)
+    if (!providers.has(provider)) providers.set(provider, [])
+    providers.get(provider)!.push(modelOption(id))
+  }
+  return [...providers].flatMap(([provider, options]) => {
+    const groups = []
+    for (let i = 0; i < options.length; i += selectOptionLimit) {
+      const label = options.length <= selectOptionLimit ? provider : `${provider} (${i / selectOptionLimit + 1})`
+      groups.push({ label: plainText(label), options: options.slice(i, i + selectOptionLimit) })
+    }
+    return groups
+  })
+}
+
 export function modelOptions(models: ReadonlyMap<string, string>, query: string) {
   const catalog = [...models.keys()].filter(selectable)
-  function providerOf(id: string) {
-    const slash = id.indexOf("/")
-    return slash > 0 ? id.slice(0, slash) : models.get(id) || "models"
-  }
   // On open, show a mix of providers even if one provider fills the whole menu.
   if (!query.trim() && catalog.length > selectOptionLimit) {
     const counts = new Map<string, number>()
     const ranks = new Map<string, number>()
     for (const id of catalog) {
-      const provider = providerOf(id)
+      const provider = modelProvider(models, id)
       const rank = counts.get(provider) ?? 0
       ranks.set(id, rank)
       counts.set(provider, rank + 1)
     }
     catalog.sort((a, b) => ranks.get(a)! - ranks.get(b)!)
   }
-  const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1), providerOf(id), models.get(id) ?? ""])
-  const groups = new Map<string, PlainTextOption[]>()
-  for (const id of ids) {
-    const provider = providerOf(id)
-    if (!groups.has(provider)) groups.set(provider, [])
-    groups.get(provider)!.push(modelOption(id))
-  }
-  if (!groups.size) return { options: [] }
-  return { option_groups: [...groups].map(([provider, options]) => ({ label: plainText(provider), options })) }
+  const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1), modelProvider(models, id), models.get(id) ?? ""])
+  return ids.length ? { option_groups: modelGroups(models, ids) } : { options: [] }
 }
 
 export function profileListReply(
@@ -188,14 +199,14 @@ export function modelPickerReply(
   models: ReadonlyMap<string, string>,
   harnessName: (id: string) => string,
 ): WorkspaceReply {
-  const count = [...models.keys()].filter(selectable).length
-  if (!count) return { text }
+  const ids = [...models.keys()].filter(selectable)
+  if (!ids.length) return { text }
   const active = selectable(current.modelId) && models.has(current.modelId) ? modelOption(current.modelId) : undefined
-  const groups = count <= selectOptionLimit ? modelOptions(models, "").option_groups : undefined
+  const groups = modelGroups(models, ids)
   const hint = "Search by provider or model, then tap Save to switch on the next turn."
   return { text, blocks: [
     nowRunning(current, harnessName),
-    ...picker(pickModelBlock, threadTs, active, hint, groups && { option_groups: groups }),
+    ...picker(pickModelBlock, threadTs, active, hint, groups.length <= selectOptionLimit ? { option_groups: groups } : undefined),
   ] }
 }
 
