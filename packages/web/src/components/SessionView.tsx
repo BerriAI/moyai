@@ -426,7 +426,7 @@ export function SessionView({
           {(!session.isBotChat || session.botPersonalTools) && <SessionGit key={`git-${session.id}`} session={session}
             completedTurn={timeline.completedTurn}
             busy={busy || Boolean(desktopBusy)} />}
-          <SessionMediaButton media={computer.state?.media ?? []} open={mediaOpen}
+          <SessionMediaButton prCount={session.pullRequests?.length ?? 0} media={computer.state?.media ?? []} open={mediaOpen}
             onToggle={() => {
               if (!mediaOpen && computer.open) computer.show(false)
               setFilesOpen(false)

@@ -4,12 +4,12 @@ import type { ComputerMedia, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { mediaName, mediaUrl } from "./computerMedia"
 
-export function SessionMediaButton({ media, open, onToggle }: { media: ComputerMedia[]; open: boolean; onToggle: () => void }) {
-  if (!media.length) return null
+export function SessionMediaButton({ media, prCount, open, onToggle }: { media: ComputerMedia[]; prCount: number; open: boolean; onToggle: () => void }) {
+  if (!media.length && !prCount) return null
   return (
     <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open}
-      title="View this session’s saved screenshots and recordings" onClick={onToggle}>
-      <Images /> Media ({media.length})
+      title={media.length ? "View this session’s saved screenshots and recordings" : "View this session’s pull requests"} onClick={onToggle}>
+      {media.length ? <><Images /> Media ({media.length})</> : <><GitPullRequestArrow /> Pull requests ({prCount})</>}
     </Button>
   )
 }
@@ -37,17 +37,18 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
   const [selected, setSelected] = React.useState<ComputerMedia>()
   const url = selected && mediaUrl(session.id, selected)
   const pullRequests = session.pullRequests ?? []
+  const title = media.length ? "Session media" : "Pull requests"
   return (
-    <aside className="workspace-panel session-media-panel" aria-label="Session media">
+    <aside className="workspace-panel session-media-panel" aria-label={title}>
       <div className="workspace-toolbar session-media-toolbar">
-        <strong>Session media</strong>
-        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand session media"} className="workspace-expand"
-          aria-label={expanded ? "Show chat" : "Expand session media"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
-        <Button size="icon" variant="ghost" aria-label="Close session media" title="Close session media" onClick={onClose}><X /></Button>
+        <strong>{title}</strong>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : `Expand ${title.toLowerCase()}`} className="workspace-expand"
+          aria-label={expanded ? "Show chat" : `Expand ${title.toLowerCase()}`} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label={`Close ${title.toLowerCase()}`} title={`Close ${title.toLowerCase()}`} onClick={onClose}><X /></Button>
       </div>
       <div className="workspace-body session-media-body">
         {pullRequests.length > 0 && <section aria-label="Pull requests">
-          <h2>Pull requests</h2>
+          {media.length > 0 && <h2>Pull requests</h2>}
           <ul className="session-media-prs">
             {pullRequests.map(pr => {
               const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
@@ -62,7 +63,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
             })}
           </ul>
         </section>}
-        <section aria-label="Screenshots and recordings">
+        {media.length > 0 && <section aria-label="Screenshots and recordings">
           <h2>Screenshots and recordings</h2>
           <ul className="session-media-list">
             {media.slice().reverse().map(item => {
@@ -86,7 +87,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
               )
             })}
           </ul>
-        </section>
+        </section>}
       </div>
       <dialog ref={dialog} aria-label="Screenshot preview" onClose={() => setSelected(undefined)}>
         {selected && <>
