@@ -105,6 +105,10 @@ async function postRefusal(
   return "conversation_unlinked"
 }
 
+function hasVisibleReplyText(text: unknown): text is string {
+  return typeof text === "string" && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text)
+}
+
 // A correction can arrive halfway through a message. Wait for the first
 // reply that actually started after it, including on replay.
 function repliesToDirections(events: SessionEvent[], direction = 0) {
@@ -112,10 +116,9 @@ function repliesToDirections(events: SessionEvent[], direction = 0) {
   let started: number | undefined
   for (const event of events) {
     if (event.kind === "user_message" && event.payload.steered) direction = event.seq
-    // The runner omits empty segments, so whitespace alone cannot start a reply.
-    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()) started ??= event.seq
+    if (event.kind === "assistant_delta" && hasVisibleReplyText(event.payload.text)) started ??= event.seq
     if (event.kind !== "assistant_segment") continue
-    if (direction) {
+    if (direction && hasVisibleReplyText(event.payload.text)) {
       const answered = (started ?? event.seq) > direction
       replies.set(event.seq, answered ? "answered" : "pending")
       if (answered) direction = 0
@@ -138,13 +141,12 @@ export async function replyInPlace(
   // Send the opening live. Only completion distinguishes the answer (which can
   // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
-    .filter(message => typeof message.text === "string" && message.text.trim())
+    .filter(message => hasVisibleReplyText(message.text))
   const replies = repliesToDirections(events, watch.pendingDirection)
   // Claude can look up tools before acknowledging the request. Once work
   // starts, keep progress private even if the agent hasn't spoken yet.
   const first = events.find(event => (event.kind === "tool_call" && event.payload.name !== "ToolSearch")
-    || event.kind === "assistant_segment"
-    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
+    || ((event.kind === "assistant_segment" || event.kind === "assistant_delta") && hasVisibleReplyText(event.payload.text)))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined
   for (const message of messages) {
