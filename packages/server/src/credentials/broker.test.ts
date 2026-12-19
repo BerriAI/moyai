@@ -178,6 +178,22 @@ test("the Git push relay records upstream status and safe failure classes", asyn
   await expectFailure("upstream_timeout")
   outcome = () => { throw new TypeError("private network detail") }
   await expectFailure("upstream_fetch")
+  outcome = () => new Response(new ReadableStream({
+    pull(controller) { controller.error(new Error("private stream detail")) },
+  }))
+  assert.equal((await inject()).statusCode, 500)
+  const interrupted = exporter.getFinishedSpans().at(-1)!
+  assert.equal(interrupted.attributes["moyai.git.relay.upstream_status"], 200)
+  assert.equal(interrupted.attributes["moyai.git.relay.error_class"], "upstream_stream")
+  assert.doesNotMatch(JSON.stringify([interrupted.attributes, interrupted.events]), /private stream detail/)
+  const oversized = await app.inject({
+    method: "POST", url: "/api/internal/git/org/repo.git/git-receive-pack",
+    headers: { authorization: `Bearer ${capability}`, "content-type": "application/x-git-receive-pack-request",
+      "content-length": String(64 * 1024 * 1024 + 1) },
+    payload: "0000",
+  })
+  assert.equal(oversized.statusCode, 413)
+  assert.equal(exporter.getFinishedSpans().at(-1)?.attributes["moyai.git.relay.error_class"], "request_body_limit")
   accessError = true
   await expectFailure("github_access")
 })

@@ -460,7 +460,7 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
       if (/repository not found|requested URL returned error: 404/i.test(output)) {
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404)
       }
-      const relayStatus = /requested URL returned error: ([45]\d\d)\b/i.exec(output)?.[1]
+      const relayStatus = /(?:requested URL returned error:|RPC failed; HTTP) ([45]\d\d)\b/i.exec(output)?.[1]
       if (/permission|denied|403|protected branch|repository rule/i.test(output)) {
         throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403)
       }
