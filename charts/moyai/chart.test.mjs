@@ -183,6 +183,44 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(rendered, /kind: DaemonSet/)
   })
 
+  it("defaults to rolling updates with 25% unavailable and no surge", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled])
+    assert.match(rendered, /^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/m)
+  })
+
+  it("renders custom integer and percentage rollout limits", () => {
+    const integer = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=3"])
+    assert.match(integer, /^      maxUnavailable: 3$/m)
+    const percentage = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=50%"])
+    assert.match(percentage, /^      maxUnavailable: ("?)50%\1$/m)
+    const surge = renderTemplate("sandbox-image-prepull", [
+      enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=0",
+      "sandboxImagePrepull.updateStrategy.rollingUpdate.maxSurge=2",
+    ])
+    assert.match(surge, /^      maxSurge: 2\n      maxUnavailable: 0$/m)
+  })
+
+  it("omits the rolling update settings for OnDelete", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.type=OnDelete"])
+    assert.match(rendered, /^  updateStrategy:\n    type: OnDelete$/m)
+    assert.doesNotMatch(rendered, /rollingUpdate:/)
+  })
+
+  it("rejects invalid update strategies for the shared config and individual pools", () => {
+    for (const prefix of ["sandboxImagePrepull", "sandboxImagePrepull.pools[0]"]) {
+      const sets = prefix.includes("pools") ? [enabled, `${prefix}.name=amd64`] : [enabled]
+      for (const [property, value] of [
+        ["type", "Recreate"],
+        ["rollingUpdate.maxUnavailable", "-1"],
+        ["rollingUpdate.maxUnavailable", "many%"],
+        ["rollingUpdate.maxSurge", "-1"],
+      ]) {
+        assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.updateStrategy.${property}=${value}`]),
+          /values don't meet the specifications/)
+      }
+    }
+  })
+
   it("shares the sandbox reference for a server image fallback and a digest-pinned override", () => {
     const fallback = ["image.repository=registry.example.test/moyai", "image.tag=canary"]
     const override = `opensandbox.sandboxImage=registry.example.test/runner@sha256:${"a".repeat(64)}`
@@ -400,6 +438,24 @@ describe("Moyai Helm chart sandbox image pre-pull pools", () => {
     "sandboxImagePrepull.pools[1].nodeSelector.pool=sandboxes-arm64",
     "sandboxImagePrepull.pools[1].images[0]=registry.example.test/runner:arm64",
   ]
+
+  it("defaults every pool to rolling updates with 25% unavailable and no surge", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...pools])
+    assert.equal([...rendered.matchAll(/^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/gm)].length, 2)
+  })
+
+  it("overrides the shared update strategy only for the configured pool", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=50%",
+      "sandboxImagePrepull.pools[1].updateStrategy.type=RollingUpdate",
+      "sandboxImagePrepull.pools[1].updateStrategy.rollingUpdate.maxUnavailable=0",
+      "sandboxImagePrepull.pools[1].updateStrategy.rollingUpdate.maxSurge=10%",
+    ])
+    const daemons = rendered.split(/^---$/m).filter(doc => doc.includes("kind: DaemonSet"))
+    assert.match(daemons.find(doc => doc.includes("name: moyai-sandbox-prepull-amd64")), /^      maxSurge: 0\n      maxUnavailable: ("?)50%\1$/m)
+    assert.match(daemons.find(doc => doc.includes("name: moyai-sandbox-prepull-arm64")), /^      maxSurge: ("?)10%\1\n      maxUnavailable: 0$/m)
+  })
 
   it("renders one DaemonSet per pool with its own placement, images, and selector", () => {
     const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...pools])

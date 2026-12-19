@@ -45,6 +45,7 @@
       "startupTaintKey" $taintKey
       "priorityClassName" $priority
       "imagePullSecrets" $pullSecrets
+      "updateStrategy" (default $prepull.updateStrategy $pool.updateStrategy)
       "resources" $resources) }}
 {{- end }}
 {{- else }}
@@ -62,6 +63,7 @@
       "startupTaintKey" ($prepull.startupTaintKey | default "")
       "priorityClassName" ($prepull.priorityClassName | default "")
       "imagePullSecrets" $defaultPullSecrets
+      "updateStrategy" $prepull.updateStrategy
       "resources" ($prepull.resources | default dict)) }}
 {{- end }}
 {{- $needsTaintRbac := false }}
@@ -81,6 +83,16 @@ metadata:
     {{- include "moyai.labels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ $entry.component }}
 spec:
+  {{- $strategy := $entry.updateStrategy | default dict }}
+  {{- $strategyType := $strategy.type | default "RollingUpdate" }}
+  updateStrategy:
+    type: {{ $strategyType }}
+    {{- if eq $strategyType "RollingUpdate" }}
+    {{- with $strategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" $root | nindent 6 }}
