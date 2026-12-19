@@ -17,6 +17,7 @@ import type {
   ManualBoardStage,
   Run,
   Session,
+  SessionGoal,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -234,6 +235,8 @@ export const api = {
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
+    req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(

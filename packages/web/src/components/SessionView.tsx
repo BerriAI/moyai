@@ -496,7 +496,7 @@ export function SessionView({
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen && filesExpanded || mediaOpen && mediaExpanded) && !computer.open ? " files-expanded" : ""}`}>
         <div className="chat" {...uploads.dropZone}>
-          {session.goal && <SessionGoal goal={session.goal} />}
+          {session.goal && <SessionGoal goal={session.goal} sessionId={session.id} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>

@@ -58,6 +58,12 @@ test("the goal card shows the objective and state, and expands to criteria and t
   await render({ ...goal, maxTicks: 6 })
   assert.equal(container.querySelector(".goal-budget")!.textContent, "3/6 turns")
 
+  // With a session id the owner gets the same controls as Slack's !goal commands.
+  await act(() => root.render(React.createElement(Card, { goal, sessionId: "s1" })))
+  assert.deepEqual([...container.querySelectorAll(".goal-actions button")].map(b => b.textContent), ["Pause", "Cancel"])
+  await act(() => root.render(React.createElement(Card, { goal: { ...goal, state: "paused" }, sessionId: "s1" })))
+  assert.deepEqual([...container.querySelectorAll(".goal-actions button")].map(b => b.textContent), ["Resume", "Cancel"])
+
   await render({ ...goal, state: "cancelled" })
   assert.equal(container.querySelector("details.session-goal"), null)
 })

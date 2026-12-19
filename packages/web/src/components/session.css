@@ -301,6 +301,8 @@
 .goal-criteria li { display: flex; gap: 9px; }
 .goal-criteria li::before { content: ""; flex: none; width: 5px; height: 5px; margin-top: 7px; border-radius: 50%; background: var(--ui-muted); }
 .goal-note { color: var(--ui-muted); }
+.goal-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.goal-error { color: var(--ui-danger); font-size: 12.5px; }
 @container chat (max-width: 560px) {
   .session-goal-wrap { padding-inline: 18px; }
   .goal-budget { display: none; }

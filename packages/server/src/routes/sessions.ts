@@ -389,6 +389,21 @@ export function registerSessionRoutes(
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
   })
 
+  // Owner controls for this session's persistent goal; ownership is enforced
+  // by the /api/sessions/:id preHandler, mirroring the Slack !goal commands.
+  app.patch("/api/sessions/:id/goal", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const { op } = z.object({ op: z.enum(["pause", "resume", "cancel"]) }).strict().parse(request.body)
+    const goals = orchestrator.goals
+    const result = op === "pause" ? await goals.pause(session)
+      : op === "resume" ? await goals.resume(session) : await goals.cancel(session)
+    if (result === null) return reply.status(404).send({ error: "This session has no goal." })
+    if (typeof result === "string") return reply.status(409).send({ error: result })
+    return { ok: true, goal: goalSummary(result) }
+  })
+
   app.get("/api/sessions/:id/git", async (request, reply) => {
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
