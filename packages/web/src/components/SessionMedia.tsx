@@ -1,0 +1,103 @@
+import React from "react"
+import { Download, GitPullRequestArrow, Images, PanelRight, X } from "lucide-react"
+import type { ComputerMedia, Session } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
+import { mediaName, mediaUrl } from "./computerMedia"
+
+export function SessionMediaButton({ media, open, onToggle }: { media: ComputerMedia[]; open: boolean; onToggle: () => void }) {
+  if (!media.length) return null
+  return (
+    <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open}
+      title="View this session’s saved screenshots and recordings" onClick={onToggle}>
+      <Images /> Media ({media.length})
+    </Button>
+  )
+}
+
+function fileLabel(item: ComputerMedia) {
+  const at = new Date(item.createdAt)
+  const stamp = `${at.getHours()}`.padStart(2, "0") + "." + `${at.getMinutes()}`.padStart(2, "0") + "." + `${at.getSeconds()}`.padStart(2, "0")
+  return `${item.kind}-${stamp}${item.kind === "recording" ? ".mp4" : ".png"}`
+}
+
+/**
+ * Side panel with the session's deliverables: open pull requests and the
+ * captures saved in this session (screenshots and recordings). Available for
+ * every session — including ones whose current harness has no computer-use
+ * tools.
+ */
+export function SessionMediaPanel({ media, session, expanded, onExpand, onClose }: {
+  media: ComputerMedia[]
+  session: Session
+  expanded: boolean
+  onExpand: (expanded: boolean) => void
+  onClose: () => void
+}) {
+  const dialog = React.useRef<HTMLDialogElement>(null)
+  const [selected, setSelected] = React.useState<ComputerMedia>()
+  const url = selected && mediaUrl(session.id, selected)
+  const pullRequests = session.pullRequests ?? []
+  return (
+    <aside className="workspace-panel session-media-panel" aria-label="Session media">
+      <div className="workspace-toolbar session-media-toolbar">
+        <strong>Session media</strong>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand session media"} className="workspace-expand"
+          aria-label={expanded ? "Show chat" : "Expand session media"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label="Close session media" title="Close session media" onClick={onClose}><X /></Button>
+      </div>
+      <div className="workspace-body session-media-body">
+        {pullRequests.length > 0 && <section aria-label="Pull requests">
+          <h2>Pull requests</h2>
+          <ul className="session-media-prs">
+            {pullRequests.map(pr => {
+              const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
+              return <li key={`${pr.repository}#${pr.prNumber}`}>
+                <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">
+                  <GitPullRequestArrow size={15} aria-hidden />
+                  <span className="session-media-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
+                  <small>{pr.branch}</small>
+                  <span className="session-media-pr-status" data-status={pr.status}>{pr.status}</span>
+                </a>
+              </li>
+            })}
+          </ul>
+        </section>}
+        <section aria-label="Screenshots and recordings">
+          <h2>Screenshots and recordings</h2>
+          <ul className="session-media-list">
+            {media.slice().reverse().map(item => {
+              const src = mediaUrl(session.id, item)
+              const recording = item.kind === "recording"
+              return (
+                <li key={item.id} className="session-media-item">
+                  <div className="session-media-card">
+                    {recording
+                      ? <video controls preload="metadata" src={src} />
+                      : <button type="button" title="View full size" onClick={() => {
+                          setSelected(item)
+                          dialog.current?.showModal()
+                        }}><img alt={`Screenshot from ${new Date(item.createdAt).toLocaleString()}`} src={src} loading="lazy" /></button>}
+                  </div>
+                  <a className="session-media-file" href={src} download={"moyai-" + mediaName(item)}
+                    title={`Download ${mediaName(item)}`}>
+                    <Download size={14} aria-hidden />{fileLabel(item)}
+                  </a>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      </div>
+      <dialog ref={dialog} aria-label="Screenshot preview" onClose={() => setSelected(undefined)}>
+        {selected && <>
+          <div className="session-media-preview-bar">
+            <span>{fileLabel(selected)}</span>
+            <Button variant="outline" asChild><a href={url} download={"moyai-" + mediaName(selected)}><Download /> Download</a></Button>
+            <Button variant="ghost" size="icon" aria-label="Close preview" onClick={() => dialog.current?.close()}><X /></Button>
+          </div>
+          <img alt="Saved screenshot" src={url} />
+        </>}
+      </dialog>
+    </aside>
+  )
+}

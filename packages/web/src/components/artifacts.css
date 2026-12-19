@@ -12,7 +12,7 @@
 .artifact-viewer > article { padding: 32px; overflow: auto; overflow-wrap: anywhere; width: min(100%, 840px); margin-inline: auto; }
 .artifact-viewer > :is(p, .management-error) { margin: 24px; }
 .workspace .artifact-viewer { border-left: 1px solid var(--ui-border); }
-.workspace:has(.artifact-viewer) { grid-template-columns: minmax(330px, 40%) minmax(0, 1fr); }
+.workspace:has(.artifact-viewer) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
 @media (max-width: 1000px) {
   .workspace:has(.artifact-viewer) { grid-template-columns: minmax(0, 1fr); }
   .workspace:has(.artifact-viewer) .chat { display: none; }
