@@ -2,7 +2,7 @@ import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Route, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
+import type { Approval, Effort, HarnessEntry, Mention, Session, SessionFolder, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
@@ -10,7 +10,8 @@ import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
-import { HarnessLogo } from "./HarnessLogo"
+import { EffortControl } from "./EffortControl"
+import { HarnessLogo, ProviderLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SessionStatus, sessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
@@ -44,6 +45,8 @@ interface SessionViewProps {
   models: ModelItem[]
   modelsLoading?: boolean
   selectedHarness: string
+  effort?: Effort
+  onChangeEffort?: (effort?: Effort) => void
   selectedModel: string
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
@@ -88,7 +91,7 @@ export function SessionView({
   models,
   modelsLoading = false,
   selectedHarness,
-  selectedModel,
+  selectedModel, effort, onChangeEffort,
   homeFolders = [],
   homeFolderId,
   onChangeHomeFolder,
@@ -313,8 +316,10 @@ export function SessionView({
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
           <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
             options={models.map(m => ({ value: m.id, label: m.id,
+              icon: <ProviderLogo model={m} />,
               badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
             }))} onChange={onChangeModel} />
+          {onChangeEffort && <EffortControl value={effort} model={selectedModel} disabled={blocked} onChange={onChangeEffort} />}
         </div>}
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}

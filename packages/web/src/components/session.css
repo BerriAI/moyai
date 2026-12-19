@@ -191,7 +191,21 @@
 .composer-selects { min-width: 0; justify-content: flex-end; }
 .composer-selects .search-select { max-width: 240px; }
 .composer-selects .search-select:first-child { flex-shrink: 0; max-width: min(180px, 46cqi); }
-.composer-selects .search-select:last-child { color: var(--ui-muted); }
+.composer-selects .search-select:has(+ .effort-trigger) { color: var(--ui-muted); }
+.effort-trigger { flex: none; display: flex; align-items: center; gap: 4px; padding: 7px 6px; border-radius: 7px; font-size: 13px; }
+.effort-trigger svg, .menu.effort-menu { color: var(--ui-accent); }
+.effort-trigger:is(:hover, [data-state=open]), .effort-menu button:hover { background: var(--ui-hover); }
+.menu.effort-menu { display: grid; grid-template-columns: 28px minmax(0, 1fr) 28px; width: min(278px, 90vw); padding: 14px; text-align: center; }
+.effort-menu small { display: block; font-size: 12px; color: var(--ui-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.menu.effort-menu button { display: grid; place-items: center; height: 28px; padding: 0; color: var(--ui-muted); border-radius: 50%; }
+.effort-slider { grid-column: 1 / -1; display: flex; align-items: center; height: 36px; margin-top: 8px; touch-action: none; user-select: none; cursor: pointer; }
+.effort-slider > [data-orientation] { position: relative; flex: 1; height: 23px; background: var(--ui-border); border-radius: 20px; }
+.effort-slider > [data-orientation] > span { position: absolute; inset-block: 0; background: #1586ef; border-radius: inherit; }
+.effort-slider > [data-orientation]::after { content: ""; position: absolute; inset: 0; background: radial-gradient(circle, #ffffff80 1.5px, transparent 2px) center / 25% 100%; }
+.effort-slider [role=slider] { display: block; width: 26px; height: 26px; background: white; border-radius: 50%; box-shadow: 0 1px 5px #0004; }
+@container composer (max-width: 660px) {
+  .effort-trigger span { display: none; }
+}
 .composer-send, .composer-stop {
   border-radius: 50%; flex: none;
   width: 38px; height: 38px; margin-left: 7px; display: grid; place-items: center;
@@ -217,7 +231,7 @@
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
   .composer-send, .composer-stop { margin-left: 4px; }
 }
-@container composer (max-width: 375px) {
+@container composer (max-width: 490px) {
   .composer-actions { flex-wrap: wrap; }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }

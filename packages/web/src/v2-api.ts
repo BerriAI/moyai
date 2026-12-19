@@ -126,8 +126,8 @@ function slackChanged<T>(result: T) {
   return result
 }
 
-export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
-  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`)
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string, effort?: Run["effort"]) {
+  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, effort)
 }
 
 export const api = {
@@ -257,6 +257,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    effort?: Run["effort"]
     folderId?: string | null
     boardStage?: "backlog"
     operationKey?: string
@@ -266,10 +267,10 @@ export const api = {
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`, effort?: Run["effort"]) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey, ...uploads }),
+      body: JSON.stringify({ content, modelId, mentions, operationKey, effort, ...uploads }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
@@ -295,10 +296,10 @@ export const api = {
     req<{ ok: boolean; checkpointKey: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {
       method: "POST",
     }),
-  switchHarness: (sessionId: string, harnessId: string, modelId?: string) =>
+  switchHarness: (sessionId: string, harnessId: string, modelId?: string, effort?: Session["effort"]) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
-      body: JSON.stringify({ harnessId, modelId }),
+      body: JSON.stringify({ harnessId, modelId, effort }),
     }),
   decideApproval: (approvalId: string, approved: boolean) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {

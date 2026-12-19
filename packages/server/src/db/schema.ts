@@ -25,6 +25,7 @@ export const sessionsTable = pgTable("sessions", {
   harnessId: text("harness_id").notNull(),
   blueprintId: text("blueprint_id").notNull(),
   modelId: text("model_id").notNull(),
+  effort: text("effort"),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
@@ -53,6 +54,7 @@ export const runsTable = pgTable(
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),
     modelId: text("model_id").notNull(),
+    effort: text("effort"),
     sandboxId: text("sandbox_id"),
     writerEpoch: integer("writer_epoch").notNull(),
     traceId: text("trace_id"),
@@ -301,6 +303,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   UNIQUE (user_id, name)
 )`,
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS effort TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
@@ -382,6 +385,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   finished_at TIMESTAMPTZ,
   UNIQUE(session_id, operation_key)
 )`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,

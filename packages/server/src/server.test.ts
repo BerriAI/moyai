@@ -1386,7 +1386,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
         max_completion_tokens?: number
       }
       if (body.model === "claude-sonnet-4") {
-        assert.equal(body.reasoning_effort, "medium")
+        assert.equal(body.reasoning_effort, body.messages?.at(-1)?.content.endsWith("Say hello") ? "high" : "medium")
         assert.equal(body.max_completion_tokens, 4096)
       }
       capturedPrompts.push({
@@ -1458,6 +1458,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
           blueprintId: "portable-default",
           modelId: "claude-sonnet-4",
           prompt: "Say hello",
+          effort: "high",
           operationKey: "op-first",
         },
       })
@@ -1465,6 +1466,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const { session, run } = createRes.json()
       assert.ok(session.id)
       assert.ok(run.id)
+      assert.equal(run.effort, "high")
 
       // 3. Deduplicate same operationKey
       const dupRes = await server.app.inject({
@@ -1494,6 +1496,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
+      assert.equal(metadata.session.effort, "high")
       assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
 
       const box = new SecretBox(config.sessionSecret)
