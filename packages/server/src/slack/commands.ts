@@ -595,6 +595,6 @@ function formatGoal(goal: Goal) {
     `Goal (${goal.state}): ${goal.objective}`,
     `Done when:\n${goal.criteria.map(criterion => `• ${criterion}`).join("\n")}`,
     goal.note ? `Latest note: ${goal.note}` : "",
-    `Working turns used: ${goal.ticks}/${goal.maxTicks} · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`,
+    `Working turns used: ${goal.maxTicks === null ? goal.ticks : `${goal.ticks}/${goal.maxTicks}`}${goal.expiresAt === null ? "" : ` · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`}`,
   ].filter(Boolean).join("\n")
 }

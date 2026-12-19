@@ -58,7 +58,7 @@
 
   <h2>How it works</h2>
   <div class="steps">
-    <div class="step"><div class="t">Ask</div><div class="d"><code>/goal keep main green</code> in the thread sets the objective and checkable done-criteria.</div></div>
+    <div class="step"><div class="t">Ask</div><div class="d"><code>!goal keep main green</code> in the thread sets the objective and checkable done-criteria.</div></div>
     <div class="step"><div class="t">Work</div><div class="d">Every turn ends with a report — continue, blocked, or done — and the server schedules the next check.</div></div>
     <div class="step"><div class="t">Recover</div><div class="d">A watchdog re-arms any turn that dies mid-work. The goal outlives the sandbox.</div></div>
     <div class="step"><div class="t">Finish</div><div class="d">Done requires external evidence — CI, PR state, files — never the agent’s word.</div></div>
@@ -73,22 +73,22 @@
     <span class="chip">cancelled</span>
     <span class="chip">expired</span>
   </div>
-  <p class="note">You stay in control: <code>/goal status</code> · <code>/goal pause</code> · <code>/goal resume</code> · <code>/goal cancel</code></p>
+  <p class="note">You stay in control: <code>!goal status</code> · <code>!goal pause</code> · <code>!goal resume</code> · <code>!goal cancel</code></p>
 
   <h2>Live demo</h2>
   <div class="term">
-<span class="dim">10:00</span>  /goal keep main green: fix failing CI, get the release approved<br>
+<span class="dim">10:00</span>  !goal keep main green: fix failing CI, get the release approved<br>
 <span class="dim">10:00</span>  turn 1 · fix pushed, CI running <span class="dim">→ continue</span><br>
 <span class="dim">10:20</span>  turn 3 · <span class="ok">sandbox crashed mid-turn, no report</span><br>
 <span class="dim">10:41</span>  watchdog <span class="ok">re-armed the goal ✓</span><br>
 <span class="dim">10:41</span>  turn 4 · needs human approval <span class="dim">→ blocked, parked</span><br>
-<span class="dim">11:26</span>  owner approved · /goal resume<br>
+<span class="dim">11:26</span>  owner approved · !goal resume<br>
 <span class="dim">11:26</span>  turn 5 · criteria verified <span class="ok">→ done · “CI run 1832 green; PR #41 approved”</span>
   </div>
 
   <h2>Rails</h2>
   <div class="rails">
-    <div class="rail"><div class="t">Budgets</div><div class="d">200 turns / 14 days by default. Exhaustion ends in one explicit wrap-up report, never a silent stop.</div></div>
+    <div class="rail"><div class="t">Budgets</div><div class="d">Runs until the goal is met by default. Optional time box (“work on this for 3 hours”) or turn cap; exhaustion ends in one explicit wrap-up report, never a silent stop.</div></div>
     <div class="rail"><div class="t">One goal per session</div><div class="d">No forks, no duplicate pings. The server owns the record; the agent is just the worker.</div></div>
     <div class="rail"><div class="t">No widened authority</div><div class="d">Ticks are ordinary turns under existing permissions. Teammates can steer, not control the goal.</div></div>
   </div>

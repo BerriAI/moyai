@@ -21,7 +21,7 @@ export function SessionGoal({ goal }: { goal: Goal }) {
           <Target size={14} className="goal-icon" aria-hidden />
           <span className="goal-objective" title={goal.objective}>{goal.objective}</span>
           <span className="goal-state"><span className="goal-dot" aria-hidden />{stateLabel[goal.state]}</span>
-          <span className="goal-budget">{goal.ticks}/{goal.maxTicks} turns</span>
+          <span className="goal-budget">{goal.maxTicks === null ? `${goal.ticks} turns` : `${goal.ticks}/${goal.maxTicks} turns`}</span>
           <ChevronRight size={14} className="goal-chevron" aria-hidden />
         </summary>
         <div className="goal-body">

@@ -158,7 +158,7 @@ it("a blocked goal the owner never unblocks ages out instead of pinging forever"
   const { session, run } = await setup(store)
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
-  await goals.create(session, run, { ...params, maxAgeDays: 1 })
+  await goals.create(session, run, { ...params, maxHours: 24 })
   await goals.update(session, run, { status: "blocked", note: "need approval" })
   await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
   clock.advance(2 * 24 * 60 * 60_000)
@@ -166,6 +166,24 @@ it("a blocked goal the owner never unblocks ages out instead of pinging forever"
   assert.equal((await store.sessionGoal(session.id))?.state, "expired")
   const [wake] = await store.sessionWakes({ sessionId: session.id })
   assert.match(wake.prompt, /ran out of budget/)
+})
+
+it("an unbudgeted goal never expires: it keeps working until met or stopped", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  const created = await goals.create(session, run, params)
+  assert.equal(created.maxTicks, null)
+  assert.equal(created.expiresAt, null)
+  for (let tick = 0; tick < 500; tick++) {
+    const updated = await goals.update(session, run, { status: "continue", note: `tick ${tick}` })
+    assert.equal(updated.state, "active")
+  }
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  clock.advance(90 * 24 * 60 * 60_000)
+  await goals.sweep()
+  assert.equal((await store.sessionGoal(session.id))?.state, "active", "months later it still works the goal")
 })
 
 it("refuses goal changes from a participant-steered Slack turn", async () => {
@@ -185,7 +203,7 @@ it("a new goal replaces a closed predecessor's stale wrap-up wake", async () => 
   const { session, run } = await setup(store)
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
-  await goals.create(session, run, { ...params, maxAgeDays: 1 })
+  await goals.create(session, run, { ...params, maxHours: 24 })
   await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
   clock.advance(2 * 24 * 60 * 60_000)
   await goals.sweep()
@@ -216,7 +234,7 @@ it("expires an aged-out goal from the sweep with one wrap-up turn", async () => 
   const { session, run } = await setup(store)
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
-  await goals.create(session, run, { ...params, maxAgeDays: 1 })
+  await goals.create(session, run, { ...params, maxHours: 24 })
   await goals.update(session, run, { status: "continue", note: "working" })
   await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
   clock.advance(2 * 24 * 60 * 60_000)

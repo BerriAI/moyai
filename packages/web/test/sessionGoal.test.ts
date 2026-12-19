@@ -15,8 +15,8 @@ const goal: SessionGoal = {
   state: "active",
   note: "CI green; waiting on approval",
   ticks: 3,
-  maxTicks: 200,
-  expiresAt: "2026-12-31T00:00:00.000Z",
+  maxTicks: null,
+  expiresAt: null,
   updatedAt: "2026-12-17T10:20:00.000Z",
 }
 
@@ -46,7 +46,7 @@ test("the goal card shows the objective and state, and expands to criteria and t
   assert.equal(card.dataset.state, "active")
   assert.match(card.querySelector(".goal-objective")!.textContent!, /Fix failing CI/)
   assert.equal(card.querySelector(".goal-state")!.textContent, "Active")
-  assert.equal(card.querySelector(".goal-budget")!.textContent, "3/200 turns")
+  assert.equal(card.querySelector(".goal-budget")!.textContent, "3 turns")
   const criteria = [...card.querySelectorAll(".goal-criteria li")].map(item => item.textContent)
   assert.deepEqual(criteria, ["CI on main is green", "release PR is approved"])
   assert.equal(card.querySelector(".goal-note")!.textContent, "CI green; waiting on approval")
@@ -54,6 +54,9 @@ test("the goal card shows the objective and state, and expands to criteria and t
   await render({ ...goal, state: "blocked", note: "need release manager approval on PR #41" })
   assert.equal(container.querySelector<HTMLDetailsElement>("details.session-goal")!.dataset.state, "blocked")
   assert.equal(container.querySelector(".goal-state")!.textContent, "Blocked")
+
+  await render({ ...goal, maxTicks: 6 })
+  assert.equal(container.querySelector(".goal-budget")!.textContent, "3/6 turns")
 
   await render({ ...goal, state: "cancelled" })
   assert.equal(container.querySelector("details.session-goal"), null)

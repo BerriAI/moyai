@@ -18,8 +18,9 @@ export type Goal = {
   /** Latest progress, blocker or completion evidence, written by goal_update. */
   note: string
   ticks: number
-  maxTicks: number
-  expiresAt: string
+  /** Optional budgets: null means the goal runs until met (or the owner stops it). */
+  maxTicks: number | null
+  expiresAt: string | null
   intervalSeconds: number
   lastTickAt: string
   createdAt: string
@@ -36,10 +37,8 @@ const LIVE_STATES: GoalState[] = ["active", "paused", "blocked"]
 const DEFAULT_INTERVAL_SECONDS = 900
 const MIN_INTERVAL_SECONDS = 60
 const MAX_INTERVAL_SECONDS = 24 * 60 * 60
-const DEFAULT_MAX_TICKS = 200
-const MAX_MAX_TICKS = 1000
-const DEFAULT_MAX_AGE_DAYS = 14
-const MAX_MAX_AGE_DAYS = 60
+const MAX_MAX_TICKS = 100_000
+const MAX_MAX_HOURS = 24 * 365
 const BLOCKED_RECHECK_MS = 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 60_000
 /** A tick that ended without goal_update and left no wake is re-armed after this. */
@@ -130,23 +129,23 @@ export class GoalManager {
     criteria: string[]
     intervalSeconds?: number
     maxTicks?: number
-    maxAgeDays?: number
+    maxHours?: number
   }) {
     return this.store.withSession(caller.id, async (tx, current) => {
       const existing = await tx.sessionGoal(current.id)
       if (existing && LIVE_STATES.includes(existing.state)) {
-        throw new Error(`This session already has a ${existing.state} goal. The owner can close it with /goal cancel.`)
+        throw new Error(`This session already has a ${existing.state} goal. The owner can close it with !goal cancel.`)
       }
       const slack = await goalCaller(tx, current.id, run.id)
       const now = this.now()
-      const ageDays = Math.min(Math.max(Math.trunc(params.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS), 1), MAX_MAX_AGE_DAYS)
+      const hours = params.maxHours === undefined ? null : Math.min(Math.max(params.maxHours, 1 / 60), MAX_MAX_HOURS)
       const goal: Goal = {
         sessionId: current.id, userId: current.userId, teamId: current.teamId, originRunId: run.id, slack,
         objective: params.objective.trim(),
         criteria: params.criteria.map(criterion => criterion.trim()).filter(Boolean),
         state: "active", note: "", ticks: 1,
-        maxTicks: Math.min(Math.max(Math.trunc(params.maxTicks ?? DEFAULT_MAX_TICKS), 1), MAX_MAX_TICKS),
-        expiresAt: new Date(now.getTime() + ageDays * 24 * 60 * 60 * 1000).toISOString(),
+        maxTicks: params.maxTicks === undefined ? null : Math.min(Math.max(Math.trunc(params.maxTicks), 1), MAX_MAX_TICKS),
+        expiresAt: hours === null ? null : new Date(now.getTime() + hours * 60 * 60 * 1000).toISOString(),
         intervalSeconds: clampInterval(params.intervalSeconds, DEFAULT_INTERVAL_SECONDS),
         lastTickAt: now.toISOString(), createdAt: now.toISOString(), updatedAt: now.toISOString(),
       }
@@ -186,10 +185,11 @@ export class GoalManager {
         const next: Goal = { ...base, state: goal.state === "paused" ? "paused" : "blocked" }
         await tx.saveGoal(next)
         if (next.state === "blocked") await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
-        return { ...summary(next), reminder: next.state === "blocked" ? "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send /goal resume." : "Blocker recorded; the goal stays paused by the owner." }
+        return { ...summary(next), reminder: next.state === "blocked" ? "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send !goal resume." : "Blocker recorded; the goal stays paused by the owner." }
       }
       const interval = clampInterval(params.nextCheckSeconds, goal.intervalSeconds)
-      if (base.ticks + 1 > goal.maxTicks || now.toISOString() >= goal.expiresAt) {
+      if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
+        || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
         await tx.removeWake(current.id, goalWakeId(current.id))
         await tx.saveGoal({ ...base, state: "expired" })
         return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
@@ -269,8 +269,8 @@ export class GoalManager {
         await this.store.withSession(goal.sessionId, async (tx, current) => {
           const live = await tx.sessionGoal(current.id)
           if (!live || (live.state !== "active" && live.state !== "blocked") || current.status === "archived") return
-          // A blocked goal the owner never unblocks ages out too; it must not ping forever.
-          if (now.toISOString() >= live.expiresAt) {
+          // A time-boxed goal the owner never unblocks ages out; an unbudgeted one runs until stopped.
+          if (live.expiresAt !== null && now.toISOString() >= live.expiresAt) {
             const expired: Goal = { ...live, state: "expired", updatedAt: now.toISOString() }
             await tx.saveGoal(expired)
             await tx.saveWake({
