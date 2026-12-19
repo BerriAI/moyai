@@ -289,6 +289,15 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
   }
 
+  private async openFresh<T>(purpose: string, sealed?: string | null): Promise<T | null> {
+    const opened = this.open<T>(purpose, sealed)
+    if (opened || !sealed || !this.options) return opened
+    const effective = await this.options.load().catch(() => null)
+    if (!effective) return null
+    this.syncRegistration(effective.gatewayLoginRegistration)
+    return this.open<T>(purpose, sealed)
+  }
+
   // Use the browser-facing issuer, which can differ from the API address.
   get skillsHubUrl() { return this.issuer + "/ui/skills" }
   get mcpDashboardUrl() { return this.issuer + "/ui/mcp-servers" }
@@ -382,7 +391,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string): Promise<string> {
-    const flow = this.open<Flow>("flow", cookie)
+    const flow = await this.openFresh<Flow>("flow", cookie)
     if (!flow || flow.expires <= Date.now() || state !== flow.state || typeof code !== "string" || !code || code.length > 4096) {
       throw new SignInRequired()
     }
@@ -414,7 +423,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   private async grant(userId: string, revision?: string, scope?: AccountScope | "browser"): Promise<Grant> {
     const purpose = `grant:${userId}`
-    const current = this.open<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
+    const current = await this.openFresh<SavedGrant>(purpose, await this.store.getGatewayGrant(userId))
     if (!current || !matchesGrant(current, userId, revision, scope) || current.awaitingSignIn) throw new SignInRequired()
     if (current.renewAt > Date.now()) return current
     const firstAttempt = await this.claimRefresh(userId, current)
@@ -471,7 +480,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async grantStatus(userId: string): Promise<GrantStatus | undefined> {
-    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const saved = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved) return
     if (saved.awaitingSignIn) return { active: false, signedInAt: saved.signedInAt, parkedAt: saved.parkedAt, reason: saved.parkReason ?? "rejected" }
     return { active: true, signedInAt: saved.signedInAt }
@@ -480,13 +489,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   async accountForSubject(subject: string) {
     const userId = await this.subjects.resolve(subject)
     if (!userId) return
-    const saved = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const saved = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved || saved.user.subject !== subject || saved.awaitingSignIn) return
     return this.account(userId, saved.senderRevision ?? saved.revision, "sender")
   }
 
   async identify(cookie?: string): Promise<AuthUser> {
-    const ref = this.open<LoginRef>("session", cookie)
+    const ref = await this.openFresh<LoginRef>("session", cookie)
     if (!ref) throw new SignInRequired()
     return (await this.grant(ref.userId, ref.revision, "browser")).user
   }
@@ -497,7 +506,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean> {
-    const current = this.open<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !current.awaitingSignIn))
   }
@@ -519,12 +528,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }).catch(() => {})
   }
 
-  logout(cookie?: string, exceptSession?: string) {
+  async logout(cookie?: string, exceptSession?: string) {
+    if (cookie) await this.openFresh<LoginRef>("session", cookie)
     return endBrowserSession(this.store, this, "grant", cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {
-    const ref = this.open<LoginRef>("session", cookie)
+    const ref = await this.openFresh<LoginRef>("session", cookie)
     if (!ref) return
     let removed: Grant | null = null
     await this.store.updateGatewayGrant(ref.userId, async (encrypted) => {
