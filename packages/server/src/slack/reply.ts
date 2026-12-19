@@ -78,19 +78,28 @@ async function postRefusal(
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
     thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
   if (source.delivery !== "dm") {
-    const bot = await workspace.botClient(installation)
-    try {
-      await checkMembership(bot, thread.channel, target.senderId)
-    } catch (error) {
-      // Older installs can post but cannot list members. A signed owner
-      // message already identifies its reply thread. An actual denial, a
-      // failed lookup or a teammate's direction still requires verification.
-      if (!(error instanceof WebAPIPlatformError && error.data.error === "missing_scope"
-        && source.delivery === "thread" && target.threadTs && !source.ownerId)) throw error
+    const anonymous = source.anonymousRoute === "true"
+    if (anonymous) {
+      if (source.delivery !== "thread" || source.threadTs !== thread.threadTs ||
+        run.initiatorSource !== "slack" || run.initiatorUserId != null ||
+        !await workspace.steering.anonymousAuthorized(installation, thread.workspaceId, session, source)) {
+        return "participant_unauthorized"
+      }
+    } else {
+      const bot = await workspace.botClient(installation)
+      try {
+        await checkMembership(bot, thread.channel, target.senderId)
+      } catch (error) {
+        // Older installs can post but cannot list members. A signed owner
+        // message already identifies its reply thread. An actual denial, a
+        // failed lookup or a teammate's direction still requires verification.
+        if (!(error instanceof WebAPIPlatformError && error.data.error === "missing_scope"
+          && source.delivery === "thread" && target.threadTs && !source.ownerId)) throw error
+      }
     }
     const speakers = await workspace.steering.participants(run.id)
     const checked = new Set<string>()
-    if (source.ownerId) speakers.push(source)
+    if (source.ownerId && !anonymous) speakers.push(source)
     for (const speaker of speakers) {
       if (!speaker || !await workspace.steering.authorized(installation, thread.workspaceId, session, speaker, checked)) {
         return "participant_unauthorized"
