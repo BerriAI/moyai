@@ -460,6 +460,26 @@ test("Slack return opens Settings without focusing the bot composer", async t =>
   assert.notEqual(document.activeElement, container.querySelector("textarea"))
 })
 
+test("a late bot session opens its Slack return ahead of Work and permits revocation during an update", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/slack")) return Response.json({
+      available: true, linked: true, authorized: true, name: "Scout", needsUpdate: true,
+      access: { revision: null, audience: "shared", members: ["U3"], allowedChannels: [] },
+    })
+    return Response.json({ work: [], workCount: 1, pendingApprovals: [] })
+  })
+  const { render } = await sessionView(t, "/sessions/alex?bot_slack_error=Approval+pending")
+  await render(false, { ...session, botId: null, isBotChat: false })
+  await render(false, session)
+  const dialog = document.querySelector('[role="dialog"]')
+  assert.match(dialog?.textContent ?? "", /Approval pending/)
+  assert.ok(dialog?.querySelector('button[aria-label="Who can message, People with access"]:enabled'))
+  assert.ok([...dialog!.querySelectorAll("button:enabled")].some(button => button.textContent === "Review access"))
+})
+
 test("a regular parent session still opens its child from the header", async t => {
   const { bot, chat } = botChat()
   const parent = { ...chat(bot.ownerId), botId: null, isBotChat: false }

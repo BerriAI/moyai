@@ -25,7 +25,7 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
   const origin = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
   if (origin?.kind !== "slack" || !origin.linkId || !origin.channel || !origin.senderId || origin.ownerId) return
   if (origin.delivery !== "thread" || !origin.threadTs) {
-    if (managedBotId || origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
+    if (origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
   }
   // Never replay a file grant or a participant's message as an automatic request.
   const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts } = origin

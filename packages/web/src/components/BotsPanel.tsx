@@ -1,6 +1,5 @@
 import React from "react"
-import { useLocation, useNavigate } from "react-router"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -285,72 +284,4 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
       void chat.open(saved)
     }} />}
   </>
-}
-
-export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: string; owner: boolean }) {
-  const botId = bot.id
-  const routerLocation = useLocation()
-  const routerNavigate = useNavigate()
-  const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const [retry, setRetry] = React.useState(0)
-  React.useEffect(() => {
-    let active = true
-    const params = new URLSearchParams(routerLocation.search)
-    if (params.has("bot_slack_error") || params.has("bot_slack")) {
-      params.delete("bot_slack_error")
-      params.delete("bot_slack")
-      const next = params.toString()
-      routerNavigate(
-        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
-        { replace: true },
-      )
-    }
-    void api.botSlack(botId).then(result => { if (active) setStatus(result) })
-      .catch(e => { if (active) setError(errorMessage(e)) })
-    return () => { active = false }
-  }, [botId, retry, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
-  React.useEffect(() => {
-    // Authorization happens in another tab; pick up the result when the user comes back.
-    if (!status?.available || (status.name && !status.reauthorize && !status.migrating)) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const refresh = () => void api.botSlack(botId, true).then(result => { if (active) setStatus(result) }).catch(() => {
-      if (active && status.migrating) timer = setTimeout(refresh, 1000)
-    })
-    if (status.migrating) timer = setTimeout(refresh, 1000)
-    else window.addEventListener("focus", refresh)
-    return () => { active = false; clearTimeout(timer); window.removeEventListener("focus", refresh) }
-  }, [botId, status])
-  async function add() {
-    setBusy(true)
-    setError("")
-    try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
-      const result = await api.addBotToSlack(botId, sessionId)
-      if ("url" in result) {
-        const popup = window.open(result.url, "_blank")
-        if (popup) popup.opener = null
-        else window.location.assign(result.url)
-      }
-      else setStatus({ ...status, ...result, reauthorize: false, migrating: false })
-    } catch (e) { setError(errorMessage(e)) }
-    finally { setBusy(false) }
-  }
-  return <div className="bot-general">
-    {status?.migrating && <p className="management-muted" role="status">Updating Slack app…</p>}
-    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); setRetry(value => value + 1) }}>Try again</Button></ErrorNotice>}
-    {!status && !error ? <p className="management-muted" role="status">Checking Slack connection…</p>
-      : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
-        <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
-        {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
-          <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
-        </Button>}</>
-        : <><strong>Not connected</strong>
-          {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
-            : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
-              <Slack />{busy ? "Connecting…" : status.reauthorize ? "Reauthorize in Slack" : "Connect Slack"}</Button></div>
-              : <p>Only the owner can connect this bot to Slack.</p>}</>)}
-  </div>
 }
