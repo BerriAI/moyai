@@ -41,7 +41,7 @@
     "drizzle-orm": "^0.39.3",
     "eventsource-parser": "^3.1.1",
     "fastify": "^5.2.1",
-    "fflate": "0.8.2",
+    "fflate": "0.8.4",
     "graphql": "^16.15.0",
     "pg": "^8.13.3",
     "sharp": "0.34.5",
