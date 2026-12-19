@@ -56,7 +56,7 @@ export function SkillEditor({ detail, actions, close, done }: Props & { detail?:
         ? detail ? "Save changes" : "Add skill" : "Submit for review"}</Button></>}>
     <form className="gateway-form" id="skill-editor" onSubmit={e => { e.preventDefault(); void submit() }}>
       {modes.length > 1 && <div className="management-filters">{modes.map(item =>
-        <button type="button" key={item} aria-pressed={item === mode} onClick={() => { setMode(item); setFile(undefined) }}>{item}</button>)}</div>}
+        <button type="button" key={item} aria-pressed={item === mode} onClick={() => { if (item !== mode) setFile(undefined); setMode(item) }}>{item}</button>)}</div>}
       {mode === "Write" ? <Field label="SKILL.md" hint="Include a lowercase name, description and instructions.">
         <textarea rows={12} required spellCheck={false} value={markdown} onChange={e => setMarkdown(e.target.value)} />
       </Field> : mode === "Import" ? <>

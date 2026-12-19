@@ -200,6 +200,8 @@ export class LiteLLMGateway {
       { "moyai.user_id": userId },
       () => login.account(userId, loginRevision, "task"))
     if (user.subject && connection?.method === "personal-key") {
+      // Automation can still run with its service credential, without the owner's MCP tools.
+      if (mcp === "task") throw new SignInRequired()
       throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
     }
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
