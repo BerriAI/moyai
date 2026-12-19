@@ -99,7 +99,12 @@ function RuntimeSettingsForm({ settings, saved, onEdit, onChange }: {
         const initial = initialBlueprints[bp.id]
         if (!draft || !initial) continue
         const patch: BlueprintOverrideInput = {}
-        if (draft.cpu.trim() !== initial.cpu.trim()) patch.cpu = draft.cpu.trim() || null
+        if (draft.cpu.trim() !== initial.cpu.trim()) {
+          patch.cpu = draft.cpu.trim() || null
+          if (draft.cpuRequest.trim() === initial.cpuRequest.trim() && draft.cpuRequest.trim()) {
+            patch.cpuRequest = draft.cpuRequest.trim()
+          }
+        }
         if (draft.cpuRequest.trim() !== initial.cpuRequest.trim()) patch.cpuRequest = draft.cpuRequest.trim() || null
         if (draft.memory.trim() !== initial.memory.trim()) patch.memory = draft.memory.trim() || null
         if (draft.idleTimeoutSeconds.trim() !== initial.idleTimeoutSeconds.trim()) {
