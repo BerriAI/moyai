@@ -211,6 +211,33 @@ or timed-out setup on later turns. Write commands that are safe to repeat after
 a partial failure. A newly restored workspace runs setup again because
 checkpoints can omit installed dependencies.
 
+### Inject Claude Code settings
+
+Operators can give Claude Code sessions a managed `.claude/settings.json`, for example
+to register plugin marketplaces with `extraKnownMarketplaces`. Set
+`opensandbox.claudeSettings` in Helm (or set `MOYAI_CLAUDE_SETTINGS` to a JSON object),
+and optionally override it per blueprint with `opensandbox.blueprintClaudeSettings`
+(`MOYAI_BLUEPRINT_CLAUDE_SETTINGS`, a JSON object mapping blueprint IDs to settings
+objects merged over the deployment-wide object key by key):
+
+```yaml
+opensandbox:
+  claudeSettings:
+    extraKnownMarketplaces:
+      internal-tools:
+        source:
+          source: github
+          repo: example-org/claude-plugins
+```
+
+Before each claude-code turn starts, the runner merges the configured object into the
+workspace `.claude/settings.json`: plain objects merge recursively and the configured
+value replaces anything else, so deployment settings win on conflicts while unrelated
+settings already in the workspace survive. Other harnesses ignore the setting. The
+file is written only inside the sandbox workspace; never put secrets in it, because
+the workspace is visible to the session. A Claude Code process prewarmed before its
+first turn may read settings that only apply at startup on the following turn.
+
 ### Recover turns after a worker restart
 
 Each Moyai server Pod runs the API and a Temporal worker together, sharing `nodeSelector` and `podLabels`. The worker uses plaintext gRPC, so use a trusted network. On upgrade, drain any turns started in process before switching all replicas together. Startup requires PostgreSQL and a reachable Temporal service.

@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { ClaudeSettings, DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -41,6 +41,10 @@ const BlueprintResourcesSchema = z.record(
 const BlueprintPrepareCommandsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   PrepareCommands,
+)
+const BlueprintClaudeSettingsSchema = z.record(
+  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
+  ClaudeSettings,
 )
 const BlueprintIdleTimeoutsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
@@ -145,6 +149,11 @@ const ConfigSchema = z.object({
   sandboxTestServices: SandboxTestServicesSchema.optional(),
   hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
+  // Claude Code settings.json fields merged into each sandbox workspace before a
+  // claude-code turn, e.g. extraKnownMarketplaces. Per-blueprint entries merge over
+  // the deployment-wide object key by key.
+  claudeSettings: ClaudeSettings.optional(),
+  blueprintClaudeSettings: BlueprintClaudeSettingsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),
   sandboxRunnerPort: z.coerce.number().int().default(8788),
@@ -305,6 +314,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sandboxTestServices: sandboxTestServices(env),
     hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
     blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
+    claudeSettings: parseJsonSetting(env.MOYAI_CLAUDE_SETTINGS, "MOYAI_CLAUDE_SETTINGS"),
+    blueprintClaudeSettings: parseJsonSetting(env.MOYAI_BLUEPRINT_CLAUDE_SETTINGS, "MOYAI_BLUEPRINT_CLAUDE_SETTINGS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
     sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,

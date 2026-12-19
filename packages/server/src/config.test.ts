@@ -101,3 +101,20 @@ it("configures the main PostgreSQL connection limit per process", () => {
     assert.throws(() => loadConfig({ MOYAI_DATABASE_POOL_MAX: value }), /databasePoolMax/)
   }
 })
+
+it("parses deployment-managed Claude Code settings with per-blueprint overrides", () => {
+  assert.equal(loadConfig({}).claudeSettings, undefined)
+  assert.equal(loadConfig({}).blueprintClaudeSettings, undefined)
+  const settings = { extraKnownMarketplaces: { internal: { source: { source: "github", repo: "org/plugins" } } } }
+  assert.deepEqual(loadConfig({ MOYAI_CLAUDE_SETTINGS: JSON.stringify(settings) }).claudeSettings, settings)
+  assert.deepEqual(
+    loadConfig({ MOYAI_BLUEPRINT_CLAUDE_SETTINGS: JSON.stringify({ "portable-default": settings }) }).blueprintClaudeSettings,
+    { "portable-default": settings },
+  )
+  assert.throws(() => loadConfig({ MOYAI_CLAUDE_SETTINGS: "not json" }), /MOYAI_CLAUDE_SETTINGS/)
+  assert.throws(() => loadConfig({ MOYAI_CLAUDE_SETTINGS: JSON.stringify(["a"]) }), /claudeSettings/)
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_CLAUDE_SETTINGS: JSON.stringify({ "unknown-blueprint": settings }) }), /Unknown blueprint/)
+  assert.throws(() => loadConfig({
+    MOYAI_CLAUDE_SETTINGS: JSON.stringify({ filler: "x".repeat(128 * 1024) }),
+  }), /128 KiB/)
+})

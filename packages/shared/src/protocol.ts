@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { ClaudeSettings, HarnessEntrySchema, PrepareCommands } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -102,6 +102,9 @@ export const RunnerTurnRequestSchema = z.object({
     expiresAt: z.number().int(),
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
+  // Deployment-managed Claude Code settings the runner merges into the workspace
+  // .claude/settings.json before a claude-code turn starts.
+  claudeSettings: ClaudeSettings.optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
   history: z.array(ConversationMessageSchema).default([]),
