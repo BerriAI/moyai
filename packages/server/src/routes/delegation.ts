@@ -18,10 +18,21 @@ import { registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
-const prInputFields = new Set([
-  "path", "repository", "branch", "commit", "title", "body", "baseBranch", "draft",
-  "asOriginalRequester", "handoffId", "updateDescription",
-])
+const openPullRequestInputSchema = {
+  path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
+  repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+  branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
+  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
+  title: z.string().trim().min(1).max(256).describe("Pull request title"),
+  body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
+  baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+  draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
+  asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
+  handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
+  updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
+}
+const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
+const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
 const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
 
 function delegationToolCall(body: unknown): { name: string; arguments: unknown } | undefined {
@@ -70,7 +81,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     }
 
     if (toolCall?.name === "open_pull_request") {
-      const checked = OpenSessionPullRequest.safeParse(toolCall.arguments)
+      const checked = OpenPullRequestToolInput.safeParse(toolCall.arguments)
       if (!checked.success) {
         const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
         await withSpan("moyai.open_pull_request", {
@@ -88,19 +99,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
       description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
-      inputSchema: {
-        path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
-        repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
-        branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
-        commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
-        title: z.string().trim().min(1).max(256).describe("Pull request title"),
-        body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
-        baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
-        draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
-        asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
-        handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
-        updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
-      },
+      inputSchema: openPullRequestInputSchema,
     }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
