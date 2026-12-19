@@ -15,6 +15,7 @@ import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
   id: string
@@ -146,7 +147,12 @@ export class LiteLLMGateway {
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
 
-  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
+  constructor(
+    private readonly config: AppConfig,
+    readonly login?: DelegatedGatewayLogin,
+    private readonly settings?: GatewaySettings,
+    private readonly options?: GatewayAppOptions,
+  ) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
   }
@@ -156,7 +162,7 @@ export class LiteLLMGateway {
   }
 
   private identityHeaders(harnessId?: string): Record<string, string> {
-    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId)
+    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId)
   }
 
   async endpoints() {
