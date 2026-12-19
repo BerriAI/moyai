@@ -9,6 +9,15 @@ it("uses the default for blank gateway request tagging settings", () => {
   assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).gatewayRequestTagsEnabled, false)
 })
 
+it("parses the automatic PR reviewer list and lets deployments disable it", () => {
+  assert.deepEqual(loadConfig({}).prReviewers, ["greptile", "bugbot"])
+  assert.deepEqual(loadConfig({ MOYAI_PR_REVIEWERS: "Bugbot" }).prReviewers, ["bugbot"])
+  assert.deepEqual(loadConfig({ MOYAI_PR_REVIEWERS: "bugbot, bugbot ,greptile" }).prReviewers, ["bugbot", "greptile"])
+  assert.deepEqual(loadConfig({ MOYAI_PR_REVIEWERS: "none" }).prReviewers, [])
+  assert.deepEqual(loadConfig({ MOYAI_PR_REVIEWERS: " " }).prReviewers, ["greptile", "bugbot"])
+  assert.throws(() => loadConfig({ MOYAI_PR_REVIEWERS: "coderabbit" }), /greptile, bugbot, or none/)
+})
+
 it("requires explicit blueprint and QA bot opt-ins and a dedicated database for sandbox test services", () => {
   const url = "postgres://qa-db.example.test:5432/moyai_test"
   const address = "qa-temporal.example.test:7233"

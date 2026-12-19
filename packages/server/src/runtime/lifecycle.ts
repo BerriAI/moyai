@@ -374,6 +374,7 @@ export class SessionOrchestrator {
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
       notify: event => this.wakes.notify(event),
+      reviewers: config.prReviewers,
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
@@ -1623,6 +1624,14 @@ export class SessionOrchestrator {
     }, assertActive)
     if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
+  }
+
+  /** Posts a pull request comment as the turn initiator's linked GitHub account. */
+  async commentOnPullRequestFromRun(run: Run, input: { repository: string; prNumber: number; body: string }): Promise<void> {
+    if (!run.initiatorUserId || run.initiatorSource === "automation") {
+      throw new GitHubAccessError("A linked user must start a new turn to comment on a pull request.", 403)
+    }
+    await this.github.commentOnSessionPullRequest(run.initiatorUserId, input.repository, input.prNumber, input.body)
   }
 
   notifyCredentialHandoff?: (session: Session, original: Run, message: string) => Promise<void>

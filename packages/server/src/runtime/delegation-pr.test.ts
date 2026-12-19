@@ -99,6 +99,7 @@ async function setup(options: {
   const scoped = randomBytes(32).toString("base64url")
   const githubCalls: string[] = []
   const patchBodies: Array<{ number: number; body: unknown }> = []
+  const commentBodies: string[] = []
 
   const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
 
@@ -168,6 +169,11 @@ async function setup(options: {
         githubCalls.push(`pr-patch-${num}`)
         return Response.json({ number: num })
       }
+      if (method === "POST" && path === "/repos/Example/project/issues/42/comments") {
+        githubCalls.push("pr-comment")
+        commentBodies.push((init?.body ? JSON.parse(String(init.body)) : {}).body)
+        return Response.json({ id: 1 }, { status: 201 })
+      }
       if (method === "GET" && path.startsWith("/repos/Example/project/pulls/")) {
         return Response.json({
           number: Number(path.split("/").at(-1)), state: "open", mergeable: true, head: { sha: "b".repeat(40) },
@@ -224,7 +230,7 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { config, sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { config, sessions, run, session, store, githubCalls, pushBodies, patchBodies, commentBodies, runnerServer }
 }
 
 it("traces MCP pull request failures before push and on push conflict without changing HTTP 200", async t => {
@@ -448,4 +454,47 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   assert.equal(pushBodies.length, 1, "must push exactly once")
   assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
   assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
+})
+
+it("posts a PR comment as the requester and withholds the tool from untrusted wake turns", async t => {
+  const { config, sessions, run, store, commentBodies, githubCalls, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+
+  const grantFor = (runId: string) => internalMcpAccess(config, "delegation", {
+    runId, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const call = async (runId: string, method: string, params: Record<string, unknown>) => {
+    const { token, url } = grantFor(runId)
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method, params },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+  const commentArgs = { repository: "Example/project", prNumber: 42, body: "bugbot run" }
+
+  const posted = await call(run.id, "tools/call", { name: "comment_on_pull_request", arguments: commentArgs })
+  assert.equal(posted.isError, undefined, JSON.stringify(posted))
+  assert.equal(posted.content[0].text, "Commented on Example/project#42.")
+  assert.deepEqual(commentBodies, ["bugbot run"])
+  assert.ok(githubCalls.includes("pr-comment"))
+
+  // Wake turns carry untrusted PR text in their prompts, so they never get the tool.
+  for (const [id, operationKey] of [["run-pr-wake", "pr-review:42:head:evt"], ["run-watch-wake", "session-wake:watch-1"]]) {
+    await store.createRun({ ...run, id, operationKey })
+    const tools = await call(id, "tools/list", {})
+    assert.ok(!tools.tools.some((tool: { name: string }) => tool.name === "comment_on_pull_request"), operationKey)
+  }
+
+  // Automation-initiated turns have no requester to speak as.
+  await store.createRun({ ...run, id: "run-pr-automation", initiatorSource: "automation" })
+  const refused = await call("run-pr-automation", "tools/call", { name: "comment_on_pull_request", arguments: commentArgs })
+  assert.equal(refused.isError, true)
+  assert.match(refused.content[0].text, /linked user must start a new turn/)
+  assert.deepEqual(commentBodies, ["bugbot run"])
 })

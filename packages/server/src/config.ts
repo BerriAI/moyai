@@ -116,6 +116,18 @@ const ConfigSchema = z.object({
   internalUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().trim().optional(),
   databasePoolMax: z.coerce.number().int().min(2).default(10),
+  // Review agents requested automatically on each pushed commit of a
+  // session-opened pull request. "none" disables automatic triggers for
+  // deployments that use other review agents.
+  prReviewers: z.string().trim().default("greptile,bugbot").transform((value, ctx) => {
+    const names = value.toLowerCase().split(",").map(name => name.trim()).filter(name => name && name !== "none")
+    const reviewers = [...new Set(names)]
+    if (!reviewers.every((name): name is "greptile" | "bugbot" => name === "greptile" || name === "bugbot")) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "MOYAI_PR_REVIEWERS accepts greptile, bugbot, or none." })
+      return z.NEVER
+    }
+    return reviewers
+  }),
   temporalEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   temporalCommandSequenceEnabled: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   temporalAddress: z.string().trim().min(1).default("127.0.0.1:7233"),
@@ -278,6 +290,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
     databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
+    prReviewers: env.MOYAI_PR_REVIEWERS?.trim() || undefined,
     temporalEnabled: env.MOYAI_TEMPORAL_ENABLED?.trim().toLowerCase(),
     temporalCommandSequenceEnabled: env.MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED?.trim().toLowerCase(),
     temporalAddress: env.MOYAI_TEMPORAL_ADDRESS,

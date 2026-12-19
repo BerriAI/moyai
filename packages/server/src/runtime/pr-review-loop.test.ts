@@ -24,7 +24,7 @@ const input: OpenSessionPullRequest = {
   commit: headSha, title: "Improve docs", body: "Describe the workflow.",
 }
 
-async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
+async function fixture(env: NodeJS.ProcessEnv = {}, configured = true, loopOptions: ConstructorParameters<typeof PullRequestReviewLoop>[3] = {}) {
   const store = new MemoryStore()
   const session = await store.createSession(SessionSchema.parse({
     id: "sess-pr", title: "PR session", userId: "user-pr", harnessId: "claude-code",
@@ -69,7 +69,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
       turns.push(params)
       return {}
     },
-  }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5, triggerLeaseMs: 20 })
+  }, { retryDelaysMs: [1, 1], idlePollMs: 5, conflictPollMs: 5, triggerLeaseMs: 20, ...loopOptions })
   const app = Fastify()
   const config = loadConfig({ MOYAI_AUTH_MODE: "local", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex"), ...env })
   const { connections } = new GitHubAccess(config, fetch, Date.now, store)
@@ -177,6 +177,21 @@ describe("pull request review loop", () => {
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.greptileTriggeredSha, nextSha)
       assert.equal((await store.getSessionPullRequest(repository, prNumber))?.bugbotTriggeredSha, nextSha)
     } finally { await app.close() }
+  })
+
+  it("requests only the configured reviewers, and none when triggers are disabled", async () => {
+    const limited = await fixture({}, true, { reviewers: ["bugbot"] })
+    try {
+      await limited.loop.trackPullRequest(limited.session, input, prUrl)
+      assert.deepEqual(limited.comments, [BUGBOT_TRIGGER])
+      assert.equal((await limited.store.getSessionPullRequest(repository, prNumber))?.bugbotTriggeredSha, headSha)
+    } finally { await limited.app.close() }
+    const disabled = await fixture({}, true, { reviewers: [] })
+    try {
+      await disabled.loop.trackPullRequest(disabled.session, input, prUrl)
+      assert.deepEqual(disabled.comments, [])
+      assert.equal((await disabled.store.getSessionPullRequest(repository, prNumber))?.status, "open")
+    } finally { await disabled.app.close() }
   })
 
   it("releases a failed reviewer trigger so a retry posts only the missing comment", async () => {

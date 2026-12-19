@@ -7,6 +7,8 @@ import type { PullRequestReviewer, SessionPullRequest, Store } from "../db/store
 
 export const GREPTILE_TRIGGER = "@greptileai"
 export const BUGBOT_TRIGGER = "bugbot run"
+/** Operation keys of turns the review loop starts; their prompts carry untrusted PR text. */
+export const prReviewWakePrefix = "pr-review:"
 const GREPTILE_AUTHOR = "greptile-apps[bot]"
 const BUGBOT_AUTHOR = "cursor[bot]"
 // Repository collaborators may steer the owning session; outside commenters may not.
@@ -174,6 +176,8 @@ export class PullRequestReviewLoop {
     private readonly options: {
       retryDelaysMs?: readonly number[]; idlePollMs?: number; conflictPollMs?: number; triggerLeaseMs?: number
       notify?: (event: WatchEvent) => Promise<Set<string>>
+      /** Reviewers to request on each push. Defaults to both; an empty list disables automatic triggers. */
+      reviewers?: readonly PullRequestReviewer[]
     } = {},
   ) {}
 
@@ -242,7 +246,7 @@ export class PullRequestReviewLoop {
 
   private async postPendingTriggers(userId: string, row: SessionPullRequest): Promise<void> {
     if (row.status !== "open") return
-    const pending: PullRequestReviewer[] = (["greptile", "bugbot"] as const)
+    const pending: PullRequestReviewer[] = (this.options.reviewers ?? ["greptile", "bugbot"])
       .filter(reviewer => (reviewer === "greptile" ? row.greptileTriggeredSha : row.bugbotTriggeredSha) !== row.headSha)
     if (!pending.length) return
     const details = await this.withRetries(() =>
@@ -424,7 +428,7 @@ export class PullRequestReviewLoop {
       "Address what is actionable in the existing checkout: fix the findings, commit, and push the update through the Moyai pull request flow for this branch.",
       `Do not post pull request comments from this session and never write ${GREPTILE_TRIGGER} or "${BUGBOT_TRIGGER}": Moyai re-requests both reviewers automatically on your next push, and your own replies would wake this session again. When a finding needs no change, explain that in your turn summary instead.`,
     ].join("\n\n")
-    const operationKey = `pr-review:${row.prNumber}:${row.headSha}:${eventId}`
+    const operationKey = `${prReviewWakePrefix}${row.prNumber}:${row.headSha}:${eventId}`
     try {
       if (await this.store.hasUnfinishedRun(row.sessionId)) {
         throw Object.assign(new Error("This session is busy."), { statusCode: 409 })

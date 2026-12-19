@@ -10,6 +10,7 @@ import { GitHubAccessError } from "../github.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { prReviewWakePrefix } from "../runtime/pr-review-loop.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
 
@@ -70,6 +71,28 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
       }
     }))
+
+    // Wake turns (watches, review-loop findings) carry untrusted PR and event
+    // text in their prompts, so only turns a person started may speak as them.
+    if (!run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(prReviewWakePrefix)) {
+      server.registerTool("comment_on_pull_request", {
+        description: "Post a comment on a pull request in the configured GitHub organization as the current requester's linked GitHub account, for example to answer a reviewer or request a review agent run. The requester's own GitHub permissions apply; credentials never reach the session.",
+        inputSchema: {
+          repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+          prNumber: z.number().int().positive().describe("Pull request number"),
+          body: z.string().trim().min(1).max(65_536).describe("Comment body in Markdown"),
+        },
+      }, async ({ repository, prNumber, body }) => withSpan("moyai.comment_on_pull_request", {}, async span => {
+        try {
+          await sessions.commentOnPullRequestFromRun(run, { repository, prNumber, body })
+          return { content: [{ type: "text", text: `Commented on ${repository}#${prNumber}.` }] }
+        } catch (error) {
+          const known = error instanceof GitHubAccessError
+          span.setStatus({ code: SpanStatusCode.ERROR, message: known ? `HTTP ${error.statusCode}` : "Unexpected comment error" })
+          return { isError: true, content: [{ type: "text", text: known ? error.message : "Could not post the comment. Try again." }] }
+        }
+      }))
+    }
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
