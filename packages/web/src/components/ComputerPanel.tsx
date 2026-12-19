@@ -10,7 +10,7 @@ import "./computer.css"
 type Computer = ReturnType<typeof useComputer>
 
 export function ComputerButton({ computer }: { computer: Computer }) {
-  if (!computer.state?.available) return null
+  if (!computer.supported || !computer.state?.available) return null
   const { state, open, show } = computer
   return (
     <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} onClick={() => show(!open)}>

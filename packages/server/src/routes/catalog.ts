@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { manageGateway } from "../gateway/management.js"
-import { GATEWAY_REQUEST_BYTES, SkillName } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { FastifyInstance } from "fastify"
@@ -61,6 +61,13 @@ export function registerCatalogRoutes(
       query: z.string().default(""), offset: z.coerce.number().int().nonnegative().default(0),
     }).parse(request.query)
     return gateway.skills.list(user.id, query, offset)
+  })
+
+  app.post("/api/skills", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return gateway.skills.publish(user.id, SkillDraftSchema.parse(request.body))
   })
 
   app.get("/api/skills/:name", async (request, reply) => {
