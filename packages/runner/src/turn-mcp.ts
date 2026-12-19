@@ -3,15 +3,18 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance, FastifyReply } from "fastify"
 
-type CreateServer = (signal: AbortSignal, reply: FastifyReply) => McpServer
+type CreateServer = (signal: AbortSignal, reply: FastifyReply, body: unknown) => McpServer | Promise<McpServer>
 
-export function registerTurnMcp(app: FastifyInstance, path: string) {
+export function registerTurnMcp(app: FastifyInstance, path: string, bodyLimit?: number) {
   let current: { token: string; done: AbortController; signal: AbortSignal; create: CreateServer } | undefined
-  app.post(path, async (request, reply) => {
+  app.post(path, { bodyLimit }, async (request, reply) => {
     if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
       return reply.code(403).send()
     }
-    return serveMcp(current.create(current.signal, reply), request, reply)
+    const turn = current
+    const server = await turn.create(turn.signal, reply, request.body)
+    if (turn.signal.aborted) return reply.code(403).send()
+    return serveMcp(server, request, reply)
   })
 
   return {

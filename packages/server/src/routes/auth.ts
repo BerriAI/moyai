@@ -56,8 +56,9 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
+      ...(gateway?.method === "personal-key" && !user.subject && { personalGateway: true }),
       skillsEnabled: gatewaySettings
-        ? Boolean(gateway && (signIn === "sso" || supportsPasswordSkills(gateway)))
+        ? Boolean(gateway && (signIn === "sso" ? gateway.method !== "personal-key" : supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }

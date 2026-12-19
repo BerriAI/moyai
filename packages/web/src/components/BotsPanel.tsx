@@ -4,7 +4,7 @@ import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, 
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { BotAvatar, BotAvatarPicker, downloadBotAvatar } from "./BotAvatar"
+import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
@@ -294,7 +294,6 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const [avatarError, setAvatarError] = React.useState(false)
   const [retry, setRetry] = React.useState(0)
   React.useEffect(() => {
     let active = true
@@ -347,18 +346,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
         <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
         {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
           <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
-        </Button>}
-        {owner && status.appId && <div data-bot-color={bot.avatarColor}>
-          <p>Slack requires you to upload the app icon. Download this bot’s avatar and upload it under Display Information in <a
-            href={`https://api.slack.com/apps/${encodeURIComponent(status.appId)}/general`}
-            target="_blank" rel="noreferrer">Slack app settings</a>.</p>
-          <Button variant="outline" onClick={event => {
-            setAvatarError(false)
-            const tint = getComputedStyle(event.currentTarget).getPropertyValue("--tint").trim()
-            void downloadBotAvatar(bot, tint).catch(() => setAvatarError(true))
-          }}>Download avatar</Button>
-          {avatarError && <ErrorNotice>Couldn’t download this bot’s avatar. Try again.</ErrorNotice>}
-        </div>}</>
+        </Button>}</>
         : <><strong>Not connected</strong>
           {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
             : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>

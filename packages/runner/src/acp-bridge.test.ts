@@ -56,6 +56,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
+    hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
   }) + "\\n")
   const reply = result => send({ id, result })
@@ -535,6 +536,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
       if (text === "codex trailing tool") {
         update({ sessionUpdate: "tool_call", toolCallId: "cleanup", title: "Cleanup", status: "completed" })
       }
+    } else if (text === "silent answer") {
+      chunk("Checking.", "progress")
+      chunk("\u200b", "answer")
     } else if (text === "progress only") {
       chunk("Step 1.")
       update({ sessionUpdate: "tool_call", toolCallId: "one", title: "First step", status: "pending" })
@@ -592,7 +596,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
   }
 
   function request() {
@@ -609,7 +613,7 @@ describe("ACP process reuse", () => {
   async function turn(bridge: AcpBridge, req: ReturnType<typeof request>, workspace = root, expectedPrompt = req.prompt) {
     const events: RunnerStreamEvent[] = []
     await bridge.runTurn(req, workspace, new AbortController().signal, event => events.push(event))
-    assert.deepEqual(events.at(-1), { type: "complete", text: expectedPrompt, usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: expectedPrompt, blankFinal: false, usage: undefined })
     return events.find(event => event.type === "native_session")?.nativeSessionId ?? req.nativeSessionId
   }
 
@@ -1079,7 +1083,7 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(req, workspace, AbortSignal.timeout(5000), event => events.push(event))
     assert.equal(initializations, 2)
     assert.ok(events.some(event => event.type === "status" && /MCP/.test(event.message)))
-    assert.deepEqual(events.at(-1), { type: "complete", text: "send_file", usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "send_file", blankFinal: false, usage: undefined })
     const active = (await messages()).slice(start)
     const attach = active.find(line => line.method === "_moyai/attach_prepared_mcp")!
     const prompt = active.find(line => line.method === "session/prompt")!
@@ -1321,7 +1325,7 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"),
       "fresh ACP fallback must emit prepared_mcp_prompt at prompt dispatch")
-    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, blankFinal: false, usage: undefined })
     const active = (await messages()).slice(start + idle.length)
     assert.ok(!active.some(line => line.pid === prepared.pid && line.method === "session/prompt"),
       "prewarmed process must not receive prompt after runId mismatch")
@@ -1671,7 +1675,7 @@ describe("ACP process reuse", () => {
     const complete = events.at(-1)
     assert.deepEqual(complete, {
       type: "complete", text: "Running tests.\n\nRenamed the file.",
-      segments: ["Running tests.", "Renamed the file."], usage: undefined,
+      segments: ["Running tests.", "Renamed the file."], blankFinal: false, usage: undefined,
     })
     assert.deepEqual(RunnerStreamEventSchema.parse(complete), complete)
   })
@@ -1682,7 +1686,17 @@ describe("ACP process reuse", () => {
     const events: RunnerStreamEvent[] = []
     const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
-    assert.deepEqual(events.at(-1), { type: "complete", text: "", usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "", blankFinal: false, usage: undefined })
+  })
+
+  it("marks a dropped invisible reply after a progress message as blank", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    const req = { ...request(), prompt: "silent answer", streamMessages: true, env: { ACP_TEST_LOG: join(root, "phases.log") } }
+    await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(events.filter(e => e.type === "message").map(e => e.text), ["Checking."])
+    assert.deepEqual(events.at(-1), { type: "complete", text: "Checking.", blankFinal: true, usage: undefined })
   })
 
   it("completes Codex turns with only the final message, with or without a tool boundary", async t => {
@@ -1698,7 +1712,7 @@ describe("ACP process reuse", () => {
       const req = { ...request(), harness: codex, prompt, env: { ACP_TEST_LOG: join(root, "codex-phases.log") } }
       await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
       assert.equal(events.filter(e => e.type === "delta").map(e => e.text).join(""), segments.join(""))
-      assert.deepEqual(events.at(-1), { type: "complete", text: segments.at(-1), segments, usage: undefined })
+      assert.deepEqual(events.at(-1), { type: "complete", text: segments.at(-1), segments, blankFinal: false, usage: undefined })
     }
   })
 
@@ -1708,7 +1722,7 @@ describe("ACP process reuse", () => {
     const events: RunnerStreamEvent[] = []
     const req = { ...request(), prompt: "progress only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
-    assert.deepEqual(events.at(-1), { type: "complete", text: "Step 1.\n\nStep 2.", usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "Step 1.\n\nStep 2.", blankFinal: false, usage: undefined })
   })
 
   it("probes before a warm prompt and replaces the adapter for model, credentials and harness changes", async t => {
@@ -1890,7 +1904,7 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(
       { ...req, additionalServers: { images: { url: "http://images.test", token: "img-token" } } },
       root, new AbortController().signal, event => events.push(event))
-    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: req.prompt, blankFinal: false, usage: undefined })
     const active = (await messages()).slice(idle.length)
     assert.ok(active.every(line => line.mcpToolTimeout === "900000"),
       "adopted turn must carry the uniform 900 s spawn default on the running stub")
@@ -3250,6 +3264,46 @@ describe("ACP process reuse", () => {
     assert.equal((await fetch(first.output.gateway + "/models")).status, 404)
   })
 
+  it("leases Git relay credentials to a secret-bearing turn without keeping its adapter warm", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    const token = randomUUID()
+    const verify = t.mock.method(GitHubCredentialLease.prototype, "begin")
+    const close = t.mock.method(GitHubCredentialLease.prototype, "close")
+    await turn(bridge, {
+      ...req,
+      personalSecrets: { EXAMPLE: randomUUID() },
+      env: { ...req.env, MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: "https://gateway.example/api/internal/git/", token }) },
+    })
+    assert.equal(verify.mock.callCount(), 1)
+    assert.match(verify.mock.calls[0]!.arguments[0].MOYAI_GIT_READ_RELAY!, new RegExp(token))
+    assert.equal(close.mock.callCount(), 1)
+    await waitForExit((await messages()).at(-1)!.pid)
+  })
+
+  it("starts a fresh adapter with personal secrets even when a prepared adapter matches", async t => {
+    const bridge = new AcpBridge({ maxProcesses: 2 })
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    try {
+      assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    } finally {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+    }
+    const prepared = (await messages()).filter(line => line.command === claude.command).at(-1)!
+    await turn(bridge, {
+      ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1",
+      personalSecrets: { EXAMPLE: randomUUID() },
+    })
+    const prompt = (await messages()).at(-1)!
+    assert.equal(prompt.method, "session/prompt")
+    assert.notEqual(prompt.pid, prepared.pid)
+    assert.equal(prompt.hasPersonalSecret, true)
+  })
+
   it("disposes the adapter when GitHub credential cleanup throws", async t => {
     const bridge = new AcpBridge({ maxProcesses: 1 })
     t.after(() => bridge.close())
@@ -4438,7 +4492,7 @@ describe("Codex workspace-write sandbox network access", () => {
     } finally {
       await bridge.close()
     }
-    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", usage: undefined })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", blankFinal: false, usage: undefined })
     return events.find(event => event.type === "native_session")?.nativeSessionId
   }
 

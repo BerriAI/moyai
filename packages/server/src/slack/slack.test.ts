@@ -244,6 +244,18 @@ test("Slack puts the session link after a multiline reply without changing artif
   ])
 })
 
+test("Slack never posts a reply whose only content is invisible characters", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  // Slack strips zero-width characters on chat.postMessage, so these would
+  // deliver as an empty message holding only the session link.
+  await deliverSlackReply("bot-oauth-token", target, "​", link)
+  await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
+  assert.equal(calls.mock.callCount(), 0)
+  assert.equal(formatSlackReply("​", link), link)
+})
+
 async function webChat(t: import("node:test").TestContext) {
   const ctx = await setup()
   const { workspace, sessions, login, store, signIn, send, link } = ctx
@@ -3503,7 +3515,7 @@ test("legacy threads skip archived sessions and stale timeline entries when choo
 })
 
 test("only the owner can grant steering, and a grant never transfers the session or upgrades a DM opt-in", async t => {
-  const { starts, send, reply, store, workspace, installation, turns } = await sharedThread(t)
+  const { starts, send, reply, store, workspace, installation, turns, teammate } = await sharedThread(t)
   const initial = starts[0]
   assert.equal(initial.interactive, false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
@@ -3523,7 +3535,8 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(next.sessionId, initial.sessionId)
   assert.equal(next.userId, user.id)
   assert.equal(next.teamId, user.teamId)
-  assert.equal(next.loginRevision, "first")
+  assert.equal(next.loginRevision, "second")
+  assert.deepEqual(next.initiator, { source: "slack", userId: teammate.id })
   assert.equal(next.interactive, false)
   assert.equal(next.message?.text, "change the title")
   assert.equal(next.message?.source.senderId, "U3")
@@ -3958,7 +3971,7 @@ test("the owner saves, lists, applies and deletes agent × model profiles", asyn
   assert.equal(actions.block_id, `moyai_profile:${root}`)
   const [select, save] = actions.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_profile")
-  assert.equal(select.type, "external_select")
+  assert.equal(select.type, "static_select")
   assert.equal(select.initial_option.value, "fast")
   assert.deepEqual([save.action_id, save.text.text], ["save", "Save"])
   // Applying a profile on the same agent only moves the model back.
@@ -3985,7 +3998,7 @@ test("!agent and !model render pickers whose staged choice applies on Save", asy
   assert.match((await send(reply("1700.101", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`/)
   const agents = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const [agentSelect, agentSave] = agents.elements as Array<Record<string, any>>
-  assert.equal(agentSelect.type, "external_select")
+  assert.equal(agentSelect.type, "static_select")
   assert.equal(agentSelect.initial_option.value, "claude-code")
   assert.equal(agentSave.action_id, "save")
   // A bare slash reply works without tagging the bot.
@@ -3993,7 +4006,7 @@ test("!agent and !model render pickers whose staged choice applies on Save", asy
   const models = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick_model:${root}`)!
   const [select] = models.elements as Array<Record<string, any>>
   assert.equal(select.action_id, "pick_model")
-  assert.equal(select.type, "external_select")
+  assert.equal(select.type, "static_select")
   assert.equal(select.initial_option.value, "anthropic/claude-fable-5")
   const save = (actionTs: string, blockId: string, selectId: string, value?: string) => ({
     type: "block_actions",

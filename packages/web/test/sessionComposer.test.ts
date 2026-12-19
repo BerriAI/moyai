@@ -20,6 +20,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
+    cancelAnimationFrame: window.clearTimeout.bind(window),
     getComputedStyle: window.getComputedStyle.bind(window),
     IS_REACT_ACT_ENVIRONMENT: true }
   for (const [key, value] of Object.entries(globals)) {
@@ -27,10 +29,12 @@ async function sessionView(t: TestContext, initialPath = "/") {
     Object.defineProperty(globalThis, key, { configurable: true, value })
     cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
   }
+  window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
+  const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
@@ -61,9 +65,34 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
+  const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
+    React.createElement(ProfilesSettings, {
+      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
+    }),
+  ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  return { window, container, form, render, renderCatalog, renderGitHub, submit, startBacklog }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog }
 }
+
+test("Profiles settings show empty, limit, and deletion feedback", async t => {
+  const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
+  const { renderProfiles, container } = await sessionView(t)
+  const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
+    .find(button => button.getAttribute("aria-label") === name || button.textContent?.trim() === name)!
+  await renderProfiles()
+  assert.match(container.textContent!, /No profiles yet/)
+  assert.equal(button("New profile").disabled, false)
+  const item = { harnessId: "codex", modelId: "provider/model" }
+  const profiles = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`saved-${index}`, item]))
+  await renderProfiles({ profiles })
+  assert.match(container.textContent!, /10 of 10 profiles/)
+  assert.match(container.textContent!, /provider\/model/)
+  assert.equal(button("New profile").disabled, true)
+  await act(() => button("Delete saved-0").click())
+  await act(async () => button("Delete profile", document).click())
+  assert.match(document.body.textContent!, /Profile not found/)
+  assert.equal(fetchProfile.mock.callCount(), 1)
+})
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
   let configured = false
@@ -247,17 +276,35 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   }
   const notice = () => container.querySelector('[role="alert"]')?.textContent ?? ""
 
-  // A bot chat always runs the bot's configured agent and model.
-  await render(session({ isBotChat: true, botId: "bot1" }))
+  await render(session({ isBotChat: true, botId: "bot1" }), [claude])
+  assert.ok(container.querySelector(".composer-selects button[aria-label^='Harness,']"))
+  assert.ok(container.querySelector(".composer-selects button[aria-label^='Model,']"))
+  assert.equal(container.querySelector(".composer-selects button[aria-label='Profile']"), null)
   await sendPrompt("!model test-model")
-  assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /bot chat/)
-  await sendPrompt("!agent codex")
-  assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /bot chat/)
-  assert.match(notice(), /!harness .* configured harness and model/)
-  await sendPrompt("!help")
   assert.equal(submit.mock.callCount(), 1)
+  await sendPrompt("!agent codex")
+  assert.equal(submit.mock.callCount(), 2)
+  await sendPrompt("!help")
+  assert.equal(submit.mock.callCount(), 3)
+
+  const onApplyProfile = t.mock.fn(async () => { throw new Error("This profile’s model is unavailable.") })
+  const choices = { profiles: { fast: { harnessId: "claude", modelId: "test-model" } }, onApplyProfile }
+  const picker = () => container.querySelector<HTMLButtonElement>(".composer-selects button[aria-label='Profile']")!
+  await show(true, null, [claude], false, [], choices)
+  assert.equal(picker().disabled, true)
+  await show(false, null, [claude], false, [], { ...choices, models: [] })
+  assert.equal(picker().disabled, true)
+  for (const current of [null, session({ isBotChat: true, botId: "bot1" })]) {
+    await show(false, current, [claude], false, [], choices)
+    assert.equal(picker().disabled, false)
+    assert.equal(picker().title, "Profile")
+    await act(() => picker().click())
+    await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
+    assert.match(notice(), /model is unavailable/)
+  }
+  assert.equal(onApplyProfile.mock.callCount(), 2)
+  await show(false, session({ status: "running" }), [claude], false, [], choices)
+  assert.equal(picker().disabled, true)
 
   // While a turn runs, agent switches are refused like the disabled dropdown;
   // model changes, the bare info form, and the current agent (no switch — it
@@ -380,7 +427,7 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
   const open = t.mock.fn()
   await render(false, session, [], undefined, [], { onSelectSession: open })
-  await clickButton(container, "Workspace")
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Files and diff"]')!.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
   await clickButton(container, "Needs you1")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)

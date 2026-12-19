@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -14,6 +14,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import type { OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
+import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
@@ -27,11 +28,11 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
-import { EmptyState, PanelHeader } from "./components/ManagementUI"
+import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
@@ -195,6 +196,34 @@ function App({ account, onAccountChange }: {
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
+  const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
+  const [profileError, setProfileError] = React.useState("")
+  const profileRequest = React.useRef(0)
+  const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
+  const refreshProfiles = React.useCallback(async () => {
+    if (!accountId) return
+    const request = ++profileRequest.current
+    setProfileError("")
+    try {
+      const { profiles } = await api.profiles()
+      if (request === profileRequest.current) setProfileState({ owner: accountId, profiles })
+    } catch (err) {
+      if (request === profileRequest.current) setProfileError(errorMessage(err))
+    }
+  }, [accountId])
+  React.useEffect(() => {
+    if (activeTab === "sessions" || activeTab === "settings") void refreshProfiles()
+    window.addEventListener("focus", refreshProfiles)
+    return () => {
+      ++profileRequest.current
+      window.removeEventListener("focus", refreshProfiles)
+    }
+  }, [activeTab, refreshProfiles])
+  const onProfilesChange = (profiles: SessionProfiles) => {
+    ++profileRequest.current
+    setProfileState({ owner: accountId, profiles })
+    setProfileError("")
+  }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
@@ -210,7 +239,11 @@ function App({ account, onAccountChange }: {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
-  const setSelectedModel = (modelId: string) => {
+  const setSelectedModel = async (modelId: string) => {
+    if (activeSession?.isBotChat) {
+      await switchSessionHarness(activeSession.harnessId, modelId)
+      return
+    }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     // The pick is also this person's starting model for new web and Slack sessions.
     setDraftChoice(current => ({ ...current, modelId }))
@@ -537,6 +570,47 @@ function App({ account, onAccountChange }: {
   }, [activeSessionId, sessionLoadAttempt, transcriptCache, project])
 
   const harnessName = (id: string) => harnesses.find(h => h.id === id)?.name ?? id
+  const refreshAfterSessionChange = (sessionId: string) => refreshSessionSnapshot(
+    () => api.getSession(sessionId, true),
+    sessionRefreshRef,
+    appliedSessionRevision,
+    () => activeSessionIdRef.current === sessionId,
+    applySessionState,
+  ).catch(() => {
+    if (activeSessionIdRef.current === sessionId) setSessionError("Couldn’t refresh this session.")
+  })
+
+  async function switchSessionHarness(harnessId: string, modelId?: string) {
+    if (!activeSessionId) return
+    const fallbackModelId = modelId === undefined ? modelFor(harnessId) : undefined
+    const { session } = activeSession?.isBotChat
+      ? await api.switchHarness(activeSessionId, harnessId, modelId, fallbackModelId)
+      : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
+    if (activeSessionIdRef.current === activeSessionId) {
+      if (session.id === activeSessionId) {
+        await refreshSessionSnapshot(
+          () => api.getSession(session.id, true),
+          sessionRefreshRef,
+          appliedSessionRevision,
+          () => activeSessionIdRef.current === session.id,
+          applySessionState,
+        )
+      } else {
+        navigateSession(session.id)
+      }
+    }
+    void refreshSessions().catch(() => {})
+    return session
+  }
+
+  const applyProfile = async (profile: SessionProfile) => {
+    if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s agent is unavailable.")
+    if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
+    if (!activeSessionId) setDraftChoice(profile)
+    else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
+      await switchSessionHarness(profile.harnessId, profile.modelId)
+    } else setSessionChoice(profile)
+  }
 
   const resolveCommandModel = (wanted: string) => {
     if (!models.length) {
@@ -570,7 +644,7 @@ function App({ account, onAccountChange }: {
         return
       }
       const modelId = resolveCommandModel(command.modelId)
-      setSelectedModel(modelId)
+      await setSelectedModel(modelId)
       setFeedbackNotice(`Using ${modelId} from the next turn.`)
       return
     }
@@ -585,23 +659,21 @@ function App({ account, onAccountChange }: {
     const modelId = command.modelId ? resolveCommandModel(command.modelId) : undefined
     if (!activeSessionId) {
       setSelectedHarness(target.id)
-      if (modelId) setSelectedModel(modelId)
+      if (modelId) await setSelectedModel(modelId)
       setFeedbackNotice(`New sessions start with ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
       return
     }
     if (target.id === selectedHarness) {
       if (modelId) {
-        setSelectedModel(modelId)
+        await setSelectedModel(modelId)
         setFeedbackNotice(`Already running ${target.name}; using ${modelId} from the next turn.`)
       } else {
         setFeedbackNotice(`${current} Pick a different harness to switch: ${available}.`)
       }
       return
     }
-    const res = await api.switchHarness(activeSessionId, target.id, modelId ?? modelFor(target.id))
-    await refreshSessions()
-    navigateSession(res.session.id)
-    setFeedbackNotice(`Switched to ${target.name} with model ${res.session.modelId} in a linked session.`)
+    const session = await switchSessionHarness(target.id, modelId)
+    if (session) setFeedbackNotice(`Switched to ${target.name} with model ${session.modelId}${session.id === activeSessionId ? "." : " in a linked session."}`)
   }
 
   const submitSessionMessage = (sessionId: string, send: () => Promise<{ run?: Run }>) =>
@@ -739,7 +811,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
@@ -762,7 +834,12 @@ function App({ account, onAccountChange }: {
           <SessionView
             key={activeSessionId}
             slackDestination={slackDestination}
-            session={activeSession && listed?.titleEdited ? { ...activeSession, title: listed.title, titleEdited: true } : activeSession}
+            session={activeSession && listed ? {
+              ...activeSession,
+              // Only the sidebar response includes pull request summaries.
+              pullRequests: listed.pullRequests,
+              ...(listed.titleEdited && { title: listed.title, titleEdited: true }),
+            } : activeSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
@@ -771,6 +848,8 @@ function App({ account, onAccountChange }: {
             modelsLoading={modelsLoading}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
+            profiles={profiles}
+            onApplyProfile={applyProfile}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
@@ -822,15 +901,11 @@ function App({ account, onAccountChange }: {
                 setSessionError("Could not pause this session. Stop any active work and close Computer in other tabs.")
                 return
               }
-              const fresh = await api.getSession(activeSessionId, true)
-              setActiveSession(current => current?.id === fresh.session.id ? fresh.session : current)
+              await refreshAfterSessionChange(activeSessionId)
               await refreshSessions()
             }}
             onSwitchHarness={async (harnessId) => {
-              if (!activeSessionId) return
-              const res = await api.switchHarness(activeSessionId, harnessId, modelFor(harnessId))
-              await refreshSessions()
-              navigateSession(res.session.id)
+              await switchSessionHarness(harnessId)
             }}
             onDecideApproval={async (approvalId, approved) => {
               await api.decideApproval(approvalId, approved)
@@ -879,6 +954,9 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
+        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
+          open={artifactId => navigate({ ...route, artifactId })}
+          search={q => navigate({ ...route, q }, { replace: true })} />}
         {route.tab === "skills" && account?.skillsEnabled && (
           <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
@@ -941,6 +1019,7 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
+              profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {
                 navigateSession(id)
@@ -950,7 +1029,8 @@ function App({ account, onAccountChange }: {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
-                  skillsEnabled: settings.supportsPasswordSkills || account?.signIn === "sso",
+                  personalGateway: settings.method === "personal-key" && !account?.subject,
+                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}

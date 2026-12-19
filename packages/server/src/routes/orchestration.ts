@@ -6,8 +6,9 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
-import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
+import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
@@ -100,11 +101,13 @@ export function registerOrchestration(
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validOrchestration(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const caller = await store.getSession(run.sessionId)
-    if (!caller) return reply.code(403).send()
+    const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: caller } = live
+    const principal = run.initiatorUserId
+    if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -210,7 +213,7 @@ export function registerOrchestration(
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         const automation = await automations.update(caller.userId, id, patch)
-        return { automation }
+        return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
 
       registerTool("delete_automation", {
@@ -410,11 +413,13 @@ export function registerOrchestration(
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
-      const acp = !background && endpoint && target.writerEpoch > 0
+      const peer = open?.run
+      const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
-            token: acpPeerToken(config, target.id, target.writerEpoch),
+            token: acpPeerToken(config, target.id, target.writerEpoch, peer.id, principal),
           }
         : null
       return textResult({
@@ -607,7 +612,6 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           bot,
-          delegateMcp: !!turn && !restricted && !source,
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,

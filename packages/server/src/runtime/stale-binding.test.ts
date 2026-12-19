@@ -5,12 +5,12 @@ import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
-import { OpenSandboxProvider } from "./opensandbox.js"
+import { OpenSandboxProvider, WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -66,9 +66,10 @@ interface PodRunner {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-async function incidentFixture(t: TestContext, durable = false) {
+async function incidentFixture(t: TestContext, durable = false, warmEndpoints = false) {
   const config = loadConfig({
-    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    OPENSANDBOX_DOMAIN: warmEndpoints ? undefined : "opensandbox.example.internal",
+    MOYAI_SANDBOX_ENDPOINTS: warmEndpoints ? "http://pod-1.test" : undefined,
     MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: String(durable),
@@ -133,7 +134,8 @@ async function incidentFixture(t: TestContext, durable = false) {
     throw new Error(`Unexpected request ${url}`)
   })
   const storage = createCheckpointStorage(config)
-  const sessions = new SessionOrchestrator(config, store, provider, storage, new LiteLLMGateway(config))
+  const sandboxes = warmEndpoints ? new WarmEndpointPoolProvider(["http://pod-1.test"]) : provider
+  const sessions = new SessionOrchestrator(config, store, sandboxes, storage, new LiteLLMGateway(config))
   const userId = "owner"
   const session = await sessions.createSession({ userId })
   const beforeStoreClose: Array<() => Promise<unknown>> = []
@@ -144,7 +146,7 @@ async function incidentFixture(t: TestContext, durable = false) {
     } finally { await store.close() }
   })
   async function turn(prompt: string) {
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt, initiator: { source: "web", userId } })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     const finished = await store.getRun(run.id)
     assert.ok(finished?.finishedAt, "turn did not finish")
@@ -171,6 +173,150 @@ test("retries a transient non-durable activity probe without sending an unfenced
   assert.equal(run.status, "completed", run.error ?? undefined)
   assert.equal(probes, 2)
   assert.deepEqual(pod.turns, ["Retry the probe"])
+})
+
+for (const hasCheckpoint of [true, false]) {
+  test(`recovers from an in-place runner restart ${hasCheckpoint ? "with" : "without"} a checkpoint`, async t => {
+    const f = await incidentFixture(t)
+    const original = f.healthy("sandbox-1")
+    const restarted = f.healthy("sandbox-1")
+    const replacement = f.healthy("sandbox-2")
+    for (const pod of [original, restarted, replacement]) pod.activity.bootId = randomUUID()
+    f.pods.set("http://pod-1.test", original)
+    f.pods.set("http://pod-2.test", replacement)
+    assert.equal((await f.turn("First turn")).status, "completed")
+    const checkpointKey = hasCheckpoint ? "checkpoints/restarted/epoch-1.tar.gz" : null
+    await f.store.updateSession(f.session.id, {
+      latestCheckpointKey: checkpointKey,
+      nativeSessionId: "working-native-session",
+      checkpointNativeSessionId: hasCheckpoint ? "saved-native-session" : null,
+    })
+    const submissions: Array<{ restoreUrl?: string | null; nativeSessionId?: string | null }> = []
+    const fetchImpl = globalThis.fetch
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/turns") && init?.method === "POST") submissions.push(JSON.parse(String(init.body)))
+      return fetchImpl(input, init)
+    })
+    f.pods.set("http://pod-1.test", restarted)
+
+    const run = await f.turn("After restart")
+    assert.equal(run.status, "completed", run.error ?? undefined)
+    assert.deepEqual(restarted.turns, [], "the restarted runner cannot serve the old workspace")
+    assert.equal(replacement.turns.length, 1)
+    assert.match(replacement.turns[0], /The sandbox restarted.*\n\nAfter restart$/)
+    assert.equal(submissions.length, 1)
+    if (checkpointKey) {
+      const expected = new URL(await f.storage.getDownloadUrl(checkpointKey))
+      const actual = new URL(submissions[0].restoreUrl!)
+      assert.equal(actual.origin + actual.pathname, expected.origin + expected.pathname)
+    } else {
+      assert.equal(submissions[0].restoreUrl ?? null, null)
+    }
+    assert.equal(submissions[0].nativeSessionId ?? null, hasCheckpoint ? "saved-native-session" : null)
+    const events = (await f.store.listEvents(f.session.id))
+      .filter(event => event.kind === "status" && event.payload.code === "sandbox_restarted")
+    assert.equal(events.length, 1)
+    assert.match(String(events[0].payload.message), hasCheckpoint ? /last checkpoint/ : /workspace was lost/i)
+    assert.equal((await f.store.getSession(f.session.id))?.sandboxBootId, replacement.activity.bootId)
+
+    assert.equal((await f.turn("Follow-up")).status, "completed")
+    assert.equal(f.allocations(), 2)
+    assert.equal(submissions[1].restoreUrl ?? null, null)
+  })
+}
+
+test("does not checkpoint an idle workspace after an in-place runner restart", async t => {
+  const f = await incidentFixture(t)
+  const original = f.healthy("sandbox-1")
+  const restarted = f.healthy("sandbox-1")
+  original.activity.bootId = randomUUID()
+  restarted.activity.bootId = randomUUID()
+  f.pods.set("http://pod-1.test", original)
+  assert.equal((await f.turn("First turn")).status, "completed")
+  const checkpointKey = "checkpoints/restarted/epoch-1.tar.gz"
+  await f.store.updateSession(f.session.id, { latestCheckpointKey: checkpointKey, lastActiveAt: new Date(0).toISOString() })
+  f.pods.set("http://pod-1.test", restarted)
+  const fetchImpl = globalThis.fetch
+  let checkpoints = 0
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/checkpoint")) {
+      checkpoints++
+      return Response.json({ ok: true })
+    }
+    return fetchImpl(input, init)
+  })
+
+  await f.sessions.reapIdleSessions()
+
+  assert.equal(checkpoints, 0, "an empty workspace must not overwrite the last good checkpoint")
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.latestCheckpointKey, checkpointKey)
+  assert.equal(session?.sandboxId, null)
+  assert.ok((await f.store.listEvents(f.session.id)).some(event => event.kind === "status" &&
+    event.payload.code === "sandbox_restarted"))
+
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("Resume after idle reaping")).status, "completed")
+  assert.match(replacement.turns[0], /The sandbox restarted.*\n\nResume after idle reaping$/)
+  assert.equal((await f.turn("Follow-up")).status, "completed")
+  assert.equal(replacement.turns[1], "Follow-up")
+})
+
+test("detects an in-place restart on a non-durable warm endpoint without a checkpoint", async t => {
+  const f = await incidentFixture(t, false, true)
+  const original = f.healthy("sandbox-1")
+  const restarted = f.healthy("sandbox-1")
+  original.activity.bootId = randomUUID()
+  restarted.activity.bootId = randomUUID()
+  f.pods.set("http://pod-1.test", original)
+  const fetchImpl = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/reset")) return Response.json({ ok: true })
+    const response = await fetchImpl(input, init)
+    if (String(input).endsWith("/turns")) {
+      response.headers.set(RUNNER_BOOT_ID_HEADER, String(f.pods.get("http://pod-1.test")?.activity.bootId))
+    }
+    return response
+  })
+
+  assert.equal((await f.turn("First warm turn")).status, "completed")
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxBootId, original.activity.bootId)
+  f.pods.set("http://pod-1.test", restarted)
+  assert.equal((await f.turn("Turn after warm restart")).status, "completed")
+  assert.match(restarted.turns[0], /The workspace was lost.*\n\nTurn after warm restart$/)
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxBootId, restarted.activity.bootId)
+  assert.equal((await f.turn("Follow-up on warm endpoint")).status, "completed")
+  assert.equal(restarted.turns[1], "Follow-up on warm endpoint")
+})
+
+test("reports an in-place runner restart between the activity probe and turn admission", async t => {
+  const f = await incidentFixture(t)
+  const original = f.healthy("sandbox-1")
+  const restarted = f.healthy("sandbox-1")
+  original.activity.bootId = randomUUID()
+  restarted.activity.bootId = randomUUID()
+  f.pods.set("http://pod-1.test", original)
+  assert.equal((await f.turn("First turn")).status, "completed")
+  const fetchImpl = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "http://pod-1.test/turns" && init?.method === "POST") {
+      assert.equal(new Headers(init.headers).get(RUNNER_TURN_SCOPE_HEADER), original.activity.turnAdmissionScope)
+      f.pods.set("http://pod-1.test", restarted)
+      return Response.json({ code: "STALE_WRITER" }, { status: 409 })
+    }
+    return fetchImpl(input, init)
+  })
+
+  const run = await f.turn("Race the restart")
+  assert.equal(run.status, "failed")
+  assert.match(run.error ?? "", /the workspace was lost/i)
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
+  assert.deepEqual(restarted.turns, [])
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("Retry after the restart race")).status, "completed")
+  assert.match(replacement.turns[0], /The workspace was lost.*\n\nRetry after the restart race$/)
 })
 
 test("replaces a Paused sandbox before admitting a new turn", async t => {
@@ -545,6 +691,35 @@ test("clears a failed submitted binding without allocating or replaying", { skip
   assert.match((await f.store.getRun(run.id))?.error ?? "", /sandbox was reclaimed/i)
   assert.equal((await f.store.getSession(f.session.id))?.sandboxId, null)
   assert.equal(f.allocations(), 0)
+})
+
+test("informs the next durable turn when a restart invalidates a submitted turn", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  assert.ok(f.store instanceof PostgresStore)
+  const binding = { sandboxId: "old-sandbox", writerEpoch: 1 }
+  const restarted = f.healthy(binding.sandboxId)
+  restarted.activity.bootId = randomUUID()
+  f.podBySandbox.set(binding.sandboxId, "http://old-pod.test")
+  f.pods.set("http://old-pod.test", restarted)
+  await f.store.updateSession(f.session.id, {
+    ...binding, sandboxEndpoint: "http://old-pod.test", sandboxBootId: randomUUID(),
+    latestCheckpointKey: "checkpoints/durable/epoch-1.tar.gz",
+  })
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Already submitted" })
+  await f.store.updateRun(run.id, binding)
+  await f.store.markSubmitted(run.id, randomUUID(), false)
+  const signal = new AbortController().signal
+  await f.sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" }, signal)
+  assert.equal((await f.store.getRun(run.id))?.status, "failed")
+  assert.deepEqual(restarted.turns, [])
+  assert.equal(f.allocations(), 0)
+
+  const replacement = f.healthy("sandbox-1")
+  f.pods.set("http://pod-1.test", replacement)
+  const { run: next } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Resume checkpoint" })
+  await f.sessions.recoverTurn({ id: next.id, runId: next.id, sessionId: f.session.id, kind: "turn" }, signal)
+  assert.equal((await f.store.getRun(next.id))?.status, "completed")
+  assert.match(replacement.turns[0], /changes since the last checkpoint were lost.*\n\nResume checkpoint$/)
 })
 
 test("ends durable admission retries after four busy probes, not counting checkpoint waits", { skip: !databaseUrl }, async t => {

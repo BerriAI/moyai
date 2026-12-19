@@ -228,7 +228,8 @@ export interface Store {
   countRunsBySession(sessionIds: string[]): Promise<Record<string, number>>
   latestRunStatuses(sessionIds: string[]): Promise<Map<string, Run["status"]>>
   hasCompletedRun(sessionId: string): Promise<boolean>
-  updateRun(id: string, patch: Partial<Run>): Promise<Run | null>
+  pendingBotChatHandoff(sessionId: string, before: number): Promise<string | undefined>
+  updateRun(id: string, patch: Partial<Omit<Run, "initiatorUserId" | "initiatorSource">>): Promise<Run | null>
 
   clearSlackPreview(sessionId: string, ts: string): Promise<void>
 
@@ -252,7 +253,7 @@ export interface Store {
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
-  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff"): Promise<TranscriptContext>
+  recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
 
   // Approvals
   createApproval(approval: Approval): Promise<Approval>
@@ -285,6 +286,8 @@ export interface Store {
   upsertConnection(conn: Connection): Promise<Connection>
   listConnections(ownerId?: string): Promise<Connection[]>
   deleteConnection(id: string): Promise<boolean>
+  claimWebhookStart(key: string, owner: string): Promise<boolean>
+  releaseWebhookStart(key: string, owner: string): Promise<void>
   recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean>
   hasWebhookDelivery(deliveryId: string): Promise<boolean>
   /** Release a claimed delivery whose processing failed, so the sender's retry is accepted. */
@@ -454,6 +457,18 @@ export class PostgresStore implements Store {
     }
     if (outcome.lastRunAt !== undefined) patch.lastRunAt = new Date(outcome.lastRunAt)
     if (outcome.lastRunSessionId !== undefined) patch.lastRunSessionId = outcome.lastRunSessionId
+    // The lock orders admitted sessions. A slow earlier request can start
+    // after a newer one failed, so keep that failure alongside the live run.
+    if (outcome.lastRunStatus === "running" && outcome.lastRunSessionId && outcome.attempt !== undefined) {
+      await this.db.update(automationsTable).set({
+        ...patch,
+        lastAttempt: sql`greatest(last_attempt, ${outcome.attempt})`,
+        lastStartError: sql`CASE WHEN last_attempt > ${outcome.attempt}
+          THEN coalesce(last_start_error, CASE WHEN last_run_session_id IS NULL AND last_run_status IN ('failed', 'auth_required')
+            THEN last_run_error END) END`,
+      }).where(eq(automationsTable.id, id))
+      return
+    }
     // A completion belongs to its session. A new attempt supersedes only
     // older attempts, even when workers finish in the opposite order.
     if (!outcome.expectedSessionId) {
@@ -677,12 +692,19 @@ export class PostgresStore implements Store {
   }
 
   async abandonedQueuedTaskFollowups() {
-    const rows = await this.db.select({ run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId })
+    const rows = await this.db.select({
+      run: runsTable, userId: sessionsTable.userId, teamId: sessionsTable.teamId,
+      // An interactive wake recorded its grant on its queued message; recovery
+      // must redispatch it with the same access it was admitted with.
+      interactive: sql<boolean>`EXISTS (SELECT 1 FROM session_events e
+        WHERE e.session_id = runs.session_id AND e.run_id = runs.id
+          AND e.kind = 'user_message' AND e.payload->>'interactive' = 'true')`,
+    })
       .from(runsTable).innerJoin(sessionsTable, eq(runsTable.sessionId, sessionsTable.id))
       .where(sql`runs.finished_at IS NULL AND (starts_with(runs.operation_key, ${taskFollowupPrefix}) OR starts_with(runs.operation_key, ${wakePrefix}))
         AND (runs.status = 'queued' OR (runs.status = 'running' AND runs.trace_id IS NULL))
         AND sessions.updated_at < now() - interval '2 minutes'`)
-    return rows.map(({ run, userId, teamId }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: false } }))
+    return rows.map(({ run, userId, teamId, interactive }) => ({ run: mapRun(run), actor: { userId, teamId, interactive: interactive === true } }))
   }
 
   async claimQueuedTaskFollowup(run: Run, traceId: string) {
@@ -1017,7 +1039,7 @@ export class PostgresStore implements Store {
   async listGatewayGrants(prefix: string, suffix = ""): Promise<{ key: string; encrypted: string }[]> {
     const escape = (part: string) => part.replace(/[\\%_]/g, "\\$&")
     const pattern = `${escape(prefix)}%${escape(suffix)}`
-    const result = await this.pool.query("SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE $1", [pattern])
+    const result = await this.db.execute(sql`SELECT user_id, encrypted FROM gateway_grants WHERE user_id LIKE ${pattern}`)
     return result.rows.map(row => ({ key: row.user_id as string, encrypted: row.encrypted as string }))
   }
 
@@ -1350,8 +1372,20 @@ export class PostgresStore implements Store {
     return result.rows.length > 0
   }
 
+  async pendingBotChatHandoff(sessionId: string, before: number) {
+    const result = await this.db.execute<{ source_harness: string | null }>(sql`
+      SELECT payload->>'botChatPreviousHarness' AS source_harness FROM session_events
+      WHERE session_id = ${sessionId}
+        AND (kind = 'assistant_message' OR (seq < ${before} AND kind = 'status' AND payload ? 'botChatPreviousHarness'))
+      ORDER BY seq DESC LIMIT 1
+    `)
+    return result.rows[0]?.source_harness ?? undefined
+  }
+
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const values: Record<string, unknown> = { ...patch }
+    delete values.initiatorUserId
+    delete values.initiatorSource
     if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
     if (patch.startedAt) delete values.startedAt
     const [row] = await this.db
@@ -1380,12 +1414,13 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
+    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-          last_active_at = now(), updated_at = now() ${preview} WHERE id = ${sessionId}
+          ${activity} updated_at = now() ${preview} WHERE id = ${sessionId}
         RETURNING latest_event_seq, user_id
       ),
       inserted AS (
@@ -1511,7 +1546,7 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
-  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff") {
     // Only model history and handoff follow the server-authored context reference.
     // Include the expanded prompt in the budget, without exposing it in copied events.
     const fields = mode === "history" ? ["text"] : transcriptFields
@@ -1523,6 +1558,7 @@ export class PostgresStore implements Store {
           CASE WHEN kind = 'user_message' THEN payload->'steered' END AS steered, jsonb_strip_nulls(jsonb_build_object(
           ${sql.join(fields.map(field => field === "text"
             ? sql`'text', coalesce(context.prompt, payload->>'text')`
+            : field === "sourceRunId" && mode === "in-place-handoff" ? sql`'sourceRunId', event.run_id`
             : sql`${field}::text, payload->>${field}::text`), sql`, `)}
         )) AS fields
         FROM session_events event
@@ -1536,7 +1572,11 @@ export class PostgresStore implements Store {
               OR (s.kind IN ('error', 'status') AND s.payload @> '{"submitted":true}'))))))
           AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
           ${mode === "handoff" ? sql`AND seq < ${before} AND run_id IS NULL
-            AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')` : sql`
+            AND NOT (kind = 'assistant_delta' AND payload @> '{"handoffCompleted":true}')`
+            : mode === "in-place-handoff" ? sql`AND seq < ${before} AND NOT (kind = 'assistant_delta' AND EXISTS (
+              SELECT 1 FROM session_events completed WHERE completed.session_id = event.session_id
+                AND completed.run_id = event.run_id AND completed.kind = 'assistant_message' AND completed.seq < ${before}
+            ))` : sql`
             AND payload->>'text' <> ''
             AND ((run_id IS NULL AND seq < ${before}) OR EXISTS (
               SELECT 1 FROM session_events prompt
@@ -1833,6 +1873,21 @@ export class PostgresStore implements Store {
   async deleteConnection(id: string): Promise<boolean> {
     const res = await this.db.delete(connectionsTable).where(eq(connectionsTable.id, id)).returning()
     return res.length > 0
+  }
+
+  // A separate, expiring claim protects pre-admission work across replicas.
+  // Never hold a database connection while waiting for gateway sign-in.
+  async claimWebhookStart(key: string, owner: string) {
+    const result = await this.db.execute(sql`
+      INSERT INTO webhook_deliveries (delivery_id, provider) VALUES (${key}, ${owner})
+      ON CONFLICT (delivery_id) DO UPDATE SET provider = excluded.provider, received_at = now()
+      WHERE webhook_deliveries.received_at < now() - interval '5 minutes'
+      RETURNING delivery_id`)
+    return result.rows.length > 0
+  }
+
+  async releaseWebhookStart(key: string, owner: string) {
+    await this.db.execute(sql`DELETE FROM webhook_deliveries WHERE delivery_id = ${key} AND provider = ${owner}`)
   }
 
   async recordWebhookDelivery(deliveryId: string, provider: string): Promise<boolean> {
@@ -2208,9 +2263,15 @@ export class MemoryStore implements Store {
     if (outcome.expectedSessionId !== undefined && auto.lastRunSessionId !== outcome.expectedSessionId) return
     if (!outcome.expectedSessionId) {
       const attempt = outcome.attempt ?? ++this.attempt
-      if (attempt <= (this.lastAttempts.get(id) ?? 0)) return
-      this.lastAttempts.set(id, attempt)
-      auto.lastStartError = outcome.lastStartError ?? null
+      if (attempt <= (this.lastAttempts.get(id) ?? 0)) {
+        if (outcome.lastRunStatus !== "running" || !outcome.lastRunSessionId) return
+        if (!auto.lastRunSessionId && (auto.lastRunStatus === "failed" || auto.lastRunStatus === "auth_required")) {
+          auto.lastStartError ??= auto.lastRunError
+        }
+      } else {
+        this.lastAttempts.set(id, attempt)
+        auto.lastStartError = outcome.lastStartError ?? null
+      }
     }
     if (outcome.lastRunAt !== undefined) auto.lastRunAt = outcome.lastRunAt
     if (outcome.lastRunSessionId !== undefined) auto.lastRunSessionId = outcome.lastRunSessionId
@@ -2440,6 +2501,11 @@ export class MemoryStore implements Store {
     }
     return false
   }
+  async pendingBotChatHandoff(sessionId: string, before: number) {
+    const marker = this.events.get(sessionId)?.findLast(event => event.kind === "assistant_message" ||
+      (event.seq < before && event.kind === "status" && typeof event.payload.botChatPreviousHarness === "string"))
+    return typeof marker?.payload.botChatPreviousHarness === "string" ? marker.payload.botChatPreviousHarness : undefined
+  }
   async hasUnfinishedRun(sessionId: string) {
     for (const run of this.runs.values()) {
       if (run.sessionId === sessionId && !run.finishedAt) return true
@@ -2449,7 +2515,7 @@ export class MemoryStore implements Store {
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
     if (!existing) return null
-    const next: Run = { ...existing, ...patch }
+    const next: Run = { ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource }
     this.runs.set(id, next)
     return { ...next }
   }
@@ -2472,8 +2538,9 @@ export class MemoryStore implements Store {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
-    session.lastActiveAt = new Date().toISOString()
-    session.updatedAt = session.lastActiveAt
+    const now = new Date().toISOString()
+    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
       sessionId,
@@ -2481,7 +2548,7 @@ export class MemoryStore implements Store {
       seq: session.latestEventSeq,
       kind,
       payload,
-      createdAt: session.lastActiveAt,
+      createdAt: now,
     }
     const list = this.events.get(sessionId) ?? []
     list.push(evt)
@@ -2553,7 +2620,7 @@ export class MemoryStore implements Store {
     if (typeof event?.payload.text === "string") return { seq: event.seq, text: event.payload.text, source: event.payload.source }
   }
 
-  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff") {
+  async recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff") {
     const events = this.events.get(sessionId) ?? []
     const visible = new Set(kinds)
     const priorRuns = new Set<string>()
@@ -2568,11 +2635,14 @@ export class MemoryStore implements Store {
     const fields = mode === "history" ? ["text"] : transcriptFields
     const result: TranscriptEntry[] = []
     let truncated = false
-    for (let i = (mode === "handoff" ? Math.min(before - 1, events.length) : events.length) - 1; i >= 0; i--) {
+    const completed = mode === "in-place-handoff" ? new Set(events.filter(event =>
+      event.seq < before && event.kind === "assistant_message" && event.runId).map(event => event.runId)) : undefined
+    for (let i = (mode === "history" ? events.length : Math.min(before - 1, events.length)) - 1; i >= 0; i--) {
       const { kind, payload, runId, seq } = events[i]
       if (!visible.has(kind)) continue
       if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
-        : runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)) continue
+        : mode === "handoff" ? runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)
+        : kind === "assistant_delta" && completed?.has(runId)) continue
       if (budget <= 0) { truncated = true; break }
       if (kind === "user_message" && payload.source && typeof payload.contextRunId === "string") {
         const run = this.runs.get(payload.contextRunId)
@@ -2589,6 +2659,7 @@ export class MemoryStore implements Store {
       for (const field of fields) {
         const raw = field === "text" && kind === "user_message" && typeof payload.contextRunId === "string"
           ? this.runs.get(payload.contextRunId)?.prompt ?? payload.text
+          : field === "sourceRunId" && mode === "in-place-handoff" ? runId
           : payload[field]
         if (raw == null) continue
         const value = String(raw)
@@ -2739,6 +2810,15 @@ export class MemoryStore implements Store {
   }
   async deleteConnection(id: string): Promise<boolean> {
     return this.connections.delete(id)
+  }
+  private webhookStarts = new Map<string, string>()
+  async claimWebhookStart(key: string, owner: string) {
+    if (this.webhookStarts.has(key)) return false
+    this.webhookStarts.set(key, owner)
+    return true
+  }
+  async releaseWebhookStart(key: string, owner: string) {
+    if (this.webhookStarts.get(key) === owner) this.webhookStarts.delete(key)
   }
   async recordWebhookDelivery(deliveryId: string): Promise<boolean> {
     if (this.webhooks.has(deliveryId)) return false

@@ -1,5 +1,5 @@
 import type { ServerResponse } from "node:http"
-import type { RunnerStreamEvent } from "@moyai/shared"
+import { redactRunnerEvent, type RunnerStreamEvent } from "@moyai/shared"
 import { StaleWriterError } from "./activity.js"
 
 // Postgres holds committed output. Retain a bounded tail only for the interval
@@ -92,11 +92,7 @@ export class TurnStream {
   }
 
   emit(event: RunnerStreamEvent, secrets: string[]) {
-    const line = JSON.stringify(event, (_key, value) => {
-      if (typeof value !== "string") return value
-      for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]")
-      return value
-    }) + "\n"
+    const line = JSON.stringify(redactRunnerEvent(event, secrets)) + "\n"
     if (event.type === "complete") this.completedLine = line
     if (event.type === "native_session") this.nativeSessionLine = line
     this.lines.push(line)

@@ -11,9 +11,11 @@ export interface TaskRequest {
   parentRunId?: string
   bot?: Bot
   automation?: Automation
+  webhookDelivery?: { key: string; result?: "duplicate" | "skipped" | "started" }
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
+  initiator?: { source: "web"; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
