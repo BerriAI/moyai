@@ -150,6 +150,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   const enabled = "sandboxImagePrepull.enabled=true"
   const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
   const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
+  const images = manifest => [...manifest.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1])
 
   it("does not render a DaemonSet by default", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
@@ -186,6 +187,57 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(rendered, /name: pause\n\s+image: "registry\.example\.test\/moyai\/pause:3\.10\.1"/)
     assert.match(rendered, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
     assert.doesNotMatch(rendered, /registry\.k8s\.io/)
+  })
+
+  it("uses the global mirror for built-in images and unqualified pre-pull extras", () => {
+    const sets = [
+      enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "image.tag=canary", "sandboxImagePrepull.extraImages[0]=runner:previous",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), ["ghcr.io/berriai/moyai:canary"])
+    assert.equal(sandboxImage(deployment), "ghcr.io/berriai/moyai:canary")
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "runner:previous", "ghcr.io/berriai/moyai:canary", "ghcr.io/berriai/moyai:canary", "registry.k8s.io/pause:3.10.1",
+    ])
+
+    const mirror = "registry.example.test/mirror"
+    const mirroredSets = [...sets, `global.imageRegistry=${mirror}`]
+    const mirroredDeployment = renderDeployment(mirroredSets)
+    const runner = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(mirroredDeployment), [runner])
+    assert.equal(sandboxImage(mirroredDeployment), runner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", mirroredSets)), [
+      `${mirror}/runner:previous`, runner, runner, `${mirror}/pause:3.10.1`,
+    ])
+  })
+
+  it("prefixes only unqualified overrides when a global mirror is configured", () => {
+    const mirror = "registry.example.test"
+    const digest = `sha256:${"a".repeat(64)}`
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=custom/server", "image.tag=test",
+      `opensandbox.sandboxImage=runner@${digest}`, "sandboxImagePrepull.pauseImage=custom/pause:test",
+      "sandboxImagePrepull.extraImages[0]=other-registry.example.test/extra:test",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), [`${mirror}/custom/server:test`])
+    assert.equal(sandboxImage(deployment), `${mirror}/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "other-registry.example.test/extra:test", `${mirror}/runner@${digest}`, `${mirror}/custom/pause:test`,
+    ])
+
+    const qualifiedSets = [
+      ...sets, "image.repository=local-registry:5050/server",
+      `opensandbox.sandboxImage=other-registry.example.test/runner@${digest}`,
+      "sandboxImagePrepull.pauseImage=localhost/pause:test",
+    ]
+    const qualifiedDeployment = renderDeployment(qualifiedSets)
+    assert.deepEqual(images(qualifiedDeployment), ["local-registry:5050/server:test"])
+    assert.equal(sandboxImage(qualifiedDeployment), `other-registry.example.test/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", qualifiedSets)), [
+      "other-registry.example.test/extra:test", `other-registry.example.test/runner@${digest}`, "localhost/pause:test",
+    ])
   })
 
   it("defaults placement to the reference sandbox NodePool when enabled bare", () => {

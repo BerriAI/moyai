@@ -16,6 +16,12 @@
         "caSecretKey": { "type": "string", "minLength": 1 }
       }
     },
+    "global": {
+      "type": "object",
+      "properties": {
+        "imageRegistry": { "type": "string" }
+      }
+    },
     "imagePullSecrets": {
       "type": "array",
       "items": {
@@ -41,7 +47,7 @@
     "sandboxImagePrepull": {
       "type": "object",
       "properties": {
-        "pauseImage": { "type": "string", "minLength": 1 }
+        "pauseImage": { "type": "string" }
       }
     },
     "testServices": {

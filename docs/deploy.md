@@ -163,7 +163,7 @@ If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and rela
 
 #### Pull runner images from a private registry
 
-Set `opensandbox.sandboxImage` in the **Moyai** values to the full image reference for your custom runner. Create the registry Secret in the sandbox workload namespace (`opensandbox` by default), even if a Secret with the same name already exists in the Moyai release namespace.
+Set `global.imageRegistry` in the **Moyai** values to use a shared mirror for chart images, including the runner. For a custom runner, set `opensandbox.sandboxImage` to a path relative to that mirror or a full image reference that names its own registry. Create the registry Secret in the sandbox workload namespace (`opensandbox` by default), even if a Secret with the same name already exists in the Moyai release namespace.
 
 For the default OpenSandbox 1.3.1 Helm installation (BatchSandbox), add the same secret names to its workload template. For example, add this to your **OpenSandbox** values:
 

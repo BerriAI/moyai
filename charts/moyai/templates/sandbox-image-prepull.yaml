@@ -71,7 +71,7 @@ spec:
       initContainers:
         {{- range $index, $reference := $prepull.extraImages }}
         - name: extra-image-{{ $index }}
-          image: {{ $reference | quote }}
+          image: {{ include "moyai.imageReference" (dict "root" $ "reference" $reference) | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/true"]
           securityContext:
@@ -191,7 +191,7 @@ spec:
         {{- end }}
       containers:
         - name: pause
-          image: {{ $prepull.pauseImage | quote }}
+          image: {{ include "moyai.imageReference" (dict "root" . "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1") | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
