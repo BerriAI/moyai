@@ -1060,7 +1060,6 @@ export class SlackWorkspace {
     let botUserId = settings.botUserId
     if (managedBotId) {
       if (!verified || (isMention && channelType === "im")) return filter("not_mention_or_dm")
-      if (event.subtype) return filter("unsupported_subtype")
       const app = await this.managed.get(settings.installation, managedBotId)
       if (!app?.botToken || !app.botUserId || app.appId !== payload.api_app_id
         || typeof event.text !== "string" || typeof event.channel !== "string"

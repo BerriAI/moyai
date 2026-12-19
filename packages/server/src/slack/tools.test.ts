@@ -54,6 +54,7 @@ async function fixture(
     loseUpdateResponse: false,
     joined: [] as unknown[],
     managedApproval: false,
+    beforeExport: undefined as (() => Promise<void>) | undefined,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
     channels: new Map<string, Record<string, unknown>>(),
     afterHistory: undefined as (() => void) | undefined,
@@ -152,6 +153,7 @@ async function fixture(
         controls.manifests.push(args.manifest)
         return { ok: true, app_id: "A42", credentials: { signing_secret: "example-bot-signing" } }
       case "apps.manifest.export":
+        await controls.beforeExport?.()
         return { ok: true, manifest: { display_information: { name: "Docs" } } }
       case "apps.manifest.update":
         controls.updatedApps.push(args.app_id)
@@ -2792,10 +2794,12 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   controls.channels.set("C5", { is_ext_shared: true })
   await assert.rejects(managed.join(owner, bot.id, "C4"), /public channel/)
   await assert.rejects(managed.join(owner, bot.id, "C5"), /public channel/)
-  await managed.join(owner, bot.id, "C3")
-  assert.deepEqual(controls.joined, ["C3"])
+  // A channel picker opened before a rename can submit while the install claim is live.
+  controls.beforeExport = () => managed.join(owner, bot.id, "C3")
   controls.managedApproval = true
   await managed.start(owner, bot.id, chat.id, "install", "Docs Helper")
+  controls.beforeExport = undefined
+  assert.deepEqual(controls.joined, ["C3"])
   const status = await managed.status(owner, bot.id)
   assert.equal(status.name, "Docs Helper")
   assert.equal(status.hasJoined, true)
@@ -2877,7 +2881,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   await workspace.messages.link(settings.installation, notices.pop()!.split("`")[1], { id: "teammate", teamId: "team" }, false)
   controls.teammate = true
   controls.stream = [{ type: "message", text: "Answer." }, { type: "complete", text: "Answer." }]
-  async function send(changes: Partial<typeof event> & { thread_ts?: string }) {
+  async function send(changes: Partial<typeof event> & { thread_ts?: string; subtype?: string; files?: { id: string }[] }) {
     await workspace.handleEvent({
       type: "event_callback", team_id: "T1", api_app_id: "A42", event: { ...event, text: "Check docs", ...changes },
     }, settings, bot.id)
@@ -2919,4 +2923,15 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   assert.notEqual(turns[2].sessionId, dm.id)
   assert.equal(turns[2].sessionId, turns[3].sessionId)
   assert.deepEqual(notices, ["Answer.", "Answer.", "Answer."])
+  await send({ ts: "1800.205", subtype: "message_changed" })
+  await send({ ...room, ts: "1800.206", subtype: "message_deleted" })
+  await send({ ts: "1800.207", subtype: "file_share", text: "Check the attachment", files: [{ id: "F1" }] })
+  for (let i = 0; i < 100 && notices.length < 4; i++) await delay(5)
+  await send({ ...room, ts: "1800.208", subtype: "thread_broadcast", text: "Broadcast follow-up" })
+  for (let i = 0; i < 100 && notices.length < 5; i++) await delay(5)
+  assert.equal(turns.length, 6)
+  assert.equal(turns[4].sessionId, dm.id)
+  assert.match(turns[4].prompt, /Check the attachment/)
+  assert.equal(turns[5].sessionId, turns[2].sessionId)
+  assert.match(turns[5].prompt, /Broadcast follow-up/)
 })

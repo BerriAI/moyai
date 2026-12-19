@@ -214,23 +214,31 @@ export class ManagedApps {
     return items.sort((a, b) => a.name.localeCompare(b.name))
   }
 
+  // Sharing and channel joins can change while a worker is waiting for Slack.
+  private updateInstalled(installation: string, botId: string, appId: string, update: (app: ManagedApp) => void) {
+    const key = this.key(installation, botId)
+    return this.store.updateGatewayGrant(key, async raw => {
+      const state = this.box.open<ManagedApp | Installation>(key, raw)
+      const current = state && "claim" in state ? state.app : state
+      if (!current?.botToken || current.appId !== appId) {
+        throw new WorkspaceError("Slack setup changed. Refresh and try again.", 409)
+      }
+      update(current)
+      return this.box.seal(key, state && "claim" in state && state.expires > Date.now() ? state : current)
+    })
+  }
+
   async saveAccess(user: Owner, botId: string, changes: BotSlackAccess) {
     const { installation, app } = await this.installed(user, botId)
-    const key = this.key(installation, botId)
     const access = {
       revision: randomUUID(), audience: changes.audience,
       members: [...new Set(changes.members)], allowedChannels: [...new Set(changes.allowedChannels)],
     }
-    await this.store.updateGatewayGrant(key, async raw => {
-      const state = this.box.open<ManagedApp | Installation>(key, raw)
-      const current = state && "claim" in state ? state.app : state
-      if (!current?.botToken || current.appId !== app.appId
-        || (current.access?.revision ?? null) !== changes.revision) {
+    await this.updateInstalled(installation, botId, app.appId, current => {
+      if ((current.access?.revision ?? null) !== changes.revision) {
         throw new WorkspaceError("Slack settings changed. Refresh and try again.", 409)
       }
-      // Revocation must remain available while Slack is processing an update.
       current.access = access
-      return this.box.seal(key, state && "claim" in state && state.expires > Date.now() ? state : current)
     })
     return access
   }
@@ -250,12 +258,7 @@ export class ManagedApps {
       if (joined?.channel?.id !== channel) throw new WorkspaceError(`Couldn’t join #${room.name ?? channel}. Try an invite in Slack.`)
     }
     if (app.hasJoined) return
-    const key = this.key(installation, botId)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const active = this.box.open<ManagedApp | Installation>(key, raw)
-      if (!active || "claim" in active || active.appId !== app.appId) return raw
-      return this.box.seal(key, { ...active, hasJoined: true })
-    })
+    await this.updateInstalled(installation, botId, app.appId, current => { current.hasJoined = true })
   }
 
   private async context(user: Owner, botId: string, sessionId: string) {
@@ -380,8 +383,11 @@ export class ManagedApps {
       if (current?.claim !== pending.claim) {
         throw new WorkspaceError("Slack setup changed. Try again.")
       }
-      // An owner can change sharing while this worker waits for Slack.
-      if (pending.app && current.app?.access) pending.app.access = current.app.access
+      // Preserve owner edits and completed joins made under this claim.
+      if (pending.app && current.app) {
+        if (current.app.access) pending.app.access = current.app.access
+        if (current.app.hasJoined) pending.app.hasJoined = true
+      }
       if (!done) return this.box.seal(key, pending)
       return pending.app ? this.box.seal(key, pending.app) : null
     })
