@@ -302,12 +302,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.githubWebhooks, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
-  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
-    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
   })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.

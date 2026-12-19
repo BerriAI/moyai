@@ -9,7 +9,7 @@ import { MemoryStore } from "../db/store.js"
 import { GatewaySpendClient, type GatewaySpendFetcher } from "../gateway/spend.js"
 import { UsageAnalyticsService } from "./usage.js"
 import { registerAnalyticsRoutes } from "../routes/analytics.js"
-import { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
+import { GitHubWebhookHandler } from "../runtime/github-webhooks.js"
 
 const NOW = new Date("2026-04-15T12:00:00.000Z")
 
@@ -115,18 +115,15 @@ async function seedAnalyticsFixture() {
   const sha = "a".repeat(40)
   await store.upsertSessionPullRequest({
     repository: "BerriAI/moyai", prNumber: 101, sessionId: "sess-1", branch: "feat/webhook", headSha: sha,
-    greptileCleanSha: sha, bugbotCleanSha: sha, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
-    pendingPrompt: null, pendingOperationKey: null, status: "merged",
+    status: "merged",
   })
   await store.upsertSessionPullRequest({
     repository: "BerriAI/moyai", prNumber: 102, sessionId: "sess-1", branch: "feat/webhook-tests", headSha: sha,
-    greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
-    pendingPrompt: null, pendingOperationKey: null, status: "open",
+    status: "open",
   })
   await store.upsertSessionPullRequest({
     repository: "BerriAI/moyai", prNumber: 103, sessionId: "sess-2", branch: "chore/deps", headSha: sha,
-    greptileCleanSha: sha, bugbotCleanSha: sha, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
-    pendingPrompt: null, pendingOperationKey: null, status: "merged",
+    status: "merged",
   })
 
   return store
@@ -485,7 +482,7 @@ describe("GET /api/analytics/usage route", () => {
   })
 })
 
-describe("PullRequestReviewLoop merged PR status", () => {
+describe("GitHubWebhookHandler merged PR status", () => {
   it("records merged status when a pull_request closed webhook has merged=true", async () => {
     const store = new MemoryStore()
     const sha = "a".repeat(40)
@@ -494,22 +491,15 @@ describe("PullRequestReviewLoop merged PR status", () => {
     }))
     await store.upsertSessionPullRequest({
       repository: "Example/project", prNumber: 42, sessionId: "sess-merge", branch: "feat/x", headSha: sha,
-      greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: sha, bugbotTriggeredSha: sha,
-      pendingPrompt: null, pendingOperationKey: null, status: "open",
+      status: "open",
     })
-    const loop = new PullRequestReviewLoop(
-      store,
-      {
-        appSlug: async () => "moyai",
-        isRegisteredGitHubLogin: async () => true,
-        sessionPullRequestDetails: async () => ({ state: "closed", mergeable: null, mergeableState: "clean", headSha: sha }),
-        commentOnSessionPullRequest: async () => {},
-        latestSessionPullRequestTrigger: async () => 0,
-      },
-      { startTurn: async () => {} },
-    )
+    const webhooks = new GitHubWebhookHandler(store, {
+      appSlug: async () => "moyai",
+      isRegisteredGitHubLogin: async () => true,
+      sessionPullRequestDetails: async () => assert.fail("A merge needs no GitHub lookup"),
+    })
 
-    const mergedResult = await loop.handleWebhook("pull_request", {
+    const mergedResult = await webhooks.handleWebhook("pull_request", {
       action: "closed",
       repository: { full_name: "Example/project" },
       pull_request: { number: 42, head: { sha }, merged: true },

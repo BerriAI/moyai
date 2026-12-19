@@ -152,8 +152,7 @@ for (const backend of ["memory", "postgres"]) {
 
     await store.upsertSessionPullRequest({
       sessionId: explicit.id, repository, prNumber: 1, branch: "project-setup", headSha: "head",
-      status: "clean", greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null,
-      bugbotTriggeredSha: null, pendingPrompt: null, pendingOperationKey: null,
+      status: "open",
     })
     const pullRequests = (await list()).sessions.find((session: { id: string }) => session.id === explicit.id).pullRequests
     assert.deepEqual(pullRequests, [{ repository, prNumber: 1, branch: "project-setup", status: "open" }])
