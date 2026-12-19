@@ -15,7 +15,7 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
   const [description, setDescription] = React.useState(server?.description ?? "")
   const [transport, setTransport] = React.useState(server?.transport === "sse" ? "sse" : "http")
   const [auth, setAuth] = React.useState("none")
-  const { busy, error, run } = useGatewayTask()
+  const { busy, error, run, clearError } = useGatewayTask()
   const submit = () => run(async () => {
     const operation = mcpOperation.safeParse(server ? {
       action: "update", server_id: server.id, changes: {
@@ -33,7 +33,7 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
     onOpenChange={open => { if (!open && !busy) close() }}
     footer={<><Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
       <Button type="submit" form="connector-editor" disabled={busy}>{busy ? "Saving…" : server ? "Save changes" : request ? "Submit request" : "Add connector"}</Button></>}>
-    <form id="connector-editor" className="gateway-form" onSubmit={e => { e.preventDefault(); void submit() }}>
+    <form id="connector-editor" className="gateway-form" onChange={clearError} onSubmit={e => { e.preventDefault(); void submit() }}>
       {!server && <Field label="Name" hint="Use a short tool prefix without spaces."><input required pattern="[a-zA-Z0-9_.\-]+" maxLength={128} value={name} onChange={e => setName(e.target.value)} placeholder="Calendar" /></Field>}
       <Field label={server ? "Replace endpoint (optional)" : "MCP endpoint"} hint={server ? "Leave blank to keep the current endpoint." : "Use the running server’s HTTPS address."}>
         <input required={!server} type="url" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.org/mcp" />
