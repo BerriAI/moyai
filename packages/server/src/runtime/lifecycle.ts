@@ -67,6 +67,7 @@ import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-acces
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
+import { assertAgentAllowed } from "../project-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
@@ -803,6 +804,10 @@ export class SessionOrchestrator {
       async (span) => {
         const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
         let session = this.newSession({ ...resolved, teamId: account ? account.user.teamId : params.teamId })
+        await assertAgentAllowed(this.store, {
+          harnessId: session.harnessId, blueprintId: session.blueprintId,
+          teamId: session.teamId, projectId: session.folderId,
+        })
         if (!conversation) {
           span.setAttribute("moyai.session_id", session.id)
           if (session.isBotChat && session.botId) {
@@ -3008,6 +3013,10 @@ export class SessionOrchestrator {
       modelId: params.modelId ?? source.modelId,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
+    })
+    await assertAgentAllowed(this.store, {
+      harnessId: linked.harnessId, blueprintId: linked.blueprintId,
+      teamId: linked.teamId, projectId: linked.folderId,
     })
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
