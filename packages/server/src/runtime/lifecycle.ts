@@ -11,6 +11,7 @@ import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
+  hasVisibleText,
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
@@ -120,7 +121,11 @@ interface TurnInput {
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
 type RunFinalization = [
   run: Run, status: "completed" | "interrupted" | "failed", text: string,
-  options?: { preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[] },
+  options?: {
+    preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
+    /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
+    blankFinal?: boolean
+  },
 ]
 
 interface Recovery {
@@ -1993,7 +1998,7 @@ export class SessionOrchestrator {
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
-    preserveSessionStatus, usage, submitted, segments,
+    preserveSessionStatus, usage, submitted, segments, blankFinal,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
@@ -2001,6 +2006,7 @@ export class SessionOrchestrator {
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
+        ...(blankFinal ? { blankFinal } : {}),
       })
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
@@ -2087,7 +2093,8 @@ export class SessionOrchestrator {
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
-        status: "completed" | "interrupted" | "failed", text: string, completion?: { usage?: Record<string, number>; segments?: string[] },
+        status: "completed" | "interrupted" | "failed", text: string,
+        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
@@ -2399,16 +2406,20 @@ export class SessionOrchestrator {
                 // A normal terminal result also covers runners that fell back to a fresh adapter.
                 cancelPreparedMcp = undefined
                 let { text, segments } = event
+                // Legacy runners omit blankFinal. A replay after a saved cursor can
+                // start with just the trailing whitespace of a visible answer.
+                const partialReplay = recovery?.submitted && recovery.cursor > 0
+                const blankFinal = event.blankFinal ?? (!partialReplay && Boolean(currentSegment) && !hasVisibleText(currentSegment))
                 if (!segments?.length) {
-                  const hasFinalSegment = Boolean(currentSegment.trim())
+                  const hasFinalSegment = hasVisibleText(currentSegment)
                   if (currentSegment) streamedSegments.push(currentSegment)
                   if (!text || (streamedSegments.length > 1 && text === redactTokens(streamedSegments.join(""), ...secrets))) {
-                    const filtered = streamedSegments.filter(segment => segment.trim()).map(segment => redactTokens(segment, ...secrets))
+                    const filtered = streamedSegments.filter(segment => hasVisibleText(segment)).map(segment => redactTokens(segment, ...secrets))
                     if (hasFinalSegment && filtered.length > 1) segments = filtered
                     text = joinTextSegments(filtered)
                   }
                 }
-                await finish("completed", text, { usage: event.usage, segments })
+                await finish("completed", text, { usage: event.usage, segments, blankFinal })
                 return
               }
               if (event.type === "interrupted") {

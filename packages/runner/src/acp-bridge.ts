@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -1560,7 +1560,7 @@ export class AcpBridge {
           let currentSegment = ""
           let messageId: string | undefined
           const finishSegment = () => {
-            if (currentSegment.trim()) {
+            if (hasVisibleText(currentSegment)) {
               segments.push(currentSegment)
               if (req.streamMessages) emit({ type: "message", text: currentSegment })
             }
@@ -2181,10 +2181,15 @@ export class AcpBridge {
                 ? { thoughtTokens } : undefined
               flushThought(true)
               flushUnfinishedTools()
-              const hasFinalSegment = Boolean(currentSegment.trim())
+              const hasFinalSegment = hasVisibleText(currentSegment)
+              const blankFinal = Boolean(currentSegment) && !hasFinalSegment
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
-              emit({ type: "complete", text, ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}), usage })
+              emit({
+                type: "complete", text,
+                ...((hasFinalSegment || isCodex) && segments.length > 1 ? { segments } : {}),
+                blankFinal, usage,
+              })
               return true
             } catch (error) {
               flushThought(true)
@@ -2366,7 +2371,7 @@ export class AcpBridge {
       reader.releaseLock()
     }
 
-    emit({ type: "complete", text: fullText })
+    emit({ type: "complete", text: fullText, blankFinal: Boolean(fullText) && !hasVisibleText(fullText) })
   }
 }
 
