@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { SkillName, mentionText, type Mention, type Skill, type SkillDetail, type SkillPage, type SkillRef } from "@moyai/shared"
-import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { AccountError } from "../auth/accounts.js"
+import { SkillName, mentionText, skillNameFromTitle, type Mention, type Skill, type SkillDetail, type SkillDraft, type SkillPage, type SkillPublication, type SkillRef } from "@moyai/shared"
+import { buildSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
 import { SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
@@ -121,6 +121,37 @@ export class SkillsHub {
     await this.verify(auth, ref)
     if (ref.digest && digest(zip) !== ref.digest) throw changed()
     return zip
+  }
+
+  async publish(userId: string, draft: SkillDraft): Promise<SkillPublication> {
+    if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
+    const auth = await this.auth(userId)
+    const name = SkillName.parse(skillNameFromTitle(draft.title))
+    const description = (draft.description || draft.title).replace(/\s+/g, " ").trim()
+    const instructions = `---\nname: ${name}\ndescription: ${description}\n---\n\n${draft.markdown.trim()}\n`
+    const body = new FormData()
+    body.set("metadata", JSON.stringify({ name, description }))
+    body.set("file", new Blob([new Uint8Array(buildSkillArchive({ "SKILL.md": instructions }))], { type: "application/zip" }), `${name}.zip`)
+    let response: Response
+    try {
+      response = await this.login.request(auth.userId, `${root}/upload`, {
+        method: "POST", body, headers: injectTraceHeaders(), signal: AbortSignal.timeout(30_000),
+      }, auth.revision)
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
+      throw new HubError(502, "Couldn’t reach LiteLLM to save this skill. Try again.")
+    }
+    if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new HubError(403, "Your LiteLLM account can’t publish skills.") }
+    if (response.status === 404) { await response.body?.cancel(); throw new HubError(404, "Skills Hub is unavailable on this gateway.") }
+    if (response.status === 429) { await response.body?.cancel(); throw new HubError(429, "Skills Hub is busy. Try again in a moment.") }
+    const payload: unknown = await response.json().catch(() => null)
+    if (!response.ok) {
+      const detail = payload && typeof payload === "object" && "detail" in payload ? (payload as { detail: unknown }).detail : null
+      throw new HubError(response.status >= 500 ? 502 : 422, typeof detail === "string" ? detail : "LiteLLM rejected this skill. Try again.")
+    }
+    const skill = metadata.safeParse(payload)
+    // Admins publish straight to the registry; other accounts get a pending submission.
+    return skill.success ? { skill: skill.data, pending: false } : { skill: null, pending: true }
   }
 
   async inspect(userId: string, name: string): Promise<SkillDetail> {

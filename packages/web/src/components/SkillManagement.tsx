@@ -26,21 +26,22 @@ async function readZip(file?: File) {
 }
 
 export function SkillEditor({ detail, actions, close, done }: Props & { detail?: SkillDetail }) {
-  const [mode, setMode] = React.useState(detail && detail.files.length > 1 ? "Upload ZIP" : "Write")
+  const [mode, setMode] = React.useState(!detail || detail.files.length > 1 ? "Upload ZIP" : "Write")
   const [markdown, setMarkdown] = React.useState(detail?.instructions ?? "---\nname: \ndescription: \n---\n\n")
   const [url, setUrl] = React.useState("")
   const [path, setPath] = React.useState("")
   const [file, setFile] = React.useState<File>()
   const [version, setVersion] = React.useState("")
   const { busy, error, run } = useGatewayTask()
-  const modes = detail ? detail.files.length > 1 ? ["Upload ZIP"] : ["Write", "Upload ZIP"] : ["Write", "Upload ZIP", "Import"]
+  const modes = detail ? detail.files.length > 1 ? ["Upload ZIP"] : ["Write", "Upload ZIP"] : ["Upload ZIP", "Paste Markdown", "Repository"]
+  const writing = mode === "Write" || mode === "Paste Markdown"
   const submit = () => run(async () => {
     const next = version.trim() || undefined
     let operation: SkillOperation
-    if (mode === "Import") {
+    if (mode === "Repository") {
       operation = { action: "import", source: { url: url.trim(), path: path.trim() || undefined }, version: next }
     } else {
-      const archive = mode === "Write" ? { markdown } : { zip_base64: await readZip(file) }
+      const archive = writing ? { markdown } : { zip_base64: await readZip(file) }
       if (detail) {
         if (!detail.skill.updatedAt) throw new Error("Missing revision. Refresh the skill before editing.")
         operation = { action: "replace_archive", name: detail.skill.name, expected_updated_at: detail.skill.updatedAt, archive, version: next }
@@ -50,16 +51,16 @@ export function SkillEditor({ detail, actions, close, done }: Props & { detail?:
     done(result.status === "pending_review" ? "Submitted for review. Track it in Submissions." : "Skill saved.")
   })
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
-    title={detail ? "Edit " + detail.skill.name : "Add skill"} wide={mode === "Write"}
+    title={detail ? "Edit " + detail.skill.name : "Import skill"} wide={writing}
     footer={<><Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
       <Button form="skill-editor" type="submit" disabled={busy}>{busy ? "Saving…" : actions.includes("approve")
-        ? detail ? "Save changes" : "Add skill" : "Submit for review"}</Button></>}>
+        ? detail ? "Save changes" : "Import skill" : "Submit for review"}</Button></>}>
     <form className="gateway-form" id="skill-editor" onSubmit={e => { e.preventDefault(); void submit() }}>
       {modes.length > 1 && <div className="management-filters">{modes.map(item =>
         <button type="button" key={item} aria-pressed={item === mode} onClick={() => { if (item !== mode) setFile(undefined); setMode(item) }}>{item}</button>)}</div>}
-      {mode === "Write" ? <Field label="SKILL.md" hint="Include a lowercase name, description and instructions.">
+      {writing ? <Field label="SKILL.md" hint="Include a lowercase name, description and instructions.">
         <textarea rows={12} required spellCheck={false} value={markdown} onChange={e => setMarkdown(e.target.value)} />
-      </Field> : mode === "Import" ? <>
+      </Field> : mode === "Repository" ? <>
         <Field label="Repository URL"><input type="url" required value={url} onChange={e => setUrl(e.target.value)} /></Field>
         <Field label="Skill directory (optional)"><input value={path} placeholder="skills/my-skill" onChange={e => setPath(e.target.value)} /></Field>
       </> : <Field label="Skill ZIP" hint="Include SKILL.md and all supporting files. Up to 10 MB.">

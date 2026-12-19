@@ -24,6 +24,12 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("references chart-wide registry pull secrets in the server pod spec only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /imagePullSecrets:/)
+  const deployment = renderDeployment(["imagePullSecrets[0].name=regcred", "imagePullSecrets[1].name=other-regcred"])
+  assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
@@ -144,6 +150,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
   const enabled = "sandboxImagePrepull.enabled=true"
   const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
   const initImage = daemonSet => daemonSet.match(/initContainers:\n\s+- name: sandbox-image\n\s+image: "([^"]+)"/)?.[1]
+  const images = manifest => [...manifest.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1])
 
   it("does not render a DaemonSet by default", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: DaemonSet/)
@@ -166,7 +173,93 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
     assert.match(after, /kind: DaemonSet/)
     assert.match(after, /imagePullPolicy: IfNotPresent/)
-    assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
+    assert.match(after, /name: pause\n\s+image: "registry\.k8s\.io\/pause:3\.10\.1"/)
+  })
+
+  it("pulls the pre-pull pause container from an explicit registry mirror", () => {
+    const mirror = "registry.example.test/moyai/pause:3.10.1"
+    const runner = "registry.example.test/moyai/runner:canary"
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, `sandboxImagePrepull.pauseImage=${mirror}`, `opensandbox.sandboxImage=${runner}`,
+      "imagePullSecrets[0].name=regcred",
+    ])
+    assert.equal(initImage(rendered), runner)
+    assert.match(rendered, /name: pause\n\s+image: "registry\.example\.test\/moyai\/pause:3\.10\.1"/)
+    assert.match(rendered, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    assert.doesNotMatch(rendered, /registry\.k8s\.io/)
+  })
+
+  it("uses the global mirror for built-in images and unqualified pre-pull extras", () => {
+    const sets = [
+      enabled, "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      "image.tag=canary", "sandboxImagePrepull.extraImages[0]=runner:previous",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), ["ghcr.io/berriai/moyai:canary"])
+    assert.equal(sandboxImage(deployment), "ghcr.io/berriai/moyai:canary")
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "runner:previous", "ghcr.io/berriai/moyai:canary", "ghcr.io/berriai/moyai:canary", "registry.k8s.io/pause:3.10.1",
+    ])
+
+    const mirror = "registry.example.test/mirror"
+    const mirroredSets = [...sets, `global.imageRegistry=${mirror}`]
+    const mirroredDeployment = renderDeployment(mirroredSets)
+    const runner = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(mirroredDeployment), [runner])
+    assert.equal(sandboxImage(mirroredDeployment), runner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", mirroredSets)), [
+      `${mirror}/runner:previous`, runner, runner, `${mirror}/pause:3.10.1`,
+    ])
+  })
+
+  it("prefixes only unqualified overrides when a global mirror is configured", () => {
+    const mirror = "registry.example.test"
+    const digest = `sha256:${"a".repeat(64)}`
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=custom/server", "image.tag=test",
+      `opensandbox.sandboxImage=runner@${digest}`, "sandboxImagePrepull.pauseImage=custom/pause:test",
+      "sandboxImagePrepull.extraImages[0]=other-registry.example.test/extra:test",
+    ]
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), [`${mirror}/custom/server:test`])
+    assert.equal(sandboxImage(deployment), `${mirror}/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
+      "other-registry.example.test/extra:test", `${mirror}/runner@${digest}`, `${mirror}/custom/pause:test`,
+    ])
+
+    const qualifiedSets = [
+      ...sets, "image.repository=local-registry:5050/server",
+      `opensandbox.sandboxImage=other-registry.example.test/runner@${digest}`,
+      "sandboxImagePrepull.pauseImage=localhost/pause:test",
+    ]
+    const qualifiedDeployment = renderDeployment(qualifiedSets)
+    assert.deepEqual(images(qualifiedDeployment), ["local-registry:5050/server:test"])
+    assert.equal(sandboxImage(qualifiedDeployment), `other-registry.example.test/runner@${digest}`)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", qualifiedSets)), [
+      "other-registry.example.test/extra:test", `other-registry.example.test/runner@${digest}`, "localhost/pause:test",
+    ])
+  })
+
+  it("mirrors legacy chart defaults carried forward by an upgrade", () => {
+    const mirror = "registry.example.test"
+    const sets = [
+      enabled, `global.imageRegistry=${mirror}`, "image.repository=ghcr.io/berriai/moyai", "image.tag=canary",
+      "sandboxImagePrepull.pauseImage=registry.k8s.io/pause:3.10.1",
+    ]
+    const deployment = renderTemplate("deployment", sets, ["--is-upgrade"])
+    const server = `${mirror}/berriai/moyai:canary`
+    assert.deepEqual(images(deployment), [server])
+    assert.equal(sandboxImage(deployment), server)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets, ["--is-upgrade"])), [
+      server, `${mirror}/pause:3.10.1`,
+    ])
+
+    const withLegacyRunner = [...sets, "opensandbox.sandboxImage=ghcr.io/berriai/moyai-runner:2.0.0"]
+    const legacyRunner = `${mirror}/berriai/moyai-runner:2.0.0`
+    assert.equal(sandboxImage(renderTemplate("deployment", withLegacyRunner, ["--is-upgrade"])), legacyRunner)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", withLegacyRunner, ["--is-upgrade"])), [
+      legacyRunner, `${mirror}/pause:3.10.1`,
+    ])
   })
 
   it("defaults placement to the reference sandbox NodePool when enabled bare", () => {
@@ -221,6 +314,15 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(renderTemplate("sandbox-image-prepull", [enabled]), /imagePullSecrets:/)
     const daemonSet = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials"])
     assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
+  })
+
+  it("inherits the chart-wide registry pull secrets unless the DaemonSet overrides them", () => {
+    const sets = [enabled, "imagePullSecrets[0].name=regcred"]
+    const inherited = renderTemplate("sandbox-image-prepull", sets)
+    assert.match(inherited, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    const overridden = renderTemplate("sandbox-image-prepull", [...sets, "sandboxImagePrepull.imagePullSecrets[0].name=runner-regcred"])
+    assert.match(overridden, /^ {6}imagePullSecrets:\n {8}- name: runner-regcred$/m)
+    assert.doesNotMatch(overridden, /- name: regcred\b/)
   })
 
   it("renders no node credentials or taint helper without a startup taint key", () => {
