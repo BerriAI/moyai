@@ -6,7 +6,7 @@ import { trace } from "@opentelemetry/api"
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
-import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
+import { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type GrantStatus, type LoginRef, type ParkReason,
@@ -25,18 +25,6 @@ const JWKS_TTL_MS = 300_000
 const JWKS_MIN_REFRESH_MS = 10_000
 const modelRequestPaths = new Set(["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"])
 const geminiModelRequestPath = /^\/v1beta\/models\/[^/:?#]+:streamGenerateContent$/
-
-async function gatewayMcpBearerExpired(response: Response): Promise<boolean> {
-  if (response.status !== 401 || response.headers.has("www-authenticate")) return false
-  const body = await readGatewayErrorText(response.clone().body)
-  try {
-    const error = JSON.parse(body) as { detail?: unknown; error?: { type?: unknown; message?: unknown } } | null
-    return error?.detail === "Token Expired" ||
-      (error?.error?.type === "expired_key" && error.error.message === "Token Expired")
-  } catch {
-    return false
-  }
-}
 
 const random = () => randomBytes(32).toString("base64url")
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url")
@@ -862,7 +850,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
 
     const mcp = path === "/mcp"
     if (mcp) {
-      if (!(await gatewayMcpBearerExpired(response))) return response
+      if (await gatewayBearerExpiry(response) !== "oidc") return response
     } else {
       if (!grant.tokens.refreshToken || !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
       const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
@@ -875,7 +863,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const renewed = await this.grant(userId, grant.revision, undefined, grant.tokens.bearerToken)
     if (!renewed.tokens) throw new SignInRequired("Sign in with your organization identity provider again.")
     const retried = await send(renewed.tokens.bearerToken)
-    if (mcp && await gatewayMcpBearerExpired(retried)) {
+    if (mcp && await gatewayBearerExpiry(retried) === "oidc") {
       void retried.body?.cancel().catch(() => {})
       throw new SignInRequired()
     }

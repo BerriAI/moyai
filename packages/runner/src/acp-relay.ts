@@ -3,7 +3,7 @@ import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type ModelPolicy } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
@@ -31,7 +31,7 @@ type ActiveTurn = {
   traceHeaders: Record<string, string>
   onActivity?: () => void
   discoveryOnly?: boolean
-  expiredMcp?: Set<string>
+  blockedMcp?: Map<string, GatewayMcpAuthFailure>
   lastGatewayError?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
 }
@@ -88,23 +88,27 @@ const forwardHeaders = [
 const responseHeaders = ["content-type", "retry-after", "allow"] as const
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayMcpPath = "/api/internal/gateway/mcp"
-class McpAuthExpired extends Error {}
-
-function isMcpAuthExpired(endpoint: Endpoint, response: Response) {
-  return endpoint.url.endsWith(gatewayMcpPath) && response.status === 401 &&
-    response.headers.get(GATEWAY_MCP_ERROR_HEADER) === GATEWAY_MCP_AUTH_EXPIRED.code
+class McpAuthRejected extends Error {
+  constructor(readonly failure: GatewayMcpAuthFailure) { super(failure.error) }
 }
 
-function sendMcpAuthExpired(reply: ServerResponse, method?: string, id?: unknown) {
+function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthFailure | undefined {
+  if (!endpoint.url.endsWith(gatewayMcpPath) || response.status !== 401) return
+  const code = response.headers.get(GATEWAY_MCP_ERROR_HEADER)
+  if (code === GATEWAY_MCP_AUTH_EXPIRED.code) return GATEWAY_MCP_AUTH_EXPIRED
+  if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
+}
+
+function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown) {
   const headers = { "content-type": "application/json", "cache-control": "no-store" }
   if (method === "tools/call" && (typeof id === "number" || typeof id === "string")) {
     // A tool failure is a result for the agent, not a broken MCP transport.
     reply.writeHead(200, headers).end(JSON.stringify({
-      jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: GATEWAY_MCP_AUTH_EXPIRED.error }] },
+      jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: failure.error }] },
     }))
   } else {
-    reply.writeHead(401, { ...headers, [GATEWAY_MCP_ERROR_HEADER]: GATEWAY_MCP_AUTH_EXPIRED.code })
-      .end(JSON.stringify(GATEWAY_MCP_AUTH_EXPIRED))
+    reply.writeHead(401, { ...headers, [GATEWAY_MCP_ERROR_HEADER]: failure.code })
+      .end(JSON.stringify(failure))
   }
 }
 
@@ -233,7 +237,8 @@ export class AcpRelaySession {
       method: "POST", headers: handshakeHeaders, body: route.initialize, signal, redirect: "error",
     })
     await response.body?.cancel()
-    if (isMcpAuthExpired(endpoint, response)) throw new McpAuthExpired()
+    const failure = mcpAuthFailure(endpoint, response)
+    if (failure) throw new McpAuthRejected(failure)
     if (!response.ok) throw new Error("MCP upstream refused session initialization")
     const id = response.headers.get("mcp-session-id") ?? undefined
     if (id && route.initialized) {
@@ -243,7 +248,8 @@ export class AcpRelaySession {
         body: route.initialized, signal, redirect: "error",
       })
       await notify.body?.cancel()
-      if (isMcpAuthExpired(endpoint, notify)) throw new McpAuthExpired()
+      const failure = mcpAuthFailure(endpoint, notify)
+      if (failure) throw new McpAuthRejected(failure)
       if (!notify.ok) throw new Error("MCP upstream refused session notification")
     }
     return id
@@ -310,9 +316,9 @@ export class AcpRelaySession {
     let route: Route | undefined
     let rpc: string | undefined
     let rpcId: unknown
-    const expireMcp = () => {
-      (turn.expiredMcp ??= new Set()).add(name)
-      sendMcpAuthExpired(reply, rpc, rpcId)
+    const blockMcp = (failure: GatewayMcpAuthFailure) => {
+      (turn.blockedMcp ??= new Map()).set(name, failure)
+      sendMcpAuthFailure(reply, failure, rpc, rpcId)
     }
     if (name) {
       route = this.routes.get(name) ?? {}
@@ -334,8 +340,9 @@ export class AcpRelaySession {
         reply.writeHead(403).end()
         return
       }
-      if (turn.expiredMcp?.has(name)) {
-        sendMcpAuthExpired(reply, rpc, rpcId)
+      const blocked = turn.blockedMcp?.get(name)
+      if (blocked) {
+        sendMcpAuthFailure(reply, blocked, rpc, rpcId)
         return
       }
       if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
@@ -351,8 +358,8 @@ export class AcpRelaySession {
         }
         let id: string | undefined
         try { id = await session } catch (err) {
-          if (!(err instanceof McpAuthExpired)) throw err
-          expireMcp()
+          if (!(err instanceof McpAuthRejected)) throw err
+          blockMcp(err.failure)
           return
         }
         if (!id && method !== "POST") {
@@ -386,9 +393,10 @@ export class AcpRelaySession {
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
-    if (name && isMcpAuthExpired(endpoint, response)) {
+    const failure = name ? mcpAuthFailure(endpoint, response) : undefined
+    if (failure) {
       await response.body?.cancel()
-      expireMcp()
+      blockMcp(failure)
       return
     }
     if (route && response.ok) {

@@ -178,9 +178,12 @@ it("reconnects a stateful MCP stream when GET is the first request of a new turn
   ])
 })
 
-for (const reconnect of [false, true]) {
-  it(`returns terminal gateway MCP auth as a tool error (${reconnect ? "reconnect" : "direct"})`, async t => {
-    const message = "LiteLLM MCP authentication expired. Sign in again before retrying."
+for (const [reconnect, code, message] of [
+  [false, "auth_expired", "LiteLLM MCP authentication expired. Sign in again before retrying."],
+  [true, "auth_expired", "LiteLLM MCP authentication expired. Sign in again before retrying."],
+  [true, "credential_rejected", "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying."],
+] as const) {
+  it(`returns terminal gateway MCP auth as a tool error (${reconnect ? "reconnect" : "direct"}, ${code})`, async t => {
     let expired = false
     let rejected = 0
     const upstream = createServer(async (request, reply) => {
@@ -190,8 +193,8 @@ for (const reconnect of [false, true]) {
       const { method } = JSON.parse(Buffer.concat(chunks).toString())
       if (expired) {
         rejected++
-        reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": "auth_expired" })
-          .end(JSON.stringify({ error: message, code: "auth_expired", retryable: false }))
+        reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": code })
+          .end(JSON.stringify({ error: message, code, retryable: false }))
       } else {
         assert.equal(method, "initialize")
         reply.writeHead(200, { "mcp-session-id": "gateway-session" }).end("{}")

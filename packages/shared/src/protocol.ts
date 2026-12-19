@@ -19,6 +19,11 @@ export const GATEWAY_MCP_AUTH_EXPIRED = {
   error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
   code: "auth_expired", retryable: false,
 } as const
+export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
+  error: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+  code: "credential_rejected", retryable: false,
+} as const
+export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
 // The script relay exposes only inference, never the gateway's administration API.
 export const SCRIPT_GATEWAY_PATHS = [
   "models", "chat/completions", "responses", "messages", "embeddings",
