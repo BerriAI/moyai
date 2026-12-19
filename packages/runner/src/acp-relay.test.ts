@@ -195,6 +195,8 @@ for (const [reconnect, code, message] of [
         rejected++
         reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": code })
           .end(JSON.stringify({ error: message, code, retryable: false }))
+      } else if (method === "tools/call") {
+        reply.writeHead(404).end("private gateway detail")
       } else {
         assert.equal(method, "initialize")
         reply.writeHead(200, { "mcp-session-id": "gateway-session" }).end("{}")
@@ -211,15 +213,22 @@ for (const [reconnect, code, message] of [
     const [local] = session.localMcp(servers)
     assert.ok("url" in local)
     const signal = AbortSignal.timeout(3000)
-    const post = (method: string, id: number, sessionId?: string) => fetch(local.url, {
+    const post = (method: string, id: number, sessionId?: string, tool?: string) => fetch(local.url, {
       method: "POST", headers: { "content-type": "application/json", ...(sessionId && { "mcp-session-id": sessionId }) },
-      body: JSON.stringify({ jsonrpc: "2.0", method, id }), signal,
+      body: JSON.stringify({ jsonrpc: "2.0", method, id, ...(tool && { params: { name: tool } }) }), signal,
     })
     session.begin(undefined, servers, {}, signal)
     const initialized = await post("initialize", 0)
     const sessionId = initialized.headers.get("mcp-session-id")
     assert.ok(sessionId)
     await initialized.text()
+    const missing = await post("tools/call", 99, sessionId, "litellm_share_artifact")
+    assert.equal(missing.status, 200)
+    assert.deepEqual(await missing.json(), { jsonrpc: "2.0", id: 99,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.not_found_or_inaccessible\nLiteLLM could not complete this MCP request (HTTP 404).",
+      }] },
+    })
     if (reconnect) {
       await session.end()
       session.begin(undefined, servers, {}, signal)
@@ -232,6 +241,10 @@ for (const [reconnect, code, message] of [
         result: { isError: true, content: [{ type: "text", text: message }] },
       })
     }
+    const artifact = await post("tools/call", 3, sessionId, "litellm_share_artifact")
+    assert.deepEqual(await artifact.json(), { jsonrpc: "2.0", id: 3,
+      result: { isError: true, content: [{ type: "text", text: "Moyai tool error: artifact." + code + "\n" + message }] },
+    })
     assert.equal(rejected, 1)
   })
 }
