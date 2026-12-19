@@ -79,6 +79,11 @@ opensandbox:
   # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
   blueprintResources: {}
   blueprintPrepareCommands: {}
+  # Claude Code settings.json fields merged into each sandbox workspace before a
+  # claude-code turn, e.g. extraKnownMarketplaces. blueprintClaudeSettings entries
+  # merge over claudeSettings key by key for their blueprint ID.
+  claudeSettings: {}
+  blueprintClaudeSettings: {}
   #   portable-default:
   #     cpu: "4"
   #     memory: 32Gi

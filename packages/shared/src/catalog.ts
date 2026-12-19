@@ -31,6 +31,11 @@ export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
+// Claude Code settings.json fields a deployment injects into the sandbox workspace
+// before a claude-code turn starts, e.g. extraKnownMarketplaces.
+export const ClaudeSettings = z.record(z.unknown())
+  .refine(settings => JSON.stringify(settings).length <= 128 * 1024, "Claude Code settings must stay under 128 KiB of JSON")
+
 export const BlueprintSchema = z.object({
   id: z.string(),
   name: z.string(),

@@ -229,6 +229,14 @@ spec:
             - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
               value: {{ . | mustToJson | quote }}
             {{- end }}
+            {{- with .Values.opensandbox.claudeSettings }}
+            - name: MOYAI_CLAUDE_SETTINGS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
+            {{- with .Values.opensandbox.blueprintClaudeSettings }}
+            - name: MOYAI_BLUEPRINT_CLAUDE_SETTINGS
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
             {{- with .Values.opensandbox.blueprintIdleTimeouts }}
             - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
               value: {{ . | mustToJson | quote }}

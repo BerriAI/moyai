@@ -1733,6 +1733,17 @@ export class SessionOrchestrator {
     return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
+  // Deployment-managed Claude Code settings for the workspace .claude/settings.json,
+  // with per-blueprint entries merged over the deployment-wide object key by key.
+  private claudeSettings(blueprint: Blueprint, harnessId: string): Record<string, unknown> | undefined {
+    if (harnessId !== "claude-code") return undefined
+    const base = this.config.claudeSettings
+    const override = this.config.blueprintClaudeSettings?.[blueprint.id]
+    if (!base && !override) return undefined
+    const merged = { ...base, ...override }
+    return Object.keys(merged).length ? merged : undefined
+  }
+
   private async runnerRequest(
     session: Session, run: Run, blueprint: Blueprint, actor: TurnActor,
     traceparent: string, restoreUrl: string | null, secrets: string[],
@@ -1886,6 +1897,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
+      claudeSettings: this.claudeSettings(blueprint, harness.id),
       delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
