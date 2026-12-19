@@ -3,7 +3,7 @@ import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
-import { botContext } from "../runtime/tasks.js"
+import { botContext, ownerBotTurn } from "../runtime/tasks.js"
 import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
@@ -220,7 +220,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const initiator = await findDirectoryUser(store, access.userId)
           return !!initiator && !initiator.disabled && initiator.teamId === access.teamId
         }
-        if (script && ((session.botId && !bot?.personal) || !await initiatorTeamIsCurrent())) {
+        if (script && ((session.botId && !ownerBotTurn(bot, principal)) || !await initiatorTeamIsCurrent())) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
         const checkScriptTeam = async () => {
@@ -231,7 +231,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         // Only a run-scoped MCP credential can exercise a bot task's tools.
         // Inline MCP declarations use the model credential and bypass tool filtering.
         const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === principal
-        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
+        if (usesMcp && session.botId && !ownerBotTurn(bot, principal) && !ownedTask) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })

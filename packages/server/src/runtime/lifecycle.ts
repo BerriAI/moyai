@@ -64,7 +64,7 @@ import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/mes
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, botContext, chatSettings, ownerBotTurn, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
@@ -1811,7 +1811,9 @@ export class SessionOrchestrator {
     const context = await botContext(this.store, session)
     const bot = context?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
-    const allowTools = !!userId && interactive && (!session.botId || context?.personal === true)
+    // The bot owner's own turns in a managed-bot thread get the same tools as their
+    // other Slack threads, still limited to the bot's selected MCP tools below.
+    const allowTools = !!userId && interactive && (!session.botId || ownerBotTurn(context, userId))
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
@@ -1833,7 +1835,7 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? "task" : undefined,
+          connectorId ? { connectorId } : taskMcp ? (context?.ownerThread && ownerBotTurn(context, userId) ? "owner-task" : "task") : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),

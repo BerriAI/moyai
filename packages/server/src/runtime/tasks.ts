@@ -15,7 +15,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web"; userId: string }
+  initiator?: { source: "web" | "slack"; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
@@ -30,27 +30,41 @@ export interface TaskRequest {
 
 // A public session request can supply botId and parentSessionId. Only a
 // server-created chat or task chain establishes private bot context.
+// `ownerThread` marks the owner's own non-chat bot session (a managed-bot
+// Slack thread or an owner-created bot session) and the task chain under it.
+// It is not `personal`: callers must still check that the run principal is
+// the bot owner before granting the owner's tools.
 export async function botContext(store: Store, session: Session) {
   const id = session.botId
-  if (!id || (!session.isBotChat && !session.taskKey)) return
+  if (!id) return
+  const root = !session.isBotChat && !session.taskKey
+  if (root && (session.parentSessionId || session.automationId)) return
   const bot = await store.getBot(id)
   if (!bot?.enabled || !await canUseBot(store, bot, session.userId, session.teamId)) return
-  let root = session
+  // Only the owner can open a non-chat session for a bot, in Slack or on the web.
+  if (root) return bot.ownerId === session.userId ? { bot, personal: false, memory: false, ownerThread: true } : undefined
+  let chain = session
   const seen = new Set<string>()
-  while (!root.isBotChat && root.taskKey && root.parentSessionId && !root.automationId) {
-    if (seen.has(root.id)) return
-    seen.add(root.id)
-    const parent = await store.getSession(root.parentSessionId)
+  while (!chain.isBotChat && chain.taskKey && chain.parentSessionId && !chain.automationId) {
+    if (seen.has(chain.id)) return
+    seen.add(chain.id)
+    const parent = await store.getSession(chain.parentSessionId)
     if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
     if (parent.botId !== id) {
       const author = await store.getBot(parent.botId)
       if (!author?.enabled || author.ownerId !== session.userId) break
     }
-    root = parent
+    chain = parent
   }
-  const privateChat = root.isBotChat && !root.automationId
+  const privateChat = chain.isBotChat && !chain.automationId
   const owned = bot.ownerId === session.userId
-  return { bot, personal: privateChat && owned, memory: owned && (privateChat || !!root.automationId) }
+  const ownerThread = owned && !chain.isBotChat && !chain.taskKey && !chain.automationId && !chain.parentSessionId
+  return { bot, personal: privateChat && owned, memory: owned && (privateChat || !!chain.automationId), ownerThread }
+}
+
+// The bot owner is running this turn in their own bot thread or its tasks.
+export function ownerBotTurn(context: Awaited<ReturnType<typeof botContext>>, principal: string | null | undefined) {
+  return !!context && !!principal && context.bot.ownerId === principal && (context.personal || context.ownerThread)
 }
 
 // Prepared tasks run under their server-generated task key. The first

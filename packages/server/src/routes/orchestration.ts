@@ -9,7 +9,7 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botContext, ownerBotTurn, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -122,6 +122,18 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
+    // The bot owner's own turn in their bot thread hands its principal to the
+    // background tasks it starts, like delegation from the web. Tasks still
+    // get only the bot's selected MCP tools and cannot pass this on again.
+    const ownerThreadTurn = async (session: Session, userId: string) => {
+      const context = await botContext(store, session)
+      return !!context?.ownerThread && ownerBotTurn(context, userId)
+    }
+    const ownerTask = async () => !background && !shared && !turn?.taskOrigin && !!caller.botId
+      && (run.initiatorSource === "web" || run.initiatorSource === "slack")
+      && await ownerThreadTurn(caller, principal)
+        ? { delegateMcp: true, initiator: { source: run.initiatorSource, userId: principal } }
+        : {}
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
@@ -300,7 +312,7 @@ export function registerOrchestration(
           }
           const started = await orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey,
+            bot, child: settings, prompt, operationKey, ...await ownerTask(),
           })
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
           return textResult({
@@ -615,6 +627,7 @@ export function registerOrchestration(
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
+          ...await ownerTask(),
         })
         if (!started) {
           return textResult({ error: "Could not delegate task to bot." }, true)
