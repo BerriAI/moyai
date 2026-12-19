@@ -161,6 +161,29 @@ Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTT
 
 If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
 
+#### Pull runner images from a private registry
+
+Set `opensandbox.sandboxImage` in the **Moyai** values to the full image reference for your custom runner. Create the registry Secret in the sandbox workload namespace (`opensandbox` by default), even if a Secret with the same name already exists in the Moyai release namespace.
+
+For the default OpenSandbox 1.3.1 Helm installation (BatchSandbox), add the same secret names to its workload template. For example, add this to your **OpenSandbox** values:
+
+```yaml
+opensandbox-server:
+  extraFiles:
+    example.batchsandbox-template.yaml: |
+      spec:
+        replicas: 1
+        template:
+          spec:
+            restartPolicy: Never
+            tolerations:
+              - operator: Exists
+            imagePullSecrets:
+              - name: regcred
+```
+
+If you already use a custom template, add only `spec.template.spec.imagePullSecrets` to the file configured by `[kubernetes].batchsandbox_template_file`. Apply the OpenSandbox Helm upgrade before creating new runners. The template applies to new BatchSandbox pods, not pods that already exist.
+
 ### Install Moyai
 
 Install the latest Moyai chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.

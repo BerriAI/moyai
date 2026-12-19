@@ -191,7 +191,7 @@ spec:
         {{- end }}
       containers:
         - name: pause
-          image: registry.k8s.io/pause:3.10.1
+          image: {{ $prepull.pauseImage | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

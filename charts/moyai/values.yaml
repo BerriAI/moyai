@@ -102,6 +102,8 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
+  # Pause container image; set this to your mirror for private or air-gapped clusters.
+  pauseImage: registry.k8s.io/pause:3.10.1
   # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.
   imagePullSecrets: []
   # Set placement to match sandbox Pods, not the Moyai server. When enabled with no

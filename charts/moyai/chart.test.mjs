@@ -172,7 +172,20 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
     assert.match(after, /kind: DaemonSet/)
     assert.match(after, /imagePullPolicy: IfNotPresent/)
-    assert.match(after, /name: pause\n\s+image: registry\.k8s\.io\/pause:/)
+    assert.match(after, /name: pause\n\s+image: "registry\.k8s\.io\/pause:3\.10\.1"/)
+  })
+
+  it("pulls the pre-pull pause container from an explicit registry mirror", () => {
+    const mirror = "registry.example.test/moyai/pause:3.10.1"
+    const runner = "registry.example.test/moyai/runner:canary"
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, `sandboxImagePrepull.pauseImage=${mirror}`, `opensandbox.sandboxImage=${runner}`,
+      "imagePullSecrets[0].name=regcred",
+    ])
+    assert.equal(initImage(rendered), runner)
+    assert.match(rendered, /name: pause\n\s+image: "registry\.example\.test\/moyai\/pause:3\.10\.1"/)
+    assert.match(rendered, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    assert.doesNotMatch(rendered, /registry\.k8s\.io/)
   })
 
   it("defaults placement to the reference sandbox NodePool when enabled bare", () => {

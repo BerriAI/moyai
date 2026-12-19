@@ -38,6 +38,12 @@
         "releaseTaskSandboxesAfterTurn": { "type": "boolean" }
       }
     },
+    "sandboxImagePrepull": {
+      "type": "object",
+      "properties": {
+        "pauseImage": { "type": "string", "minLength": 1 }
+      }
+    },
     "testServices": {
       "type": "object",
       "additionalProperties": false,
