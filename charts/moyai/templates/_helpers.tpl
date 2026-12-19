@@ -33,6 +33,13 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- .Values.opensandbox.sandboxImage | default (include "moyai.image" .) -}}
 {{- end -}}
 
+{{- define "moyai.imagePullSecrets" -}}
+{{- with . -}}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end -}}
+{{- end -}}
+
 {{- define "moyai.minReplicas" -}}
 {{- if .Values.autoscaling.enabled -}}
 {{- .Values.autoscaling.minReplicas -}}

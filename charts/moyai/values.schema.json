@@ -16,6 +16,16 @@
         "caSecretKey": { "type": "string", "minLength": 1 }
       }
     },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "storage": {
       "type": "object",
       "properties": {

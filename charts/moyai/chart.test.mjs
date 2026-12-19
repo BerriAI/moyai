@@ -24,6 +24,12 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
+it("references chart-wide registry pull secrets in the server pod spec only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /imagePullSecrets:/)
+  const deployment = renderDeployment(["imagePullSecrets[0].name=regcred", "imagePullSecrets[1].name=other-regcred"])
+  assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
@@ -221,6 +227,15 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(renderTemplate("sandbox-image-prepull", [enabled]), /imagePullSecrets:/)
     const daemonSet = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials"])
     assert.match(daemonSet, /imagePullSecrets:\n\s+- name: registry-credentials/)
+  })
+
+  it("inherits the chart-wide registry pull secrets unless the DaemonSet overrides them", () => {
+    const sets = [enabled, "imagePullSecrets[0].name=regcred"]
+    const inherited = renderTemplate("sandbox-image-prepull", sets)
+    assert.match(inherited, /^ {6}imagePullSecrets:\n {8}- name: regcred$/m)
+    const overridden = renderTemplate("sandbox-image-prepull", [...sets, "sandboxImagePrepull.imagePullSecrets[0].name=runner-regcred"])
+    assert.match(overridden, /^ {6}imagePullSecrets:\n {8}- name: runner-regcred$/m)
+    assert.doesNotMatch(overridden, /- name: regcred\b/)
   })
 
   it("renders no node credentials or taint helper without a startup taint key", () => {

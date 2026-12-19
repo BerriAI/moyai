@@ -27,9 +27,8 @@ spec:
       {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 0
-      {{- with $prepull.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
+      {{- with include "moyai.imagePullSecrets" (default .Values.imagePullSecrets $prepull.imagePullSecrets) }}
+      {{- . | nindent 6 }}
       {{- end }}
       {{- with $prepull.nodeSelector }}
       nodeSelector:
