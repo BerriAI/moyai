@@ -523,6 +523,160 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
+  it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
+    const key = makeKeyPair("RS256", "management")
+    let nonce = ""
+    let bearer = ""
+    let role = "internal_user"
+    let connected: boolean | undefined = false
+    const selectors: string[] = []
+    const writes: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        bearer = signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000)))
+        return Response.json({ id_token: bearer })
+      }
+      assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/user/info?admin_mcp=true") {
+        return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server" && !init?.method) {
+        return Response.json([
+          { server_id: "docs", auth_type: "none" },
+          { server_id: "notes", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+          { server_id: "mail", alias: "Artifacts", is_byok: true, has_user_credential: false },
+          { server_id: "unapproved", approval_status: "pending_review" },
+          { server_id: "missing" },
+        ])
+      }
+      if (url === gatewayUrl + "/v1/mcp/user-env-vars/status") return Response.json([{ server_id: "missing", missing_count: 1 }])
+      if (url.endsWith("/mcp/user-credentials") && connected === undefined) return new Response(null, { status: 404 })
+      if (url === gatewayUrl + "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "notes", has_credential: true }] : [])
+      if (url === gatewayUrl + "/mcp") {
+        const selected = new Headers(init?.headers).get("x-mcp-servers")!
+        selectors.push(selected)
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
+      }
+      writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
+        assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
+        return Response.json({ server_id: "mail", has_credential: true, credential: "example-value" })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server/register") {
+        return Response.json({ server_id: "calendar", approval_status: "pending_review" }, { status: 201 })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server") {
+        return Response.json({ server_id: "calendar", approval_status: "active", credentials: { value: "not-for-models" } }, { status: 201 })
+      }
+      if (url === gatewayUrl + "/skill-hub/skills/upload") {
+        assert.ok(init?.body instanceof FormData && init.body.get("file") instanceof Blob)
+        return Response.json({ submission_id: "pending", status: "pending_review" })
+      }
+      assert.equal(init?.method, "DELETE")
+      return new Response(null, { status: 204 })
+    })
+    const server = await serverWithSso(accountsConfig)
+    t.after(() => server.close())
+    const { store, app } = server
+    const settings = new GatewaySettings(accountsConfig, store)
+    const sso = new SsoConfiguration(accountsConfig, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(accountsConfig, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+    const run = await store.createRun({
+      initiatorUserId: userId, initiatorSource: "web",
+      id: "live", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    assert.ok(access.skills?.management)
+    assert.equal((await gateway.runnerAccess(userId, run.id, "trace", false)).skills, undefined)
+    const call = (payload: object, token = access.skills!.management!) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/management", payload, headers: { authorization: "Bearer " + token },
+    })
+    const discovery = { group: "discover" }
+    for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
+      assert.equal((await call(discovery, token)).statusCode, 401)
+    }
+    const browser = (payload: object) => app.inject({
+      method: "POST", url: "/api/management", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await app.inject({ method: "POST", url: "/api/management", payload: discovery })).statusCode, 401)
+    const member = await call(discovery)
+    assert.deepEqual((await browser(discovery)).json(), member.json())
+    assert.equal(member.statusCode, 200)
+    assert.ok(member.json().skills.includes("upload"))
+    assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
+    assert.ok(member.json().mcp.includes("request"))
+    assert.ok(!member.json().mcp.includes("create"))
+    const create = { group: "mcp", operation: { action: "create", server: { server_name: "calendar", url: "https://example.org/mcp" } } }
+    assert.equal((await call(create)).statusCode, 403)
+    const save = (payload: object) => app.inject({
+      method: "PUT", url: "/api/integrations/mcps/mail/credential", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await save({ credential: "example-value", user_id: "other" })).statusCode, 400)
+    assert.deepEqual((await save({ credential: "example-value" })).json(), { saved: true })
+    const submit = { ...create, operation: { ...create.operation, action: "request" } }
+    assert.equal((await call(submit)).json().approval_status, "pending_review")
+    const list = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+    })
+    const native = [{ name: "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c" }, { name: "5ff0a778-1048-57e6-94bc-2ae2e0f2979d" }]
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, ...native])
+    connected = true
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    connected = undefined
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
+    const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
+    assert.equal((await call(upload)).json().status, "pending_review")
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
+    role = "proxy_admin"
+    const admin = (await call(discovery)).json()
+    assert.deepEqual((await browser(discovery)).json(), admin)
+    assert.ok(admin.skills.includes("delete"))
+    assert.ok(admin.mcp.includes("create"))
+    assert.ok(!admin.mcp.includes("request"))
+    const registered = await call(create)
+    assert.equal(registered.json().status, "registered")
+    assert.match(registered.json().message, /unverified/)
+    assert.doesNotMatch(registered.body, /not-for-models/)
+    const check = { group: "mcp", operation: { action: "tools", server_id: "calendar" } }
+    assert.equal((await call(check)).json().status, "no_tools_available")
+    assert.equal((await call(submit)).statusCode, 403)
+    role = "internal_user_viewer"
+    assert.equal((await save({ credential: "example-value" })).statusCode, 403)
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.equal((await call(upload)).statusCode, 403)
+    role = "proxy_admin"
+    assert.equal((await call(remove)).json().status, "success")
+    assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
+    // A same-account login rotates the credential but preserves this run's grant.
+    const renewed = await oidc.begin()
+    const nextParams = new URL(renewed.url).searchParams
+    nonce = nextParams.get("nonce")!
+    await oidc.finish(renewed.flow, nextParams.get("state"), "renewed-code")
+    assert.equal((await call(discovery)).statusCode, 200)
+    assert.equal((await call(check)).json().status, "no_tools_available")
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.deepEqual(writes, ["/v1/mcp/server/mail/user-credential", "/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
+  })
+
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
     const key = makeKeyPair("RS256", "rsa-e2e")
     const revokedTokens: string[] = []
@@ -1295,7 +1449,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-password"] as const) it(
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-management", "slack-password"] as const) it(
   mode.startsWith("slack")
     ? `preserves the sender revision for a queued ${mode} turn`
     : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
@@ -1307,11 +1461,11 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
   const login = new OidcLogin(oidcWithGatewayConfig, store)
   const settings = new GatewaySettings(config, store)
-  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: "service-account", revision: "gateway-revision" }))
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: mode === "slack-management" ? "token-exchange" : "service-account", revision: "gateway-revision" }))
   const accountLogin = new AccountLogin(config, store, {
     startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
   }, settings)
-  const gateway = new LiteLLMGateway(config, accountLogin)
+  const gateway = new LiteLLMGateway(config, accountLogin, settings)
   const fromSlack = mode.startsWith("slack")
   const withSkill = mode === "skill" || mode === "skill-slack"
   const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
@@ -1337,6 +1491,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   let nonce = ""
   let submitted = false
   let slackGranted = false
+  let managementGranted = false
   t.mock.method(gateway, "directModelMetadata", async () => undefined)
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1352,7 +1507,9 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     }
     if (url === `${sandboxEndpoint}/turns`) {
       submitted = true
-      slackGranted = Boolean(JSON.parse(String(init?.body)).slackToken)
+      const turn = JSON.parse(String(init?.body))
+      slackGranted = Boolean(turn.slackToken)
+      managementGranted = Boolean(turn.skills?.management)
       return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
     }
     throw new Error(`Unexpected fetch: ${url}`)
@@ -1411,6 +1568,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
     assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    assert.equal(managementGranted, mode === "slack-management")
     if (mode === "skill") {
       await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
     }
