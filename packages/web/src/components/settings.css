@@ -48,14 +48,19 @@
 @media (max-width: 720px) {
   .settings-layout { flex-direction: column; }
   .settings-nav header, .settings-nav button svg { display: none; }
+  /* One swipeable row of tabs per scope, so the page content starts near the top. */
   .settings-nav, .settings-nav.collapsed {
-    display: flex; flex-flow: row wrap; gap: 2px; width: 100%; padding: 0 10px;
-    max-height: 35dvh; background: none;
+    display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 4px 0 10px;
+    overflow: visible; background: none; border-right: 0; border-bottom: 1px solid var(--ui-border);
   }
-  .settings-nav-group { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; width: 100%; }
+  .settings-nav-group {
+    display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; width: 100%;
+    padding-inline: var(--ui-gutter, 16px); overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+  }
+  .settings-nav-group::-webkit-scrollbar { display: none; }
   .settings-nav-group + .settings-nav-group { margin-top: 0; }
-  .settings-nav-group h3 { padding-inline: 8px; min-width: 94px; }
-  .settings-nav button { width: auto; padding-inline: 8px; font-size: 13px; }
+  .settings-nav-group h3 { flex: none; padding: 0 6px 0 0; font-size: 11px; }
+  .settings-nav button { flex: none; width: auto; padding-inline: 12px; font-size: 14px; white-space: nowrap; }
 }
 @container management-panel (max-width: 760px) {
   .settings-table:not(.settings-permissions) :is(tbody, tr) { display: flex; }
