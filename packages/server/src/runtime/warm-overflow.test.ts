@@ -57,13 +57,15 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
   const store = new PostgresStore(db)
   await store.init()
   const warmPool = `overflow-${randomUUID()}`
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
-    MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 1,
+    openSandboxWarmPoolMax: 1,
+  }
   const provider = new OpenSandboxProvider(config, undefined, store.warmSlots(warmPool))
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const blueprint = sessions.getBlueprint()
