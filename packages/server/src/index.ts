@@ -14,7 +14,7 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
-import { assertCheckpointStorage, createCheckpointStorage, type CheckpointStorage } from "./runtime/storage.js"
+import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
@@ -23,12 +23,22 @@ import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
 import { SsoConfiguration } from "./auth/sso.js"
-import { extractGatewayRelayTraceparent, registerGatewayRelay } from "./routes/gateway-relay.js"
+import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
+import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { GatewaySettings } from "./gateway/settings.js"
+import { stripTrailingSlashes } from "./gateway/url.js"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerCredentialRoutes } from "./routes/credentials.js"
+import { ProfileStore } from "./profiles.js"
+import { registerProfileRoutes } from "./routes/profiles.js"
+import { SecretBox } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
+import { registerUploads } from "./routes/uploads.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
@@ -38,6 +48,9 @@ import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerA2ARoutes } from "./routes/a2a.js"
+import { AutomationService } from "./runtime/automation-service.js"
+import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -46,6 +59,8 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { createWorkloadIdentity } from "./auth/workload-identity.js"
+import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
@@ -83,6 +98,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     max: config.databasePoolMax,
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -122,10 +138,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
+  const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
+    workloadIdentity,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -135,7 +153,24 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       (userId, revision) => gateway.listModels(userId, revision, "sender"),
     )
     : undefined
-  if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
+  if (slack) {
+    tools = new SlackTools(store, config.sessionSecret, slack)
+    orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+  }
+  const connectorFlow = gatewayLogin
+    ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
+    : undefined
+  if (connectorFlow) {
+    connectorFlow.onConnected(async ({ server, pending }) => {
+      for (const card of pending) {
+        if (slack) {
+          await slack.updateMessage(card.installation, card.channel, card.ts,
+            `✅ Connected to ${server.name}. Picking up its tools when the session resumes.`,
+          ).catch(() => console.warn("Could not update a Slack connector card."))
+        }
+      }
+    })
+  }
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
@@ -175,7 +210,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
   }
 
-  const app = Fastify({ logger: false, return503OnClosing: false })
+  const app = Fastify({
+    logger: false, return503OnClosing: false,
+    rewriteUrl: gatewayLogin ? request => rewriteArtifactUploadUrl(request.url ?? "/") : undefined,
+  })
   app.get("/readyz", async (_request, reply) => {
     const ready = await isReady() && (!deferWorkerStart || Boolean(stopWorker))
     return reply.code(ready ? 200 : 503).send({ ready })
@@ -189,8 +227,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
   let drainingHttp = false
-  app.addHook("onSend", async (_request, reply, payload) => {
+  app.addHook("onSend", async (request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
+    const path = request.url.split("?", 1)[0]
+    if ((path === "/api" || path.startsWith("/api/")) && reply.getHeader("cache-control") === undefined) {
+      reply.header("cache-control", "no-store")
+    }
     return payload
   })
   if (checkpoints) {
@@ -232,27 +274,36 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerCredentialRoutes(app, config, orchestrator.credentials)
+  registerUploads(app, config, store)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
+  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator)
+  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
   registerSessionLookup(app, config, store)
-  registerAutomationRoutes(app, config, store, scheduler)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway)
-  registerSlackRoutes(app, config, slack)
+  registerAutomationRoutes(app, config, store, scheduler, automationService)
+  registerPlatformToolCatalogRoutes(app, config, github.connections)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
-      registerSlackTools(app, tools)
+      registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
     app.addHook("onReady", async () => slack.start())
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
+  registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

@@ -1,3 +1,4 @@
+import { imageType } from "../image-type.js"
 import { extname } from "node:path"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
@@ -195,15 +196,6 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
     .header("content-length", image.length).send(image)
 }
 
-// Preview raster formats only. Never let Slack names or MIME hints select
-// active content on the application's origin.
-function imageType(head: Buffer) {
-  if (head.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png"
-  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "image/jpeg"
-  if (/^GIF8[79]a$/.test(head.toString("latin1", 0, 6))) return "image/gif"
-  if (head.toString("latin1", 0, 4) === "RIFF" && head.toString("latin1", 8, 12) === "WEBP") return "image/webp"
-}
-
 export async function serveAttachment(reply: FastifyReply, input: unknown, authorize: () => Promise<Source>) {
   reply.header("cache-control", "private, no-store").header("x-content-type-options", "nosniff")
     .header("cross-origin-resource-policy", "same-origin").header("content-security-policy", "default-src 'none'; sandbox")
@@ -336,7 +328,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     routes.post("/api/internal/slack/attachments", (request, reply) =>
       serveAttachment(reply, request.body, async () => {
         const access = await tools.access(request.headers.authorization)
-        if (!access?.fromSlack || !access.origin) throw denied()
+        if (!access?.fromSlack || !access.origin || access.wake) throw denied()
         return {
           sessionId: access.sessionId, installation: access.binding.installation, attachments: access.attachments,
           resolve: () => access.resolve({}, "read"),
@@ -346,7 +338,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await download(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
@@ -354,7 +346,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await avatar(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
@@ -367,7 +359,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       const signal = cancellation(reply)
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await upload(access, length, size, request.body, signal)
       } catch (error) { return fail(reply, error) }
     })

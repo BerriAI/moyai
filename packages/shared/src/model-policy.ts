@@ -7,7 +7,28 @@ export const ModelPolicySchema = z.object({
 })
 export type ModelPolicy = z.infer<typeof ModelPolicySchema>
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
 export function applyModelPolicy(path: string, body: Record<string, unknown>, policy?: ModelPolicy) {
+  if (path === "gemini/streamGenerateContent") {
+    const next = Object.fromEntries(["contents", "tools", "toolConfig", "safetySettings", "systemInstruction",
+      "generationConfig", "cachedContent", "labels"].filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]))
+    if (policy?.maxOutputTokens) {
+      const config = next.generationConfig
+      if (config === undefined || (config && typeof config === "object" && !Array.isArray(config))) {
+        const generation = config as Record<string, unknown> | undefined
+        const value = generation?.maxOutputTokens
+        if (value === undefined || (typeof value === "number" && value > policy.maxOutputTokens)) {
+          next.generationConfig = { ...generation, maxOutputTokens: policy.maxOutputTokens }
+        }
+      }
+    }
+    return next
+  }
   if (!policy) return body
   const next = { ...body }
   const outputFields = path === "chat/completions" ? ["max_completion_tokens", "max_tokens"]
@@ -38,6 +59,13 @@ export function applyModelPolicy(path: string, body: Record<string, unknown>, po
     if (path === "messages" && policy.adaptiveThinking) {
       next.thinking = { type: "adaptive" }
       next.output_config = { effort: policy.reasoningEffort }
+    }
+  }
+  if (path === "messages" && policy.reasoningEffort && policy.adaptiveThinking
+    && isPlainRecord(next.thinking) && next.thinking.type === "adaptive") {
+    const config = next.output_config
+    if (!("output_config" in next) || (isPlainRecord(config) && !("effort" in config))) {
+      next.output_config = { ...(isPlainRecord(config) ? config : {}), effort: policy.reasoningEffort }
     }
   }
   return next

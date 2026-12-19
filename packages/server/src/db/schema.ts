@@ -1,16 +1,26 @@
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { Bot, UserRole } from "@moyai/shared"
+import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
+import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
+
+// IANA zone names are plain identifiers, so they can be inlined into the
+// bootstrap SQL below; anything unexpected falls back to UTC.
+function serverTimezone(): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  return /^[A-Za-z0-9_+/-]+$/.test(zone) ? zone : "UTC"
+}
 
 export const sessionsTable = pgTable("sessions", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   userId: text("user_id").notNull(),
   teamId: text("team_id"),
+  titleEdited: boolean("title_edited").notNull().default(false),
   folderId: text("folder_id"),
+  pinned: boolean("pinned").notNull().default(false),
   parentSessionId: text("parent_session_id"),
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  botChatModelOverride: boolean("bot_chat_model_override").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
   harnessId: text("harness_id").notNull(),
@@ -18,6 +28,8 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
   status: text("status").notNull().default("idle"),
+  boardStage: text("board_stage").$type<BoardStage>(),
+  backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
   sandboxEndpoint: text("sandbox_endpoint"),
@@ -36,6 +48,8 @@ export const runsTable = pgTable(
     id: text("id").primaryKey(),
     sessionId: text("session_id").notNull(),
     operationKey: text("operation_key").notNull(),
+    initiatorUserId: text("initiator_user_id"),
+    initiatorSource: text("initiator_source").$type<Run["initiatorSource"]>().notNull().default("system"),
     status: text("status").notNull(),
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),
@@ -98,6 +112,8 @@ export const botsTable = pgTable("bots", {
   avatarIcon: text("avatar_icon").$type<Bot["avatarIcon"]>().notNull().default("moyai"),
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
+  mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
@@ -115,13 +131,21 @@ export const automationsTable = pgTable("automations", {
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
+  timezone: text("timezone").notNull().default("UTC"),
   webhookProvider: text("webhook_provider"),
+  triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
+  webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
   lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastRunSessionId: text("last_run_session_id"),
+  lastRunStatus: text("last_run_status"),
+  lastRunError: text("last_run_error"),
+  lastAttempt: bigint("last_attempt", { mode: "number" }).notNull().default(0),
+  lastStartError: text("last_start_error"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
@@ -176,6 +200,7 @@ export const usersTable = pgTable("users", {
   grantIds: text("grant_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
+  emailVerified: boolean("email_verified"),
 })
 
 export const appSettingsTable = pgTable("app_settings", {
@@ -270,11 +295,23 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS session_folders (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (user_id, name)
+)`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,
@@ -311,6 +348,25 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   data BYTEA NOT NULL,
   PRIMARY KEY (attachment_id, seq)
 )`,
+`CREATE TABLE IF NOT EXISTS web_uploads (
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id UUID NOT NULL,
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  team_id TEXT,
+  name TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS web_upload_chunks (
+  storage_id UUID NOT NULL REFERENCES web_uploads(storage_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (storage_id, seq)
+)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
+`CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -335,6 +391,8 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   UNIQUE(session_id, operation_key)
 )`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
@@ -352,6 +410,7 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS login_revision TEXT`,
+`ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS queued_login_revision TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS traceparent TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS tracestate TEXT`,
 `ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS turn_admission_scope TEXT`,
@@ -378,6 +437,32 @@ CREATE TABLE IF NOT EXISTS session_commands (
 )`,
 `CREATE INDEX IF NOT EXISTS session_events_transcript_run ON session_events (session_id, run_id, kind, seq)
   WHERE run_id IS NOT NULL AND kind IN ('user_message', 'assistant_message')`,
+`WITH legacy_turns AS (
+  SELECT DISTINCT ON (run.id) run.id, command.user_id, event.payload
+  FROM runs run
+  JOIN session_commands command ON command.run_id = run.id AND command.session_id = run.session_id
+    AND command.kind = 'turn'
+  JOIN session_events event ON event.run_id = run.id AND event.session_id = run.session_id
+    AND event.kind = 'user_message'
+  WHERE run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+    AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  ORDER BY run.id, event.seq, command.seq
+)
+UPDATE runs run
+SET initiator_user_id = legacy.user_id,
+    initiator_source = 'slack'
+FROM legacy_turns legacy
+WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_source = 'system'
+  AND run.finished_at IS NULL AND run.status IN ('queued', 'running', 'waiting_approval')
+  AND legacy.payload->>'userId' = legacy.user_id
+  AND legacy.payload->'background' IS DISTINCT FROM 'true'::jsonb
+  AND legacy.payload->'automatic' IS DISTINCT FROM 'true'::jsonb
+  AND NOT legacy.payload ? 'taskOrigin'
+  AND legacy.payload->'source'->>'kind' = 'slack'
+  AND NULLIF(legacy.payload->'source'->>'linkId', '') IS NOT NULL
+  AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
+  AND (legacy.payload->'source'->>'ownerId' IS NULL
+    OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
@@ -428,6 +513,8 @@ CREATE TABLE IF NOT EXISTS session_commands (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS mcp_access JSONB NOT NULL DEFAULT '"all"'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
@@ -438,21 +525,52 @@ CREATE TABLE IF NOT EXISTS session_commands (
   bot_id TEXT,
   trigger_type TEXT NOT NULL,
   cron_expression TEXT,
+  timezone TEXT NOT NULL DEFAULT 'UTC',
   webhook_provider TEXT,
+  trigger_filter JSONB,
+  webhook_token TEXT,
   prompt TEXT NOT NULL,
   harness_id TEXT NOT NULL DEFAULT 'claude-code',
   blueprint_id TEXT NOT NULL DEFAULT 'portable-default',
   max_concurrency INTEGER NOT NULL DEFAULT 1,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   last_run_at TIMESTAMPTZ,
+  last_run_session_id TEXT,
+  last_run_status TEXT,
+  last_run_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+// Preserve server-local cron schedules when upgrading directly. Reset the
+// default for new rows in the same transaction.
+`DO $tz$ BEGIN
+  ALTER TABLE automations ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT '${serverTimezone()}';
+  ALTER TABLE automations ALTER COLUMN timezone SET DEFAULT 'UTC';
+END $tz$`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_session_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_status TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_run_error TEXT`,
+`CREATE SEQUENCE IF NOT EXISTS automation_attempt_seq`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_attempt BIGINT NOT NULL DEFAULT 0`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
   changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+// #1334 (3dc0cc28) initially added the column with a UTC default. Only
+// untouched schedules predating that merge can be repaired unambiguously.
+// Preserve the revision so in-flight one-time deliveries remain valid.
+`WITH repaired AS (
+  UPDATE automations SET timezone = '${serverTimezone()}'
+  WHERE trigger_type = 'cron' AND timezone = 'UTC' AND '${serverTimezone()}' <> 'UTC'
+    AND updated_at < TIMESTAMPTZ '2026-12-18 07:02:50+00'
+  RETURNING id
+)
+INSERT INTO schedule_changes (automation_id) SELECT id FROM repaired
+ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `CREATE TABLE IF NOT EXISTS connections (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
@@ -477,6 +595,7 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_sign_in_at TIMESTAMPTZ
 )`,
+`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN`,
 `CREATE UNIQUE INDEX IF NOT EXISTS users_password_email ON users (lower(email)) WHERE password_hash IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,

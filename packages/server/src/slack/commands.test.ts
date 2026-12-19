@@ -5,8 +5,8 @@ import { parseSlackCommand } from "./commands.js"
 const bot = "U1"
 
 test("command identifiers only lose surrounding code formatting", () => {
-  assert.deepEqual(parseSlackCommand("/model ```one`two```", bot), { action: "model", modelId: "one`two" })
-  assert.deepEqual(parseSlackCommand("/model ```", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("!model ```one`two```", bot), { action: "model", modelId: "one`two" })
+  assert.deepEqual(parseSlackCommand("!model ```", bot), { action: "help" })
 })
 
 test("goal controls parse as commands while a goal objective stays a prompt", () => {
@@ -23,46 +23,46 @@ test("goal controls parse as commands while a goal objective stays a prompt", ()
 
 test("thread mentions parse into session commands", () => {
   assert.deepEqual(parseSlackCommand("<@U1> allow <@U3>", bot), { action: "allow", target: "U3" })
-  assert.deepEqual(parseSlackCommand("<@U1> /revoke <@U3>", bot), { action: "revoke", target: "U3" })
+  assert.deepEqual(parseSlackCommand("<@U1> !revoke <@U3>", bot), { action: "revoke", target: "U3" })
   assert.deepEqual(parseSlackCommand("<@U1> REVOKE <@U3>", bot), { action: "revoke", target: "U3" })
-  assert.deepEqual(parseSlackCommand("<@U1> /help", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /model", bot), { action: "model", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("<@U1> !help", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !model", bot), { action: "model", modelId: undefined })
   assert.deepEqual(
-    parseSlackCommand("<@U1> /model anthropic/claude-fable-5", bot),
+    parseSlackCommand("<@U1> !model anthropic/claude-fable-5", bot),
     { action: "model", modelId: "anthropic/claude-fable-5" },
   )
-  assert.deepEqual(parseSlackCommand("<@U1> /model `gpt-6`", bot), { action: "model", modelId: "gpt-6" })
-  assert.deepEqual(parseSlackCommand("<@U1> /agent", bot), { action: "agent", harnessId: undefined, modelId: undefined })
-  assert.deepEqual(parseSlackCommand("<@U1> /harness codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("<@U1> !model `gpt-6`", bot), { action: "model", modelId: "gpt-6" })
+  assert.deepEqual(parseSlackCommand("<@U1> !agent", bot), { action: "agent", harnessId: undefined, modelId: undefined })
+  assert.deepEqual(parseSlackCommand("<@U1> !harness codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
   assert.deepEqual(
-    parseSlackCommand("<@U1>  /agent claude-code anthropic/claude-opus-5-5", bot),
+    parseSlackCommand("<@U1>  !agent claude-code anthropic/claude-opus-5-5", bot),
     { action: "agent", harnessId: "claude-code", modelId: "anthropic/claude-opus-5-5" },
   )
 })
 
-test("/flag keeps the raw expectation text, minus one layer of quotes", () => {
+test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.deepEqual(
-    parseSlackCommand("<@U1> /flag it should have opened a PR, not pushed to main", bot),
+    parseSlackCommand("<@U1> !flag it should have opened a PR, not pushed to main", bot),
     { action: "feedback", expectations: "it should have opened a PR, not pushed to main" },
   )
   assert.deepEqual(
-    parseSlackCommand('<@U1> /flag "it should have opened a PR"', bot),
+    parseSlackCommand('<@U1> !flag "it should have opened a PR"', bot),
     { action: "feedback", expectations: "it should have opened a PR" },
   )
   assert.deepEqual(
-    parseSlackCommand("<@U1> /flag expected <https://x|the deploy> to pass", bot),
+    parseSlackCommand("<@U1> !flag expected <https://x|the deploy> to pass", bot),
     { action: "feedback", expectations: "expected <https://x|the deploy> to pass" },
   )
   // Empty expectations become a usage reply downstream instead of a turn.
-  assert.deepEqual(parseSlackCommand("<@U1> /flag", bot), { action: "feedback", expectations: "" })
-  assert.deepEqual(parseSlackCommand("/flag keep the description short", bot), {
+  assert.deepEqual(parseSlackCommand("<@U1> !flag", bot), { action: "feedback", expectations: "" })
+  assert.deepEqual(parseSlackCommand("!flag keep the description short", bot), {
     action: "feedback", expectations: "keep the description short",
   })
-  // /feedback stays as a hidden alias.
-  assert.deepEqual(parseSlackCommand("<@U1> /feedback it should have opened a PR", bot), {
+  // !feedback stays as a hidden alias.
+  assert.deepEqual(parseSlackCommand("<@U1> !feedback it should have opened a PR", bot), {
     action: "feedback", expectations: "it should have opened a PR",
   })
-  // Without the slash this is a prompt, matching the other keywords.
+  // Without the prefix this is a prompt, matching the other keywords.
   assert.equal(parseSlackCommand("<@U1> flag the run looks wrong", bot), undefined)
 })
 
@@ -75,35 +75,49 @@ test("only a bot mention followed by sleep pauses a thread", () => {
 })
 
 test("a malformed known command asks for usage instead of starting a turn", () => {
-  assert.deepEqual(parseSlackCommand("<@U1> /model one two", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /agent a b c", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /model <https://x|x>", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /allow <@U3> please", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /help me", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !model one two", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !agent a b c", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !model <https://x|x>", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !allow <@U3> please", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !help me", bot), { action: "help" })
 })
 
 test("profile mentions parse into session commands", () => {
-  assert.deepEqual(parseSlackCommand("<@U1> /profile", bot), { action: "profile", op: "list" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profiles", bot), { action: "profile", op: "list" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile Fast", bot), { action: "profile", op: "apply", name: "fast" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile save fast", bot), { action: "profile", op: "save", name: "fast" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile save constructor", bot), { action: "profile", op: "save", name: "constructor" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile constructor", bot), { action: "profile", op: "apply", name: "constructor" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile `SAVE` `fast`", bot), { action: "profile", op: "save", name: "fast" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile rm fast", bot), { action: "profile", op: "delete", name: "fast" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile save", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile save a b", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile -bad", bot), { action: "help" })
-  assert.deepEqual(parseSlackCommand("<@U1> /profile save such-a-very-long-profile-name", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile", bot), { action: "profile", op: "list" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profiles", bot), { action: "profile", op: "list" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile Fast", bot), { action: "profile", op: "apply", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile save fast", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile save constructor", bot), { action: "profile", op: "save", name: "constructor" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile constructor", bot), { action: "profile", op: "apply", name: "constructor" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile `SAVE` `fast`", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile rm fast", bot), { action: "profile", op: "delete", name: "fast" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile save", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile save a b", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile -bad", bot), { action: "help" })
+  assert.deepEqual(parseSlackCommand("<@U1> !profile save such-a-very-long-profile-name", bot), { action: "help" })
 })
 
-test("bare slash replies parse without tagging the bot", () => {
-  assert.deepEqual(parseSlackCommand("/model", bot), { action: "model", modelId: undefined })
-  assert.deepEqual(parseSlackCommand("/model gpt-6", bot), { action: "model", modelId: "gpt-6" })
-  assert.deepEqual(parseSlackCommand("/agent codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
-  assert.deepEqual(parseSlackCommand("/profile save fast", bot), { action: "profile", op: "save", name: "fast" })
-  assert.deepEqual(parseSlackCommand("/allow <@U3>", bot), { action: "allow", target: "U3" })
-  assert.deepEqual(parseSlackCommand("/model one two", bot), { action: "help" })
+test("bare prefixed replies parse without tagging the bot", () => {
+  assert.deepEqual(parseSlackCommand("!model", bot), { action: "model", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("!model gpt-6", bot), { action: "model", modelId: "gpt-6" })
+  assert.deepEqual(parseSlackCommand("!agent codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("!profile save fast", bot), { action: "profile", op: "save", name: "fast" })
+  assert.deepEqual(parseSlackCommand("!allow <@U3>", bot), { action: "allow", target: "U3" })
+  assert.deepEqual(parseSlackCommand("!model one two", bot), { action: "help" })
+})
+
+test("slash text is a prompt, not a command prefix", () => {
+  // Slack's own slash commands intercept bare /model and friends, so the
+  // bot does not treat / as a command prefix at all: such text reaches the
+  // coding agent as a prompt, like /review or any skill invocation.
+  for (const text of ["/model", "/model gpt-6", "<@U1> /model", "<@U1> /model gpt-6", "<@U1> /agent codex",
+    "<@U1> /harness codex", "<@U1> /profile save fast", "<@U1> /flag it broke", "<@U1> /help", "/allow <@U3>"]) {
+    assert.equal(parseSlackCommand(text, bot), undefined, text)
+  }
+  // Unknown or excited !text is still a prompt, not a command.
+  assert.equal(parseSlackCommand("!deploy the fix", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1> !ship it", bot), undefined)
+  assert.equal(parseSlackCommand("!sleep", bot), undefined)
 })
 
 test("prompts, other bots and unknown slash text never become commands", () => {
@@ -115,8 +129,8 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("<@U1> profile me", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> /loop check the deploy", bot), undefined)
   assert.equal(parseSlackCommand("<@U1> run the tests", bot), undefined)
-  assert.equal(parseSlackCommand("<@U2> /model x", bot), undefined)
-  // Without the mention, only the slash form is a command.
+  assert.equal(parseSlackCommand("<@U2> !model x", bot), undefined)
+  // Without the mention, only the prefixed form is a command.
   assert.equal(parseSlackCommand("model gpt-6", bot), undefined)
   assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
   assert.equal(parseSlackCommand("/deploy the fix", bot), undefined)

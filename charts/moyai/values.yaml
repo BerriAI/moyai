@@ -21,6 +21,10 @@ podLabels: {}
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
+a2a:
+  # Optional base URL advertised in agent cards. Empty uses publicUrl.
+  advertisedBaseUrl: ""
+
 image:
   repository: ghcr.io/berriai/moyai
   tag: "2.0.0"
@@ -82,6 +86,8 @@ opensandbox:
   #     memory: 16Gi
   # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
   blueprintIdleTimeouts: {}
+  # Checkpoint and release task sandboxes after each turn without changing chat idle timeouts.
+  releaseTaskSandboxesAfterTurn: false
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
@@ -193,12 +199,11 @@ hooks:
   slackSigningSecretExistingSecret: ""
   # Existing Secret with key MOYAI_WEBHOOK_SECRET
   webhookSecretExistingSecret: ""
-  # Existing Secret with key GITHUB_WEBHOOK_SECRET, for GitHub App webhooks on /hooks/github
-  githubWebhookSecretExistingSecret: ""
 
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
-  # Where runner checkpoints are kept: postgres, s3 or local.
+  # Where runner checkpoints are kept: postgres, s3 or local. Files attached in web chat go to the bucket with s3,
+  # and to the database otherwise.
   # Empty selects s3 with s3Bucket, postgres with a database, or local with neither.
   # postgres needs proxy, litellm, or accounts auth. local is for single-pod development;
   # it is rejected with replicaCount > 1 or autoscaling above one replica.

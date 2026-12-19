@@ -2,6 +2,7 @@ import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
+import { Markdown } from "./Markdown"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
@@ -85,7 +86,9 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   const project = React.useCallback((events: SessionEvent[]) =>
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
-  return { project, changed, failed: current?.failed, retry }
+  const destination = current?.page?.webMessages
+    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the synced Slack channel" : undefined
+  return { project, changed, failed: current?.failed, retry, destination }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {
@@ -100,7 +103,7 @@ export function SlackMessage({ message, sessionId }: { message: SlackMessageView
       </time>}
       {edited && <span>Edited</span>}
     </a>
-    {text}
+    <Markdown text={text} breaks />
     {!!message.files?.length && <div className="message-attachments">
       {message.files.map(file => {
         const src = `/api/integrations/slack/threads/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(ts)}/${encodeURIComponent(file.id)}`

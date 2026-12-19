@@ -101,11 +101,17 @@ export function registerProxyApiAuthentication(
       "/api/internal/slack", "/api/internal/slack/download", "/api/internal/slack/avatar",
       "/api/internal/slack/upload", "/api/internal/slack/attachments",
     ].includes(path)) return
+    if (request.method === "POST" && path === "/api/internal/uploads") return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
+    // The workload identity token endpoint authenticates its own sealed per-turn capability.
+    if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
     if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return
@@ -132,6 +138,10 @@ export function validateDeploymentAuth(config: AppConfig): void {
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
+export function proxyTeamId(config: AppConfig): string {
+  return config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default"
+}
+
 function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   const supplied = request.headers["x-moyai-auth-secret"]
   const expected = config.authProxySecret
@@ -145,9 +155,11 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
   return {
     id: `user-${createHash("sha256").update(email).digest("hex").slice(0, 32)}`,
     email,
+    // The authenticated access proxy asserts the email itself.
+    emailVerified: true,
     name: email.split("@")[0],
     role: "member",
-    teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
+    teamId: proxyTeamId(config),
   }
 }
 

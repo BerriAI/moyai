@@ -1,15 +1,20 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
+import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
 import { after, before, describe, it } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
@@ -38,6 +43,338 @@ const token = {
 const delegated = (login: GatewayLogin, store: Store) =>
   new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
 
+for (const serviceAccount of [true, false]) {
+  it(`stops retrying a rejected configured MCP credential (${serviceAccount ? "service account" : "password fallback"})`, async t => {
+    const options = { ...config, authMode: "accounts" as const, gatewayLoginRegistration: undefined,
+      litellmApiUrl: serviceAccount ? undefined : issuer, litellmSeedBase: issuer }
+    const store = new MemoryStore()
+    const server = await createServer({ config: options, store })
+    t.after(() => server.close())
+    const settings = new GatewaySettings(options, store)
+    const login = new AccountLogin(options, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(options, login, settings)
+    const user = await new Accounts(options, store).setup({
+      name: "MCP Tester", email: "tester@example.test", password: "<TEST_PASSWORD>",
+    })
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const sandboxId = "credential-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "credential-run", sessionId: session.id, operationKey: "credential", status: "running", prompt: "use a tool",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayMcpToken)
+    const fetchActual = globalThis.fetch
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${options.litellmApiKey}`)
+      if (++calls === 1) return Response.json({ detail: "Unauthorized" }, {
+        status: 401, headers: { "www-authenticate": "Bearer" },
+      })
+      const message = "Authentication Error - Expired Key. Key Expiry time 2025-01-01 and current time 2025-01-02"
+      return Response.json(serviceAccount ? { detail: message } : { error: { type: "expired_key", message } }, { status: 401 })
+    })
+    const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const relaySession = relay.open(await relay.listen())
+    const servers = [{ type: "http" as const, name: "litellm", url: serverUrl + "/api/internal/gateway/mcp",
+      headers: [{ name: "x-api-key", value: access.gatewayMcpToken }] }]
+    const [local] = relaySession.localMcp(servers)
+    assert.ok("url" in local)
+    const signal = AbortSignal.timeout(3000)
+    relaySession.begin(undefined, servers, {}, signal)
+    const call = (id: number) => fetch(local.url, { method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } }) })
+    const connector = await call(1)
+    assert.equal(connector.status, 401)
+    assert.deepEqual(await connector.json(), { error: "LiteLLM could not complete this MCP request." })
+    for (const id of [2, 3]) {
+      const response = await call(id)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { jsonrpc: "2.0", id, result: { isError: true, content: [{
+        type: "text", text: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+      }] } })
+    }
+    assert.equal(calls, 2)
+  })
+}
+
+it("denies inline MCP for all service turns and applies the service model policy", async t => {
+  const { app, store, orchestrator, close } = await createServer({ config })
+  t.after(close)
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const upstream = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${config.litellmApiKey}`)
+    if (url === `${issuer}/model/info`) {
+      return Response.json({ data: [{ model_name: session.modelId, model_info: { max_output_tokens: 1024 } }] })
+    }
+    assert.ok([`${issuer}/v1/messages`, `${issuer}/v1/messages/count_tokens`].includes(url))
+    return Response.json(JSON.parse(String(init.body)))
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  const sandboxId = "service-sandbox"
+  await store.updateSession(session.id, { sandboxId })
+  for (const initiatorSource of ["system", "slack", "automation"] as const) {
+    const run = await store.createRun({
+      id: initiatorSource, sessionId: session.id, operationKey: initiatorSource, status: "running", prompt: "Read",
+      initiatorUserId: initiatorSource === "automation" ? session.userId : null, initiatorSource,
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(null, run.id, "trace")
+    const send = (payload: object, suffix = "") => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages" + suffix,
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` }, payload,
+    })
+    const calls = upstream.mock.callCount()
+    for (const inline of [
+      { mcp_servers: [{ name: "files" }] },
+      { tools: [{ type: "mcp" }] },
+      { tools: [{ type: "mcp_toolset" }] },
+    ]) {
+      assert.equal((await send(inline)).statusCode, 403)
+    }
+    assert.equal(upstream.mock.callCount(), calls)
+    const counted = await send({ max_tokens: 4096 }, "/count_tokens")
+    assert.equal(counted.statusCode, 200, counted.body)
+    assert.equal(counted.json().max_tokens, 4096)
+    assert.equal(upstream.mock.callCount(), calls + 1)
+    const generated = await send({ max_tokens: 4096 })
+    assert.equal(generated.statusCode, 200, generated.body)
+    assert.equal(generated.json().max_tokens, 1024)
+  }
+  assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
+})
+
+it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  let upstream: Response
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "whisper" }] })
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/v1/audio/transcriptions`)
+    return upstream
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
+  const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "audio-sandbox" })
+  const run = await store.createRun({
+    id: "audio-run", sessionId: session.id, operationKey: "audio", status: "running", prompt: "transcribe",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "audio-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  const form = new FormData()
+  form.set("model", "whisper")
+  form.set("file", new Blob(["audio"]), "speech.wav")
+  const srt = "1\r\n00:00:00,000 --> 00:00:01,000\r\nCafé\r\n"
+  for (const [format, type, body] of [
+    ["vtt", "text/vtt; charset=utf-8", "WEBVTT\n\n00:00.000 --> 00:01.000\nCafé\n"],
+    ["srt", "text/srt", srt],
+    ["srt", "application/x-subrip", srt],
+    ["text", "text/plain; charset=utf-8", "Café\n"],
+    ["json", undefined, '{"text":"Café"}'],
+  ] as const) {
+    form.set("response_format", format)
+    const encoded = new Response(form)
+    const bytes = Buffer.from(body)
+    upstream = new Response(bytes, { headers: type ? { "content-type": type } : {} })
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/scripts/v1/audio/transcriptions",
+      headers: { authorization: `Bearer ${access.gatewayScriptToken}`, "content-type": encoded.headers.get("content-type")! },
+      payload: Buffer.from(await encoded.arrayBuffer()),
+    })
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(res.headers["content-type"], type ?? "application/json")
+    assert.equal(res.headers["x-content-type-options"], "nosniff")
+    assert.equal(res.headers["content-security-policy"], "default-src 'none'; sandbox")
+    assert.deepEqual(res.rawPayload, bytes)
+  }
+})
+
+it("streams artifact uploads through the loopback and direct gateways without forwarding credentials", async t => {
+  const path = "/public/artifact/upload"
+  const rootPath = "/tenant/litellm"
+  const internalPath = "/api/internal/gateway" + path
+  const uploadId = "1".repeat(32)
+  const query = `?upload_id=${uploadId}&label=A%20B`
+  const boundary = "moyai-artifact-test"
+  const contentType = `multipart/form-data; boundary=${boundary}`
+  const prefix = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="image.png"\r\n\r\n`)
+  const suffix = Buffer.concat([Buffer.from([0xff, 0x00, 0x8f]), Buffer.from(`\r\n--${boundary}--\r\n`)])
+  const body = Buffer.concat([prefix, suffix])
+  let upstreamStarted!: () => void
+  const firstChunk = new Promise<void>(resolve => { upstreamStarted = resolve })
+  const calls: Array<{ method?: string; url?: string; contentType?: string; body: Buffer; privateHeaders: unknown[] }> = []
+  const upstream = createHttpServer(async (request, reply) => {
+    const chunks: Buffer[] = []
+    try {
+      for await (const chunk of request) {
+        chunks.push(chunk)
+        upstreamStarted()
+      }
+    } catch (error) {
+      if (request.aborted) return
+      throw error
+    }
+    calls.push({
+      method: request.method, url: request.url, contentType: request.headers["content-type"],
+      body: Buffer.concat(chunks),
+      privateHeaders: [request.headers.authorization, request.headers.cookie, request.headers["x-api-key"], request.headers.dpop],
+    })
+    if (request.url?.includes("disconnect")) {
+      request.socket.destroy()
+      return
+    }
+    const failed = request.url?.includes("expired")
+    reply.writeHead(failed ? 404 : 201, { "content-type": "application/json", "set-cookie": "upstream=private" })
+    reply.end(failed ? '{"detail":"Upload expired."}' : JSON.stringify({ upload_id: uploadId }))
+  })
+  upstream.listen(0, "127.0.0.1")
+  await once(upstream, "listening")
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}` + rootPath
+  const server = await createServer({ config: { ...config, litellmApiBase: upstreamUrl + "/v1",
+    litellmApiUrl: upstreamUrl, gatewayLoginRegistration: undefined } })
+  t.after(() => server.close())
+  const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  const mcp = [{ type: "http" as const, name: "litellm", url: serverUrl + "/api/internal/gateway/mcp",
+    headers: [{ name: "authorization", value: "Bearer <RUN_GRANT>" }] }]
+  session.begin({ url: serverUrl + "/api/internal/gateway/v1", headers: { authorization: "Bearer <MODEL_GRANT>" } },
+    mcp, {}, new AbortController().signal)
+  const loopbackUrl = new URL(path, session.gatewayUrl).href
+  const headers = {
+    "content-type": contentType, authorization: "Bearer <CLIENT_GRANT>", cookie: "session=<COOKIE>",
+    "x-api-key": "<API_KEY>", dpop: "<DPOP_PROOF>",
+  }
+  let sendRemaining!: () => void
+  const remaining = new Promise<void>(resolve => { sendRemaining = resolve })
+  t.after(sendRemaining)
+  const signal = AbortSignal.timeout(5000)
+  const pending = fetch(loopbackUrl + query, {
+    method: "POST", headers, signal, duplex: "half",
+    body: Readable.toWeb(Readable.from((async function* () { yield prefix; await remaining; yield suffix })())),
+  } as RequestInit)
+  await Promise.race([firstChunk, pending.then(() => assert.fail("Relay did not stream the upload"))])
+  sendRemaining()
+  const relayed = await pending
+  assert.equal(relayed.status, 201)
+  assert.equal(relayed.headers.get("set-cookie"), null)
+  assert.equal(await relayed.text(), JSON.stringify({ upload_id: uploadId }))
+
+  const direct = await fetch(serverUrl + path + query + "&expired=1", { method: "POST", headers, body, signal })
+  assert.equal(direct.status, 404)
+  assert.equal(direct.headers.get("set-cookie"), null)
+  assert.equal(await direct.text(), '{"detail":"Upload expired."}')
+  const prefixedUrls = [new URL(rootPath + path, session.gatewayUrl).href, serverUrl + rootPath + path]
+  for (const url of prefixedUrls) {
+    const prefixed = await fetch(url + query, { method: "POST", headers, body, signal })
+    assert.equal(prefixed.status, 201)
+    assert.equal(await prefixed.text(), JSON.stringify({ upload_id: uploadId }))
+  }
+  const failed = await fetch(loopbackUrl + query + "&disconnect=1", { method: "POST", headers, body, signal })
+  assert.equal(failed.status, 502)
+  assert.deepEqual(await failed.json(), { error: "LiteLLM could not complete the artifact upload." })
+
+  for (const url of [loopbackUrl, serverUrl + path, serverUrl + internalPath, ...prefixedUrls]) {
+    assert.equal((await fetch(url + query, { method: "GET", signal })).status, 405)
+    const invalidPath = await fetch(url + "/extra" + query, { method: "POST", headers, body, signal })
+    assert.equal(invalidPath.status, 404)
+    const invalidId = await fetch(url + "?upload_id=invalid", { method: "POST", headers, body, signal })
+    assert.equal(invalidId.status, 400)
+  }
+  for (const baseUrl of [new URL(loopbackUrl).origin, serverUrl]) {
+    const invalidPrefix = await fetch(baseUrl + "/other" + path + query, { method: "POST", headers, body, signal })
+    assert.equal(invalidPrefix.status, 404)
+  }
+  const oversized = Buffer.alloc(GATEWAY_REQUEST_BYTES + 1)
+  const declared = await fetch(serverUrl + path + query, { method: "POST", headers, body: oversized, signal })
+  assert.equal(declared.status, 413)
+  assert.deepEqual(await declared.json(), { error: "Artifact upload is too large." })
+  const chunked = await fetch(loopbackUrl + query, {
+    method: "POST", headers, signal, duplex: "half",
+    body: Readable.toWeb(Readable.from((function* () {
+      for (let i = 0; i < oversized.length; i += 64 * 1024) yield oversized.subarray(i, i + 64 * 1024)
+    })())),
+  } as RequestInit)
+  assert.equal(chunked.status, 413)
+  assert.deepEqual(await chunked.json(), { error: "Artifact upload is too large." })
+  await session.end()
+  assert.equal((await fetch(loopbackUrl + query, { method: "POST", headers, body, signal })).status, 404)
+  assert.deepEqual(calls, [query, query + "&expired=1", query, query, query + "&disconnect=1"].map(search => ({
+    method: "POST", url: rootPath + path + search, contentType, body, privateHeaders: Array(4).fill(undefined),
+  })))
+})
+
+it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const body = { contents: [{ role: "user", parts: [{ text: "ping" }] }] }
+  const sse = "data: {\"candidates\":[]}\n\n"
+  const calls: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    calls.push(url)
+    assert.deepEqual(JSON.parse(String(init?.body)), body)
+    assert.equal(new Headers(init?.headers).has("x-goog-api-key"), false)
+    return new Response(sse, { headers: { "content-type": "text/event-stream" } })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id })
+  Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+  const run = await store.createRun({
+    initiatorUserId: user.id, initiatorSource: "web",
+    id: "gemini-run", sessionId: session.id, operationKey: "gemini-op", status: "running", prompt: "stream",
+    harnessId: "antigravity", modelId: "gemini-4-neon", sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "gemini-traceparent")
+  const path = "/api/internal/gateway/v1beta/models/other-model:"
+  const inject = (operation: string, grant?: string) => app.inject({
+    method: "POST", url: path + operation, payload: { ...body, model: "overridden", api_base: "https://other.example.test" },
+    headers: grant ? { authorization: `Bearer ${grant}`, "x-goog-api-key": "untrusted" } : {},
+  })
+  const response = await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.body, sse)
+  assert.match(String(response.headers["content-type"]), /text\/event-stream/)
+  assert.equal((await inject("streamGenerateContent?alt=sse")).statusCode, 401)
+  assert.equal((await inject("delete", access.gatewayApiKey)).statusCode, 404)
+  await store.updateRun(run.id, { harnessId: "claude-code" })
+  assert.equal((await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)).statusCode, 403)
+  await store.updateRun(run.id, { status: "completed" })
+  assert.equal((await inject("streamGenerateContent?alt=sse", access.gatewayApiKey)).statusCode, 403)
+  assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
+})
+
 describe("gateway-relay SSE stream timing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider
@@ -51,6 +388,59 @@ describe("gateway-relay SSE stream timing", () => {
   after(async () => {
     await provider.shutdown()
     trace.disable()
+  })
+
+  it("relays model requests while a tool approval is pending but refuses a finished run", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let modelRequests = 0
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      assert.equal(url, `${issuer}/v1/chat/completions`)
+      modelRequests++
+      return Response.json({ choices: [] })
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "approval-sandbox" })
+    const run = await store.createRun({
+      id: "approval-run", sessionId: session.id, operationKey: "approval-op", status: "running", prompt: "edit",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "approval-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "approval-traceparent")
+    await store.createApproval({
+      id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
+      input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+    })
+    assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
+    const relay = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/chat/completions",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
+    })
+    const live = await relay()
+    assert.equal(live.statusCode, 200, live.body)
+    assert.equal(modelRequests, 1)
+
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+    exporter.reset()
+    const warn = t.mock.method(console, "warn", () => {})
+    const denied = await relay()
+    assert.equal(denied.statusCode, 403)
+    assert.equal(modelRequests, 1)
+    const span = exporter.getFinishedSpans().find(s => s.name === "POST /api/internal/gateway/v1/chat/completions")
+    assert.equal(span?.attributes["moyai.gateway.rejection_reason"], "run_not_active")
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+      `[moyai-gateway] inactive run refused run=${run.id} path=/v1/chat/completions reason=run_not_active`,
+    ]])
   })
 
   it("records sse.first_bytes, sse.first_event (message_start), sse.first_thinking, and sse.first_text_delta from fragmented Anthropic SSE and passes bytes unchanged", async (t) => {
@@ -82,14 +472,16 @@ describe("gateway-relay SSE stream timing", () => {
           ctrl.close()
         },
       })
-      return new Response(body, { headers: { "content-type": "text/event-stream" } })
+      return new Response(body, { headers: { "content-type": "Text/Event-Stream; charset=utf-8" } })
     })
 
     const { url, flow } = await login.begin()
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-1", sessionId: session.id, operationKey: "sse-op-1", status: "running", prompt: "stream",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -148,7 +540,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-2", sessionId: session.id, operationKey: "sse-op-2", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -190,7 +584,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-3", sessionId: session.id, operationKey: "sse-op-3", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -230,7 +626,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-4", sessionId: session.id, operationKey: "sse-op-4", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -287,7 +685,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-5", sessionId: session.id, operationKey: "sse-op-5", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,

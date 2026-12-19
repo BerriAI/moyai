@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -219,6 +219,55 @@ describe("gateway MCP registry", () => {
     assert.deepEqual(paths, ["https://gateway.example/v1/mcp/server", "https://gateway.example/mcp/server"])
   })
 
+  it("discovers logos from mcp_info and flags servers awaiting a user connection", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/mcp/server") return Response.json([
+        { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code",
+          mcp_info: { logo_url: "/ui/assets/logos/linear.svg" } },
+        { server_id: "docs", alias: "docs", mcp_info: { logo_url: "javascript:alert(1)" } },
+        { server_id: "notion", alias: "notion", auth_type: "oauth2", oauth2_flow: "authorization_code",
+          mcp_info: { logo_url: "https://logos.example/notion.png" } },
+        { server_id: "crm", alias: "crm", is_byok: true, has_user_credential: false },
+      ])
+      if (url === "https://gateway.example/v1/mcp/user-credentials") return Response.json([
+        { server_id: "notion", credential_type: "oauth2", has_credential: true },
+      ])
+      throw new Error("unexpected request: " + url)
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [
+      { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", userConnection: "needed" },
+      { id: "docs", name: "docs" },
+      { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png", userConnection: "connected" },
+      { id: "crm", name: "crm", userConnection: "needed" },
+    ])
+  })
+
+  it("keeps the gateway path prefix when resolving gateway-relative logos", async (t) => {
+    const prefixed = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/litellm/v1", LITELLM_API_KEY: "private-test-key" })
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/litellm/v1/mcp/server") return Response.json([
+        { server_id: "docs", alias: "docs", mcp_info: { logo_url: "/ui/assets/logos/docs.svg" } },
+      ])
+      throw new Error("unexpected request: " + url)
+    })
+    assert.deepEqual(await new LiteLLMGateway(prefixed).listMcpServers(), [
+      { id: "docs", name: "docs", logoUrl: "https://gateway.example/litellm/ui/assets/logos/docs.svg" },
+    ])
+  })
+
+  it("claims nothing about connections when the credential list is unavailable", async (t) => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === "https://gateway.example/v1/mcp/server") return Response.json([
+        { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+      ])
+      return new Response("Not found", { status: 404 })
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [{ id: "linear", name: "linear" }])
+  })
+
   it("rejects malformed responses instead of showing an empty registry", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json({ data: [null, { message: "unexpected response" }] }))
     await assert.rejects(new LiteLLMGateway(config).listMcpServers(), /MCP registry unavailable/)
@@ -267,7 +316,9 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(internalConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/gateway/v1")
-    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(internalConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
     const uploadUrl = await createCheckpointStorage(internalConfig).getUploadUrl("sess-1/cp.tar.gz")
     assert.ok(uploadUrl.startsWith("http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/checkpoints/"))
   })
@@ -282,6 +333,95 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(fallbackConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "https://moyai.example.test/api/internal/gateway/v1")
-    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(fallbackConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "https://moyai.example.test/api/internal/delegation/run-1")
+  })
+})
+
+describe("gateway MCP connector OAuth endpoints", () => {
+  const loginFor = (handler: (path: string, init: RequestInit) => Response | Promise<Response>) => ({
+    gatewayUiRoot: "https://gateway.example/prefix",
+    connectorRequest: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+    request: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+  }) as unknown as DelegatedGatewayLogin
+
+  it("keeps the gateway's auth_type on listed MCP servers", async () => {
+    const login = loginFor(() => Response.json([
+      { server_id: "linear-1", alias: "Linear", url: "https://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+      { server_id: "docs-1", alias: "Docs" },
+    ]))
+    const servers = await new LiteLLMGateway(config, login).listMcpServers("user-1")
+    assert.deepEqual(servers.map(server => server.authType), ["oauth2", undefined])
+  })
+
+  it("reads this user's credential status and treats missing endpoints as unknown", async () => {
+    const paths: string[] = []
+    const login = loginFor(path => {
+      paths.push(path)
+      return path.includes("missing")
+        ? new Response("not found", { status: 404 })
+        : Response.json({ has_credential: true, is_expired: false, connected_at: "2026-12-17T00:00:00Z" })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const status = await gateway.mcpAuthStatus("user-1", "linear/1")
+    assert.equal(status?.has_credential, true)
+    assert.equal(await gateway.mcpAuthStatus("user-1", "missing"), null)
+    assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
+  })
+
+  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+    const login = loginFor(path => {
+      assert.ok(path.endsWith("/oauth-user-credential/status"))
+      return Response.json({ has_credential: false })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
+    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(url.origin, "https://gateway.example")
+    assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
+    assert.equal(url.searchParams.get("state"), "state-1")
+    assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+  })
+
+  it("scopes a connector wake to MCP without enabling other interactive capabilities", async () => {
+    const login = {
+      account: async () => ({ revision: "rev", user: { subject: "user-1" } }),
+      publicUrl: "https://app.example",
+      seal: (purpose: string, value: { connectorId?: string }) => purpose + ":" + value.connectorId,
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const wake = await gateway.runnerAccess("user-1", "run", "trace", false, undefined, undefined, { connectorId: "linear" })
+    assert.equal(wake.gatewayMcpToken, "run-mcp:linear")
+    assert.equal(wake.gatewayImageToken, undefined)
+    assert.equal(wake.gatewayScriptToken, undefined)
+    assert.equal(wake.skills, undefined)
+    assert.equal((await gateway.runnerAccess("user-1", "run", "trace")).gatewayMcpToken, undefined)
+  })
+
+  it("exchanges the code as a form post and stores the credential as JSON", async () => {
+    const requests: Array<{ path: string; init: RequestInit }> = []
+    const login = loginFor((path, init) => {
+      requests.push({ path, init })
+      return path.endsWith("/token")
+        ? Response.json({ access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scope: "read write" })
+        : Response.json({ ok: true })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const token = await gateway.mcpExchangeCode("user-1", "linear-1", {
+      code: "code-1", redirectUri: "https://moyai.example/cb", codeVerifier: "verifier-1",
+    })
+    assert.equal(token.access_token, "token-1")
+    const exchange = requests[0]!
+    assert.equal(new Headers(exchange.init.headers).get("content-type"), "application/x-www-form-urlencoded")
+    const form = new URLSearchParams(String(exchange.init.body))
+    assert.equal(form.get("grant_type"), "authorization_code")
+    assert.equal(form.get("code_verifier"), "verifier-1")
+    await gateway.mcpStoreCredential("user-1", "linear-1", token)
+    const stored = requests[1]!
+    assert.equal(stored.path, "/v1/mcp/server/linear-1/oauth-user-credential")
+    assert.deepEqual(JSON.parse(String(stored.init.body)), {
+      access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scopes: ["read", "write"],
+    })
   })
 })

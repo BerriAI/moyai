@@ -1,11 +1,14 @@
 import React from "react"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, Layers, LoaderCircle, PauseCircle, Slack, Square, WifiOff } from "lucide-react"
-import { feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Mention, Session, SkillRef } from "@moyai/shared"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileCode, GitBranch, LoaderCircle, PauseCircle, Route, Slack, Square, WifiOff } from "lucide-react"
+import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
+import { composerCommand, findHarness } from "../composerCommands"
+import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ComputerButton, ComputerPanel } from "./ComputerPanel"
 import { WorkspaceButton, WorkspacePanel } from "./WorkspacePanel"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
+import type { MessageFiles } from "../v2-api"
+import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
@@ -18,11 +21,15 @@ import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
+import "./markdown.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
 import { draftAwaitingModels } from "../modelSelection"
-import { BotSlack, HomeBots, useDelegateTask } from "./BotsPanel"
+import { HomeBots } from "./BotsPanel"
+import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
+import { useApprovalTarget } from "./useApprovalTarget"
+import { BotAvatar } from "./BotAvatar"
 import type { MessageDraft } from "./Mention"
 import { GitHubSessionAccess } from "./GitHubAccess"
 
@@ -30,6 +37,7 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
   session: Session | null
+  slackDestination?: string
   sessions: Session[]
   timeline: SessionTimeline
   approvals: Approval[]
@@ -38,6 +46,11 @@ interface SessionViewProps {
   modelsLoading?: boolean
   selectedHarness: string
   selectedModel: string
+  profiles?: SessionProfiles
+  onApplyProfile?: (profile: SessionProfile) => Promise<void>
+  homeFolders?: SessionFolder[]
+  homeFolderId?: string | null
+  onChangeHomeFolder?: (id: string | null) => void
   queued?: boolean
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
@@ -47,7 +60,8 @@ interface SessionViewProps {
   compactionStartedAt?: string
   streamState?: StreamState
   onReconnectStream?: () => void
-  onSelectSession: (id: string) => void
+  onSelectSession: (id: string, approvalId?: string) => void
+  initialApprovalId?: string
   onViewBots: () => void
   pendingSkill?: SkillRef
   mentionsEnabled: boolean
@@ -56,8 +70,10 @@ interface SessionViewProps {
   onSkillInserted: () => void
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
-  onChangeModel: (id: string) => void
-  onSubmitPrompt: (prompt: string, mentions?: Mention[]) => Promise<void>
+  onChangeModel: (id: string) => void | Promise<void>
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  hasRuns: boolean
+  onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
@@ -67,6 +83,7 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
+  slackDestination,
   sessions,
   timeline,
   approvals,
@@ -75,6 +92,11 @@ export function SessionView({
   modelsLoading = false,
   selectedHarness,
   selectedModel,
+  profiles,
+  onApplyProfile,
+  homeFolders = [],
+  homeFolderId,
+  onChangeHomeFolder,
   queued = false,
   activeRunId = null,
   queuesFollowUps,
@@ -84,6 +106,7 @@ export function SessionView({
   streamState = "open",
   onReconnectStream,
   onSelectSession,
+  initialApprovalId,
   onViewBots,
   pendingSkill,
   mentionsEnabled, allowToolChoice, onOpenSlackSettings,
@@ -92,12 +115,17 @@ export function SessionView({
   onChangeHarness,
   onChangeModel,
   onSubmitPrompt,
+  hasRuns,
+  onStartBacklog,
   onInterrupt,
   onCheckpoint,
   onSwitchHarness,
   onDecideApproval,
   onSendNow,
 }: SessionViewProps) {
+  const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
+    `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
+  const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
   const slack = React.useContext(SlackSessions)
   const harness = harnesses.find(h => h.id === session?.harnessId)
   const computer = useComputer(harness?.capabilities.supportsComputerUse && (!session?.botId || session.botPersonalTools) ? session : null)
@@ -111,6 +139,20 @@ export function SessionView({
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
+  const focusOnMount = React.useRef(Boolean(session?.isBotChat && !approvalTarget.active && botChat.view !== "settings"))
+  const focusComposer = React.useCallback((input: Pick<PromptEditor, "focus"> | null) => {
+    if (!input || !focusOnMount.current) return
+    focusOnMount.current = false
+    input.focus()
+  }, [])
+  const setEditor = React.useCallback((input: PromptEditor | null) => {
+    editor.current = input
+    if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
+  }, [approvalTarget.active, botChat.view, focusComposer])
+  const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
+    promptRef.current = input
+    if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
+  }, [approvalTarget.active, botChat.view, focusComposer])
   // The transcript echoes sent messages with a delay, so remember the newest one locally too.
   const sent = React.useRef<{ sessionId?: string; text: string }>(null)
   const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
@@ -120,9 +162,18 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const flags = { running, busy, submitting, checkpointing: session?.status === "checkpointing", queuesFollowUps }
+  const uploads = useComposerUploads(submitting)
+  const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
+  const trimmed = message.trim()
+  const leading = prompt.length - prompt.trimStart().length
+  const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const command = composerCommand(trimmed, mentions, harnesses)
+  // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
+  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
+  const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing",
+    queuesFollowUps: local ? true : queuesFollowUps }
   const blocked = composerBlocked(flags)
-  const controls = composerControls(prompt, flags)
+  const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
 
   async function perform(action: () => Promise<void>) {
@@ -136,7 +187,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
+    document.title = session ? `${session.title} · Commit` : "New session · Commit"
   }, [session])
 
   React.useEffect(() => {
@@ -159,30 +210,40 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id])
 
-  const delegate = useDelegateTask()
-  const submit = async (e?: React.FormEvent, background = false) => {
+  const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    const trimmed = prompt.trim()
     if (awaitingModels) return
-    if (!acceptsSubmission(prompt, flags, background)) {
-      const reason = submissionRefusal(prompt, flags, background)
+    if (!acceptsSubmission(message, flags)) {
+      const reason = submissionRefusal(message, flags)
       if (reason) {
         setSubmissionError("")
         setRefusal({ message: reason, runId: activeRunId })
       }
       return
     }
+    if (session && command && (command.action === "model" || command.action === "agent")) {
+      if (command.action === "agent" && command.harnessId && !harnesses.length) {
+        setSubmissionError("The harness list is unavailable. Wait for it to load or reload the page.")
+        return
+      }
+      const switchesAgent = command.action === "agent" && command.harnessId
+        && findHarness(harnesses, command.harnessId)?.id !== selectedHarness
+      if ((running || desktopBusy) && (switchesAgent || (session.isBotChat && command.modelId))) {
+        setSubmissionError(desktopBusy
+          ? "Close Computer before switching harnesses."
+          : "Wait for the running task to finish before switching harnesses.")
+        return
+      }
+    }
     setSubmitting(true)
     setSubmissionError("")
     setRefusal(null)
     try {
-      const leading = prompt.length - prompt.trimStart().length
-      const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-      if (background && session?.isBotChat && session.botId && feedbackCommand(trimmed, mentions) === undefined) {
-        await delegate(session.botId, trimmed, session.id, mentions)
-      } else {
-        await onSubmitPrompt(trimmed, mentions)
-      }
+      if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
+      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
+      if (uploads.hasFiles && !batch) return
+      await onSubmitPrompt(trimmed, mentions, batch)
+      uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
     } catch (error) {
@@ -197,11 +258,11 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={editor} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
+      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={prompt} placement={session ? "top" : "bottom"} onChange={setDraft} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
-    <textarea ref={promptRef} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
+    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => setDraft({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
@@ -219,31 +280,47 @@ export function SessionView({
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
-  const hint = submissionError || shownRefusal ? null : queueRefusalHint(prompt, flags)
+  const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
-    <form className="composer" onSubmit={submit}>
+    {slackDestination && <p className="composer-hint">Your new messages here also appear in {slackDestination}.</p>}
+    {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    <form className="composer" onSubmit={submit} onPasteCapture={uploads.paste}>
+      {uploads.previews}
       {input}
       <div className="composer-actions">
-        {mentionsEnabled && <div className="composer-tools">
-          <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
-            onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
-          <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
-            onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
-        </div>}
-        {session?.isBotChat ? (
-          <Button type="button" variant="ghost" size="sm" disabled={blocked || !prompt.trim()} onClick={() => void submit(undefined, true)}>
-            <Layers size={14} />Run in background
-          </Button>
-        ) : <div className="composer-selects">
-          {harnesses.length > 0 && <SearchSelect compact label="Agent" value={session?.harnessId ?? selectedHarness}
-            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching agents" : undefined}
+        <div className="composer-tools">
+          {uploads.button}
+          {mentionsEnabled && <>
+            <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
+            <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
+          </>}
+        </div>
+        <div className="composer-selects">
+          {!session && homeFolders.length > 0 && <SearchSelect compact label="Project" value={homeFolderId ?? ""}
+            disabled={blocked} options={[
+              { value: "", label: "No project" },
+              ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
+            ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
+          {profiles && onApplyProfile && Object.keys(profiles).length > 0 && <SearchSelect compact label="Profile" value=""
+            disabled={blocked || running || desktopBusy || modelsLoading || models.length === 0}
+            title={modelsLoading ? "Loading models…" : models.length === 0 ? "No models available" : undefined}
+            options={Object.entries(profiles).sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, profile]) => ({
+              value: name, label: name, icon: <HarnessLogo harnessId={profile.harnessId} size={15} />,
+            }))} onChange={name => void perform(() => onApplyProfile(profiles[name]))} />}
+          {harnesses.length > 0 && <SearchSelect compact label="Harness" value={session?.harnessId ?? selectedHarness}
+            disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching harnesses" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
             onChange={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)} />}
-          <SearchSelect compact label="Model" value={selectedModel} disabled={blocked}
-            options={models.map(m => ({ value: m.id, label: m.isAutoRouter ? `${m.id} (auto router)` : m.id }))} onChange={onChangeModel} />
-        </div>}
+          <SearchSelect compact label="Model" value={selectedModel} disabled={blocked || Boolean(session?.isBotChat && (running || desktopBusy))}
+            options={models.map(m => ({ value: m.id, label: m.id,
+              badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
+            }))}
+            onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
+        </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
@@ -259,8 +336,10 @@ export function SessionView({
   </>
 
   const { files, filesTruncated } = timeline
+  const backlogDraft = session?.latestEventSeq === 0 && !hasRuns && timeline.items.length === 0
+    ? session.backlogDraft : undefined
   if (!session) return (
-    <section className="home">
+    <section className="home" {...uploads.dropZone}>
       <div className="home-content">
         <h1>What are we building?</h1>
         <div className="home-prompt">{composer}</div>
@@ -276,7 +355,7 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
-  const childSessions = sessions
+  const childSessions = session.isBotChat ? [] : sessions
     .filter(item => item.parentSessionId === session.id)
     .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const isSlack = slack.has(session.id)
@@ -291,8 +370,9 @@ export function SessionView({
           </>}
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {isSlack ? session.title.replace(/^Slack · /, "") : session.title}
-          </h1>
+            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
+        </h1>
+          {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (
@@ -310,7 +390,13 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotSlack key={session.id} botId={session.botId} sessionId={session.id} />}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || computer.open}
+            onSelect={view => {
+              setFilesOpen(false)
+              setFilesExpanded(false)
+              if (computer.open) computer.show(false)
+              botChat.select(view)
+            }} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
           {childSessions.length > 0 && <details key={`children-${session.id}`} className="changed-files child-sessions session-activity">
@@ -351,15 +437,37 @@ export function SessionView({
         </div>
       </header>
       <div className={`workspace${computer.expanded && computer.open ? " computer-expanded" : ""}${filesOpen && filesExpanded && !computer.open ? " files-expanded" : ""}`}>
-        <div className="chat">
+        <div className="chat" {...uploads.dropZone}>
           {session.goal && <SessionGoal goal={session.goal} />}
-          <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
-            harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
-            followUpRuns={followUpRuns} activeRunId={runningRunId}
-            compactionStartedAt={compactionStartedAt}
-            onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />
-          <div className="composer-wrap">{composer}</div>
+          {approvalTarget.handled && <div className="bot-approval-notice management-muted">
+            <span role="status">This approval was already handled.</span>
+            <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>
+          </div>}
+          {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
+            ? <div className="bot-chat-welcome">
+                {botChat.bot && <BotAvatar bot={botChat.bot} />}
+                <h2>What should this bot take care of?</h2>
+                <p>It can start separate tasks and report back here.</p>
+              </div>
+            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+                harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
+                followUpRuns={followUpRuns} activeRunId={runningRunId}
+                compactionStartedAt={compactionStartedAt}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
+          <div className="composer-wrap">
+            {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
+              <div className="backlog-draft-header">
+                <h2>Backlog draft</h2>
+                <Button type="button" size="sm" disabled={blocked || running || session.status === "archived"}
+                  onClick={() => void perform(() => onStartBacklog(backlogDraft))}>Start task</Button>
+              </div>
+              <p>{backlogDraft.content}</p>
+            </section>}
+            {composer}
+          </div>
         </div>
+        {session.isBotChat && session.botId && (!filesOpen && !computer.open || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
+          onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
         {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
           completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}

@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { agentDirectoryMode, agentFileMode, agentIsolation } from "./agent-isolation.js"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
 const socketKey = "MOYAI_GITHUB_CREDENTIAL_SOCKET"
+const gitRelayKey = "MOYAI_GIT_READ_RELAY"
 
 interface InstallationCredential {
   token: string
@@ -27,7 +29,7 @@ const identityKey = "MOYAI_GIT_COMMITTER"
 const workspaceGitConfig = ".moyai-gitconfig"
 
 function excludeWorkspaceGitConfig(workspaceRoot: string): void {
-  if (!lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
+  if (agentIsolation || !lstatSync(join(workspaceRoot, ".git"), { throwIfNoEntry: false })) return
   let exclude: string
   try {
     exclude = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
@@ -53,13 +55,14 @@ export type GitIdentity = { name: string; email: string }
 export type GitHubTurnFiles = { credentials?: string; gitConfig?: string; gitDefaults?: SessionGitDefaults }
 
 export function hasGitHubCredentials(env: Record<string, string>): boolean {
-  return Boolean(env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
+  return Boolean(env[gitRelayKey] || env[scopedTokensKey] || env.GITHUB_TOKEN || env.GH_TOKEN)
 }
 
 export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T): T {
   const env = { ...baseEnv }
   delete env.GITHUB_TOKEN
   delete env.GH_TOKEN
+  delete env[gitRelayKey]
   delete env[scopedTokensKey]
   delete env[scopedFileKey]
   delete env[socketKey]
@@ -113,19 +116,21 @@ class SessionGitDefaults {
   private readonly defaultsConfig = join(this.dir, "gitconfig")
   private readonly identityConfig = join(this.dir, "identity")
 
-  constructor(private readonly workspaceRoot: string) {}
+  constructor(private readonly workspaceRoot: string) {
+    chmodSync(this.dir, agentDirectoryMode)
+  }
 
   environment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     excludeWorkspaceGitConfig(this.workspaceRoot)
     const noSystem = env.GIT_CONFIG_NOSYSTEM
     const system = noSystem && !/^(?:false|no|off|0)$/i.test(noSystem) ? undefined : env.GIT_CONFIG_SYSTEM || "/etc/gitconfig"
     const inheritedConfig = (system && !/[\p{Cc}]/u.test(system) ? `[include]\n\tpath = ${configValue(system)}\n` : "") +
-      inheritedGitConfig(env)
-    writeFileSync(this.defaultsConfig, inheritedConfig, { mode: 0o600 })
+      (agentIsolation ? "" : inheritedGitConfig(env))
+    writeFileSync(this.defaultsConfig, inheritedConfig, { mode: agentFileMode })
     this.end()
     delete env.GIT_CONFIG_NOSYSTEM
     env.GIT_CONFIG_SYSTEM = this.defaultsConfig
-    env.GIT_CONFIG_GLOBAL = join(this.workspaceRoot, workspaceGitConfig)
+    env.GIT_CONFIG_GLOBAL = agentIsolation ? "/home/moyai-agent/.gitconfig" : join(this.workspaceRoot, workspaceGitConfig)
     appendGitConfig(env, [["include.path", this.identityConfig]])
     return env
   }
@@ -133,7 +138,16 @@ class SessionGitDefaults {
   begin(turnEnv: Record<string, string>): void {
     excludeWorkspaceGitConfig(this.workspaceRoot)
     const identity = gitIdentity(turnEnv)
-    if (identity) writeFileSync(this.identityConfig, gitIdentityConfig(identity), { mode: 0o600 })
+    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string }
+    let entries = identity ? gitIdentityConfig(identity) : ""
+    if (relay) {
+      const url = new URL(relay.baseUrl)
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+        || !url.pathname.endsWith("/api/internal/git/") || !/^[\w-]+$/.test(relay.token)) throw new Error("Invalid Git read relay")
+      entries += `[url ${configValue(url.href)}]\n\tinsteadOf = https://github.com/\n`
+        + `[http ${configValue(url.href)}]\n\textraHeader = Authorization: Bearer ${relay.token}\n\tfollowRedirects = false\n`
+    }
+    if (entries) writeFileSync(this.identityConfig, entries, { mode: agentFileMode })
     else this.end()
   }
 
@@ -197,16 +211,17 @@ export async function withGitHubCredentialFile<T>(
   const dir = await mkdtemp(join(tmpdir(), "moyai-github-"))
   const defaults = workspaceRoot !== undefined ? new SessionGitDefaults(workspaceRoot) : undefined
   try {
+    await chmod(dir, agentDirectoryMode)
     const files: GitHubTurnFiles = {}
     if (scoped) {
       files.credentials = join(dir, "credentials.json")
-      await writeFile(files.credentials, scoped, { mode: 0o600 })
+      await writeFile(files.credentials, scoped, { mode: agentFileMode })
     }
     if (defaults) {
       files.gitDefaults = defaults
     } else if (identity) {
       files.gitConfig = join(dir, "gitconfig")
-      await writeFile(files.gitConfig, gitIdentityConfig(identity), { mode: 0o600 })
+      await writeFile(files.gitConfig, gitIdentityConfig(identity), { mode: agentFileMode })
     }
     return await run(files)
   } finally {
@@ -266,6 +281,7 @@ export class GitHubCredentialLease {
   private readonly defaults: SessionGitDefaults
 
   constructor(workspaceRoot: string) {
+    chmodSync(this.dir, agentDirectoryMode)
     this.defaults = new SessionGitDefaults(workspaceRoot)
   }
 
@@ -318,11 +334,11 @@ export class GitHubCredentialLease {
     if (cli) {
       const user = "x-access-token"
       // Mark the config as migrated so gh doesn't try to resolve the installation token as a user.
-      writeFileSync(this.config, "version: 1\n", { mode: 0o600, flag: "wx" })
+      writeFileSync(this.config, "version: 1\n", { mode: agentFileMode, flag: "wx" })
       writeFileSync(this.hosts, JSON.stringify({
         "github.com": { user, oauth_token: cli, git_protocol: "https", users: { [user]: { oauth_token: cli } } },
       }),
-        { mode: 0o600, flag: "wx" })
+        { mode: agentFileMode, flag: "wx" })
     }
     if (refresh) {
       const now = refresh.now ?? Date.now
@@ -357,11 +373,16 @@ export class GitHubCredentialLease {
         server.once("error", reject)
         server.listen(this.socket, () => {
           server.removeListener("error", reject)
-          resolve()
+          try {
+            if (agentIsolation) chmodSync(this.socket, 0o660)
+            resolve()
+          } catch (error) {
+            reject(error)
+          }
         })
       })
     }
-    writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: 0o600, flag: "wx" })
+    writeFileSync(this.file, JSON.stringify({ token, repositories }), { mode: agentFileMode, flag: "wx" })
     // Apply the identity only once the turn's credential grant succeeds.
     this.defaults.begin(turnEnv)
   }

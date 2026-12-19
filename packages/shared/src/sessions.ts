@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
+import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -27,14 +28,29 @@ export type RunStatus = z.infer<typeof RunStatusSchema>
 export const ApprovalStatusSchema = z.enum(["pending", "approved", "denied", "expired"])
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
 
+export const BoardStageSchema = z.enum(["backlog", "in_progress", "needs_input", "in_review", "done"])
+export type BoardStage = z.infer<typeof BoardStageSchema>
+export const ManualBoardStageSchema = z.enum(["backlog", "in_review", "done"])
+export type ManualBoardStage = z.infer<typeof ManualBoardStageSchema>
+
+export const SessionPullRequestSummarySchema = z.object({
+  repository: z.string(),
+  prNumber: z.number().int(),
+  branch: z.string(),
+  status: z.string(),
+})
+export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummarySchema>
+
+export type SessionFolder = { id: string; name: string; isDefault?: boolean }
+
 export const SessionGoalSchema = z.object({
   objective: z.string(),
   criteria: z.array(z.string()),
   state: z.enum(["active", "paused", "blocked", "done", "cancelled", "expired"]),
   note: z.string(),
   ticks: z.number().int().min(0),
-  maxTicks: z.number().int().min(1),
-  expiresAt: z.string(),
+  maxTicks: z.number().int().min(1).nullable(),
+  expiresAt: z.string().nullable(),
   updatedAt: z.string(),
 })
 export type SessionGoal = z.infer<typeof SessionGoalSchema>
@@ -42,13 +58,16 @@ export type SessionGoal = z.infer<typeof SessionGoalSchema>
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
+  titleEdited: z.boolean().optional(),
   userId: z.string(),
   teamId: z.string().nullable().default(null),
   folderId: z.string().nullable().default(null),
+  pinned: z.boolean().optional(),
   parentSessionId: z.string().nullable().default(null),
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
   // Computed on authenticated session detail and list responses. Never accepted as input.
@@ -60,6 +79,9 @@ export const SessionSchema = z.object({
   modelId: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
+  boardStage: BoardStageSchema.nullable().optional(),
+  pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
+  backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
@@ -81,6 +103,8 @@ export const RunSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
   operationKey: z.string(),
+  initiatorUserId: z.string().nullable().optional(),
+  initiatorSource: z.enum(["web", "slack", "automation", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
@@ -109,6 +133,7 @@ export const SessionEventKindSchema = z.enum([
   "generated_image",
   "approval_request",
   "approval_decision",
+  "approval_expired",
   "sandbox_allocated",
   "sandbox_checkpointed",
   "sandbox_released",
@@ -152,9 +177,11 @@ export const CreateSessionInputSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
   folderId: z.string().nullable().optional(),
+  boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
   botId: z.string().nullable().optional(),
   operationKey: z.string().optional(),
+  uploadIds: UploadIds,
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 
@@ -163,12 +190,14 @@ export const SendMessageInputSchema = z.object({
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
   operationKey: z.string().optional(),
+  uploadIds: UploadIds,
 })
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 
 export const SwitchHarnessInputSchema = z.object({
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
+  fallbackModelId: z.string().optional(),
   blueprintId: z.string().optional(),
 })
 export type SwitchHarnessInput = z.infer<typeof SwitchHarnessInputSchema>

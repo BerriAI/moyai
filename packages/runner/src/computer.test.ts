@@ -7,16 +7,22 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import { SpanStatusCode, context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { errors } from "playwright-core"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
 import { Capture } from "./computer/capture.js"
 import { Display } from "./computer/display.js"
 import { CaptureFiles } from "./computer/files.js"
+import { computerMcp } from "./computer/mcp.js"
 import { createRunnerApp } from "./index.js"
 import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
 import { openAttachment } from "./attachments.js"
+import { registerRunnerHttpTelemetry } from "./telemetry.js"
 
 const req = RunnerTurnRequestSchema.parse({
   sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
@@ -60,6 +66,183 @@ it("allows MCP discovery only inside the current turn and never starts a desktop
   assert.throws(() => computer.begin({ ...req, computerKey: randomUUID() }, first.signal), /binding changed/)
   await computer.reset()
   assert.equal((await app.inject({ method: "GET", url: "/computer", headers: owner })).statusCode, 403)
+})
+
+it("traces browser actions and exports only safe failure reasons", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const app = Fastify()
+  registerRunnerHttpTelemetry(app)
+  const computer = registerComputer(app)
+  const client = new Client({ name: "test-client", version: "1" })
+  t.after(async () => {
+    await client.close()
+    await app.close()
+    await provider.shutdown()
+    trace.disable()
+    context.disable()
+  })
+
+  const secrets = Array.from({ length: 5 }, () => randomUUID())
+  const [header, cookie, token, env, value] = secrets
+  let failure: unknown
+  let presses = 0
+  let snapshots = 0
+  let snapshotTimeouts = 0
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    ariaSnapshot: async () => {
+      snapshots++
+      if (snapshotTimeouts > 0) {
+        snapshotTimeouts--
+        throw new errors.TimeoutError("snapshot failed")
+      }
+      return "- heading Demo"
+    },
+    keyboard: { press: async () => { presses++; throw failure } },
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+
+  await app.listen({ port: 0, host: "localhost" })
+  const local = computer.begin(req, new AbortController().signal)!
+  const headers = { authorization: "Bearer " + local.token, cookie: "session=" + cookie, "x-private": header }
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), { requestInit: { headers } }))
+
+  const call = async (action: string, args = {}) => {
+    exporter.reset()
+    const result = await client.callTool({ name: "browser", arguments: { action, ...args } })
+    const spans = exporter.getFinishedSpans()
+    const browser = spans.find(span => span.name === "moyai.runner.computer.browser")
+    assert.ok(browser)
+    assert.ok(spans.some(span => span.name === "POST /computer/mcp" && span.spanContext().spanId === browser.parentSpanId))
+    const { "moyai.tool.error.type": _type, "moyai.tool.error.operation": _operation, ...attributes } = browser.attributes
+    assert.deepEqual(attributes, { "moyai.tool.name": "browser", "moyai.tool.action": action })
+    return { result, browser }
+  }
+
+  const snapshot = await call("snapshot")
+  assert.deepEqual(snapshot.result, { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  assert.deepEqual(snapshot.browser.status, { code: SpanStatusCode.OK })
+  assert.deepEqual(snapshot.browser.events, [])
+
+  const missingRef = await call("click")
+  const hint = "Use a ref from the current browser snapshot."
+  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })
+  assert.deepEqual(missingRef.browser.status, { code: SpanStatusCode.ERROR, message: hint })
+
+  failure = new errors.TimeoutError([
+    "x-private: " + header, "Cookie: session=" + cookie, "Authorization: Bearer " + token, "PRIVATE_ENV=" + env, value,
+  ].join("\n"))
+  const timeout = await call("press", { value })
+  assert.equal(timeout.result.isError, true)
+  assert.equal(presses, 1)
+  assert.equal(timeout.browser.attributes["moyai.tool.error.type"], "TimeoutError")
+  assert.equal(timeout.browser.attributes["moyai.tool.error.operation"], "keyboard.press")
+  const reason = "Browser operation timed out."
+  assert.deepEqual(timeout.browser.status, { code: SpanStatusCode.ERROR, message: reason })
+  assert.deepEqual(timeout.browser.events.map(({ name, attributes }) => ({ name, attributes })), [
+    { name: "exception", attributes: { "exception.message": reason } },
+  ])
+  const traceData = JSON.stringify(exporter.getFinishedSpans().map(({ attributes, events, status }) => ({ attributes, events, status })))
+  for (const secret of [...secrets, local.token]) assert.ok(!traceData.includes(secret))
+  assert.doesNotMatch(traceData, /x-private|Cookie:|Authorization:|PRIVATE_ENV/)
+
+  failure = undefined
+  const unknown = await call("press")
+  assert.equal(unknown.result.isError, true)
+  assert.deepEqual(unknown.browser.status, { code: SpanStatusCode.ERROR, message: "Browser operation failed." })
+
+  snapshotTimeouts = 1
+  const retried = await call("snapshot")
+  assert.deepEqual(retried.result, snapshot.result)
+  assert.equal(snapshots, 3)
+  assert.deepEqual(retried.browser.status, { code: SpanStatusCode.OK })
+})
+
+it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  let enter!: () => void
+  let release!: (value: string) => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const attribute = new Promise<string>(resolve => { release = resolve })
+  let fills = 0
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+    getByRef: () => ({
+      getAttribute: () => { enter(); return attribute },
+      fill: async () => { fills++ },
+    }),
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+
+  const fill = client.callTool({ name: "browser", arguments: { action: "fill", ref: "e1" } })
+  await entered
+  try {
+    t.mock.timers.tick(25_000)
+    const result = await Promise.race([fill, new Promise<void>(resolve => setImmediate(resolve))])
+    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.equal(computer.busy, true)
+  } finally {
+    release("text")
+    await fill
+  }
+  const next = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+  assert.equal(next.isError, undefined)
+  assert.equal(fills, 0)
+})
+
+it("bounds switch_tab when Playwright bringToFront stalls", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  let enter!: () => void
+  let release!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const foreground = new Promise<void>(resolve => { release = resolve })
+  let tabSnapshots = 0
+  const view = { frames: () => [], title: async () => "Demo", ariaSnapshot: async () => "- heading Demo" }
+  const tab = {
+    ...view,
+    bringToFront: () => { enter(); return foreground },
+    ariaSnapshot: async () => { tabSnapshots++; return "- heading Second tab" },
+  }
+  const page = { ...view, context: () => ({ pages: () => [page, tab] }) }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+
+  const switched = client.callTool({ name: "browser", arguments: { action: "switch_tab", tab: 2 } })
+  await entered
+  try {
+    t.mock.timers.tick(25_000)
+    const result = await Promise.race([switched, new Promise<void>(resolve => setImmediate(resolve))])
+    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.equal(computer.busy, true)
+  } finally {
+    release()
+    await switched
+  }
+  const next = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+  assert.equal(next.isError, undefined)
+  assert.equal(tabSnapshots, 0)
 })
 
 it("only a turn with computer access can attach a published desktop capture", async t => {

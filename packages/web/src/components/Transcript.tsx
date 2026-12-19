@@ -1,9 +1,9 @@
 import React from "react"
-import ReactMarkdown from "react-markdown"
-import remarkGfm from "remark-gfm"
 import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
+import { UploadedFiles } from "./Attachment"
+import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
@@ -32,9 +32,7 @@ function CopyResponse({ text }: { text: string }) {
 const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
   text: string; sessionId: string; media?: ComputerMedia[]
 }) {
-  return <div className="message-content">
-    <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={captureLinks(sessionId, media)}>{text}</ReactMarkdown>
-  </div>
+  return <Markdown text={text} urlTransform={captureLinks(sessionId, media)} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
@@ -120,10 +118,6 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {session.isBotChat && !items.length && !running && <div className="bot-welcome">
-          <h2>What should {session.title} work on?</h2>
-          <p>Start with a question or describe a task. You can come back to this chat anytime.</p>
-        </div>}
         {items.map(item => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
@@ -133,7 +127,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
             return <article key={id} className="message task-message">
-              <small>Background task · {String(payload.status ?? "Started")}</small>
+              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
               {sessions.some(s => s.id === taskId)
                 ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
                 : <strong>{String(payload.title)}</strong>}
@@ -146,6 +140,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
             return <article key={id} className="message user-message" aria-label="You">
               <MessageText text={text} mentions={payload.mentions} />
+              {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
               {queuePos >= 0 && <span className="queue-badge" role="status">
                 Queued · {queuePos + 1} of {followUpRuns?.length}
                 {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
@@ -170,7 +165,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
-          return <p key={id} className="management-muted">{text || "Agent switched"}</p>
+          return <p key={id} className="management-muted">{text || "Harness switched"}</p>
         })}
         {live && !active && (queued || !streaming) && !compactionStartedAt &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

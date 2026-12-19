@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
+import { gatewayBearerExpiry } from "../gateway/errors.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
@@ -9,6 +10,8 @@ import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export class GatewayCredentialRejected extends Error {}
 
 export interface LoginProvider {
   startPath: string
@@ -28,6 +31,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly callbackPath: string
   readonly skillsHubUrl?: string
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  readonly gatewayUiRoot?: string
   private readonly key: Buffer
   private readonly gatewayRoot?: string
 
@@ -46,6 +51,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
+      this.mcpConnectUrl = `${this.gatewayRoot}/ui/connect`
+      this.gatewayUiRoot = this.gatewayRoot
     }
   }
 
@@ -56,11 +63,13 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   async begin() { return (await this.login()).begin() }
-  async finish(cookie: string | undefined, state: unknown, code: unknown) { return (await this.login()).finish(cookie, state, code) }
+  async finish(cookie: string | undefined, state: unknown, code: unknown, previousSession?: string) {
+    return (await this.login()).finish(cookie, state, code, previousSession)
+  }
   async identify(cookie?: string) { return (await this.login()).identify(cookie) }
 
-  async logout(cookie?: string) {
-    await (await this.provider.current())?.logout(cookie)
+  async logout(cookie?: string, exceptSession?: string) {
+    await (await this.provider.current())?.logout(cookie, exceptSession)
   }
 
   async revokeGrant(cookie: string) {
@@ -88,9 +97,15 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
   }
 
-  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant"> = {
+  readonly senderLogin: Pick<DelegatedGatewayLogin, "account" | "hasActiveGrant" | "grantStatus" | "accountForSubject"> = {
     account: (userId, revision, scope) => this.account(userId, revision, scope, "sender"),
     hasActiveGrant: (userId, revision, scope) => this.hasActiveGrant(userId, revision, scope, "sender"),
+    grantStatus: async (userId) => (await this.provider.current())?.grantStatus?.(userId),
+    accountForSubject: async (subject) => {
+      const account = await (await this.provider.current())?.accountForSubject?.(subject)
+      if (account) await this.assertActive(account.user)
+      return account
+    },
   }
 
   async account(userId: string, expectedRevision?: string, providerScope?: AccountScope, scope: "account" | "sender" = "account") {
@@ -134,9 +149,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.gateway.request(connection, path, init, onUpstreamRequest)
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
       }
-      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init, onUpstreamRequest)
+      if (password && connection.original && connection.token) {
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
+      }
       if (password) {
         throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
@@ -152,17 +169,31 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    return this.configuredGatewayResponse(path, fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }))
+  }
+
+  private async configuredGatewayResponse(path: string, pending: Promise<Response>): Promise<Response> {
+    const response = await pending
+    if (path === "/mcp" && await gatewayBearerExpiry(response)) {
+      void response.body?.cancel().catch(() => {})
+      throw new GatewayCredentialRejected("LiteLLM rejected the configured gateway credential.")
+    }
+    return response
+  }
+
+  async connectorRequest(userId: string, path: string, init: RequestInit) {
+    if (this.gateway && (await this.gateway.current())?.method !== "token-exchange") throw new SignInRequired()
+    return this.exchange(userId, path, init)
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
     const login = await this.login()
-    await this.assertActive((await login.account(userId)).user)
-    return login.request(userId, path, init)
+    await this.assertActive((await login.account(userId, revision)).user)
+    return login.request(userId, path, init, revision)
   }
 
   private async assertActive(identity: AuthUser) {

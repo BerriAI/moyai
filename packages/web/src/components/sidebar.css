@@ -24,6 +24,7 @@
 .sidebar-pane {
   flex: none; min-width: 0; width: clamp(218px, 18vw, 272px);
   padding: 14px 11px; gap: 5px; background: var(--ui-subtle);
+  border-right: 1px solid var(--ui-border);
 }
 .sidebar-pane header { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 10px; min-height: var(--ui-control-height); margin-bottom: 10px; gap: 8px; }
 .sidebar-pane h2 { font-size: 15px; font-weight: 570; }
@@ -41,7 +42,15 @@
 .recent-sessions .sidebar-link { font-size: 13px; min-height: 34px; gap: 9px; }
 .recent-sessions .sidebar-toggle svg { width: 14px; height: 14px; }
 .recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
+.recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
+/* Overlays the pane's right edge without widening the sidebar. */
+.sidebar-resizer {
+  flex: none; width: 5px; margin-left: -5px; cursor: col-resize; touch-action: none;
+  border-radius: 2px; transition: background .15s ease .1s;
+}
+.sidebar-resizer:hover, .sidebar-resizer:focus-visible, .sidebar-resizer[data-dragging] { background: var(--ui-accent); }
+.sidebar-resizer:focus-visible { outline: none; }
 .sidebar-search { cursor: text; color: var(--ui-muted); }
 .sidebar-search input { width: 100%; min-width: 0; height: 34px; padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
@@ -88,13 +97,18 @@
   font-size: 14px; line-height: 20px; font-weight: 525; letter-spacing: -.017em;
 }
 .sidebar-session-link[aria-current] { font-weight: 580; }
-.session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
+.sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
   margin-bottom: 1px; color: var(--ui-muted); flex-wrap: wrap; position: relative;
   font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
 }
-.session-byline time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.session-state { margin-left: 4px; gap: 5px; }
+.sidebar-session-heading time {
+  color: var(--ui-muted); font-size: 11px; line-height: 15px; font-weight: 400; letter-spacing: 0;
+}
+.sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
+:is(.sidebar-session-heading, .session-byline) time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.session-state { gap: 5px; }
+.session-byline > svg ~ .session-state { margin-left: 4px; }
 .session-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .session-state[data-status="running"]::before { background: var(--ui-success); }
 .session-state[data-status="waiting_approval"]::before { background: var(--ui-warning); }
@@ -104,9 +118,16 @@
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-session-delete { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
-.sidebar-session:is(:hover, :focus-within) .sidebar-session-delete { width: 30px; }
-.sidebar-session-delete:hover { color: var(--ui-danger); }
+.session-actions, .sidebar-session-pin { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
+.sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin) { width: 30px; }
+.session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
+.sidebar-session-pin:hover { color: var(--ui-accent); }
+.sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
+.new-folder { display: grid; place-items: center; flex: none; width: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
+.folder-link { flex: 1; min-width: 0; }
+.folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-link small { margin-left: auto; color: var(--ui-muted); }
+.folder-history { margin: 0 0 6px 15px; padding-left: 5px; border-left: 1px solid var(--ui-border); }
 @media (max-width: 720px) {
   .app > .sidebar, .rail-tooltip { display: none; }
   .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
@@ -114,7 +135,7 @@
     display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
     padding: 12px; background: var(--ui-background); height: 100dvh;
   }
-  .mobile-sidebar :is(.sidebar-rail, .recent-sessions) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
+  .mobile-sidebar :is(.sidebar-rail, .recent-sessions, .board-sidebar) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
   .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
   .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
@@ -132,6 +153,6 @@
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link { min-height: 44px; }
-  .sidebar-session .sidebar-session-delete { width: 44px; height: 44px; }
+  .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

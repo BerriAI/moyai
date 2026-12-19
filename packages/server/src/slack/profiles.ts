@@ -1,118 +1,59 @@
-import type { Store } from "../db/store.js"
-import type { SecretBox, WorkspaceReply } from "../workspace/messages.js"
+import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock, StaticSelect } from "@slack/web-api"
+import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfile } from "@moyai/shared"
+import { signInBlock, type WorkspaceReply } from "../workspace/messages.js"
 
-/** A saved harness × model pair the owner can re-apply in one command or tap. */
-export interface SessionProfile {
-  harnessId: string
-  modelId: string
-}
-
-export const profileLimit = 10
-export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
-const harnessIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
-const modelIdPattern = /^[^\s<>`]{1,512}$/
 const slackTs = /^\d+\.\d+$/
 // Slack caps each suggestion response at 100 options and option values at 150 characters.
 const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
 
-function profilesKey(installation: string, userId: string) {
-  return `slack:profiles:${installation}:${userId}`
-}
-
-// Profiles belong to the linked Moyai account, not the Slack sender, so they
-// follow the owner across threads and survive a Slack profile relink.
-export class SlackProfiles {
-  constructor(private readonly store: Store, private readonly box: SecretBox) {}
-
-  async all(installation: string, userId: string): Promise<Record<string, SessionProfile>> {
-    const key = profilesKey(installation, userId)
-    return this.box.open<Record<string, SessionProfile>>(key, await this.store.getGatewayGrant(key)) ?? {}
-  }
-
-  async get(installation: string, userId: string, name: string): Promise<SessionProfile | undefined> {
-    const profiles = await this.all(installation, userId)
-    return Object.hasOwn(profiles, name) ? profiles[name] : undefined
-  }
-
-  /** Returns a refusal message when the profile cannot be saved. */
-  async save(installation: string, userId: string, name: string, profile: SessionProfile): Promise<string | undefined> {
-    const key = profilesKey(installation, userId)
-    let refusal: string | undefined
-    await this.store.updateGatewayGrant(key, async raw => {
-      const profiles = this.box.open<Record<string, SessionProfile>>(key, raw) ?? {}
-      if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
-        refusal = `You already have ${profileLimit} profiles. Delete one first with \`/profile delete <name>\`.`
-        return raw
-      }
-      profiles[name] = profile
-      return this.box.seal(key, profiles)
-    })
-    return refusal
-  }
-
-  async remove(installation: string, userId: string, name: string): Promise<boolean> {
-    const key = profilesKey(installation, userId)
-    let removed = false
-    await this.store.updateGatewayGrant(key, async raw => {
-      const profiles = this.box.open<Record<string, SessionProfile>>(key, raw)
-      if (!profiles || !Object.hasOwn(profiles, name)) return raw
-      delete profiles[name]
-      removed = true
-      return Object.keys(profiles).length ? this.box.seal(key, profiles) : null
-    })
-    return removed
-  }
-}
-
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
   return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
     (name ? ` (\`${name}\`)` : "")
-}
-
-export interface SelectOption {
-  text: { type: "plain_text"; text: string }
-  value: string
 }
 
 function plainText(text: string) {
   return { type: "plain_text" as const, text: text.length > selectTextMax ? `…${text.slice(-selectTextMax + 1)}` : text }
 }
 
-function nowRunning(current: SessionProfile, harnessName: (id: string) => string) {
+function nowRunning(current: SessionProfile, harnessName: (id: string) => string): SectionBlock {
   return {
     type: "section",
     text: { type: "mrkdwn", text: `Now running *${harnessName(current.harnessId)}* · \`${current.modelId}\`` },
   }
 }
 
-const saveButton = {
+const saveButton: Button = {
   type: "button",
   action_id: "save",
   style: "primary",
   text: { type: "plain_text", text: "Save" },
 }
 
-function picker(block: keyof typeof pickers, threadTs: string, active: SelectOption | undefined, hint: string): unknown[] {
+function picker(
+  block: keyof typeof pickers, threadTs: string, active: PlainTextOption | undefined, hint: string,
+  choices?: Pick<StaticSelect, "options" | "option_groups">,
+): KnownBlock[] {
   const { select, kind } = pickers[block]
-  const menu = {
-    type: "external_select",
+  const common = {
     action_id: select,
-    min_query_length: 0,
-    placeholder: plainText(`Search ${kind}s…`),
+    placeholder: plainText(`Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
     ...(active && { initial_option: active }),
   }
+  const menu: ExternalSelect | StaticSelect = choices
+    ? { ...common, type: "static_select", ...choices }
+    : { ...common, type: "external_select", min_query_length: 0 }
   return [
     { type: "actions", block_id: `${block}:${threadTs}`, elements: [menu, saveButton] },
     { type: "context", elements: [{ type: "mrkdwn", text: hint }] },
   ]
 }
 
-function option(value: string, label = value): SelectOption {
+function option(value: string, label = value): PlainTextOption {
   return { text: plainText(label), value }
 }
 
@@ -148,7 +89,7 @@ export function profileOptions(profiles: Record<string, SessionProfile>, query: 
 }
 
 function selectable(id: string) {
-  return id.length <= selectValueMax && modelIdPattern.test(id)
+  return id.length <= selectValueMax && profileModelPattern.test(id)
 }
 
 function modelOption(id: string) {
@@ -175,7 +116,7 @@ export function modelOptions(models: ReadonlyMap<string, string>, query: string)
     catalog.sort((a, b) => ranks.get(a)! - ranks.get(b)!)
   }
   const ids = matches(catalog, query, id => [id, id.slice(id.lastIndexOf("/") + 1), providerOf(id), models.get(id) ?? ""])
-  const groups = new Map<string, SelectOption[]>()
+  const groups = new Map<string, PlainTextOption[]>()
   for (const id of ids) {
     const provider = providerOf(id)
     if (!groups.has(provider)) groups.set(provider, [])
@@ -194,8 +135,8 @@ export function profileListReply(
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
   const hint = names.length
-    ? "Search by profile, agent or model. Tap Save to apply both settings on the next turn."
-    : "Save the current setup with `/profile save <name>`, then bring it back from this list."
+    ? "Choose a profile, then tap Save to apply both settings on the next turn."
+    : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
     ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
@@ -211,13 +152,13 @@ export function profileListReply(
     profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
   const blocks = [
     nowRunning(current, harnessName),
-    ...names.map(name => ({
+    ...names.map((name): ContextBlock => ({
       type: "context",
       elements: [
         { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
       ],
     })),
-    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint),
+    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint, { options: names.map(name => option(name)) }),
   ]
   return { text, blocks }
 }
@@ -230,11 +171,12 @@ export function agentPickerReply(
   harnesses: Agent[],
   harnessName: (id: string) => string,
 ): WorkspaceReply {
+  if (!harnesses.length) return { text }
   const active = harnesses.find(agent => agent.id === current.harnessId)
-  const hint = "Search for an agent, then tap Save to continue in a linked session."
+  const hint = "Search for a harness, then tap Save to continue in a linked session."
   return { text, blocks: [
     nowRunning(current, harnessName),
-    ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint),
+    ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint, { options: agentOptions(harnesses, "").options }),
   ] }
 }
 
@@ -243,15 +185,17 @@ export function modelPickerReply(
   text: string,
   threadTs: string,
   current: SessionProfile,
-  models: string[],
+  models: ReadonlyMap<string, string>,
   harnessName: (id: string) => string,
 ): WorkspaceReply {
-  if (!models.some(selectable)) return { text }
-  const active = selectable(current.modelId) && models.includes(current.modelId) ? modelOption(current.modelId) : undefined
+  const count = [...models.keys()].filter(selectable).length
+  if (!count) return { text }
+  const active = selectable(current.modelId) && models.has(current.modelId) ? modelOption(current.modelId) : undefined
+  const groups = count <= selectOptionLimit ? modelOptions(models, "").option_groups : undefined
   const hint = "Search by provider or model, then tap Save to switch on the next turn."
   return { text, blocks: [
     nowRunning(current, harnessName),
-    ...picker(pickModelBlock, threadTs, active, hint),
+    ...picker(pickModelBlock, threadTs, active, hint, groups && { option_groups: groups }),
   ] }
 }
 
@@ -323,6 +267,27 @@ export function parseSlackSuggestion(payload: Record<string, unknown>) {
   return { ...context, query: payload.value }
 }
 
+function slackResponseUrl(value: unknown) {
+  try {
+    const url = new URL(typeof value === "string" ? value : "")
+    if (url.protocol === "https:" && url.hostname === "hooks.slack.com") return url.toString()
+  } catch {
+    // A malformed response URL only disables the confirmation message.
+  }
+}
+
+/** A press on the sign-in prompt's button. Slack opens the link itself and says where the prompt can be rewritten. */
+export function parseSlackSignInClick(payload: unknown) {
+  if (!isRecord(payload) || payload.type !== "block_actions" || !Array.isArray(payload.actions)) return
+  const blockId: unknown = isRecord(payload.actions[0]) ? payload.actions[0].block_id : undefined
+  const [block, nonce] = typeof blockId === "string" ? blockId.split(":") : []
+  const teamId = isRecord(payload.team) ? payload.team.id : undefined
+  const userId = isRecord(payload.user) ? payload.user.id : undefined
+  const responseUrl = slackResponseUrl(payload.response_url)
+  if (block !== signInBlock || !nonce || typeof teamId !== "string" || typeof userId !== "string" || !responseUrl) return
+  return { teamId, userId, nonce, responseUrl }
+}
+
 /** Reads a signed Save tap or a one-tap control posted before Save was introduced. */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
@@ -334,15 +299,7 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!context) return
   const { teamId, userId, channel, threadTs, control } = context
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
-  let responseUrl: string | undefined
-  if (typeof payload.response_url === "string") {
-    try {
-      const url = new URL(payload.response_url)
-      if (url.protocol === "https:" && url.hostname === "hooks.slack.com") responseUrl = url.toString()
-    } catch {
-      // A malformed response URL only disables the confirmation message.
-    }
-  }
+  const responseUrl = slackResponseUrl(payload.response_url)
   const base: ClickBase = {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
@@ -366,8 +323,8 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   }
   if (control.kind === "agent") {
     if (picked === undefined) return { ...base, kind: "agent" }
-    return harnessIdPattern.test(picked) ? { ...base, kind: "agent", harnessId: picked } : undefined
+    return profileHarnessPattern.test(picked) ? { ...base, kind: "agent", harnessId: picked } : undefined
   }
   if (picked === undefined) return { ...base, kind: "model" }
-  return modelIdPattern.test(picked) ? { ...base, kind: "model", modelId: picked } : undefined
+  return profileModelPattern.test(picked) ? { ...base, kind: "model", modelId: picked } : undefined
 }

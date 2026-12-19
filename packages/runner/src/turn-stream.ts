@@ -1,5 +1,5 @@
 import type { ServerResponse } from "node:http"
-import type { RunnerStreamEvent } from "@moyai/shared"
+import { redactRunnerEvent, type RunnerStreamEvent } from "@moyai/shared"
 import { StaleWriterError } from "./activity.js"
 
 // Postgres holds committed output. Retain a bounded tail only for the interval
@@ -14,6 +14,7 @@ export class TurnStream {
   private bytes = 0
   private response?: { stream: ServerResponse; keepalive: NodeJS.Timeout }
   private readonly observers = new Set<{ stream: ServerResponse; keepalive: NodeJS.Timeout }>()
+  private readonly approvalExpiries = new Map<string, (() => void) | undefined>()
   private finished = false
   private completedLine?: string
   private nativeSessionLine?: string
@@ -36,6 +37,18 @@ export class TurnStream {
   nativeSessionId(): string | undefined {
     if (!this.nativeSessionLine) return
     return (JSON.parse(this.nativeSessionLine) as { nativeSessionId: string }).nativeSessionId
+  }
+
+  trackApprovalExpiry(approvalId: string, acknowledge?: () => void): void {
+    this.approvalExpiries.set(approvalId, acknowledge)
+  }
+
+  acknowledgeApprovalExpiry(approvalId: string): boolean {
+    if (!this.approvalExpiries.has(approvalId)) return false
+    const acknowledge = this.approvalExpiries.get(approvalId)
+    this.approvalExpiries.set(approvalId, undefined)
+    acknowledge?.()
+    return true
   }
 
   attach(response: ServerResponse, after: number) {
@@ -79,11 +92,7 @@ export class TurnStream {
   }
 
   emit(event: RunnerStreamEvent, secrets: string[]) {
-    const line = JSON.stringify(event, (_key, value) => {
-      if (typeof value !== "string") return value
-      for (const secret of secrets) value = value.replaceAll(secret, "[REDACTED]")
-      return value
-    }) + "\n"
+    const line = JSON.stringify(redactRunnerEvent(event, secrets)) + "\n"
     if (event.type === "complete") this.completedLine = line
     if (event.type === "native_session") this.nativeSessionLine = line
     this.lines.push(line)

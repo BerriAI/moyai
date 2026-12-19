@@ -5,6 +5,7 @@ import { z } from "zod"
 import {
   CreateSessionInputSchema,
   GeneratedImageName,
+  ManualBoardStageSchema,
   OpenSessionPullRequest,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
@@ -19,10 +20,13 @@ import type { AppConfig } from "../config.js"
 import type { Goal } from "../runtime/goals.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
+import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
+import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -68,6 +72,7 @@ export function registerSessionRoutes(
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
   authenticate: Authenticator,
+  slack?: SlackWorkspace,
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -96,8 +101,14 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (!session || session.userId !== user.id) {
+    if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
+    }
+    if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
+      const bot = await store.getBot(session.botId)
+      if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
+        return reply.status(404).send({ error: "Bot not found" })
+      }
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
       const runs = await store.listRuns(session.id)
@@ -107,11 +118,70 @@ export function registerSessionRoutes(
     }
   })
 
+  const name = z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/)
+  for (const method of ["POST", "PATCH"] as const) {
+    app.route({
+      method, url: method === "POST" ? "/api/session-folders" : "/api/session-folders/:id",
+      async handler(request, reply) {
+        const user = getRequestUser(request, config)
+        if (!user) return reply.status(401).send({ error: "Not authenticated" })
+        const rename = z.object({ name }).strict()
+        const input = method === "POST" ? rename.parse(request.body)
+          : z.union([rename, z.object({ isDefault: z.boolean() }).strict()]).parse(request.body)
+        const { id } = request.params as { id?: string }
+        if ("isDefault" in input && id) {
+          if (!await store.setDefaultFolder(user.id, input.isDefault ? id : null, id)) {
+            return reply.code(404).send({ error: "Folder not found" })
+          }
+          return { ok: true }
+        }
+        if (!("name" in input)) return reply.code(400).send({ error: "Folder name required" })
+        const folder = await store.saveFolder(user.id, input.name, id)
+        if (!folder) return reply.code(409).send({ error: "Folder name already in use or folder no longer available." })
+        return { folder }
+      },
+    })
+  }
+
+  app.delete("/api/session-folders/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Folder not found" })
+    return { ok: true }
+  })
+
+  app.patch("/api/sessions/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params as { id: string }
+    const input = z.union([
+      z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
+      z.object({ folderId: z.string().uuid().nullable() }).strict(),
+      z.object({ pinned: z.boolean() }).strict(),
+      z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+    ]).parse(request.body)
+    if ("title" in input) {
+      if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
+        return reply.code(404).send({ error: "Session not found" })
+      }
+    } else if ("pinned" in input || "boardStage" in input) {
+      const session = await store.updateSession(id, input)
+      if (!session) return reply.code(404).send({ error: "Session not found" })
+      return { ok: true, session: { ...session, sandboxEndpoint: null } }
+    } else if (!await store.moveSession(user.id, id, input.folderId)) {
+      return reply.code(404).send({ error: "Session or folder not found" })
+    }
+    return { ok: true }
+  })
+
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const sessions = await attachGoals(await store.listSessions(user.id, { sidebar: true }))
-    return { sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    const [sessions, folders] = await Promise.all([
+      store.listSessions(user.id, { sidebar: true }).then(attachGoals), store.listFolders(user.id),
+    ])
+    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
@@ -220,35 +290,59 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
+    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+      return reply.code(404).send({ error: "Bot not found" })
+    }
+    const uploads = input.uploadIds
+    // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
+    if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
 
+    let folderId = input.folderId
+    if (folderId !== null && (folderId !== undefined || !input.botId)) {
+      const folders = await store.listFolders(user.id)
+      if (folderId !== undefined && !folders.some(folder => folder.id === folderId)) {
+        return reply.code(404).send({ error: "Folder not found" })
+      }
+      folderId ??= folders.find(folder => folder.isDefault)?.id
+    }
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
-    const selection = await skills.select(user.id, input.prompt ?? "", input.mentions)
+    const backlog = input.boardStage === "backlog"
+    const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
+      // Reuse the existing conversation binding if a sender retries a lost response.
+      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
-      folderId: input.folderId,
+      folderId,
+      boardStage: input.boardStage ?? null,
+      backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
     })
 
-    const started = input.prompt?.trim()
+    const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
-          interactive: true,
+          interactive: true, uploads,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
+          initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
           userId: user.id,
           teamId: user.teamId,
+        }).catch(async error => {
+          // A refused first message leaves no empty chat behind.
+          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          throw error
         })
       : null
-    return reply.status(201).send({ session, run: started?.run ?? null, event: started?.event ?? null })
+    return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 
   app.get("/api/sessions/:id", async (request, reply) => {
@@ -357,23 +451,30 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SendMessageInputSchema.parse(request.body)
+    const uploads = input.uploadIds
     if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const steered = !input.mentions?.length && await orchestrator.steerWebTurn({
+    const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
+    const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId,
+      modelId: input.modelId, onQueued: shared?.onQueued,
     })
     if (steered) {
-      if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
+      if (steered.outcome === "injected") {
+        shared?.publish(steered.activeRun.id)
+        return reply.status(202).send({ run: steered.activeRun, steered: true })
+      }
       if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
     }
 
     const result = await orchestrator.startWebTurn({
-      interactive: true,
+      interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      initiator: { source: "web", userId: user.id },
+      onQueued: shared?.onQueued,
       ...selection,
       modelId: input.modelId,
       operationKey,
@@ -385,6 +486,7 @@ export function registerSessionRoutes(
       const [run] = visibleRuns([result.run], await store.listEvents(id))
       return reply.status(202).send({ run, deduplicated: true })
     }
+    shared?.publish(result.run.id)
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
@@ -432,14 +534,16 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SwitchHarnessInputSchema.parse(request.body)
-    const linked = await orchestrator.switchHarness({
+    const session = await orchestrator.switchHarness({
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      preserveBotChat: true,
     })
-    return reply.status(201).send({ session: linked })
+    return reply.status(session.id === id ? 200 : 201).send({ session })
   })
 
   /**

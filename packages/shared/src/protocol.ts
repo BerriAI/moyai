@@ -14,6 +14,21 @@ export const CHECKPOINT_UPLOAD_TIMEOUT_MS = CHECKPOINT_TRANSFER_TIMEOUT_MS + CHE
 // must allow this time in addition to its normal round-trip deadline.
 export const INPUT_TRANSFER_TIMEOUT_MS = 45_000
 export const GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
+export const GATEWAY_MCP_ERROR_HEADER = "x-moyai-mcp-error"
+export const GATEWAY_MCP_AUTH_EXPIRED = {
+  error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+  code: "auth_expired", retryable: false,
+} as const
+export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
+  error: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+  code: "credential_rejected", retryable: false,
+} as const
+export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
+// The script relay exposes only inference, never the gateway's administration API.
+export const SCRIPT_GATEWAY_PATHS = [
+  "models", "chat/completions", "responses", "messages", "embeddings",
+  "images/generations", "images/edits", "audio/transcriptions",
+]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -31,6 +46,7 @@ export const AttributionHeadersSchema = z.object({
   "x-moyai-session-id": z.string(),
   "x-moyai-run-id": z.string(),
   "x-moyai-harness-id": z.string(),
+  "x-litellm-session-id": z.string().optional(),
   "x-litellm-tags": z.string().optional(),
   "user-agent": z.string().optional(),
   traceparent: z.string().optional(),
@@ -62,12 +78,15 @@ export const imageFailureReasons = {
   transport: "Moyai could not complete the image request to LiteLLM.",
 } as const
 
+export const MAX_IMAGE_REFERENCES = 16
+const encodedImage = z.string().min(1).max(GATEWAY_REQUEST_BYTES)
+
 export const ImageRequestSchema = z.object({
   prompt: z.string().trim().min(1),
   image_model: z.string().trim().min(1).optional(),
   quality: z.enum(["low", "medium", "high"]).optional(),
   // Only the runner reads workspace paths. The relay never fetches a URL.
-  referenceBase64: z.string().min(1).max(GATEWAY_REQUEST_BYTES).optional(),
+  referenceBase64: z.union([encodedImage, z.array(encodedImage).min(1).max(MAX_IMAGE_REFERENCES)]).optional(),
 }).strict()
 
 export const GeneratedImageName = z.string().regex(/^image-[a-f0-9-]{36}\.(png|jpeg|webp)$/)
@@ -84,6 +103,8 @@ export const RunnerTurnRequestSchema = z.object({
   sessionId: z.string(),
   runId: z.string(),
   writerEpoch: z.number().int().min(1),
+  initiatorUserId: z.string().nullable().optional(),
+  nativeStateKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   prompt: z.string().min(1),
   workspaceInstructions: z.string().min(1).optional(),
   workspacePreparation: z.object({
@@ -92,6 +113,7 @@ export const RunnerTurnRequestSchema = z.object({
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
   inputFiles: InputFiles.optional(),
+  uploadToken: z.string().min(1).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
@@ -102,11 +124,16 @@ export const RunnerTurnRequestSchema = z.object({
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
+  // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
+  workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
+  gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection }).optional(),
   slackToken: z.string().min(1).optional(),
+  slackScope: z.enum(["wake"]).optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
   // A workspace request names its reply transport. This never grants access.
@@ -120,6 +147,7 @@ export const RunnerTurnRequestSchema = z.object({
   restoreUrl: z.string().nullable().default(null),
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
+  personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),
@@ -232,12 +260,36 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), input: z.record(z.unknown()), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
+  z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
+
+const runnerEventControlFields = new Set([
+  "type", "approvalId", "callId", "nativeSessionId", "operationKey", "reason", "code",
+])
+
+export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly string[]): RunnerStreamEvent {
+  if (!secrets.length) return event
+  const redact = (value: string) => {
+    for (const secret of secrets) if (secret) value = value.replaceAll(secret, "[REDACTED]")
+    return value
+  }
+  const walk = (value: unknown, input = false): unknown => {
+    if (typeof value === "string") return redact(value)
+    if (Array.isArray(value)) return value.map(item => walk(item, input))
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
+      .map(([key, item]) => [input ? redact(key) : key, walk(item, input)]))
+    return value
+  }
+  return Object.fromEntries(Object.entries(event).map(([key, value]) => [
+    key, runnerEventControlFields.has(key) || (event.type === "generated_image" && key === "name")
+      ? value : walk(value, key === "input"),
+  ])) as RunnerStreamEvent
+}
 
 export function joinTextSegments(segments: readonly string[]): string {
   if (segments.length <= 1) return segments[0] ?? ""
