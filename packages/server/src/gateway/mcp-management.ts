@@ -62,7 +62,7 @@ export function mcpRequest(input: Exclude<McpOperation, { action: "tools" }>): M
 // Admin views may contain upstream secrets even when the user has permission
 // to see them. Return only the fields needed to identify and manage objects.
 const fields = new Set([
-  "server_id", "server_name", "alias", "name", "description", "transport", "auth_type", "oauth2_flow", "is_byok",
+  "server_id", "server_name", "host", "alias", "name", "description", "transport", "auth_type", "oauth2_flow", "is_byok",
   "approval_status", "submitted_by", "submitted_at", "review_notes", "allow_all_keys", "available_on_public_internet",
   "allowed_tools", "mcp_access_groups", "access_groups", "rpm", "timeout", "max_concurrent_requests",
   "server_ids", "toolset_id", "toolset_name", "tools", "tool_name", "toolsets", "has_credential", "has_user_credential",

@@ -69,7 +69,7 @@ const review = [
 ] as const
 const admin = [
   operation("create", { server: z.object({ ...remote, ...settings }).strict() }),
-  operation("update", { ...server, changes: z.object({ ...remote, ...settings }).partial().strict() }),
+  operation("update", { ...server, changes: z.object({ ...remote, ...settings, description: z.string() }).partial().strict() }),
   operation("delete", server),
   operation("import", {
     servers: z.array(z.object({

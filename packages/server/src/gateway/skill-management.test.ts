@@ -22,6 +22,8 @@ it("packages a portable archive and keeps review and version preconditions", asy
   const replacement = { action: "replace_archive", name: "notes", archive: { zip_base64: zip.toString("base64") } }
   assert.ok(!skillOperation.safeParse({ ...replacement, expected_updated_at: null }).success)
   const date = new Date().toISOString()
+  assert.ok(!skillOperation.safeParse({ ...replacement, expected_updated_at: " " }).success)
+  assert.ok(skillOperation.safeParse({ ...replacement, expected_updated_at: "2026-09-20T09:00:00" }).success)
   const form = (await skillRequest(skillOperation.parse({ ...replacement, expected_updated_at: date }))).body
   assert.ok(form instanceof FormData)
   assert.equal(form.get("expected_updated_at"), date)

@@ -559,6 +559,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
       }
       writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
+        assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
+        return Response.json({ server_id: "mail", has_credential: true, credential: "example-value" })
+      }
       if (url === gatewayUrl + "/v1/mcp/server/register") {
         return Response.json({ server_id: "calendar", approval_status: "pending_review" }, { status: 201 })
       }
@@ -605,7 +609,12 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
       assert.equal((await call(discovery, token)).statusCode, 401)
     }
+    const browser = (payload: object) => app.inject({
+      method: "POST", url: "/api/management", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await app.inject({ method: "POST", url: "/api/management", payload: discovery })).statusCode, 401)
     const member = await call(discovery)
+    assert.deepEqual((await browser(discovery)).json(), member.json())
     assert.equal(member.statusCode, 200)
     assert.ok(member.json().skills.includes("upload"))
     assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
@@ -613,6 +622,11 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.ok(!member.json().mcp.includes("create"))
     const create = { group: "mcp", operation: { action: "create", server: { server_name: "calendar", url: "https://example.org/mcp" } } }
     assert.equal((await call(create)).statusCode, 403)
+    const save = (payload: object) => app.inject({
+      method: "PUT", url: "/api/integrations/mcps/mail/credential", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await save({ credential: "example-value", user_id: "other" })).statusCode, 400)
+    assert.deepEqual((await save({ credential: "example-value" })).json(), { saved: true })
     const submit = { ...create, operation: { ...create.operation, action: "request" } }
     assert.equal((await call(submit)).json().approval_status, "pending_review")
     const list = () => app.inject({
@@ -629,8 +643,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
     role = "proxy_admin"
     const admin = (await call(discovery)).json()
+    assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))
     assert.ok(admin.mcp.includes("create"))
     assert.ok(!admin.mcp.includes("request"))
@@ -642,6 +658,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal((await call(check)).json().status, "no_tools_available")
     assert.equal((await call(submit)).statusCode, 403)
     role = "internal_user_viewer"
+    assert.equal((await save({ credential: "example-value" })).statusCode, 403)
     assert.equal((await call(remove)).statusCode, 403)
     assert.equal((await call(upload)).statusCode, 403)
     role = "proxy_admin"
@@ -656,7 +673,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal((await call(check)).json().status, "no_tools_available")
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await call(remove)).statusCode, 403)
-    assert.deepEqual(writes, ["/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
+    assert.deepEqual(writes, ["/v1/mcp/server/mail/user-credential", "/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
   })
 
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
