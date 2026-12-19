@@ -5,6 +5,7 @@ import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from ".
 import { gatewayBearerExpiry } from "../gateway/errors.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
 import type { AuthUser } from "./auth.js"
 import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
@@ -133,19 +134,33 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login.resolveRunRevision(userId, runRevision)
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     // Validate and dispatch against one gateway snapshot, even if the admin
     // switches authentication methods while the account is being loaded.
-    const connection = await this.gateway?.current()
+    const gateway = this.gateway
+    const connection = await gateway?.current()
     const password = await this.passwordAccount(userId, revision, "request", connection)
-    if (this.gateway) {
+    if (gateway) {
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      const request = async (destination = connection) => {
+        let finish: (() => void) | undefined
+        try {
+          return await gateway.request(destination, path, init, onUpstreamRequest && (() => {
+            const attempt = onUpstreamRequest()
+            if (!attempt || attempt instanceof AbortSignal) return attempt
+            finish = attempt.finish
+            return attempt.signal
+          }))
+        } finally {
+          finish?.()
+        }
+      }
       if (connection.method === "personal-key") {
         if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
-        const personal = await this.gateway.personal(userId, connection)
+        const personal = await gateway.personal(userId, connection)
         if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
         if (!password.revision.endsWith(":" + personal.revision)) throw new SignInRequired()
-        const response = await this.gateway.request({ ...connection, token: personal.token }, path, init, onUpstreamRequest)
+        const response = await request({ ...connection, token: personal.token })
         if (response.status === 401) {
           await response.body?.cancel()
           throw new AccountError("Gateway access denied. Check your virtual key and its route permissions in Settings → Profile.", 403)
@@ -163,10 +178,10 @@ export class AccountLogin implements DelegatedGatewayLogin {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
+        return this.configuredGatewayResponse(path, request())
       }
       if (password && connection.original && connection.token) {
-        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
+        return this.configuredGatewayResponse(path, request())
       }
       if (password) {
         throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
@@ -182,8 +197,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-    const signal = onUpstreamRequest?.() ?? init.signal
-    return this.configuredGatewayResponse(path, fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }))
+    return this.configuredGatewayResponse(path,
+      withUpstreamRequest(signal => fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }), init.signal, onUpstreamRequest))
   }
 
   private async configuredGatewayResponse(path: string, pending: Promise<Response>): Promise<Response> {
@@ -209,7 +224,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     if ((await this.gateway?.current())?.method === "personal-key") {
       throw new AccountError("Use your personal virtual key for this gateway.", 403)
     }
@@ -218,7 +233,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     }
     const login = await this.login()
     await this.assertActive((await login.account(userId, revision)).user)
-    return login.request(userId, path, init, revision)
+    return login.request(userId, path, init, revision, onUpstreamRequest)
   }
 
   private async assertActive(identity: AuthUser) {

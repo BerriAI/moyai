@@ -21,6 +21,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
 import { observeAnthropicSse } from "./sse-timing.js"
+import { withUpstreamRequest } from "../gateway/upstream.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 
@@ -43,6 +44,14 @@ const skillsPath = "/v1/skills"
 const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
+class GatewayIdleTimeout extends Error {
+  constructor() { super("The upstream model request timed out waiting for data.") }
+}
+
+function sseError(message: string, type: string) {
+  return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`
+}
+
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
@@ -139,6 +148,9 @@ function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGatew
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, store: Store, gateway: LiteLLMGateway) {
+  const configuredTimeout = Number(process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS)
+  const idleTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
+    ? configuredTimeout : 120_000
   // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
   registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
@@ -348,10 +360,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           reply.raw.once("close", () => abort.abort())
           if (reply.raw.destroyed) abort.abort()
         }
+        const armIdleTimeout = () => setTimeout(() => abort.abort(new GatewayIdleTimeout()), idleTimeoutMs)
+        const idleError = () => abort.signal.reason instanceof GatewayIdleTimeout ? abort.signal.reason : undefined
+        const streamingModel = modelRelay && (gemini || (request.body as { stream?: unknown } | undefined)?.stream === true)
         // SSE comments keep both the adapter and the runner's inactivity
         // watchdog alive without fabricating any model output.
         const keepAlive = () => {
-          if (!gemini && (request.body as { stream?: unknown } | undefined)?.stream !== true) return
+          if (!streamingModel) return
           if (!reply.raw.headersSent) {
             reply.hijack()
             reply.raw.writeHead(200, {
@@ -360,9 +375,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           reply.raw.write(": waiting for sign-in\n\n")
         }
-        const streamError = (message: string) => {
-          const data = { type: "error", error: { type: "api_error", message } }
-          reply.raw.end(`event: error\ndata: ${JSON.stringify(data)}\n\n`)
+        const streamError = (message: string, type = "api_error") => {
+          reply.raw.end(sseError(message, type))
           return reply
         }
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
@@ -481,8 +495,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
-            if (access.service) return gateway.serviceModelRequest(upstream, init)
-            return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision)
+            const onUpstreamRequest = streamingModel ? () => {
+              abort.signal.throwIfAborted()
+              const timer = armIdleTimeout()
+              return { signal: abort.signal, finish: () => clearTimeout(timer) }
+            } : undefined
+            if (access.service) {
+              return withUpstreamRequest(signal => gateway.serviceModelRequest(upstream, { ...init, signal }), init.signal, onUpstreamRequest)
+            }
+            return script
+              ? login.exchange(access.userId, path, init, revision, onUpstreamRequest)
+              : login.request(access.userId, upstream, init, revision, onUpstreamRequest)
           })
           let response: Response
           if (mcp) {
@@ -512,7 +535,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
-            const rawError = response.ok ? "" : await readGatewayErrorText(response.body)
+            const timer = streamingModel ? armIdleTimeout() : undefined
+            let rawError: string
+            try {
+              rawError = response.ok ? "" : await readGatewayErrorText(response.body)
+              if (idleError()) abort.signal.throwIfAborted()
+            } finally {
+              clearTimeout(timer)
+            }
             if (response.ok) await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
@@ -567,12 +597,41 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
-          const source = Readable.fromWeb(response.body)
+          let source = Readable.fromWeb(response.body)
+          if (streamingModel) {
+            const upstream = source
+            const chunks = upstream.iterator()
+            const read = async () => {
+              const timer = armIdleTimeout()
+              try {
+                const chunk = await chunks.next()
+                abort.signal.throwIfAborted()
+                return chunk
+              } finally {
+                clearTimeout(timer)
+              }
+            }
+            const first = await read()
+            async function* relayChunks() {
+              try {
+                for (let chunk = first; !chunk.done; chunk = await read()) yield chunk.value
+              } catch (err) {
+                const timeout = idleError()
+                if (!timeout || !isEventStream || !reply.raw.headersSent || reply.raw.destroyed) throw timeout ?? err
+                endSpan(timeout)
+                yield Buffer.from("\n\n" + sseError(timeout.message, "api_error"))
+              } finally {
+                upstream.destroy()
+              }
+            }
+            source = Readable.from(relayChunks(), { objectMode: false })
+            source.once("close", () => upstream.destroy())
+          }
           const stream = path === "/v1/messages" && isEventStream
             ? observeAnthropicSse(source, relaySpan)
             : source
           stream.once("end", () => {
-            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            if (!spanEnded) relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
           })
           stream.once("error", (err) => endSpan(err))
@@ -595,6 +654,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.header("x-accel-buffering", "no").send(stream)
         } catch (err) {
           if (err instanceof ImageError) reply.header("x-moyai-image-error", err.reason)
+          const failure = idleError() ?? (modelRelay && (err instanceof SignInRequired || err instanceof RenewalUnavailable) ? err : undefined)
+          if (failure) {
+            const status = failure instanceof GatewayIdleTimeout ? 504 : failure instanceof SignInRequired ? 401 : 503
+            const type = status === 401 ? "authentication_error" : "api_error"
+            if (!reply.raw.headersSent) relaySpan.setAttribute("http.response.status_code", status)
+            endSpan(failure)
+            if (reply.raw.destroyed) return reply
+            if (reply.raw.headersSent) return streamError(failure.message, type)
+            const error = { type, message: failure.message }
+            return reply.code(status).send(path.startsWith("/v1/messages") ? { type: "error", error } : { error })
+          }
           if (mcp && (err instanceof SignInRequired || err instanceof GatewayCredentialRejected)) {
             relaySpan.setAttribute("http.response.status_code", 401)
             endSpan(err)

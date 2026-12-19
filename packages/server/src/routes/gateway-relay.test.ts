@@ -13,7 +13,7 @@ import { AccountLogin } from "../auth/account-login.js"
 import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { GatewayLogin } from "../gateway/login.js"
+import { GatewayLogin, RenewalUnavailable, SignInRequired } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
@@ -105,6 +105,12 @@ for (const serviceAccount of [true, false]) {
 }
 
 it("denies inline MCP for all service turns and applies the service model policy", async t => {
+  const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+  })
   const { app, store, orchestrator, close } = await createServer({ config })
   t.after(close)
   const login = new GatewayLogin(config, store)
@@ -116,7 +122,14 @@ it("denies inline MCP for all service turns and applies the service model policy
       return Response.json({ data: [{ model_name: session.modelId, model_info: { max_output_tokens: 1024 } }] })
     }
     assert.ok([`${issuer}/v1/messages`, `${issuer}/v1/messages/count_tokens`].includes(url))
-    return Response.json(JSON.parse(String(init.body)))
+    const body = JSON.parse(String(init.body))
+    if (body.stream) {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init.signal!
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      })
+    }
+    return Response.json(body)
   })
   const { url, flow } = await login.begin()
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
@@ -152,6 +165,8 @@ it("denies inline MCP for all service turns and applies the service model policy
     const generated = await send({ max_tokens: 4096 })
     assert.equal(generated.statusCode, 200, generated.body)
     assert.equal(generated.json().max_tokens, 1024)
+    const stalled = await send({ stream: true, max_tokens: 4096 })
+    assert.equal(stalled.statusCode, 504, stalled.body)
   }
   assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
 })
@@ -389,6 +404,122 @@ describe("gateway-relay SSE stream timing", () => {
     await provider.shutdown()
     trace.disable()
   })
+
+  for (const mode of ["sign-in SSE", "sign-in JSON", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE", "slow JSON"] as const) {
+    it(mode === "empty SSE" ? "completes an empty upstream SSE response"
+      : mode === "slow JSON" ? "does not time out a slow non-streaming model response"
+      : `bounds a model request when ${mode}`, { timeout: 5000 }, async t => {
+      const timeoutNames = ["MOYAI_MODEL_RENEWAL_TIMEOUT_MS", "MOYAI_GATEWAY_IDLE_TIMEOUT_MS"]
+      for (const name of timeoutNames) {
+        const previous = process.env[name]
+        process.env[name] = "30"
+        t.after(() => {
+          if (previous === undefined) delete process.env[name]
+          else process.env[name] = previous
+        })
+      }
+      const server = await createServer({ config })
+      t.after(() => server.close())
+      const { app, store } = server
+      const login = new GatewayLogin(config, store)
+      const accounts = delegated(login, store)
+      const authError = mode === "renewal outage" ? new RenewalUnavailable() : new SignInRequired()
+      const authFailure = mode.startsWith("sign-in") || mode === "renewal outage"
+      const firstEvent = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+      const timers: ReturnType<typeof setTimeout>[] = []
+      t.after(() => timers.forEach(timer => clearTimeout(timer)))
+      let upstreamSignal: AbortSignal | null | undefined
+      t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url === `${issuer}/token`) return Response.json(token)
+        if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+        assert.equal(url, `${issuer}/v1/messages`)
+        if (authFailure) throw authError
+        const signal = upstreamSignal = init?.signal
+        if (mode === "slow JSON") {
+          await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+          signal?.throwIfAborted()
+          return new Response(new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await new Promise<void>(resolve => timers.push(setTimeout(resolve, 100)))
+              controller.enqueue(new TextEncoder().encode('{"result":"ready"}'))
+              controller.close()
+            },
+          }), { headers: { "content-type": "application/json" } })
+        }
+        if (mode === "headers stalled") {
+          return new Promise<Response>((resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+            timers.push(setTimeout(() => resolve(new Response("late response")), 300))
+          })
+        }
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (mode === "empty SSE") return controller.close()
+            if (mode === "midstream stall") controller.enqueue(new TextEncoder().encode(firstEvent))
+            const timer = setTimeout(() => controller.close(), 300)
+            timers.push(timer)
+            signal?.addEventListener("abort", () => {
+              clearTimeout(timer)
+              controller.error(signal.reason)
+            }, { once: true })
+          },
+        }), { headers: { "content-type": "text/event-stream" } })
+      })
+
+      const { url, flow } = await login.begin()
+      const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+      const user = await login.identify(cookie)
+      const session = await server.orchestrator.createSession({ userId: user.id })
+      Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+      const run = await store.createRun({
+        id: "stalled-run", sessionId: session.id, operationKey: "stalled-op", status: "running", prompt: "stream",
+        initiatorUserId: user.id, initiatorSource: "web",
+        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+      })
+      const revision = (await login.account(user.id)).revision
+      const capability = accounts.seal("run", {
+        userId: user.id, revision, runRevision: "run-revision", runId: run.id, expires: Date.now() + 60_000,
+      })
+      let resolutions = 0
+      t.mock.method(AccountLogin.prototype, "resolveRunRevision", async () => {
+        if (++resolutions > 1) throw new Error("Renewal exceeded its deadline.")
+        return mode === "renewal outage" ? revision : null
+      })
+
+      exporter.reset()
+      const res = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { authorization: `Bearer ${capability}` },
+        payload: { model: session.modelId, stream: !["sign-in JSON", "renewal outage", "slow JSON"].includes(mode), messages: [] },
+      })
+      const status = mode === "sign-in JSON" ? 401 : mode === "renewal outage" ? 503
+        : mode === "headers stalled" || mode === "first chunk stalled" ? 504 : 200
+      const type = mode.startsWith("sign-in") ? "authentication_error" : "api_error"
+      const message = authFailure ? authError.message : "The upstream model request timed out waiting for data."
+      const error = { type: "error", error: { type, message } }
+      assert.equal(res.statusCode, status, res.body)
+      const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+      if (mode === "empty SSE") {
+        assert.equal(res.body, "")
+        assert.deepEqual(span?.events, [])
+        return
+      }
+      if (mode === "slow JSON") {
+        assert.deepEqual(res.json(), { result: "ready" })
+        assert.deepEqual(span?.events, [])
+        return
+      }
+      if (status === 200) {
+        assert.ok(res.body.startsWith(mode === "sign-in SSE" ? ": waiting for sign-in\n\n" : firstEvent))
+        assert.ok(res.body.endsWith(`event: error\ndata: ${JSON.stringify(error)}\n\n`), res.body)
+      } else {
+        assert.deepEqual(res.json(), error)
+      }
+      if (!authFailure) assert.equal(upstreamSignal?.reason?.message, message)
+      assert.equal(span?.events.find(event => event.name === "exception")?.attributes?.["exception.message"], message)
+    })
+  }
 
   it("relays model requests while a tool approval is pending but refuses a finished run", async t => {
     const server = await createServer({ config })

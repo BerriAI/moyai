@@ -8,6 +8,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 import { SubjectIndex } from "./subject-index.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "./upstream.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -170,7 +171,7 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   grantStatus?(userId: string): Promise<GrantStatus | undefined>
   /** The person's most recent usable sign-in, which may live under a different team-scoped account. */
   accountForSubject?(subject: string): Promise<{ user: AuthUser; revision: string; senderRevision?: string } | undefined>
-  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
+  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response>
 }
 
 export class RenewalUnavailable extends Error {
@@ -457,14 +458,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       (scope === "binding" || !current.awaitingSignIn))
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
-    const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
+    return withUpstreamRequest(signal => fetch(this.root + path, { ...init, headers, signal, redirect: "error" }), init.signal, onUpstreamRequest)
   }
 
   private async revoke(grant: Grant) {
