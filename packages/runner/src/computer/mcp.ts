@@ -5,7 +5,8 @@ import { SpanStatusCode } from "@opentelemetry/api"
 import { errors } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
-import type { Computer } from "./computer.js"
+import { failedTool, type ComputerErrorClass } from "../tool-errors.js"
+import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
 const text = (value: string): CallToolResult => ({ content: [{ type: "text", text: value }] })
@@ -90,7 +91,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
   if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return BROWSER_TIMEOUT_MESSAGE
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") return "Invalid browser URL."
-  if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return "Desktop control unavailable."
+  if (error instanceof DesktopConflict) return error.message
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
@@ -107,6 +108,28 @@ function browserFailureType(error: unknown, signal: AbortSignal) {
     return "Error"
   }
   return "UnknownError"
+}
+
+function computerFailure(error: unknown, signal: AbortSignal, fallback: ComputerErrorClass, message: string) {
+  if (signal.aborted && error === signal.reason) return failedTool("computer.cancelled", "Computer call cancelled.")
+  if (error instanceof DesktopConflict) return failedTool(error.errorClass, error.message)
+  return failedTool(fallback, message)
+}
+
+async function callDesktop(
+  computer: Computer, observe: boolean, signal: AbortSignal, action: Parameters<Computer["agent"]>[2],
+  errorClass: "computer.desktop_action_failed" | "computer.capture_failed", message: string,
+) {
+  let started = false
+  try {
+    return await computer.agent(observe, signal, (display, capture) => {
+      started = true
+      return action(display, capture)
+    })
+  } catch (error) {
+    return computerFailure(error, signal, started ? errorClass : "computer.desktop_acquire_failed",
+      started ? message : "Could not prepare the desktop.")
+  }
 }
 
 async function callBrowser(computer: Computer, signal: AbortSignal, input: z.infer<typeof browserInput>) {
@@ -146,7 +169,10 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: z.inf
     })
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
-    throw error
+    if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) {
+      return failedTool("computer.browser_timeout", reason)
+    }
+    return computerFailure(error, signal, started ? "computer.browser_action_failed" : "computer.desktop_acquire_failed", reason)
   } finally {
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
@@ -174,6 +200,10 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   const result = await display.native(action, action === "get_app_state" ? { ...args, include_screenshot: false } : args)
   // OCU can attach a screenshot to every tree. Keep screen capture explicit.
   const content = (result.content as CallToolResult["content"]).filter(item => item.type === "text")
+  if (result.isError) {
+    const failure = failedTool("computer.desktop_action_failed", "Desktop operation failed.")
+    return { ...failure, content: [...failure.content, ...content] }
+  }
   return { content, isError: !!result.isError }
 }
 
@@ -191,13 +221,14 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
   server.registerTool("desktop", {
     description: "Operate a native Linux app using Open Computer Use on the shared desktop. Open the editor or list apps, then get_app_state and use the app name for actions.",
     inputSchema: desktopInput.shape,
-  }, input => computer.agent(input.action === "get_app_state", signal, display => native(display, input)))
+  }, input => callDesktop(computer, input.action === "get_app_state", signal, display => native(display, input),
+    "computer.desktop_action_failed", "Desktop operation failed."))
 
   server.registerTool("capture", {
     description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
       "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
     inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
-  }, ({ action }) => computer.agent(action === "inspect", signal, async (_, capture) => {
+  }, ({ action }) => callDesktop(computer, action === "inspect", signal, async (_, capture) => {
     if (action === "start_recording") {
       await capture.start("agent")
       return text("Recording the visible desktop.")
@@ -211,7 +242,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
     if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path })
     return result
-  }))
+  }, "computer.capture_failed", "Could not capture the desktop."))
 
   server.registerTool("request_handoff", {
     description: "Pause for private sign-in or another necessary step that only the user can perform. Explain what they should do in reason. For login, set signIn to true. " +
@@ -221,8 +252,14 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       signIn: z.boolean().default(false),
     },
   }, async ({ reason, signIn }) => {
-    if (!await computer.request(reason, signIn, signal)) {
-      return text("The user cancelled. Do not assume success or repeat the action.")
+    let confirmed: boolean
+    try {
+      confirmed = await computer.request(reason, signIn, signal)
+    } catch (error) {
+      return computerFailure(error, signal, "computer.handoff_failed", "Could not start the computer handoff.")
+    }
+    if (!confirmed) {
+      return failedTool("computer.cancelled", "The user cancelled. Do not assume success or repeat the action.")
     }
     const button = signIn ? "I’m signed in" : "Done, continue"
     return text(`The user explicitly confirmed this handoff by clicking “${button}” in Moyai. ` +

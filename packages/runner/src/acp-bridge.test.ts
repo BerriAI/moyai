@@ -13,10 +13,15 @@ import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
+import { Computer } from "./computer/computer.js"
+import { Display } from "./computer/display.js"
+import { computerMcp } from "./computer/mcp.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
 import { registerImages } from "./images.js"
@@ -2624,6 +2629,53 @@ describe("ACP process reuse", () => {
         assert.ok(!exported.includes(value), `${name} exported sensitive output`)
       }
     }
+  })
+
+  it("records desktop acquisition failures without exposing display details", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const computer = new Computer()
+    const server = computerMcp(computer, new AbortController().signal)
+    const client = new Client({ name: "computer-test", version: "1" })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    t.after(async () => {
+      await bridge.close(); await client.close(); await server.close(); await computer.close()
+      await provider.shutdown(); trace.disable()
+    })
+    t.mock.method(Display, "start", async () => { throw new Error("private display startup details") })
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+    const result = await client.callTool({ name: "desktop", arguments: { action: "list_apps" } })
+    assert.equal(result.isError, true)
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify([
+      { name: "mcp__computer__desktop", terminal: { rawOutput: { result } } },
+    ]) } })
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.tool.error.type"], "computer.desktop_acquire_failed", JSON.stringify(span.status))
+    assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /private display startup details|Could not prepare/)
+  })
+
+  it("records safe computer failures when a later ACP update identifies the call", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+    const req = request()
+    const result = { isError: true, content: [{ type: "text", text: "Moyai tool error: computer.cancelled\nPrivate result" }] }
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify([
+      { name: "Tool", terminal: { title: "mcp__computer__request_handoff", rawOutput: { result } } },
+      { name: "Tool", terminal: { rawOutput: { result } } },
+    ]) } })
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.deepEqual(spans.map(span => [
+      span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"],
+    ]), [["outcome-0", "computer.cancelled"], ["outcome-1", undefined]])
+    assert.equal(spans[0].attributes["moyai.tool.name"], "Computer · request_handoff")
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {
