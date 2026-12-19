@@ -97,15 +97,6 @@ const HindsightEndpoint = McpEndpointSchema.extend({
     .transform(url => `${url}/`),
 })
 
-function parseJsonSetting(raw: string | undefined, setting: string): unknown {
-  if (raw === undefined) return undefined
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Error(`${setting} must be a JSON object`)
-  }
-}
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
@@ -159,7 +150,7 @@ const ConfigSchema = z.object({
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   gatewayRequestTagsEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
-  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")),
+  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")).default([]),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("anthropic/claude-fable-5"),
 
@@ -245,8 +236,6 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
-  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
   let litellmSeedBase: string | undefined
@@ -291,34 +280,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
-    openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
-    openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
-    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
-      || (!warmPoolMin && legacyWarmPoolSize && (legacyWarmPoolSize === "0" || Number(legacyWarmPoolSize) > 10)
-        ? legacyWarmPoolSize : undefined),
-    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
-    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
-    blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
-    blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
-    releaseTaskSandboxesAfterTurn: env.MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN,
     sandboxTestServices: sandboxTestServices(env),
-    hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
-    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
-    sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
     litellmSeedBase,
-    gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
-    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
-    gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
-    defaultModel: env.MOYAI_DEFAULT_MODEL,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,
@@ -336,7 +308,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
-    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
