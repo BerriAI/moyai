@@ -12,7 +12,7 @@ export function isArtifactTool(name: unknown) {
 
 export function artifactHttpErrorClass(status: number): ArtifactErrorClass {
   switch (status) {
-    case 401:
+    case 401: return "artifact.credential_rejected"
     case 403:
     case 404: return "artifact.not_found_or_inaccessible"
     case 429: return "artifact.rate_limited"

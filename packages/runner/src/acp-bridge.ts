@@ -26,7 +26,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { defaultToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -287,7 +287,6 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
       if (errorClass) return errorClass
     }
   }
-  return defaultToolErrorClass(name)
 }
 
 function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {

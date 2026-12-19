@@ -190,11 +190,17 @@ for (const [reconnect, code, message] of [
       if (request.method === "DELETE") { reply.writeHead(204).end(); return }
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
-      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      const { method, id } = JSON.parse(Buffer.concat(chunks).toString())
       if (expired) {
         rejected++
         reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": code })
           .end(JSON.stringify({ error: message, code, retryable: false }))
+      } else if (method === "tools/call" && id === 97) {
+        reply.writeHead(401).end("private gateway detail")
+      } else if (method === "tools/call" && id === 98) {
+        reply.writeHead(502).end("private gateway detail")
+      } else if (method === "tools/call" && request.headers["mcp-session-id"]) {
+        reply.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "Unknown MCP session." }))
       } else if (method === "tools/call") {
         reply.writeHead(404).end("private gateway detail")
       } else {
@@ -222,7 +228,24 @@ for (const [reconnect, code, message] of [
     const sessionId = initialized.headers.get("mcp-session-id")
     assert.ok(sessionId)
     await initialized.text()
-    const missing = await post("tools/call", 99, sessionId, "litellm_share_artifact")
+    const unauthorized = await post("tools/call", 97, sessionId, "litellm_share_artifact")
+    assert.deepEqual(await unauthorized.json(), { jsonrpc: "2.0", id: 97,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.credential_rejected\nLiteLLM could not complete this MCP request (HTTP 401).",
+      }] },
+    })
+    const lost = await post("tools/call", 96, sessionId, "litellm_share_artifact")
+    assert.deepEqual([lost.status, await lost.json()], [404, { error: "Unknown MCP session." }])
+    const recovered = await post("initialize", 95)
+    assert.equal(recovered.status, 200)
+    await recovered.text()
+    const upstreamFailure = await post("tools/call", 98, sessionId, "litellm_share_artifact")
+    assert.deepEqual(await upstreamFailure.json(), { jsonrpc: "2.0", id: 98,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 502).",
+      }] },
+    })
+    const missing = await post("tools/call", 99, undefined, "litellm_share_artifact")
     assert.equal(missing.status, 200)
     assert.deepEqual(await missing.json(), { jsonrpc: "2.0", id: 99,
       result: { isError: true, content: [{

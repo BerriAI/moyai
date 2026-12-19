@@ -26,10 +26,6 @@ function isArtifactCall(name: string) {
   return isArtifactTool(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1])
 }
 
-export function defaultToolErrorClass(name: string) {
-  if (isArtifactCall(name)) return "artifact.upstream_error"
-}
-
 export function readToolErrorClass(name: string, text: string | undefined) {
   const artifact = isArtifactCall(name)
   const classes = artifact ? artifactClasses : toolClasses.get(name)

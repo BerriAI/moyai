@@ -404,7 +404,8 @@ export class AcpRelaySession {
       blockMcp(failure)
       return
     }
-    if (artifact && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
+    const mcpSessionLost = response.status === 404 && headers.has("mcp-session-id")
+    if (artifact && !mcpSessionLost && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
       await response.body?.cancel()
       reply.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({
         jsonrpc: "2.0", id: rpcId, result: failedTool(artifactHttpErrorClass(response.status),
