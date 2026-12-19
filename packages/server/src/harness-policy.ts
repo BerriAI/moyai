@@ -39,7 +39,7 @@ export class HarnessDisabledError extends Error {
 
   constructor(harnessId: string) {
     const name = DEFAULT_HARNESSES.find(harness => harness.id === harnessId)?.name ?? harnessId
-    super(`The ${name} agent is disabled by an administrator.`)
+    super(`The ${name} harness is disabled by an administrator.`)
   }
 }
 

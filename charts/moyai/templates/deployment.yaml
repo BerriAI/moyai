@@ -69,6 +69,9 @@ spec:
         {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.rollout.terminationGracePeriodSeconds }}
+      {{- with include "moyai.imagePullSecrets" .Values.imagePullSecrets }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -339,13 +342,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
-            {{- end }}
-            {{- if .Values.hooks.githubWebhookSecretExistingSecret }}
-            - name: GITHUB_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.hooks.githubWebhookSecretExistingSecret | quote }}
-                  key: GITHUB_WEBHOOK_SECRET
             {{- end }}
             - name: MOYAI_CHECKPOINT_STORAGE
               value: {{ $backend | quote }}

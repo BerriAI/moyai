@@ -114,6 +114,7 @@ export class SessionWakes {
       // Background wakes and delegated followups may schedule timers, but only a
       // turn the owner started can mint a timer that keeps the owner's access.
       const authorized = !!turn && !turn.background && !turn.taskOrigin
+        && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
         if (ownerChat) return true
@@ -168,6 +169,7 @@ export class SessionWakes {
         // the owner's authority; a background duplicate never downgrades one.
         if (authorized && !existing.authorized) {
           existing.authorized = true
+          existing.originRunId = run.id
           await tx.saveWake(existing)
         }
         return summary(existing)

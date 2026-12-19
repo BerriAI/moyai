@@ -10,7 +10,7 @@ import "./computer.css"
 type Computer = ReturnType<typeof useComputer>
 
 export function ComputerButton({ computer }: { computer: Computer }) {
-  if (!computer.state?.available) return null
+  if (!computer.supported || !computer.state?.available) return null
   const { state, open, show } = computer
   return (
     <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} onClick={() => show(!open)}>
@@ -78,7 +78,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           <p>{request.reason}</p>
           <p className="muted">Capture is paused. {request.signIn
             ? "Close any password prompts before confirming."
-            : "The agent will wait until you confirm or cancel."}</p>
+            : "The harness will wait until you confirm or cancel."}</p>
           <div>
             <Button disabled={busy || connecting} onClick={() => void finish("confirm")}>{request.signIn ? "I’m signed in" : "Done, continue"}</Button>
             <Button disabled={busy || connecting} variant="ghost" onClick={() => void finish("cancel")}>Cancel request</Button>

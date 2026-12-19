@@ -122,10 +122,14 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   const { wakes } = sessions
   const background = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
   await store.appendEvent(session.id, background.id, "user_message", { automatic: true, background: true, text: "wake" })
-  const owner = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  const owner = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+    initiatorUserId: session.userId, initiatorSource: "web" })
   await store.appendEvent(session.id, owner.id, "user_message", { userId: session.userId, text: "schedule" })
   const repeat = { cron: "0 9 * * *" }
+  // A system run with the same user message cannot authorize the timer.
+  await store.appendEvent(session.id, run.id, "user_message", { userId: session.userId, text: "schedule" })
   const first = await wakes.schedule(session, background, "Check", repeat)
+  await wakes.schedule(session, run, "Check", repeat)
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, undefined)
   assert.equal((await wakes.schedule(session, owner, "Check", repeat)).id, first.id)
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)

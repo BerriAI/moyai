@@ -30,6 +30,7 @@ type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string 
 type Link = { clientId: string; login: string; linkId?: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
+const webhookKey = "workspace:github:webhook"
 const developmentSecret = randomBytes(32).toString("base64url")
 
 export function githubDeploymentSecret(config: AppConfig, store: Store): string {
@@ -107,6 +108,24 @@ export class GitHubConnections {
 
   async settings(): Promise<AppSettings | null> {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
+  }
+
+  async webhookSecret(): Promise<string | null> {
+    const settings = this.decode<{ secret: string }>(webhookKey, await this.store.getGatewayGrant(webhookKey))
+    return settings?.secret ?? null
+  }
+
+  async webhookConfigured(): Promise<boolean> {
+    try { return Boolean(await this.webhookSecret()) }
+    catch (error) {
+      if (!(error instanceof GitHubAccessError)) throw error
+      return false
+    }
+  }
+
+  async saveWebhookSecret(secret: string | null): Promise<void> {
+    this.requireSecret()
+    await this.store.updateGatewayGrant(webhookKey, async () => secret === null ? null : this.box.seal(webhookKey, { secret }))
   }
 
   async syncInstallations(previous: AppSettings, installations: Install[]): Promise<void> {
