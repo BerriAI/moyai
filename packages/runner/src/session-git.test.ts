@@ -67,21 +67,29 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), relay,
-  }), /The checkout changed/)
-  const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
+  }), { message: /The checkout changed/, reason: "checkout_head" })
+  const checkout = { sessionId: "session", writerEpoch: 1, path, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, relay }
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
     assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
-    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }), /The checkout changed/)
+    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }),
+      { message: /The checkout changed/, reason: "checkout_path" })
   }
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, branch: "feature/other" }),
+    { reason: "checkout_branch" })
+  git("remote", "set-url", "origin", "https://GITHUB.COM/Example/Project")
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, relay: { ...relay, url: "https://moyai.example" } }),
+    { message: "Invalid Git relay.", statusCode: 409 })
+  git("remote", "set-url", "origin", "https://github.com/example/project.git")
   await mkdir(join(root, "repositories/aaa"), { recursive: true })
   await Promise.all(Array.from({ length: 160 }, (_, i) => mkdir(join(root, "repositories/aaa", String(i)))))
   assert.deepEqual(await workspaceRepositories(root), { repositories: [], truncated: true })
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+  await assert.rejects(pushWorkspaceBranch(root, checkout), { reason: "checkout_origin" })
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {

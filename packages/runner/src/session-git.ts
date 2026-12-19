@@ -416,21 +416,23 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(cwd, input))
-  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
+  if (!pushed) throw checkoutConflict("checkout_path")
+}
+
+function checkoutConflict(reason: "checkout_path" | "checkout_origin" | "checkout_branch" | "checkout_head") {
+  return new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, reason)
 }
 
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
-  const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
-    ? await Promise.all([
-      git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),
-      git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal),
-    ]).catch(() => [])
-    : []
-  if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
-    throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
-  }
+  if (repository?.toLowerCase() !== input.repository.toLowerCase()) throw checkoutConflict("checkout_origin")
+  const [branch, commit] = await Promise.all([
+    git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal).catch(() => undefined),
+    git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal).catch(() => undefined),
+  ])
+  if (branch?.trimEnd() !== `refs/heads/${input.branch}`) throw checkoutConflict("checkout_branch")
+  if (commit?.trimEnd() !== input.commit) throw checkoutConflict("checkout_head")
   const url = new URL(input.relay.url)
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
     url.pathname !== `/api/internal/git/${input.repository}.git`) throw new GitPushError("Invalid Git relay.", 409)
