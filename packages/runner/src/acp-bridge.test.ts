@@ -3778,6 +3778,57 @@ describe("ACP prompt span timing events", () => {
     })
   }
 
+  it("ends ACP setup before dispatch and distinguishes a reused native session", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    timingExporter.reset()
+    const request = timingRequest("setup timing")
+    const events: RunnerStreamEvent[] = []
+    const dispatched: string[] = []
+    const setupEndedAtDispatch = (runId: string, event: RunnerStreamEvent) => {
+      if (event.type === "prepared_mcp_prompt") {
+        assert.ok(timingExporter.getFinishedSpans().some(span =>
+          span.name === "moyai.runner.acp.setup" && span.attributes["moyai.run_id"] === runId))
+        dispatched.push(runId)
+      }
+    }
+    await bridge.runTurn(request, timingRoot, new AbortController().signal, event => {
+      setupEndedAtDispatch(request.runId, event)
+      events.push(event)
+    })
+    const native = events.find(event => event.type === "native_session")
+    assert.ok(native)
+    await bridge.runTurn({ ...request, runId: "second", nativeSessionId: native.nativeSessionId },
+      timingRoot, new AbortController().signal, event => setupEndedAtDispatch("second", event))
+    assert.deepEqual(dispatched, [request.runId, "second"])
+
+    const spans = timingExporter.getFinishedSpans()
+    for (const [runId, resumed] of [[request.runId, false], ["second", true]] as const) {
+      const setup = spans.find(s => s.name === "moyai.runner.acp.setup" && s.attributes["moyai.run_id"] === runId)
+      const prompt = spans.find(s => s.name === "moyai.runner.acp.prompt" && s.attributes["moyai.run_id"] === runId)
+      assert.ok(setup)
+      assert.ok(prompt)
+      assert.equal(setup.attributes["moyai.acp.resumed_session"], resumed)
+      assert.notEqual(prompt.parentSpanId, setup.spanContext().spanId)
+      assert.equal(setup.status.code, SpanStatusCode.OK)
+    }
+    const initialize = spans.find(s => s.name === "moyai.runner.acp.initialize")
+    const firstSetup = spans.find(s => s.name === "moyai.runner.acp.setup")
+    assert.equal(initialize?.parentSpanId, firstSetup?.spanContext().spanId)
+  })
+
+  it("ends a failed setup span before retrying an adapter startup failure", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    timingExporter.reset()
+    await writeFile(join(timingRoot, "fault"), "crash")
+    await bridge.runTurn(timingRequest("retry setup"), timingRoot, new AbortController().signal, () => {})
+    const spans = timingExporter.getFinishedSpans()
+    assert.deepEqual(spans.filter(span => span.name === "moyai.runner.acp.setup").map(span => span.status.code),
+      [SpanStatusCode.ERROR, SpanStatusCode.OK])
+    assert.equal(spans.filter(span => span.name === "moyai.runner.acp.prompt").length, 1)
+  })
+
   it("emits first_thought, first_message, first_token, and first_text in order on a thought+message turn", async () => {
     const bridge = new AcpBridge()
     try {

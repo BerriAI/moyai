@@ -3,7 +3,7 @@ import { once } from "node:events"
 import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
 import { after, before, describe, it } from "node:test"
-import { trace } from "@opentelemetry/api"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
@@ -515,6 +515,14 @@ describe("gateway-relay SSE stream timing", () => {
 
     const firstEvent = relaySpan.events.find(e => e.name === "sse.first_event")
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "message_start")
+    const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+    assert.ok(firstToken)
+    assert.equal(firstToken.parentSpanId, relaySpan.spanContext().spanId)
+    assert.deepEqual(firstToken.attributes, {
+      "moyai.session_id": session.id, "moyai.run_id": run.id, "moyai.harness_id": run.harnessId,
+      "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
+    })
+    assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
 
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })
@@ -567,6 +575,8 @@ describe("gateway-relay SSE stream timing", () => {
     assert.deepEqual(eventNames, ["sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_text_delta"])
     const firstEvent = relaySpan.events.find(e => e.name === "sse.first_event")
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "text")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "text")
   })
 
   it("does not record SSE events for non-event-stream responses and passes bytes unchanged", async (t) => {
@@ -577,9 +587,10 @@ describe("gateway-relay SSE stream timing", () => {
     const gateway = new LiteLLMGateway(config, delegated(login, store))
 
     const jsonBody = '{"type":"message","content":[{"type":"text","text":"hi"}]}'
+    let upstreamResponse = () => new Response(jsonBody, { headers: { "content-type": "application/json" } })
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === `${issuer}/token`) return Response.json(token)
-      return new Response(jsonBody, { headers: { "content-type": "application/json" } })
+      return upstreamResponse()
     })
 
     const { url, flow } = await login.begin()
@@ -609,6 +620,25 @@ describe("gateway-relay SSE stream timing", () => {
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "no SSE events expected for application/json response")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "chunk")
+
+    for (const [status, body, result] of [
+      [200, 'event: message_start\ndata: {}\n\n', SpanStatusCode.OK],
+      [503, '{"error":{"message":"unavailable"}}', SpanStatusCode.ERROR],
+    ] as const) {
+      upstreamResponse = () => new Response(body, { status, headers: { "content-type": "text/event-stream" } })
+      exporter.reset()
+      const response = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+        payload: { messages: [{ role: "user", content: "hi" }] },
+      })
+      assert.equal(response.statusCode, status)
+      const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      assert.equal(firstToken?.status.code, result)
+      assert.equal(firstToken?.attributes["moyai.first_token.kind"], undefined)
+    }
   })
 
   it("does not add SSE events for non-/v1/messages paths even with event-stream content", async (t) => {
@@ -652,6 +682,8 @@ describe("gateway-relay SSE stream timing", () => {
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "SSE timing only activates for /v1/messages")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "chunk")
   })
 
   it("skips malformed and oversized frames and recognizes text, tool and thought deltas after comments", async (t) => {

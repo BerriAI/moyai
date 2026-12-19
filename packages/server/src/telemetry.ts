@@ -134,10 +134,18 @@ export const moyaiMetrics = {
   warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
     description: "Number of sandbox allocations that missed warm pool",
   }),
-  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
-    description: "Latency from run start to first streamed token",
-    unit: "ms",
-  }),
+  get timeToFirstOutputMs() {
+    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.time_to_first_output_ms", {
+      description: "Latency from run start to first streamed token",
+      unit: "ms",
+    })
+  },
+  get resumedTimeToFirstOutputMs() {
+    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.resumed_time_to_first_output_ms", {
+      description: "Latency from run recovery to first streamed delta on a reattached runner stream",
+      unit: "ms",
+    })
+  },
   checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
     description: "Duration of workspace + harness state checkpointing",
     unit: "ms",
