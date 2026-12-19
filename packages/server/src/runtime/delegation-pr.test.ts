@@ -640,4 +640,18 @@ it("caps non_fast_forward rebase retries and also rebases browser PR pushes", as
   assert.equal(result.url, "https://github.com/Example/project/pull/42")
   assert.equal(browser.rebaseBodies.length, 1)
   assert.equal(browser.pushBodies.length, 2)
+
+  // Approved handoffs must never rebase or alter the approved commit SHA.
+  const handoff = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => handoff.runnerServer.close())
+  t.mock.method(handoff.sessions.credentials.github, "consumePullRequest", async () => prInput)
+  await assert.rejects(
+    handoff.sessions.openPullRequestFromRun(handoff.run, { ...prInput, handoffId: "f".repeat(64) }),
+    /non_fast_forward/,
+  )
+  assert.equal(handoff.rebaseBodies.length, 0)
+  assert.equal(handoff.pushBodies.length, 1)
 })

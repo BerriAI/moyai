@@ -522,6 +522,13 @@ async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase
     const alreadyAncestor = await git(bare, ["merge-base", "--is-ancestor", remoteTip, input.commit], isolatedEnv, undefined, undefined, true)
       .then(() => true, () => false)
     if (alreadyAncestor) return input.commit
+    const localMerge = (await git(bare, ["rev-list", "--merges", "--max-count=1", `${remoteTip}..${input.commit}`], isolatedEnv, undefined, undefined, true)).trim()
+    if (localMerge) {
+      throw new GitPushError(
+        `The remote branch has newer commits and the local branch contains merge commits that automatic rebase cannot preserve safely. Fetch, rebase or merge origin/${input.branch} manually, and try again.`,
+        409, "rebase_failed",
+      )
+    }
     const bundlePath = join(bare, "remote.bundle")
     await git(bare, ["bundle", "create", bundlePath, "refs/heads/moyai-remote", `^${input.commit}`], isolatedEnv, SESSION_GIT_TIMEOUTS.pushMs, undefined, true)
       .catch(() => {
@@ -549,10 +556,14 @@ async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase
     try {
       await git(cwd, [
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
-        "rebase", "--", remoteTip,
+        "rebase", "--", remoteTip, input.commit,
       ], rebaseEnv, SESSION_GIT_TIMEOUTS.pushMs)
     } catch (error) {
       await git(cwd, ["-c", "core.hooksPath=/dev/null", "rebase", "--abort"], rebaseEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      const attached = await git(cwd, ["symbolic-ref", "-q", "HEAD"], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).then(() => true, () => false)
+      if (!attached) {
+        await git(cwd, ["-c", "core.hooksPath=/dev/null", "switch", input.branch], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      }
       const failure = error as { stdout?: string; stderr?: string }
       const output = `${failure.stdout ?? ""}\n${failure.stderr ?? ""}`
       if (/CONFLICT|could not apply|merge conflict|fix all conflicts/i.test(output)) {
@@ -566,6 +577,14 @@ async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase
         409, "rebase_failed",
       )
     }
-    return (await git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)).trim()
+    const rebasedHead = (await git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)).trim()
+    const casUpdated = await git(cwd, ["update-ref", `refs/heads/${input.branch}`, rebasedHead, input.commit], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)
+      .then(() => true, () => false)
+    if (!casUpdated) {
+      await git(cwd, ["-c", "core.hooksPath=/dev/null", "switch", input.branch], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      throw new GitPushError("The checkout changed while rebasing. Refresh the Git status and try again.", 409, "checkout_changed")
+    }
+    await git(cwd, ["symbolic-ref", "HEAD", `refs/heads/${input.branch}`], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)
+    return rebasedHead
   }, undefined, "rebase")
 }

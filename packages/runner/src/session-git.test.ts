@@ -688,5 +688,67 @@ it("rejects rebase on dirty tracked worktree and cleanly aborts on merge conflic
   // Conflicting rebase fails with rebase_conflict and leaves checkout cleanly aborted at original HEAD.
   await assert.rejects(rebaseWorkspaceBranch(workspace, baseInput), { statusCode: 409, reason: "rebase_conflict" })
   assert.equal(git(checkout, "rev-parse", "HEAD"), localCommit)
+  assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "feature/conflict")
   assert.equal(await stat(join(checkout, ".git/rebase-merge")).catch(() => null), null)
+})
+
+it("rejects automatic rebase when local history has a merge commit with merge-only edits", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-rebase-merge-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const repoRoot = join(root, "remote")
+  const bare = join(repoRoot, "example/project.git")
+  await mkdir(bare, { recursive: true })
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (cwd: string, msg: string) =>
+    git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+  git(bare, "init", "--bare", "-b", "main")
+  git(bare, "config", "http.receivepack", "true")
+
+  const seed = join(root, "seed")
+  git(root, "clone", `file://${bare}`, seed)
+  await writeFile(join(seed, "base.txt"), "base\n")
+  git(seed, "add", "base.txt")
+  commit(seed, "Initial commit")
+  git(seed, "push", "origin", "main")
+  git(seed, "switch", "-c", "feature/merge-only")
+  git(seed, "push", "origin", "feature/merge-only")
+
+  const workspace = join(root, "workspace")
+  const checkout = join(workspace, "repositories/example/project")
+  await mkdir(join(workspace, "repositories/example"), { recursive: true })
+  git(root, "clone", "--branch", "feature/merge-only", `file://${bare}`, checkout)
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+
+  // Create a side branch and merge it with an edit stored only in the merge commit.
+  git(checkout, "switch", "-c", "side")
+  await writeFile(join(checkout, "side.txt"), "side\n")
+  git(checkout, "add", "side.txt")
+  commit(checkout, "Side commit")
+  git(checkout, "switch", "feature/merge-only")
+  await writeFile(join(checkout, "local.txt"), "local\n")
+  git(checkout, "add", "local.txt")
+  commit(checkout, "Local commit")
+  git(checkout, "merge", "--no-commit", "--no-ff", "side")
+  await writeFile(join(checkout, "merge-only.txt"), "evil merge edit\n")
+  git(checkout, "add", "merge-only.txt")
+  commit(checkout, "Merge side with merge-only edit")
+  const mergeCommit = git(checkout, "rev-parse", "HEAD")
+
+  // Advance remote branch so push is non-fast-forward.
+  await writeFile(join(seed, "remote.txt"), "remote\n")
+  git(seed, "add", "remote.txt")
+  commit(seed, "Remote commit")
+  git(seed, "push", "origin", "feature/merge-only")
+
+  const capability = "test-rebase-merge-cap"
+  const relay = await startGitHttpRelay(repoRoot, "example/project", capability)
+  t.after(() => relay.server.close())
+
+  await assert.rejects(rebaseWorkspaceBranch(workspace, {
+    sessionId: "session", writerEpoch: 1, path: "repositories/example/project",
+    repository: "example/project", branch: "feature/merge-only", commit: mergeCommit,
+    relay: { url: relay.url, capability },
+  }), { statusCode: 409, reason: "rebase_failed" })
+  assert.equal(git(checkout, "rev-parse", "HEAD"), mergeCommit)
+  assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "feature/merge-only")
 })

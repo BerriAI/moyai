@@ -1510,9 +1510,9 @@ export class SessionOrchestrator {
   private async pushSessionBranch(
     session: Session,
     input: OpenSessionPullRequest,
-    options: { run?: Run; mode?: "linked-user" | "user-or-app"; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
+    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
   ): Promise<string> {
-    const maxRebaseRetries = input.handoffId ? 0 : 2
+    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
     let commit = input.commit
     for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
       await options.assertActive?.()
@@ -1699,6 +1699,7 @@ export class SessionOrchestrator {
       }
     }
     if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
+    const approvedHandoff = Boolean(input.handoffId)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
@@ -1709,7 +1710,7 @@ export class SessionOrchestrator {
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
-      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, assertActive, span })
+      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
     if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})

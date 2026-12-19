@@ -15,7 +15,7 @@ export const SESSION_GIT_TIMEOUTS = {
   pushMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
-  rebaseRequestMs: scanMs + 4 * gitCommandMs + 2 * pushMs + requestMarginMs,
+  rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
