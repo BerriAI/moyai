@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
+import { AccountError } from "../auth/accounts.js"
 import { SkillName, mentionText, skillNameFromTitle, type Mention, type Skill, type SkillDetail, type SkillDraft, type SkillPage, type SkillPublication, type SkillRef } from "@moyai/shared"
 import { buildSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders } from "../telemetry.js"
@@ -22,6 +23,7 @@ const metadata = z.object({
   portable: Boolean(item.content_url && item.download_url),
 }))
 const page = z.object({ skills: z.array(z.unknown()), next_offset: z.number().int().nonnegative().nullable() })
+
 class HubError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message) }
 }
@@ -61,7 +63,7 @@ export class SkillsHub {
       if (response.status === 404) throw new HubError(404, path.startsWith("/") ? "This skill is no longer available." : "Skills Hub is unavailable on this gateway.")
       if (response.status === 429) throw new HubError(429, "Skills Hub is busy. Try again in a moment.")
     } catch (error) {
-      if (error instanceof SignInRequired || error instanceof HubError) throw error
+      if (error instanceof SignInRequired || error instanceof HubError || error instanceof AccountError) throw error
     }
     throw new HubError(502, "Couldn’t load skills from LiteLLM. Try again.")
   }
@@ -136,7 +138,7 @@ export class SkillsHub {
         method: "POST", body, headers: injectTraceHeaders(), signal: AbortSignal.timeout(30_000),
       }, auth.revision)
     } catch (error) {
-      if (error instanceof SignInRequired) throw error
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
       throw new HubError(502, "Couldn’t reach LiteLLM to save this skill. Try again.")
     }
     if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new HubError(403, "Your LiteLLM account can’t publish skills.") }
