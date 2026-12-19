@@ -1,26 +1,41 @@
-import { botAvatarColors, botAvatarPresets, type Bot, type BotAvatarPreset } from "@moyai/shared"
+import { botAvatarColors, botAvatarPreset, botAvatarPresets, type Bot } from "@moyai/shared"
 import { Check } from "lucide-react"
-import { portraits } from "./botPortraits"
 
 type Appearance = Pick<Bot, "avatarIcon" | "avatarColor">
 
-// Display the original template icons as portraits without rewriting saved bots.
-function presetFor(icon: Bot["avatarIcon"]): BotAvatarPreset {
-  switch (icon) {
-    case "code": return "fox"
-    case "shield": return "owl"
-    case "terminal": return "frog"
-    case "sparkles": return "rabbit"
-    case "workflow": return "penguin"
-    default: return icon
-  }
+function portraitSrc(bot: Appearance) {
+  return `/bot-avatars/${botAvatarPreset(bot.avatarIcon)}.webp`
 }
 
 export function BotAvatar({ bot }: { bot: Appearance }) {
-  const src = portraits[presetFor(bot.avatarIcon)] ?? portraits.moyai
+  const src = portraitSrc(bot)
   return <span className="bot-avatar" data-bot-color={bot.avatarColor} aria-hidden="true">
     <img src={src} alt="" draggable={false} decoding="async" />
   </span>
+}
+
+export async function downloadBotAvatar(bot: Appearance, tint: string) {
+  const image = new Image()
+  image.src = portraitSrc(bot)
+  await image.decode()
+  const canvas = document.createElement("canvas")
+  const size = 512
+  canvas.width = canvas.height = size
+  const context = canvas.getContext("2d")
+  if (!context) throw new Error("Could not create avatar image.")
+  const inset = tint ? 48 : 0
+  if (tint) {
+    context.fillStyle = tint
+    context.fillRect(0, 0, size, size)
+  }
+  const scale = (size - 2 * inset) / Math.max(image.naturalWidth, image.naturalHeight)
+  const width = image.naturalWidth * scale
+  const height = image.naturalHeight * scale
+  context.drawImage(image, (size - width) / 2, (size - height) / 2, width, height)
+  const link = document.createElement("a")
+  link.href = canvas.toDataURL("image/png")
+  link.download = "moyai-bot-avatar.png"
+  link.click()
 }
 
 function label(value: string) {
@@ -28,7 +43,7 @@ function label(value: string) {
 }
 
 export function BotAvatarPicker({ bot, onChange }: { bot: Appearance; onChange: (next: Appearance) => void }) {
-  const selected = presetFor(bot.avatarIcon)
+  const selected = botAvatarPreset(bot.avatarIcon)
   return <div className="bot-appearance">
     <div className="bot-portraits" role="radiogroup" aria-label="Avatar">
       {botAvatarPresets.map(icon => (

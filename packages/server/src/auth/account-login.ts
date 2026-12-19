@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
+import { gatewayBearerExpiry } from "../gateway/errors.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
@@ -9,6 +10,8 @@ import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export class GatewayCredentialRejected extends Error {}
 
 export interface LoginProvider {
   startPath: string
@@ -160,9 +163,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.gateway.request(connection, path, init, onUpstreamRequest)
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
       }
-      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init, onUpstreamRequest)
+      if (password && connection.original && connection.token) {
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
+      }
       if (password) {
         throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
@@ -178,7 +183,16 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    return this.configuredGatewayResponse(path, fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }))
+  }
+
+  private async configuredGatewayResponse(path: string, pending: Promise<Response>): Promise<Response> {
+    const response = await pending
+    if (path === "/mcp" && await gatewayBearerExpiry(response)) {
+      void response.body?.cancel().catch(() => {})
+      throw new GatewayCredentialRejected("LiteLLM rejected the configured gateway credential.")
+    }
+    return response
   }
 
   async connectorRequest(userId: string, path: string, init: RequestInit, revision?: string) {

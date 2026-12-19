@@ -1,6 +1,19 @@
 const maxUpstreamErrorBytes = 4096
 const MAX_ERROR_MESSAGE_CHARS = 300
 
+export async function gatewayBearerExpiry(response: Response): Promise<"oidc" | "key" | undefined> {
+  if (response.status !== 401 || response.headers.has("www-authenticate")) return
+  const body = await readGatewayErrorText(response.clone().body)
+  try {
+    const payload = JSON.parse(body) as { detail?: unknown; error?: { type?: unknown; message?: unknown } } | null
+    const message = payload?.error?.type === "expired_key" ? payload.error.message : payload?.detail
+    if (message === "Token Expired") return "oidc"
+    if (typeof message === "string" && message.startsWith("Authentication Error - Expired Key. Key Expiry time ")) return "key"
+  } catch {
+    return
+  }
+}
+
 export async function readGatewayErrorText(body: ReadableStream<Uint8Array> | null): Promise<string> {
   if (!body) return ""
   const reader = body.getReader()
