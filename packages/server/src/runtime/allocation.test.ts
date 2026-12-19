@@ -590,12 +590,13 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
   })
 }
 
-for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect", "setup-oom", "late-setup-oom"] as const) {
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "shutdown-delete-rejection", "delete-rejection", "fresh-prompt-disconnect", "setup-oom", "late-setup-oom"] as const) {
 const setupOom = failure === "setup-oom" || failure === "late-setup-oom"
 it(failure === "fresh-prompt-disconnect"
   ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
   : failure === "setup-oom" ? "reports OOM when the submitted turn disconnects during prepared MCP setup"
   : failure === "late-setup-oom" ? "reports late OOM after prepared MCP cleanup fails"
+  : failure === "shutdown-delete-rejection" ? "keeps a handoff retryable when prepared MCP cleanup fails during worker shutdown"
   : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
@@ -667,7 +668,7 @@ it(failure === "fresh-prompt-disconnect"
           earlyAttachCancelCalled = true
           deleteStarted.resolve()
           await allowDelete.promise
-          if (failure === "delete-rejection") return new Response(null, { status: 503 })
+          if (failure === "delete-rejection" || failure === "shutdown-delete-rejection") return new Response(null, { status: 503 })
           if (setupOom) throw new TypeError("Disconnected")
           return Response.json({ disposed: true })
         }
@@ -700,6 +701,22 @@ it(failure === "fresh-prompt-disconnect"
   await githubStarted.promise
   await bounded(earlyAttachGate.promise, "early attach POST")
   assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
+  if (failure === "shutdown-delete-rejection") {
+    const shutdown = new Error("WORKER_SHUTDOWN")
+    cancelled.abort(shutdown)
+    await bounded(deleteStarted.promise, "cleanup DELETE")
+    githubGate.resolve()
+    allowDelete.resolve()
+    await assert.rejects(executing, error => error === shutdown)
+    assert.equal(earlyAttachCancelCalled, true)
+    assert.equal(turnSubmitted, false)
+    const pending = await store.getRun(run.id)
+    assert.equal(pending?.status, "running")
+    assert.equal(pending?.finishedAt, null)
+    assert.equal(pending?.error, null)
+    assert.equal(await store.hasCommand(command), true)
+    return
+  }
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))
   else githubGate.resolve()
   if (setupOom) {

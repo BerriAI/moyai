@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
-import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import { SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
@@ -2071,12 +2071,24 @@ export class SessionOrchestrator {
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
+    let handoff: { error: unknown } | undefined
+    const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
+      async (span: Span, traceparent: string) => {
+        try {
+          await fn(span, traceparent)
+        } catch (error) {
+          if (!recovery?.signal.aborted) throw error
+          span.setAttribute("moyai.run.handoff", true)
+          span.setStatus({ code: SpanStatusCode.OK })
+          handoff = { error }
+        }
+      }
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
       "moyai.user_id": actor.userId,
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
-    }, async (span, traceparent) => {
+    }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
@@ -2312,7 +2324,7 @@ export class SessionOrchestrator {
             "moyai.sandbox.id": sandboxId,
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
-          async (turnSpan) => {
+          withHandoff(async (turnSpan) => {
             const postTurn = (body: string | undefined) => fetch(`${endpoint}/turns`, {
               method: "POST",
               headers: injectTraceHeaders({
@@ -2362,7 +2374,7 @@ export class SessionOrchestrator {
               response = await postTurn(turnBody)
             }
             turnSpan.setAttribute("http.response.status_code", response.status)
-            if (cancelPreparedMcp) signal?.throwIfAborted()
+            signal?.throwIfAborted()
             if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
               if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
               await finish("interrupted", "Run interrupted by user")
@@ -2521,10 +2533,21 @@ export class SessionOrchestrator {
               })
             }
             throw new Error("Runner stream ended without a terminal result")
-          },
+          }),
           { kind: SpanKind.CLIENT },
         )
+        if (handoff) throw handoff.error
       } catch (error) {
+        if (error instanceof SandboxAllocationFailed && recovery?.signal.reason?.message !== "WORKER_SHUTDOWN") {
+          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
+            if (!(cause instanceof LostOwnership)) throw cause
+          })
+          return
+        }
+        if (recovery?.signal.aborted) {
+          await cancelPreparedMcp?.().catch(() => {})
+          throw error
+        }
         if (cancelPreparedMcp) {
           const finishOom = async () => {
             if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
@@ -2540,7 +2563,7 @@ export class SessionOrchestrator {
           if (!disposed) {
             if (await finishOom()) return
             await finish("failed", error instanceof HarnessDisabledError ? error.message : "Could not discard prepared MCP session.",
-              undefined, boundSession, true)
+              undefined, boundSession)
             return
           }
           if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
@@ -2563,12 +2586,6 @@ export class SessionOrchestrator {
           return
         }
         if (error instanceof WarmCapacityWait) throw error
-        if (error instanceof SandboxAllocationFailed) {
-          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
-            if (!(cause instanceof LostOwnership)) throw cause
-          })
-          return
-        }
         if (recovery?.signal.aborted) throw error
         if (!submitted && error instanceof SandboxNotReady) {
           await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
@@ -2611,7 +2628,8 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }, { parentContext })
+    }), { parentContext })
+    if (handoff) throw handoff.error
   }
 
   private async turnContext(run: Run) {
