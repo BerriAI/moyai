@@ -8,7 +8,7 @@ import { MemoryStore } from "../db/store.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { registerGitHubHook } from "../routes/github.js"
 import { GitHubWebhookHandler, type PullRequestDetails } from "./github-webhooks.js"
-import type { WatchEvent } from "./session-wakes.js"
+import { SessionWakes, type WatchEvent } from "./session-wakes.js"
 
 const secret = randomBytes(32).toString("hex")
 
@@ -24,8 +24,9 @@ async function createFixture(lookup?: () => Promise<PullRequestDetails>, { authM
   const notifications: WatchEvent[] = []
   let wakeIds = new Set<string>()
   const live: PullRequestDetails = { state: "open", headSha: "b".repeat(40), mergeable: true, mergeableState: "clean" }
+  const sessionPullRequestDetails = lookup ?? (async () => live)
   const handler = new GitHubWebhookHandler(store, {
-    sessionPullRequestDetails: lookup ?? (async () => live),
+    sessionPullRequestDetails,
     appSlug: async () => "moyai-app",
     isRegisteredGitHubLogin: async login => login === "alice",
   }, {
@@ -52,6 +53,9 @@ async function createFixture(lookup?: () => Promise<PullRequestDetails>, { authM
     handler,
     notifications,
     live,
+    // Recreate the worker each time, as on a server restart.
+    tick: (now?: Date) => new SessionWakes(store, { sessionPullRequestDetails },
+      async () => assert.fail("Checking a close must not start a turn")).tick(now),
     setWakeCount(count: number) { wakeIds = new Set(Array.from({ length: count }, (_, i) => `sess-${i + 1}`)) },
     async deliver(event: string, payload: Record<string, unknown>, id = `deliv-${randomBytes(4).toString("hex")}`, signature?: string | null) {
       const body = JSON.stringify(payload)
@@ -106,6 +110,7 @@ describe("GitHubWebhookHandler", () => {
         action: "closed", repository: { full_name: repository }, pull_request: { number: 19, head: { sha: headSha } },
       }, "unsigned-close", null)
       assert.equal(response.statusCode, authMode === "dev" ? 200 : 503)
+      await fixture.tick()
       assert.equal((await fixture.store.getSessionPullRequest(repository, 19))?.status, authMode === "dev" ? "closed" : "open")
       assert.equal(fixture.notifications.length, authMode === "dev" ? 1 : 0)
     }
@@ -168,16 +173,17 @@ describe("GitHubWebhookHandler", () => {
     fixture.live.state = "closed"
     // The branch moved after the PR closed but before the delivery arrived.
     assert.equal(await deliver("closed", previous), true)
+    await fixture.tick()
     assert.equal((await read())?.headSha, headSha)
-    assert.equal(fixture.notifications.at(-1)?.event, "closed")
+    assert.equal(fixture.notifications.at(-1)?.event, "verify_closed")
     assert.equal(await deliver("reopened", headSha), false)
     assert.equal((await read())?.status, "closed")
     fixture.live.state = "open"
     assert.equal(await deliver("reopened", headSha), true)
     assert.equal((await read())?.status, "open")
-    const retired = fixture.notifications.length
-    assert.equal(await deliver("closed", headSha), false)
-    assert.equal(fixture.notifications.length, retired)
+    assert.equal(await deliver("closed", headSha), true)
+    await fixture.tick()
+    assert.equal(fixture.notifications.at(-1)?.event, "verify_closed")
     assert.equal((await read())?.status, "open")
     await deliver("closed", headSha, true)
     for (const action of ["opened", "reopened", "synchronize"]) {
@@ -187,14 +193,21 @@ describe("GitHubWebhookHandler", () => {
     assert.equal((await read())?.headSha, headSha)
   })
 
-  it("records signed closes and retires watches even when GitHub is unavailable", async t => {
-    const errors = [new GitHubAccessError("Unavailable", 429), new GitHubAccessError("Revoked", 403),
-      new GitHubAccessError("Unavailable", 503), new Error("Timeout")]
-    for (const error of errors) {
-      const fixture = await createFixture(async () => { throw error })
+  it("keeps unconfirmed closes pending through outages and reconciles them after restart", async t => {
+    for (const [state, error] of [
+      ["open", new GitHubAccessError("Rate limited", 429)],
+      ["closed", new GitHubAccessError("Unavailable", 503)],
+      ["open", new Error("Timeout")],
+    ] as const) {
+      let available = false
+      const headSha = "b".repeat(40)
+      const fixture = await createFixture(async () => {
+        if (!available) throw error
+        return { state, headSha, mergeable: true, mergeableState: "clean" }
+      })
       t.after(() => fixture.app.close())
       const repository = "example/repo"
-      const headSha = fixture.live.headSha
+      const read = () => fixture.store.getSessionPullRequest(repository, 19)
       await fixture.store.upsertSessionPullRequest({
         repository, prNumber: 19, sessionId: fixture.session.id, branch: "feat/generic", headSha, status: "open",
       })
@@ -203,11 +216,40 @@ describe("GitHubWebhookHandler", () => {
       })
       assert.equal(close.statusCode, 200)
       assert.equal(close.json().handled, true)
-      const row = await fixture.store.getSessionPullRequest(repository, 19)
-      assert.equal(row?.status, "closed")
+      assert.deepEqual(fixture.notifications.map(event => event.event), ["verify_closed"])
+      const now = new Date()
+      await fixture.tick(now)
+      assert.equal((await read())?.status, "open")
+      const retry = new Date(now.getTime() + 60_000)
+      assert.equal((await read())?.closeCheckAt, retry.toISOString())
+      available = true
+      await fixture.tick(retry)
+      const row = await read()
+      assert.equal(row?.status, state)
       assert.equal(row?.headSha, headSha)
-      assert.equal(fixture.notifications[0]?.event, "closed")
+      assert.equal(row?.closeCheckAt, null)
     }
+  })
+
+  it("never lets an in-flight close overwrite a concurrent merge", async t => {
+    const repository = "example/repo"
+    const headSha = "b".repeat(40)
+    const fixture = await createFixture(async () => {
+      await close(true)
+      return { state: "closed", headSha, mergeable: true, mergeableState: "clean" }
+    })
+    t.after(() => fixture.app.close())
+    const close = (merged: boolean) => fixture.deliver("pull_request", {
+      action: "closed", repository: { full_name: repository }, pull_request: { number: 19, head: { sha: headSha }, merged },
+    })
+    await fixture.store.upsertSessionPullRequest({
+      repository, prNumber: 19, sessionId: fixture.session.id, branch: "feat/generic", headSha, status: "open",
+    })
+    await close(false)
+    await fixture.tick()
+    const row = await fixture.store.getSessionPullRequest(repository, 19)
+    assert.equal(row?.status, "merged")
+    assert.equal(row?.closeCheckAt, null)
   })
 
   it("retries transient synchronize lookups before acknowledging a delivery", async t => {

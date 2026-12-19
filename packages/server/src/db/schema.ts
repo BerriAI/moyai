@@ -173,6 +173,7 @@ export const sessionPullRequestsTable = pgTable(
     branch: text("branch").notNull(),
     headSha: text("head_sha").notNull(),
     status: text("status").notNull().default("open"),
+    closeCheckAt: timestamp("close_check_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.repository, t.prNumber] })],
@@ -610,4 +611,7 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   PRIMARY KEY (repository, pr_number)
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
+`ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
+  WHERE close_check_at IS NOT NULL`,
 ]

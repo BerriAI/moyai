@@ -115,14 +115,14 @@ export class GitHubWebhookHandler {
     return { handled: false }
   }
 
-  private async livePullRequest(userId: string, repo: string, number: number, closing: boolean) {
+  private async livePullRequest(userId: string, repo: string, number: number) {
     // Failed deliveries require manual redelivery. Retry transient reads for
-    // pushes and reopens. A signed close is sufficient if GitHub is unavailable.
+    // pushes and reopens before failing the webhook.
     for (const delay of [250, 1_000, 0]) {
       try {
         return await this.github.sessionPullRequestDetails(userId, repo, number)
       } catch (error) {
-        if (closing || (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode))) return null
+        if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
         if (!delay) throw error
         await sleep(delay)
       }
@@ -136,42 +136,42 @@ export class GitHubWebhookHandler {
     const repo = repository.full_name.toLowerCase()
     if (action !== "closed" && action !== "reopened" && action !== "synchronize") return { handled: false }
     let row = await this.store.getSessionPullRequest(repo, pr.number)
-    const merged = action === "closed" && pr.merged
-    if (row && merged) {
-      // A merge is final, even if the session no longer has GitHub access.
-      await this.store.updateSessionPullRequest(repo, pr.number, { status: "merged", headSha: pr.head.sha })
-    } else if (row) {
-      // Revalidate out-of-order deliveries, including a close received after
-      // a reopen. Retry if another delivery won the race during the lookup.
-      const status = action === "closed" ? "closed" : "open"
-      while (row) {
-        if (row.status === "merged") return { handled: false }
-        const session = await this.store.getSession(row.sessionId)
-        const live = session && await this.livePullRequest(session.userId, repo, pr.number, status === "closed")
-        if (status === "closed") {
-          // A reopened PR invalidates a close. Moving its branch does not.
-          if (live?.state === "open") return { handled: false }
-        } else if (live?.state !== "open" || live.headSha !== pr.head.sha) {
-          return { handled: false }
-        }
-        const headSha = live?.headSha ?? row.headSha
-        if (await this.store.updateSessionPullRequest(repo, pr.number, { headSha, status }, row)) break
-        row = await this.store.getSessionPullRequest(repo, pr.number)
-      }
-    }
     if (action === "closed") {
-      const woke = (await this.watches?.notify({
-        repository: repo,
-        prNumber: pr.number,
-        event: "closed",
-        head: pr.head.sha,
-        detail: pr.merged ? "Pull request merged" : "Pull request closed",
-        deliveryId,
-      }))?.size ?? 0
-      return { handled: Boolean(row) || woke > 0 }
+      // Merges are final. A normal close may already have been superseded by a
+      // reopen, so queue a durable check before acknowledging the delivery.
+      if (row && pr.merged) {
+        await this.store.updateSessionPullRequest(repo, pr.number, {
+          status: "merged", headSha: pr.head.sha, closeCheckAt: null,
+        })
+      } else {
+        while (row && row.status !== "merged") {
+          const queued = await this.store.updateSessionPullRequest(repo, pr.number, {
+            closeCheckAt: new Date().toISOString(),
+          }, row)
+          if (queued) break
+          row = await this.store.getSessionPullRequest(repo, pr.number)
+        }
+      }
+      const matched = await this.watches?.notify({
+        repository: repo, prNumber: pr.number, event: pr.merged ? "closed" : "verify_closed",
+        head: pr.head.sha, detail: pr.merged ? "Pull request merged" : "Pull request closed", deliveryId,
+      })
+      return { handled: Boolean(row || matched?.size) }
     }
 
-    return { handled: Boolean(row) }
+    // A late push must not overwrite a newer head or reopen a merged PR.
+    while (row && row.status !== "merged") {
+      const session = await this.store.getSession(row.sessionId)
+      if (!session) break
+      const live = await this.livePullRequest(session.userId, repo, pr.number)
+      if (live?.state !== "open" || live.headSha !== pr.head.sha) break
+      const updated = await this.store.updateSessionPullRequest(repo, pr.number, {
+        headSha: live.headSha, status: "open", closeCheckAt: null,
+      }, row)
+      if (updated) return { handled: true }
+      row = await this.store.getSessionPullRequest(repo, pr.number)
+    }
+    return { handled: false }
   }
 
   private async handleCommentEvent(event: string, payload: Record<string, unknown>, deliveryId: string): Promise<{ handled: boolean; woke?: boolean }> {

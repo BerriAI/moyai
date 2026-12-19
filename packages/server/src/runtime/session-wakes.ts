@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
 import type { Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
-import type { Store } from "../db/store.js"
+import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./github-webhooks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
@@ -14,7 +14,7 @@ export type Watch = {
   once?: boolean
 }
 export type WatchEvent = {
-  repository: string; prNumber?: number; event: Watch["event"] | "closed"
+  repository: string; prNumber?: number; event: Watch["event"] | "closed" | "verify_closed"
   head?: string; checkName?: string; detail: string; deliveryId: string
 }
 export type SessionWake = {
@@ -203,7 +203,7 @@ export class SessionWakes {
     if (!event.prNumber && (event.event !== "ci_completed" || !event.head)) return matched
     const query = event.prNumber ? { pullRequest: repository + "#" + event.prNumber } : { ciRepository: repository }
     const candidates = await this.store.sessionWakes(query)
-    const matching = candidates.filter(row => event.event === "closed" ||
+    const matching = candidates.filter(row => event.event === "closed" || event.event === "verify_closed" ||
       (row.watch?.event === event.event && row.watch.checkName === event.checkName))
     const key = (sessionId: string) => `watch:${sessionId}:${event.prNumber ?? "fork"}:${event.deliveryId}`
     const ids = new Set(matching.map(row => row.id))
@@ -221,7 +221,10 @@ export class SessionWakes {
         if (!await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
         const { head, detail, deliveryId } = event
         for (const wake of rows) {
-          const pending = [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
+          // A delayed close may refer to a reopened PR. Check it as the watch
+          // owner without turning the close into a comment or CI signal.
+          const pending = event.event === "verify_closed" ? wake.pending :
+            [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
           await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending })
         }
       })
@@ -240,10 +243,18 @@ export class SessionWakes {
     // calls are drained at shutdown, never the rest of the backlog.
     if (!this.checks && !this.stopping) {
       const queue = rows.filter(row => row.watch).values()
+      const closes = this.store.duePullRequestCloses(now.toISOString()).then(rows => rows.values()).catch(() => {
+        console.warn("Could not load pending pull request checks.")
+        return []
+      })
       const worker = async () => {
         for (const row of queue) {
           if (this.stopping) return
           await this.deliver(row, now)
+        }
+        for (const pr of await closes) {
+          if (this.stopping) return
+          await this.checkClose(pr, now)
         }
       }
       this.checks = Promise.all(Array.from({ length: 4 }, worker)).then(() => { this.checks = undefined })
@@ -251,6 +262,28 @@ export class SessionWakes {
     for (const row of rows) {
       if (this.stopping) return
       if (!row.watch) await this.deliver(row, now)
+    }
+  }
+
+  private async checkClose(row: SessionPullRequest, now: Date) {
+    const { repository, prNumber } = row
+    try {
+      const owner = await this.store.getSession(row.sessionId)
+      const live = owner && await this.github.sessionPullRequestDetails(owner.userId, repository, prNumber)
+        .catch(error => {
+          // A disconnected owner cannot check the signed close. Other users'
+          // watches are checked independently with their own access.
+          if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
+          throw error
+        })
+      // A newer push, reopen, or merge clears the marker and wins this race.
+      await this.store.updateSessionPullRequest(repository, prNumber, {
+        status: live?.state ?? "closed", headSha: live?.headSha ?? row.headSha, closeCheckAt: null,
+      }, row)
+    } catch {
+      await this.store.updateSessionPullRequest(repository, prNumber, {
+        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+      }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
 

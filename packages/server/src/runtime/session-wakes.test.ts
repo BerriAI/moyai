@@ -137,6 +137,68 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
+it("verifies an unconfirmed close as the watch owner and retries without waking an open PR", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const pr = { repository: "example/project", prNumber: 19 }
+  const live = { state: "open" as "open" | "closed", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+  let unavailable = false
+  const owners: string[] = []
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails(userId) {
+      owners.push(userId)
+      if (unavailable) throw new GitHubAccessError("Unavailable", 503)
+      return live
+    },
+  }, async () => () => assert.fail("A close check must not start a turn"))
+  await wakes.watch(session, run, "Review", { ...pr, event: "pr_comment", once: true })
+  await wakes.watch(session, run, "Check lint", { ...pr, event: "ci_completed", checkName: "lint" })
+  await wakes.watch(session, run, "Unrelated", { ...pr, prNumber: 20, event: "pr_comment" })
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const rows = () => store.sessionWakes({ sessionId: session.id })
+  const verify = () => wakes.notify({ ...pr, event: "verify_closed", detail: "Close", deliveryId: randomUUID() })
+  owners.length = 0
+  await verify()
+  const now = new Date()
+  assert.equal((await store.sessionWakes({ due: now.toISOString() })).length, 2)
+  unavailable = true
+  await wakes.tick(now)
+  assert.deepEqual(owners, [session.userId, session.userId])
+  const retry = new Date(now.getTime() + 60_000)
+  assert.deepEqual((await rows()).map(row => row.dueAt), [retry.toISOString(), retry.toISOString(), null])
+  unavailable = false
+  await wakes.tick(retry)
+  assert.deepEqual((await rows()).map(row => row.dueAt), [null, null, null])
+  live.state = "closed"
+  await verify()
+  await wakes.tick()
+  assert.deepEqual((await rows()).map(row => row.watch?.prNumber), [20])
+})
+
+it("preserves pending comments when a delayed close needs verification", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const pr = { repository: "example/project", prNumber: 19 }
+  const head = "a".repeat(40)
+  const delivered: string[] = []
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() {
+      return { state: "open", headSha: head, mergeable: true, mergeableState: "clean" }
+    },
+  }, async (_, __, wake) => () => { delivered.push(wake.pending![0].detail) })
+  await wakes.watch(session, run, "Review", { ...pr, event: "pr_comment" })
+  await wakes.notify({ ...pr, event: "pr_comment", head, detail: "Comment", deliveryId: "comment" })
+  const pending = async () => (await store.sessionWakes({ sessionId: session.id }))[0].pending
+  const original = await pending()
+  await wakes.notify({ ...pr, event: "verify_closed", head, detail: "Close", deliveryId: "close" })
+  assert.deepEqual(await pending(), original)
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  await wakes.tick()
+  assert.deepEqual(delivered, ["Comment"])
+  await wakes.notify({ ...pr, event: "closed", detail: "Confirmed", deliveryId: "confirmed" })
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
 it("retires inaccessible PRs and backs off on transient failures without blocking local cleanup", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)

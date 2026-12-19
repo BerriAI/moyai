@@ -2,11 +2,53 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { PostgresStore } from "./store.js"
+import { MemoryStore, PostgresStore } from "./store.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+for (const backend of ["memory", "postgres"]) {
+  it(`persists pending PR close checks and rejects stale results (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/close-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 1, sessionId: "sess-close", branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    const first = "2026-01-01T00:00:00.000Z"
+    const later = "2026-01-01T00:01:00.123Z"
+    await store.upsertSessionPullRequest(pr)
+    const pending = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: later }, pr)
+    assert.ok(pending)
+    assert.equal((await store.upsertSessionPullRequest(pr)).closeCheckAt, later)
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 2, status: "closed", closeCheckAt: first })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 3, status: "merged", closeCheckAt: first })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 4 })
+
+    const reader = pool ? new PostgresStore(pool) : store
+    const due = async (now: string) => (await reader.duePullRequestCloses(now)).filter(row => row.repository === repository)
+    assert.deepEqual((await due(first)).map(row => row.prNumber), [2])
+    assert.deepEqual((await due(later)).map(row => [row.prNumber, row.closeCheckAt]), [[2, first], [1, later]])
+
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, pr), null)
+    const rescheduled = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: first }, pending)
+    assert.ok(rescheduled)
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, pending), null)
+    const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
+    assert.equal(cleared?.closeCheckAt, null)
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
+    assert.equal(next.closeCheckAt, null)
+    assert.deepEqual(await due(later), [])
+  })
+}
 
 it("upserts session pull requests and updates status on new head commits", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
