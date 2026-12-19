@@ -127,6 +127,17 @@ export const BotSchema = z.object({
 })
 export type Bot = z.infer<typeof BotSchema>
 
+export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
+  switch (icon) {
+    case "code": return "fox"
+    case "shield": return "owl"
+    case "terminal": return "frog"
+    case "sparkles": return "rabbit"
+    case "workflow": return "penguin"
+    default: return icon
+  }
+}
+
 export const AutomationRunStatusSchema = z.enum([
   "running",
   "succeeded",

@@ -209,7 +209,7 @@ export function IntegrationsPanel({
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />
-          <small>Available tools depend on your agent and LiteLLM permissions.</small>
+          <small>Available tools depend on your harness and LiteLLM permissions.</small>
         </div>}
       </ManagementDialog>
 

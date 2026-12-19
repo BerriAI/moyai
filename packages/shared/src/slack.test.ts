@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import {
   SLACK_COMMAND_KEYWORDS, SLACK_COMMANDS_SUMMARY, reviewSlackManifest, slackCredentialFormState,
   slackMessageUrl, slackVisibleText,
+  slackInstallScopes, slackManagerScopes, slackBotEvents, slackManagedBotScopes, slackManagedBotEvents,
 } from "./slack.js"
 
 const urls = {
@@ -11,6 +13,21 @@ const urls = {
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
 const botRedirectUrl = "https://moyai.example.test/api/integrations/slack/bots/callback"
+
+test("Slack setup docs list exactly the configured scopes and subscriptions", () => {
+  const docs = readFileSync(new URL("../../../docs/connect-slack.md", import.meta.url), "utf8")
+  for (const [heading, entries] of Object.entries({
+    "Workspace bot scopes": slackInstallScopes,
+    "Workspace manager user scopes": slackManagerScopes,
+    "Managed bot scopes": slackManagedBotScopes,
+    "Workspace bot events": slackBotEvents,
+    "Managed bot events": slackManagedBotEvents,
+  })) {
+    const section = docs.split(`### ${heading}\n`)[1]?.split("\n### ")[0] ?? ""
+    const names = [...section.matchAll(/^- `([^`]+)` — \S/gm)].map(match => match[1]).sort()
+    assert.deepEqual(names, [...entries].sort(), heading)
+  }
+})
 
 test("the Slack credential form requires both secrets for a new app", () => {
   assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
@@ -56,8 +73,8 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.equal(replacesEventsUrl, true)
   assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
   assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
-  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read", "app_configurations:write", "managed_apps:install"])
-  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write"])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read", "app_configurations:write", "managed_apps:install", "app_configurations:read"])
+  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write", "reactions:write"])
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
@@ -79,7 +96,7 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
   assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
-  assert.deepEqual(updated.oauth_config.scopes.user, ["app_configurations:write", "managed_apps:install"])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["app_configurations:write", "managed_apps:install", "app_configurations:read"])
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
   assert.throws(() => reviewSlackManifest({}), /display_information/)
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)

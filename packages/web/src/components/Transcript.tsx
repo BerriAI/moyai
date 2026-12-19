@@ -165,7 +165,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
-          return <p key={id} className="management-muted">{text || "Agent switched"}</p>
+          return <p key={id} className="management-muted">{text || "Harness switched"}</p>
         })}
         {live && !active && (queued || !streaming) && !compactionStartedAt &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

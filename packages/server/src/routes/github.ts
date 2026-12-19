@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -6,7 +6,12 @@ import type { Store } from "../db/store.js"
 import type { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import type { GitHubConnections } from "../github-connections.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
+
+const webhookPath = "/hooks/github"
+const webhookSettingsPath = "/api/admin/integrations/github/webhook"
+const webhookSettingsSchema = z.object({ secret: z.string().trim().min(1).max(1024).nullable() })
 
 function requestOrigin(request: FastifyRequest, config: AppConfig): string {
   const origin = applicationOrigin(config)
@@ -69,6 +74,32 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     }
     await github.configureApp(user, body.data)
     return { ok: true }
+  })
+
+  app.get(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    return { configured: await service.webhookConfigured(), url: `${requestOrigin(request, config)}${webhookPath}` }
+  })
+
+  app.put(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const body = webhookSettingsSchema.safeParse(request.body)
+    if (!body.success) return reply.status(400).send({ error: "Enter a GitHub webhook signing secret or explicitly clear it." })
+    await service.saveWebhookSecret(body.data.secret)
+    return { configured: body.data.secret !== null, url: `${requestOrigin(request, config)}${webhookPath}` }
+  })
+
+  app.post(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    const secret = randomBytes(32).toString("hex")
+    await service.saveWebhookSecret(secret)
+    return reply.header("Cache-Control", "no-store").send({ configured: true, url: `${requestOrigin(request, config)}${webhookPath}`, secret })
   })
 
   app.get("/api/github/install/start", async (request, reply) => {
@@ -135,7 +166,7 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
 }
 
 /** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop): void {
+export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -146,8 +177,8 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       parseJson(request, body.toString("utf8"), done)
     })
 
-    hooks.post("/hooks/github", async (request, reply) => {
-      const secret = config.githubWebhookSecret
+    hooks.post(webhookPath, async (request, reply) => {
+      const secret = await connections.webhookSecret()
       if (!secret && hookVerificationRequired(config)) {
         return reply.status(503).send({ error: "This trigger's request verification is not configured." })
       }

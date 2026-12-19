@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
+import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
@@ -17,7 +18,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     for (const close of cleanup.reverse()) await close()
   })
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
-    HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
+    Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
     getComputedStyle: window.getComputedStyle.bind(window),
     IS_REACT_ACT_ENVIRONMENT: true }
@@ -30,6 +31,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
+  const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
@@ -59,8 +61,50 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
-  return { window, container, form, render, renderCatalog, submit, startBacklog }
+  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
+  return { window, container, form, render, renderCatalog, renderGitHub, submit, startBacklog }
 }
+
+test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
+  let configured = false
+  let generated: string | undefined
+  const url = "https://moyai.example.test/hooks/github"
+  const copied = t.mock.fn(async (_value: string) => {})
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (!path.endsWith("/github/webhook")) return Response.json({ installed: false, available: false })
+    if (init?.method !== "POST") return Response.json({ configured, url })
+    configured = true
+    generated = randomBytes(32).toString("hex")
+    return Response.json({ configured, url, secret: generated })
+  })
+  const { window, renderGitHub } = await sessionView(t)
+  const clipboard = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: Object.assign(window.navigator, { clipboard: { writeText: copied } }) })
+  t.after(() => clipboard ? Object.defineProperty(globalThis, "navigator", clipboard) : Reflect.deleteProperty(globalThis, "navigator"))
+  const click = async (name: string) => {
+    const button = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === name || button.getAttribute("aria-label") === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+  const secret = () => document.querySelector<HTMLInputElement>('input[aria-label="Generated signing secret"]')
+  await renderGitHub()
+  await click("Set up webhook")
+  assert.equal(secret(), null)
+  assert.equal(document.querySelector("details summary")?.textContent, "Use an existing secret")
+  await click("Generate secret")
+  assert.ok(generated && secret()?.value === generated)
+  await click("Copy generated signing secret")
+  assert.ok(copied.mock.calls[0]?.arguments[0] === generated)
+  await click("Done")
+  assert.equal(secret(), null)
+  await click("Manage webhook")
+  assert.equal(secret(), null)
+  const previous = generated
+  await click("Rotate secret")
+  assert.ok(generated !== previous && secret()?.value === generated)
+  await click("Close dialog")
+  assert.equal(secret(), null)
+})
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
@@ -118,6 +162,37 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   await finish(4, "b.txt")
   assert.equal(submit.mock.callCount(), 1)
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
+})
+
+test("the composer distinguishes auto routers in model options and the selected value", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, form, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const models = [
+    { id: "balanced", provider: "litellm", isAutoRouter: true },
+    { id: "direct-model", provider: "test" },
+  ]
+  const onChangeModel = t.mock.fn<(id: string) => void>()
+  await render(false, null, [], undefined, [], { models, selectedModel: "direct-model", onChangeModel })
+  const trigger = () => form().querySelector<HTMLButtonElement>('[aria-label^="Model, "]')!
+  assert.equal(trigger().querySelector(".select-badge"), null)
+
+  await act(async () => trigger().click())
+  const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+  assert.deepEqual(options().map(option => option.querySelector(".select-badge")?.textContent), ["Auto router", undefined])
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "auto router")
+    search.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(options().length, 1)
+  await act(async () => options()[0].click())
+  assert.deepEqual(onChangeModel.mock.calls.map(call => call.arguments), [["balanced"]])
+
+  await render(false, null, [], undefined, [], { models, selectedModel: "balanced", onChangeModel })
+  assert.equal(trigger().querySelector(".select-badge")?.textContent, "Auto router")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "balanced")
+  assert.equal(trigger().getAttribute("aria-label"), "Model, balanced (Auto router)")
 })
 
 test("the new-session composer holds a typed draft until models finish loading", async t => {
@@ -180,6 +255,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 0)
   assert.match(notice(), /bot chat/)
+  assert.match(notice(), /!harness .* configured harness and model/)
   await sendPrompt("!help")
   assert.equal(submit.mock.callCount(), 1)
 
@@ -203,7 +279,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
   await render(session({}))
   await sendPrompt("!agent Custom ACP Harness")
   assert.equal(submit.mock.callCount(), 0)
-  assert.match(notice(), /agent list is unavailable/)
+  assert.match(notice(), /harness list is unavailable/)
   await render(session({}), [claude])
   await sendPrompt("!agent codex")
   assert.equal(submit.mock.callCount(), 1)
