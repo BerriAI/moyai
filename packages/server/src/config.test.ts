@@ -9,6 +9,18 @@ it("uses the default for blank gateway request tagging settings", () => {
   assert.equal(loadConfig({ MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).gatewayRequestTagsEnabled, false)
 })
 
+it("parses per-blueprint sandbox image overrides and rejects unknown blueprints and empty references", () => {
+  assert.equal(loadConfig({}).blueprintImages, undefined)
+  const config = loadConfig({
+    MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "portable-default": "registry.example.test/runner:amd64" }),
+  })
+  assert.deepEqual(config.blueprintImages, { "portable-default": "registry.example.test/runner:amd64" })
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ unknown: "registry.example.test/runner:x" }) }),
+    /Unknown blueprint ID/)
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "portable-default": "  " }) }),
+    /Image reference must not be empty/)
+})
+
 it("requires explicit blueprint and QA bot opt-ins and a dedicated database for sandbox test services", () => {
   const url = "postgres://qa-db.example.test:5432/moyai_test"
   const address = "qa-temporal.example.test:7233"

@@ -144,6 +144,27 @@ describe("Moyai Helm chart image wiring", () => {
     assert.match(numericTag, /image: "ghcr\.io\/berriai\/moyai:42"/)
     assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
   })
+
+  it("renders per-blueprint sandbox image overrides only when configured", () => {
+    assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IMAGES/)
+    assert.match(
+      renderDeployment(["opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64"]),
+      /name: MOYAI_BLUEPRINT_IMAGES\n\s+value: "\{\\"portable-default\\":\\"registry\.example\.test\/runner:amd64\\"\}"/,
+    )
+  })
+
+  it("mirrors unqualified blueprint images without changing qualified overrides", () => {
+    const deployment = renderDeployment([
+      "global.imageRegistry=mirror.example.test/cache",
+      "opensandbox.blueprintImages.fast-sandbox-kvm=team/runner:kvm",
+      "opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64",
+    ])
+    const value = deployment.match(/name: MOYAI_BLUEPRINT_IMAGES\n\s+value: ("[^\n]+")/)?.[1]
+    assert.deepEqual(JSON.parse(JSON.parse(value)), {
+      "fast-sandbox-kvm": "mirror.example.test/cache/team/runner:kvm",
+      "portable-default": "registry.example.test/runner:amd64",
+    })
+  })
 })
 
 describe("Moyai Helm chart sandbox image pre-pull", () => {
@@ -367,6 +388,153 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(rendered, new RegExp(`- name: extra-image-0\\n\\s+image: "registry.example.test/runner@sha256:${"c".repeat(64)}"\\n\\s+imagePullPolicy: IfNotPresent\\n\\s+command: \\["/bin/true"\\]`))
     assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
     assert.ok(rendered.indexOf("name: sandbox-image") < rendered.indexOf("name: remove-startup-taint"))
+  })
+})
+
+describe("Moyai Helm chart sandbox image pre-pull pools", () => {
+  const enabled = "sandboxImagePrepull.enabled=true"
+  const pools = [
+    "sandboxImagePrepull.pools[0].name=amd64",
+    "sandboxImagePrepull.pools[0].nodeSelector.pool=sandboxes-amd64",
+    "sandboxImagePrepull.pools[1].name=arm64",
+    "sandboxImagePrepull.pools[1].nodeSelector.pool=sandboxes-arm64",
+    "sandboxImagePrepull.pools[1].images[0]=registry.example.test/runner:arm64",
+  ]
+
+  it("renders one DaemonSet per pool with its own placement, images, and selector", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, ...pools])
+    assert.equal([...rendered.matchAll(/kind: DaemonSet/g)].length, 2)
+    assert.match(rendered, /name: moyai-sandbox-prepull-amd64/)
+    assert.match(rendered, /name: moyai-sandbox-prepull-arm64/)
+    assert.match(rendered, /nodeSelector:\n\s+pool: sandboxes-amd64/)
+    assert.match(rendered, /nodeSelector:\n\s+pool: sandboxes-arm64/)
+    assert.doesNotMatch(rendered, /karpenter\.sh\/nodepool|workload\.litellm\.ai\/opensandbox/)
+    // A pool without images caches the chart sandbox image; one with images uses its own list.
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "ghcr\.io\/berriai\/moyai:[^"]+"/)
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "registry\.example\.test\/runner:arm64"/)
+    // Each DaemonSet selects only its own pods.
+    assert.match(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull-amd64/)
+    assert.match(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull-arm64/)
+    assert.doesNotMatch(rendered, /app\.kubernetes\.io\/component: sandbox-image-prepull\n/)
+  })
+
+  it("caches a pool's images in order with the last as the runner image", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.pools[0].name=amd64",
+      "sandboxImagePrepull.pools[0].images[0]=registry.example.test/outgoing:previous",
+      "sandboxImagePrepull.pools[0].images[1]=registry.example.test/runner:next",
+    ])
+    assert.match(rendered, /- name: extra-image-0\n\s+image: "registry\.example\.test\/outgoing:previous"/)
+    assert.match(rendered, /- name: sandbox-image\n\s+image: "registry\.example\.test\/runner:next"/)
+    assert.ok(rendered.indexOf("name: extra-image-0") < rendered.indexOf("name: sandbox-image"))
+  })
+
+  it("uses the global mirror for unqualified pool images and preserves qualified overrides", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "global.imageRegistry=mirror.example.test/cache",
+      "sandboxImagePrepull.pools[1].images[1]=team/runner:next",
+      "sandboxImagePrepull.pools[1].startupTaintKey=example.com/arm64-prepull",
+    ])
+    assert.deepEqual([...rendered.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1]), [
+      "mirror.example.test/cache/berriai/moyai:2.0.0", "mirror.example.test/cache/pause:3.10.1",
+      "registry.example.test/runner:arm64", "mirror.example.test/cache/team/runner:next",
+      "mirror.example.test/cache/team/runner:next", "mirror.example.test/cache/pause:3.10.1",
+    ])
+  })
+
+  it("defaults a pool without placement to the reference sandbox NodePool", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=default"])
+    assert.match(rendered, /nodeSelector:\n\s+karpenter\.sh\/nodepool: opensandbox-sandboxes/)
+    assert.match(rendered, /tolerations:\n\s+- key: workload\.litellm\.ai\/opensandbox\n\s+operator: Exists\n\s+effect: NoSchedule/)
+  })
+
+  it("shares pull secrets and resources across pools", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "sandboxImagePrepull.imagePullSecrets[0].name=registry-credentials",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+    ])
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: registry-credentials/g)].length, 2)
+    assert.ok([...rendered.matchAll(/cpu: 10m/g)].length >= 4)
+  })
+
+  it("lets a pool override the shared pull secrets and resources", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "imagePullSecrets[0].name=chart-credentials",
+      "sandboxImagePrepull.imagePullSecrets[0].name=shared-credentials",
+      "sandboxImagePrepull.resources.requests.cpu=10m",
+      "sandboxImagePrepull.pools[1].imagePullSecrets[0].name=arm64-credentials",
+      "sandboxImagePrepull.pools[1].resources.requests.cpu=20m",
+    ])
+    // The first pool keeps the shared values; the second uses its own.
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: shared-credentials/g)].length, 1)
+    assert.equal([...rendered.matchAll(/imagePullSecrets:\n\s+- name: arm64-credentials/g)].length, 1)
+    assert.doesNotMatch(rendered, /chart-credentials/)
+    assert.equal([...rendered.matchAll(/cpu: 10m/g)].length, 2)
+    assert.equal([...rendered.matchAll(/cpu: 20m/g)].length, 2)
+  })
+
+  it("defaults pools to the chart-wide pull secrets unless explicitly overridden", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools, "imagePullSecrets[0].name=chart-credentials",
+    ], ["--set-json", 'sandboxImagePrepull.pools[1].imagePullSecrets=[]'])
+    const daemons = rendered.split(/^---$/m).filter(doc => doc.includes("kind: DaemonSet"))
+    assert.equal(daemons.length, 2)
+    assert.match(daemons[0], /imagePullSecrets:\n\s+- name: chart-credentials/)
+    assert.doesNotMatch(daemons[1], /imagePullSecrets:/)
+  })
+
+  it("rejects pools combined with the single-pool placement fields", () => {
+    for (const conflict of [
+      "sandboxImagePrepull.nodeSelector.pool=sandboxes",
+      "sandboxImagePrepull.tolerations[0].key=sandbox",
+      `sandboxImagePrepull.extraImages[0]=registry.example.test/runner@sha256:${"d".repeat(64)}`,
+    ]) {
+      assert.throws(
+        () => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=amd64", conflict]),
+        /pools replaces the single-pool fields/,
+      )
+    }
+  })
+
+  it("rejects missing, invalid, and duplicate pool names", () => {
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].nodeSelector.pool=x"]),
+      /lowercase DNS label/)
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.pools[0].name=Bad_Name"]),
+      /lowercase DNS label/)
+    assert.throws(() => renderTemplate("sandbox-image-prepull", [
+      enabled, "sandboxImagePrepull.pools[0].name=amd64", "sandboxImagePrepull.pools[1].name=amd64",
+    ]), /duplicate name/)
+  })
+
+  it("inherits the startup taint key, lets a pool opt out, and shares one node credential", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled,
+      "sandboxImagePrepull.startupTaintKey=example.com/sandbox-prepull",
+      ...pools,
+      "sandboxImagePrepull.pools[1].startupTaintKey=",
+    ])
+    // Only the inheriting pool runs the taint helper, on its own runner image.
+    assert.equal([...rendered.matchAll(/- name: remove-startup-taint/g)].length, 1)
+    assert.match(rendered, /- name: remove-startup-taint\n\s+image: "ghcr\.io\/berriai\/moyai:[^"]+"/)
+    assert.equal([...rendered.matchAll(/serviceAccountName: moyai-sandbox-prepull\n/g)].length, 1)
+    // The ServiceAccount, ClusterRole, and binding render once for the release.
+    assert.equal([...rendered.matchAll(/\nkind: ServiceAccount\n/g)].length, 1)
+    assert.equal([...rendered.matchAll(/\nkind: ClusterRole\n/g)].length, 1)
+    assert.equal([...rendered.matchAll(/\nkind: ClusterRoleBinding\n/g)].length, 1)
+  })
+
+  it("runs the taint helper on a pool's own runner image", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [
+      enabled, ...pools,
+      "sandboxImagePrepull.pools[1].startupTaintKey=example.com/arm64-prepull",
+    ])
+    assert.equal([...rendered.matchAll(/- name: remove-startup-taint/g)].length, 1)
+    assert.match(rendered, /- name: remove-startup-taint\n\s+image: "registry\.example\.test\/runner:arm64"/)
+    assert.match(rendered, /name: STARTUP_TAINT_KEY\n\s+value: "example\.com\/arm64-prepull"/)
   })
 })
 

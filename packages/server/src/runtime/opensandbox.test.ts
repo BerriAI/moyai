@@ -79,6 +79,35 @@ describe("OpenSandbox ready timeout configuration", () => {
 
   })
 
+  it("prefers a per-blueprint image override over the shared sandbox image", async t => {
+    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
+      id: "image-sandbox",
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
+
+    const environment = {
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:shared",
+      MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "fast-sandbox-kvm": "registry.example.test/runner:kvm" }),
+    }
+    const provider = new OpenSandboxProvider(loadConfig(environment))
+    t.after(() => provider.close())
+    await provider.allocate("session-portable", DEFAULT_BLUEPRINTS[0])
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:shared")
+    await provider.allocate("session-kvm", DEFAULT_BLUEPRINTS[1])
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:kvm")
+
+    const fallback = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "fast-sandbox-kvm": "registry.example.test/runner:kvm" }),
+    }))
+    t.after(() => fallback.close())
+    await fallback.allocate("session-fallback", DEFAULT_BLUEPRINTS[0])
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, DEFAULT_BLUEPRINTS[0].imageRef)
+  })
+
   it("always addresses requests by sandbox ID but stages strict runner enforcement", async t => {
     const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
       id: "cold-sandbox",
