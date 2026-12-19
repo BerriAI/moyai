@@ -101,3 +101,59 @@ it("configures the main PostgreSQL connection limit per process", () => {
     assert.throws(() => loadConfig({ MOYAI_DATABASE_POOL_MAX: value }), /databasePoolMax/)
   }
 })
+
+it("merges operator-defined custom blueprints with catalog defaults", () => {
+  const config = loadConfig({
+    MOYAI_CUSTOM_BLUEPRINTS: JSON.stringify([{
+      id: "java-21",
+      name: "Java 21 Sandbox",
+      description: "Sandbox image with the Java 21 toolchain",
+      imageRef: "registry.example.com/moyai-sandbox-java:21",
+      env: { JAVA_HOME: "/usr/lib/jvm/java-21" },
+    }]),
+  })
+  assert.equal(config.customBlueprints?.length, 1)
+  const blueprint = config.customBlueprints![0]
+  assert.equal(blueprint.imageRef, "registry.example.com/moyai-sandbox-java:21")
+  assert.equal(blueprint.runtimeProfile, "portable")
+  assert.equal(blueprint.cpuLimit, "2")
+  assert.equal(blueprint.memoryLimit, "4Gi")
+  assert.equal(blueprint.idleTimeoutSeconds, 900)
+  assert.deepEqual(blueprint.prepareCommands, [])
+  assert.deepEqual(blueprint.env, { JAVA_HOME: "/usr/lib/jvm/java-21" })
+})
+
+it("rejects malformed custom blueprint lists", () => {
+  const entry = { id: "java-21", name: "Java 21", imageRef: "registry.example.com/img:1" }
+  const env = (blueprints: unknown) => ({ MOYAI_CUSTOM_BLUEPRINTS: JSON.stringify(blueprints) })
+  assert.throws(() => loadConfig({ MOYAI_CUSTOM_BLUEPRINTS: "{" }), /MOYAI_CUSTOM_BLUEPRINTS/)
+  assert.throws(() => loadConfig(env([{ ...entry, id: "portable-default" }])), /built-in/)
+  assert.throws(() => loadConfig(env([entry, entry])), /Duplicate/)
+  assert.throws(() => loadConfig(env([{ ...entry, id: "Java 21" }])))
+  assert.throws(() => loadConfig(env([{ ...entry, imageRef: " " }])))
+  assert.throws(() => loadConfig(env([{ ...entry, cpuLimit: "4" }])))
+})
+
+it("validates per-blueprint overrides against the merged blueprint catalog", () => {
+  const custom = JSON.stringify([{ id: "java-21", name: "Java 21", imageRef: "registry.example.com/img:1" }])
+  const config = loadConfig({
+    MOYAI_CUSTOM_BLUEPRINTS: custom,
+    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "java-21": { cpu: "4", cpuRequest: "500m", memory: "8Gi" } }),
+    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "java-21": 0 }),
+    MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "java-21": ["npm ci"] }),
+  })
+  assert.deepEqual(config.blueprintResources?.["java-21"], { cpu: "4", cpuRequest: "500m", memory: "8Gi" })
+  assert.equal(config.blueprintIdleTimeouts?.["java-21"], 0)
+  assert.deepEqual(config.blueprintPrepareCommands?.["java-21"], ["npm ci"])
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ nope: { cpu: "1" } }) }), /Unknown blueprint/)
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ nope: 0 }) }), /Unknown blueprint/)
+  assert.throws(() => loadConfig({ MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ nope: ["x"] }) }), /Unknown blueprint/)
+  // The CPU request cross-check covers built-in defaults and custom blueprints alike.
+  assert.throws(() => loadConfig({
+    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "2" } }),
+  }), /CPU request must not exceed/)
+  assert.throws(() => loadConfig({
+    MOYAI_CUSTOM_BLUEPRINTS: custom,
+    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "java-21": { cpu: "1", cpuRequest: "1500m" } }),
+  }), /CPU request must not exceed/)
+})

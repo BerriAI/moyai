@@ -86,6 +86,20 @@ opensandbox:
   #     memory: 16Gi
   # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
   blueprintIdleTimeouts: {}
+  # Operator-defined custom blueprints merged into the catalog alongside the
+  # built-ins, each with its own sandbox image. Required fields: id, name,
+  # imageRef. Optional: description, runtimeProfile (defaults to portable) and
+  # env. Size them with blueprintResources, blueprintIdleTimeouts and
+  # blueprintPrepareCommands keyed by the custom ID. Image precedence: a custom
+  # blueprint always runs its own imageRef; sandboxImage (MOYAI_SANDBOX_IMAGE)
+  # only replaces the built-in blueprints' default image.
+  customBlueprints: []
+  #   - id: java-21
+  #     name: Java 21 Sandbox
+  #     description: Sandbox image with the Java 21 toolchain
+  #     imageRef: registry.example.com/moyai-sandbox-java:21
+  #     env:
+  #       JAVA_HOME: /usr/lib/jvm/java-21
   # Checkpoint and release task sandboxes after each turn without changing chat idle timeouts.
   releaseTaskSandboxesAfterTurn: false
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
