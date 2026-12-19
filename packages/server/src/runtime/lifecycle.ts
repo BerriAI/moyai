@@ -1062,7 +1062,7 @@ export class SessionOrchestrator {
       if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
-      modelId = bot.harnessId === session.harnessId ? bot.modelId : session.modelId
+      modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
     const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
@@ -2769,6 +2769,7 @@ export class SessionOrchestrator {
   async checkpointAndRelease(sessionId: string, fork?: {
     source: Session
     publish: (store: Store, source: Session, checkpointKey: string) => Promise<void>
+    switchChat?: Pick<Session, "harnessId" | "blueprintId" | "runtimeProfile" | "modelId" | "botChatModelOverride">
   }, idleReap = false): Promise<{ checkpointKey: string }> {
     return withSpan("moyai.sandbox.checkpoint", { "moyai.session_id": sessionId }, async () => {
       const session = fork?.source ?? await this.store.getSession(sessionId)
@@ -2812,6 +2813,10 @@ export class SessionOrchestrator {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
             current.latestEventSeq !== session.latestEventSeq) {
+          throw new SessionBusy()
+        }
+        if (fork?.switchChat && (current.harnessId !== session.harnessId || current.blueprintId !== session.blueprintId ||
+            current.modelId !== session.modelId || current.botChatModelOverride !== session.botChatModelOverride)) {
           throw new SessionBusy()
         }
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
@@ -2874,6 +2879,7 @@ export class SessionOrchestrator {
           sandboxId: null,
           sandboxEndpoint: null,
           status: "paused",
+          ...(fork?.switchChat && { ...fork.switchChat, nativeSessionId: null, checkpointNativeSessionId: null }),
         }, fork && (async (store, current) => {
           if (current.latestEventSeq !== session.latestEventSeq) {
             const events = await store.listEvents(session.id, session.latestEventSeq)
@@ -2972,7 +2978,7 @@ export class SessionOrchestrator {
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
         ...patch,
-        ...(patch.latestCheckpointKey ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
+        ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
       if (updated) return this.enqueueTaskFollowup(store, updated)
     }
@@ -2987,9 +2993,11 @@ export class SessionOrchestrator {
     sessionId: string
     harnessId: string
     modelId?: string
+    fallbackModelId?: string
     blueprintId?: string
     userId: string
     loginRevision?: string
+    preserveBotChat?: boolean
   }): Promise<Session> {
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
@@ -2998,6 +3006,7 @@ export class SessionOrchestrator {
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
+    if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params)
     const account = await this.gateway.login?.account(params.userId, params.loginRevision)
     const linked = this.newSession({
       userId: params.userId,
@@ -3061,8 +3070,65 @@ export class SessionOrchestrator {
     return (await this.store.getSession(linked.id))!
   }
 
+  private async switchBotChat(source: Session, params: {
+    userId: string; harnessId: string; modelId?: string; fallbackModelId?: string; blueprintId?: string
+  }) {
+    const botId = source.botId!
+    const harness = this.getHarness(params.harnessId)
+    const blueprint = this.getBlueprint(params.blueprintId ?? source.blueprintId)
+    const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
+    const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
+    const patchFor = (bot: { harnessId: string; modelId: string }) => ({
+      harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+      modelId: params.modelId ?? (source.botChatModelOverride ? source.modelId
+        : bot.harnessId === harness.id ? bot.modelId
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId),
+    })
+    const authorize = async (store: Store, current: Session) => {
+      const bot = await store.getBot(botId)
+      if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
+        throw taskError(404, "Bot not found")
+      }
+      if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
+      await assertHarnessEnabled(store, harness.id)
+      return bot
+    }
+    const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
+      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      botChatPreviousHarness: current.harnessId,
+    })
+    if (changingRuntime && source.sandboxId) {
+      const patch = patchFor(await authorize(this.store, source))
+      await this.checkpointAndRelease(source.id, { source, switchChat: patch, publish: async (store, current) => {
+        await authorize(store, current)
+        await publish(store, current)
+      } })
+    } else {
+      await this.store.withSession(source.id, async (store, current) => {
+        const bot = await authorize(store, current)
+        if (current.status !== source.status || current.harnessId !== source.harnessId || current.blueprintId !== source.blueprintId ||
+            current.latestEventSeq !== source.latestEventSeq || current.writerEpoch !== source.writerEpoch ||
+            current.sandboxId !== source.sandboxId || current.latestCheckpointKey !== source.latestCheckpointKey ||
+            current.modelId !== source.modelId || current.botChatModelOverride !== source.botChatModelOverride ||
+            await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
+        if (changingRuntime) {
+          if (!current.latestCheckpointKey && current.writerEpoch > 0) {
+            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+          }
+          await publish(store, current)
+        }
+        await store.updateSession(source.id, {
+          ...patchFor(bot),
+          ...(changingRuntime && { nativeSessionId: null, checkpointNativeSessionId: null }),
+        })
+      })
+    }
+    this.bus.emit(`session:${source.id}`)
+    return (await this.store.getSession(source.id))!
+  }
+
   /**
-   * Until the first successful turn of a session forked via switchHarness, writes the prior session's
+   * Until the first successful turn after switching harnesses, writes the prior
    * transcript into `.moyai/handoff-context.md` in the workspace (alongside the
    * prior harness's native state directory already restored from the checkpoint)
    * and wraps the prompt so the new harness reads that context before answering.
@@ -3072,14 +3138,12 @@ export class SessionOrchestrator {
     run: Run,
     before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
-    if (!session.linkedFromSessionId) {
-      return { prompt: run.prompt, workspaceFiles: {} }
-    }
-    if (await this.store.hasCompletedRun(session.id)) {
-      return { prompt: run.prompt, workspaceFiles: {} }
-    }
-
-    const source = await this.store.getSession(session.linkedFromSessionId)
+    const previousBotHarness = session.isBotChat
+      ? await this.store.pendingBotChatHandoff(session.id, before)
+      : undefined
+    const source = previousBotHarness ? { id: session.id, harnessId: previousBotHarness }
+      : session.linkedFromSessionId && !await this.store.hasCompletedRun(session.id)
+        ? await this.store.getSession(session.linkedFromSessionId) : undefined
     if (!source) {
       return { prompt: run.prompt, workspaceFiles: {} }
     }
@@ -3087,7 +3151,9 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const { events, truncated } = await this.store.recentTranscript(session.id, before, handoffKinds, contextCharLimit, "handoff")
+    const { events, truncated } = await this.store.recentTranscript(
+      session.id, before, handoffKinds, contextCharLimit, previousBotHarness ? "in-place-handoff" : "handoff",
+    )
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,

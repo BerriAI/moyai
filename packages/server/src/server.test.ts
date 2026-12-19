@@ -1878,6 +1878,39 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
+  it("hands off bot chat tool and task outcomes after an in-place harness switch", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+        const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+        const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+        const run = await send(session.id, "Start the conversation")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        await server.store.appendEvent(session.id, run.id, "tool_call", { callId: "read", name: "Read" })
+        await server.store.appendEvent(session.id, run.id, "tool_result", { callId: "read", isError: true })
+        await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+        const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
+        assert.equal(switched.statusCode, 200, switched.body)
+        const first = await send(session.id, "Continue from the switch")
+        const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
+        assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const prompt = await server.store.turnStart(session.id, first.id)
+        assert.ok(prompt)
+        assert.equal(await server.store.pendingBotChatHandoff(session.id, prompt.seq + 1), undefined)
+        await send(session.id, "Continue on the same harness")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const blueprintSwitch = await post(`/api/sessions/${session.id}/switch-harness`, {
+          harnessId: "codex", blueprintId: "fast-sandbox-kvm",
+        })
+        assert.equal(blueprintSwitch.statusCode, 200, blueprintSwitch.body)
+        await send(session.id, "Continue on the new blueprint")
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+      })
+    }
+  })
+
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
@@ -2015,6 +2048,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
         assert.doesNotMatch(handoff, /Earlier transcript content omitted/)
       })
     }
+  })
+
+  it("does not overwrite a bot chat model changed during the switch activity probe", async t => {
+    let checkpointCalls = 0
+    const { server, send } = await harnessSwitchFixture(t, async () => { checkpointCalls++ })
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+    const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+    await send(session.id, "Start on Claude Code")
+    const sandboxes = server.orchestrator["sandboxes"]
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let reach!: () => void
+    let release!: () => void
+    const reached = new Promise<void>(resolve => { reach = resolve })
+    const proceed = new Promise<void>(resolve => { release = resolve })
+    t.mock.method(sandboxes, "checkActivity", async (...args: Parameters<typeof checkActivity>) => {
+      const activity = await checkActivity(...args)
+      reach()
+      await proceed
+      return activity
+    })
+    const path = `/api/sessions/${session.id}/switch-harness`
+    const switching = post(path, { harnessId: "codex" })
+    try {
+      await Promise.race([reached, switching.then(response => assert.fail(response.body))])
+      const updated = await post(path, { harnessId: "claude-code", modelId: "test/concurrent" })
+      assert.equal(updated.statusCode, 200, updated.body)
+    } finally {
+      release()
+    }
+    const rejected = await switching
+    assert.equal(rejected.statusCode, 409, rejected.body)
+    assert.equal(checkpointCalls, 0)
+    const current = await server.store.getSession(session.id)
+    assert.deepEqual([current?.harnessId, current?.modelId, current?.botChatModelOverride], ["claude-code", "test/concurrent", true])
   })
 
   it("does not checkpoint a memory session changed by a concurrent turn during the activity probe", async t => {

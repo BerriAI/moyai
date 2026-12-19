@@ -55,6 +55,7 @@ export const SessionSchema = z.object({
   linkedFromSessionId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   isBotChat: z.boolean().optional(),
+  botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
   automationId: z.string().nullable().optional(),
@@ -182,6 +183,7 @@ export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 export const SwitchHarnessInputSchema = z.object({
   harnessId: z.string().min(1),
   modelId: z.string().optional(),
+  fallbackModelId: z.string().optional(),
   blueprintId: z.string().optional(),
 })
 export type SwitchHarnessInput = z.infer<typeof SwitchHarnessInputSchema>
