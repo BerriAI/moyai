@@ -53,6 +53,26 @@ it("creates one goal per session, bound to the creating turn's Slack thread", as
   assert.equal(stored?.originRunId, run.id)
   await assert.rejects(goals.create(session, run, params), /already has a active goal/)
   await assert.rejects(goals.create(session, run, { objective: " ", criteria: [" "] }))
+  // Callers see only the summary: internal identity never crosses the tool surface.
+  const status = await goals.status(session.id)
+  assert.ok(status)
+  for (const key of ["slack", "userId", "teamId", "originRunId"]) assert.ok(!(key in status), `${key} must stay server-side`)
+  assert.ok(!("slack" in created) && !("userId" in created) && !("originRunId" in created))
+})
+
+it("reports goal changes so live session-list watchers refresh", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const changes: string[] = []
+  const goals = new GoalManager(store, { ...clockFrom("2026-01-01T00:00:00Z"), onChange: userId => changes.push(userId) })
+  await goals.create(session, run, params)
+  await goals.update(session, run, { status: "continue", note: "working" })
+  await goals.pause(session)
+  await goals.cancel(session)
+  assert.deepEqual(changes, [session.userId, session.userId, session.userId, session.userId])
+  changes.length = 0
+  await goals.pause(session) // already cancelled: refused with a message, nothing changed
+  assert.deepEqual(changes, [])
 })
 
 it("schedules the next check on continue and stops scheduling on done", async () => {

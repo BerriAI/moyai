@@ -81,10 +81,13 @@ async function goalCaller(tx: Store, sessionId: string, runId: string): Promise<
   return source ? { linkId: source.linkId, senderId: source.senderId } : false
 }
 
+/** What callers may see of a goal; internal identity (userId, Slack link, run ids) stays server-side. */
 function summary(goal: Goal) {
   const { sessionId, objective, criteria, state, note, ticks, maxTicks, expiresAt, intervalSeconds } = goal
   return { sessionId, objective, criteria, state, note, ticks, maxTicks, expiresAt, intervalSeconds }
 }
+
+export type GoalSummary = ReturnType<typeof summary>
 
 /**
  * Owns persistent goals: a durable record per session, owner controls, budgets,
@@ -98,11 +101,16 @@ export class GoalManager {
 
   constructor(
     private readonly store: Store,
-    private readonly options: { sweepMs?: number; now?: () => Date } = {},
+    private readonly options: { sweepMs?: number; now?: () => Date; onChange?: (userId: string) => void } = {},
   ) {}
 
   private now() {
     return this.options.now?.() ?? new Date()
+  }
+
+  /** Reported after the write commits so live session-list watchers re-read fresh goal state. */
+  private changed(userId: string) {
+    try { this.options.onChange?.(userId) } catch { /* A notification failure never fails the write. */ }
   }
 
   start() {
@@ -131,7 +139,7 @@ export class GoalManager {
     maxTicks?: number
     maxHours?: number
   }) {
-    return this.store.withSession(caller.id, async (tx, current) => {
+    const created = await this.store.withSession(caller.id, async (tx, current) => {
       const existing = await tx.sessionGoal(current.id)
       if (existing && LIVE_STATES.includes(existing.state)) {
         throw new Error(`This session already has a ${existing.state} goal. The owner can close it with !goal cancel.`)
@@ -158,11 +166,13 @@ export class GoalManager {
         reminder: "You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.",
       }
     })
+    this.changed(caller.userId)
+    return created
   }
 
   /** The end-of-turn contract: the working session reports and the server schedules. */
   async update(caller: Session, run: Run, params: GoalUpdate) {
-    return this.store.withSession(caller.id, async (tx, current) => {
+    const updated = await this.store.withSession(caller.id, async (tx, current) => {
       const goal = await tx.sessionGoal(current.id)
       if (!goal) throw new Error("This session has no goal. Create one first with goal_create.")
       if (goal.state === "done" || goal.state === "cancelled") {
@@ -203,10 +213,13 @@ export class GoalManager {
         reminder: next.state === "active" ? "Next check scheduled. Finish your turn." : "Goal is paused by the owner; no check was scheduled.",
       }
     })
+    this.changed(caller.userId)
+    return updated
   }
 
-  status(sessionId: string) {
-    return this.store.sessionGoal(sessionId)
+  async status(sessionId: string): Promise<GoalSummary | null> {
+    const goal = await this.store.sessionGoal(sessionId)
+    return goal && summary(goal)
   }
 
   async pause(session: Session) {
@@ -235,7 +248,7 @@ export class GoalManager {
     apply: (goal: Goal) => Goal | string,
     effect: { removeWake?: boolean; armNow?: boolean },
   ): Promise<Goal | string | null> {
-    return this.store.withSession(session.id, async (tx, current) => {
+    const result = await this.store.withSession(session.id, async (tx, current) => {
       const goal = await tx.sessionGoal(current.id)
       if (!goal) return null
       const next = apply(goal)
@@ -247,6 +260,8 @@ export class GoalManager {
       if (effect.armNow) await this.arm(tx, saved, now)
       return saved
     })
+    if (result && typeof result === "object") this.changed(result.userId)
+    return result
   }
 
   private async arm(tx: Store, goal: Goal, dueAt: Date) {
@@ -266,7 +281,7 @@ export class GoalManager {
   async sweep(now = this.now()) {
     for (const goal of await this.store.listGoals(["active", "blocked"])) {
       try {
-        await this.store.withSession(goal.sessionId, async (tx, current) => {
+        const expiredGoal = await this.store.withSession(goal.sessionId, async (tx, current) => {
           const live = await tx.sessionGoal(current.id)
           if (!live || (live.state !== "active" && live.state !== "blocked") || current.status === "archived") return
           // A time-boxed goal the owner never unblocks ages out; an unbudgeted one runs until stopped.
@@ -278,7 +293,7 @@ export class GoalManager {
               teamId: expired.teamId, originRunId: expired.originRunId, slack: expired.slack,
               goalId: expired.sessionId, prompt: wrapUpPrompt(expired), dueAt: now.toISOString(),
             })
-            return
+            return expired
           }
           const pending = (await tx.sessionWakes({ sessionId: current.id }))
             .some(wake => wake.goalId === current.id)
@@ -291,6 +306,7 @@ export class GoalManager {
           if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
           await this.arm(tx, live, now)
         })
+        if (expiredGoal) this.changed(expiredGoal.userId)
       } catch {
         console.warn("Could not reconcile a persistent goal.")
       }

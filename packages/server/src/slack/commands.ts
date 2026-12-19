@@ -13,7 +13,7 @@ import {
   profileOptions, type SlackClick,
 } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
-import type { Goal } from "../runtime/goals.js"
+import type { GoalSummary } from "../runtime/goals.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
@@ -590,7 +590,7 @@ function withLink(link: string | undefined) {
   return link ? ` ${link}` : ""
 }
 
-function formatGoal(goal: Goal) {
+function formatGoal(goal: GoalSummary) {
   return [
     `Goal (${goal.state}): ${goal.objective}`,
     `Done when:\n${goal.criteria.map(criterion => `• ${criterion}`).join("\n")}`,
