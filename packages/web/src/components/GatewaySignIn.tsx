@@ -83,7 +83,7 @@ export function GatewaySignIn({ children }: {
         if (straightToSso(config, location.search)) {
           try {
             saveCurrentRoute()
-            const { url } = await api.startOidcLogin()
+            const { url } = await api.startOidcLogin(signal)
             if (!isCurrent()) return
             return location.replace(url)
           } catch (err) {

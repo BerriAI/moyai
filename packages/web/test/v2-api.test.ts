@@ -40,3 +40,17 @@ test("authConfig bypasses the browser HTTP cache and forwards its abort signal",
   assert.equal(init?.cache, "no-store")
   assert.equal(init?.signal, controller.signal)
 })
+
+test("startOidcLogin bypasses the browser HTTP cache and forwards its abort signal", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) =>
+    Response.json({ url: "https://idp.example.test/authorize" }))
+  const controller = new AbortController()
+  const { url } = await api.startOidcLogin(controller.signal)
+  assert.equal(url, "https://idp.example.test/authorize")
+  assert.equal(fetch.mock.calls.length, 1)
+  const [path, init] = fetch.mock.calls[0].arguments
+  assert.equal(path, "/api/auth/oidc/start")
+  assert.equal(init?.method, "POST")
+  assert.equal(init?.cache, "no-store")
+  assert.equal(init?.signal, controller.signal)
+})
