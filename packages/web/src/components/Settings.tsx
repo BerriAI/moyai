@@ -91,7 +91,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
-        {active === "secrets" && <PersonalSecrets />}
+        {active === "secrets" && <>
+          <PersonalSecrets />
+          {admin && (passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
+        </>}
         {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
           onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "usage" && (
@@ -128,6 +131,49 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>
     </div>
   </div>
+}
+
+function OnePasswordSettings() {
+  const { data, setData, error, refresh } = useLoad(api.onePassword)
+  const [failure, setFailure] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const connected = Boolean(data?.vaults.length)
+  const form = React.useRef<HTMLFormElement>(null)
+
+  async function change(token: string | null) {
+    setBusy(true)
+    setFailure("")
+    try {
+      setData(await api.changeOnePassword(token))
+      form.current?.reset()
+    } catch (err) {
+      setFailure(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="1Password" description="Everyone in this organization can use all items in the connected vaults in chat. In 1Password, give the service account read-only access to the vaults you want to share." />
+    {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {data && <form ref={form} className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      void change(String(new FormData(event.currentTarget).get("token")).trim())
+    }}>
+      {connected && <div role="status">
+        <strong>Connected vaults</strong>
+        <p>{data.vaults.join(", ")}</p>
+      </div>}
+      <Field label={connected ? "Replacement service account token" : "Service account token"}>
+        <input name="token" type="password" required maxLength={12000} autoComplete="new-password" disabled={busy} />
+      </Field>
+      {failure && <p role="alert">{failure}</p>}
+      <footer className="settings-card-footer">
+        {connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change(null)}>Disconnect</Button>}
+        <Button type="submit" disabled={busy}>{connected ? "Replace token" : "Connect 1Password"}</Button>
+      </footer>
+    </form>}
+  </section>
 }
 
 function PersonalSecrets() {

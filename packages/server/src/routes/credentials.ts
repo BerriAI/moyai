@@ -1,7 +1,8 @@
 import { Readable } from "node:stream"
+import { OnePasswordRequest } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { CredentialBroker } from "../credentials/broker.js"
 import { GitHubAccessError } from "../github.js"
@@ -10,6 +11,43 @@ const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
+  if (usesDirectory(config)) {
+    void app.register(async routes => {
+      routes.addHook("onRequest", async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        if (getRequestUser(request, config)?.role !== "admin") return reply.code(403).send()
+      })
+      const connection = "/api/admin/onepassword"
+      routes.get(connection, () => broker.onePassword.status())
+      routes.put(connection, { bodyLimit: 16_384 }, async (request, reply) => {
+        const body = z.object({ token: z.string().trim().startsWith("ops_").max(12_000).nullable() }).strict().safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Enter a 1Password service account token." })
+        try {
+          const status = await broker.onePassword.change(body.data.token)
+          if (!status) return reply.code(400).send({ error: "Give the service account read access to at least one vault." })
+          return status
+        } catch {
+          return reply.code(502).send({ error: "Could not update 1Password. Check the service account token and vault access." })
+        }
+      })
+    })
+    app.post("/api/internal/onepassword", { bodyLimit: 8192 }, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      const auth = request.headers.authorization
+      if (!auth?.startsWith("Bearer ")) return reply.code(401).send()
+      const parsed = OnePasswordRequest.safeParse(request.body)
+      if (!parsed.success) return reply.code(400).send()
+      try {
+        const result = await broker.onePassword.request(auth.slice(7), parsed.data)
+        if (!result) return reply.code(403).send()
+        if ("missing" in result) return reply.code(404).send()
+        return result
+      } catch {
+        return reply.code(502).send()
+      }
+    })
+  }
+
   const path = "/api/settings/secrets"
   app.get(path, async (request, reply) => {
     const user = getRequestUser(request, config)
