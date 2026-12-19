@@ -293,6 +293,16 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
   ])) as RunnerStreamEvent
 }
 
+// Zero-width and other Unicode format characters (U+200B…U+200F, U+2060,
+// U+FEFF, U+00AD, …) survive String.prototype.trim() but render as nothing,
+// and Slack strips them on chat.postMessage. A reply made only of them must
+// count as blank, or it gets delivered as an empty-looking message.
+const invisibleCharacters = /\p{Cf}/gu
+
+export function hasVisibleText(text: string): boolean {
+  return Boolean(text.replace(invisibleCharacters, "").trim())
+}
+
 export function joinTextSegments(segments: readonly string[]): string {
   if (segments.length <= 1) return segments[0] ?? ""
   const nonempty = segments.filter(segment => segment.trim())
