@@ -112,6 +112,13 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
+  # Allow 25% of the target nodes (rounded up) to update at a time.
+  # For RollingUpdate, exactly one of maxUnavailable and maxSurge must be non-zero.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "25%"
+      maxSurge: 0
   # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1, with global.imageRegistry replacing the host when set.
   pauseImage: ""
   # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.
@@ -140,7 +147,7 @@ sandboxImagePrepull:
   # image list. Each entry renders its own DaemonSet. When pools is set it
   # replaces the single-pool nodeSelector, affinity, tolerations, and extraImages
   # fields above, which must stay empty. Entries inherit resources,
-  # priorityClassName, and startupTaintKey from this block unless overridden.
+  # priorityClassName, startupTaintKey, and updateStrategy from this block unless overridden.
   # imagePullSecrets defaults to this block's non-empty list or the chart-wide
   # list; an explicit empty pool list disables both fallbacks. A pool with no
   # nodeSelector, affinity, or tolerations defaults to
