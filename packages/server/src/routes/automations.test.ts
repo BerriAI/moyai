@@ -225,6 +225,29 @@ describe("automation management", () => {
     } finally { await context.close() }
   })
 
+  it("stores, edits, and validates the Skills Hub selection", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const created = await app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Skilled", prompt: "Review CI", cronExpression: "0 9 * * *", skills: ["code-review", "dataviz"],
+    } })
+    assert.equal(created.statusCode, 201)
+    const auto = created.json().automation
+    assert.deepEqual(auto.skills, ["code-review", "dataviz"])
+    assert.deepEqual((await store.getAutomation(auto.id))?.skills, ["code-review", "dataviz"])
+    const invalid = await app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Bad", prompt: "Review CI", cronExpression: "0 9 * * *", skills: ["Not A Skill!"],
+    } })
+    assert.equal(invalid.statusCode, 400)
+    const edited = await app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { skills: ["dataviz"] } })
+    assert.equal(edited.statusCode, 200)
+    assert.deepEqual(edited.json().automation.skills, ["dataviz"])
+    const kept = await app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { name: "Still skilled" } })
+    assert.deepEqual(kept.json().automation.skills, ["dataviz"])
+    const cleared = await app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { skills: null } })
+    assert.equal(cleared.json().automation.skills, null)
+  })
+
   it("removes the scheduled job when switching to an event trigger", async () => {
     const context = setup()
     const auto = automation()

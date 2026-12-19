@@ -176,7 +176,7 @@ export class LiteLLMGateway {
 
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
-    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | { connectorId: string },
+    loginRevision?: string, skills?: Array<SkillRef | string>, mcp?: "task" | { connectorId: string },
   ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
@@ -197,13 +197,19 @@ export class LiteLLMGateway {
       () => login.account(userId, loginRevision, "task"))
     const access = { userId, revision, runId, traceparent, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }
     let gatewayMcpToken: string | undefined
+    let skillsToken: string | undefined
     if (mcp === "task") {
-      gatewayMcpToken = login.seal("run-mcp", { ...access, task: true, teamId: user.teamId })
+      const taskAccess = { ...access, task: true, teamId: user.teamId }
+      gatewayMcpToken = login.seal("run-mcp", taskAccess)
+      // The task turn reaches Skills Hub with the owner's access. The relay
+      // re-checks the creator and team on every request, like MCP.
+      if (skills) skillsToken = login.seal("run-skills", taskAccess)
     } else if (interactive) {
       gatewayMcpToken = login.seal("run-mcp", access)
     } else if (mcp?.connectorId && user.subject && connection?.method !== "service-account") {
       gatewayMcpToken = login.seal("run-mcp", { ...access, connectorId: mcp.connectorId })
     }
+    if (interactive) skillsToken = login.seal("run-skills", access)
     const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
@@ -213,7 +219,7 @@ export class LiteLLMGateway {
       gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...access, runRevision, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
-      skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
+      skills: skillsToken ? { selected: skills ?? [], token: skillsToken } : undefined,
       teamId: user.teamId,
     }
   }

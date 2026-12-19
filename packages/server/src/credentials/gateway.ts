@@ -13,7 +13,7 @@ export async function automationMcpCreator(store: Store, run: Run, session: Sess
   ])
   if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
       !creator || creator.disabled || creator.teamId !== session.teamId) return
-  return creator
+  return { creator, automation }
 }
 
 export class GatewayCredentials {
@@ -25,11 +25,14 @@ export class GatewayCredentials {
       return this.gateway.runnerAccess(humanRunPrincipal(run), run.id, traceparent, tools, revision, skills, mcp)
     }
     const service = await this.gateway.runnerAccess(null, run.id, traceparent)
-    const creator = mcp === "task" && await automationMcpCreator(this.store, run, session)
-    if (!creator) return service
+    const grant = mcp === "task" && await automationMcpCreator(this.store, run, session)
+    if (!grant) return service
     try {
-      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, false, undefined, undefined, "task")
-      return access.teamId === creator.teamId ? { ...service, gatewayMcpToken: access.gatewayMcpToken } : service
+      const access = await this.gateway.runnerAccess(
+        run.initiatorUserId ?? null, run.id, traceparent, false, undefined, grant.automation.skills ?? [], "task")
+      return access.teamId === grant.creator.teamId
+        ? { ...service, gatewayMcpToken: access.gatewayMcpToken, skills: access.skills }
+        : service
     } catch (error) {
       if (error instanceof SignInRequired) return service
       throw error

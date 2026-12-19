@@ -15,6 +15,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  skills: true,
   harnessId: true,
   blueprintId: true,
   maxConcurrency: true,
@@ -29,6 +30,7 @@ export type CreateAutomationInput = {
   cronExpression?: string | null
   timezone?: string
   webhookProvider?: "slack" | "webhook" | null
+  skills?: string[] | null
   harnessId?: string
   blueprintId?: string
   maxConcurrency?: number
@@ -159,6 +161,7 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      skills: body.skills ?? null,
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,

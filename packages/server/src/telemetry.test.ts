@@ -382,6 +382,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         triggerFilter: null,
         webhookToken: null,
         prompt: "run automated check",
+        skills: null,
         harnessId: "direct-test",
         blueprintId: "portable-default",
         maxConcurrency: 1,

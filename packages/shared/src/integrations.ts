@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type { Approval, RunStatus, Session } from "./sessions.js"
+import { SkillName } from "./skills.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -174,6 +175,10 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Skills Hub skills (by name) to preload on each run. Names resolve against
+  // the owner's hub access when the task turn starts, so a rename or
+  // revocation takes effect on the next run.
+  skills: z.array(SkillName).nullable().default(null),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
