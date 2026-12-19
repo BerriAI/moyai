@@ -1028,7 +1028,7 @@ for (const failure of ["append", "release"] as const) {
   })
 }
 
-for (const outcome of ["reply", "blank", "org access revoked", "channel membership revoked"] as const) {
+for (const outcome of ["reply", "blank", "org access revoked", "channel membership revoked", "thread asleep", "thread resumed"] as const) {
   test(`anonymous Slack follow-up: ${outcome}`, async t => {
     const { start, complete, workspace, controls, store, receive, turns } = await fixture(t, undefined, "channel", {
       hasActiveGrant: async id => id === actor.userId,
@@ -1072,11 +1072,26 @@ for (const outcome of ["reply", "blank", "org access revoked", "channel membersh
       await workspace.messages.setPreferences(installation, { id: actor.userId, teamId: actor.teamId }, { allowOrganization: false })
     }
     if (outcome === "channel membership revoked") controls.teammate = false
+    if (outcome === "thread asleep" || outcome === "thread resumed") {
+      const control = (text: string, eventId: string, ts: string) => receive({
+        type: "app_mention", channel_type: "channel", channel: "C1", user: "U2",
+        thread_ts: "1700.123", ts, text: `<@U1> ${text}`,
+      }, eventId)
+      const asleep = () => workspace.steering.asleep(installation, "C1", "1700.123")
+      await control("sleep", "E3", "1700.125")
+      for (let i = 0; i < 100 && !await asleep(); i++) await delay(5)
+      assert.equal(await asleep(), true)
+      if (outcome === "thread resumed") {
+        await control("!help", "E4", "1700.126")
+        for (let i = 0; i < 100 && await asleep(); i++) await delay(5)
+        assert.equal(await asleep(), false)
+      }
+    }
     finish(outcome === "blank" ? " " : "Check the logs.")
     await complete(turn)
     await workspace.recover()
 
-    assert.deepEqual(controls.nativeReplies, outcome === "reply" ? [{
+    assert.deepEqual(controls.nativeReplies, outcome === "reply" || outcome === "thread resumed" ? [{
       target: { channel: "C1", threadTs: "1700.123", senderId: "U2" }, text: "Check the logs.",
     }] : [])
     const refusals = (await store.listEvents(turn.sessionId))

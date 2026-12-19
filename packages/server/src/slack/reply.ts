@@ -82,7 +82,7 @@ async function postRefusal(
     if (anonymous) {
       if (source.delivery !== "thread" || source.threadTs !== thread.threadTs ||
         run.initiatorSource !== "slack" || run.initiatorUserId != null ||
-        !await workspace.steering.anonymousAuthorized(installation, thread.workspaceId, session, source)) {
+        !await workspace.steering.anonymousAuthorized(installation, thread.workspaceId, session, source, "delivery")) {
         return "participant_unauthorized"
       }
     } else {

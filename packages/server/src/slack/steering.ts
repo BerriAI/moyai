@@ -346,6 +346,7 @@ export class SlackSteering {
 
   async anonymousAuthorized(
     installation: string, workspaceId: string, session: Pick<Session, "userId" | "teamId">, source: Record<string, string>,
+    phase: "admission" | "delivery",
   ) {
     const { channel, threadTs, ownerId, senderId, ts, linkId, ownerPolicyId } = source
     if (source.anonymousRoute !== "true" || !ownerId || !senderId || ownerId === senderId ||
@@ -358,7 +359,7 @@ export class SlackSteering {
     return !!thread && !!owner && isOwner(thread.owner, owner) &&
       session.userId === owner.account.userId && session.teamId === owner.account.teamId &&
       owner.linkId === linkId && owner.policyId === ownerPolicyId && owner.allowOrganization &&
-      !thread.access[senderId] && !ignoresReply(thread, ts)
+      !thread.access[senderId] && (phase === "delivery" || !ignoresReply(thread, ts))
   }
 
   async anonymousRoute(request: SlackRequest, workspaceId: string): Promise<ConversationRoute | undefined> {
@@ -372,7 +373,7 @@ export class SlackSteering {
     const source = { ownerId: owner.senderId, anonymousRoute: "true", ownerPolicyId: owner.policyId }
     const allowed = () => this.anonymousAuthorized(installation, workspaceId, owner.account, {
       ...source, channel, threadTs, ts, senderId: userId, linkId: owner.linkId,
-    })
+    }, "admission")
     if (!await allowed()) return
     return { owner, source, allowed }
   }
