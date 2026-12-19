@@ -214,7 +214,11 @@ export class LiteLLMGateway {
       gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
-      skills: interactive ? { selected: skills ?? [], token: login.seal("run-skills", access) } : undefined,
+      skills: interactive ? {
+        selected: skills ?? [], token: login.seal("run-skills", access),
+        management: user.subject && this.config.authMode === "accounts" && connection?.method === "token-exchange"
+          ? login.seal("run-management", { ...access, teamId: user.teamId ?? null }) : undefined,
+      } : undefined,
       teamId: user.teamId,
     }
   }

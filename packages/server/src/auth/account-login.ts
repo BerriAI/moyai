@@ -181,9 +181,9 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return response
   }
 
-  async connectorRequest(userId: string, path: string, init: RequestInit) {
+  async connectorRequest(userId: string, path: string, init: RequestInit, revision?: string) {
     if (this.gateway && (await this.gateway.current())?.method !== "token-exchange") throw new SignInRequired()
-    return this.exchange(userId, path, init)
+    return this.exchange(userId, path, init, revision)
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */

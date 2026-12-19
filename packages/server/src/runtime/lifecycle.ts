@@ -1859,6 +1859,7 @@ export class SessionOrchestrator {
     if (access.gatewayImageToken) secrets.push(access.gatewayImageToken)
     if (access.gatewayScriptToken) secrets.push(access.gatewayScriptToken)
     if (access.skills) secrets.push(access.skills.token)
+    if (access.skills?.management) secrets.push(access.skills.management)
     const toolBinding = session.sandboxId && userId ? {
       sessionId, runId: run.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
     } : undefined

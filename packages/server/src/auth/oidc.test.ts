@@ -522,6 +522,84 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
+  it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
+    const key = makeKeyPair("RS256", "management")
+    let nonce = ""
+    let bearer = ""
+    let role = "internal_user"
+    const writes: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        bearer = signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000)))
+        return Response.json({ id_token: bearer })
+      }
+      assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/user/info?admin_mcp=true") {
+        return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
+      }
+      writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/skill-hub/skills/upload") {
+        assert.ok(init?.body instanceof FormData && init.body.get("file") instanceof Blob)
+        return Response.json({ submission_id: "pending", status: "pending_review" })
+      }
+      assert.equal(init?.method, "DELETE")
+      return new Response(null, { status: 204 })
+    })
+    const server = await serverWithSso(accountsConfig)
+    t.after(() => server.close())
+    const { store, app } = server
+    const settings = new GatewaySettings(accountsConfig, store)
+    const sso = new SsoConfiguration(accountsConfig, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(accountsConfig, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+    const run = await store.createRun({
+      initiatorUserId: userId, initiatorSource: "web",
+      id: "live", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    assert.ok(access.skills?.management)
+    assert.equal((await gateway.runnerAccess(userId, run.id, "trace", false)).skills, undefined)
+    const call = (payload: object, token = access.skills!.management!) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/management", payload, headers: { authorization: "Bearer " + token },
+    })
+    const discovery = { group: "discover" }
+    for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
+      assert.equal((await call(discovery, token)).statusCode, 401)
+    }
+    const member = await call(discovery)
+    assert.equal(member.statusCode, 200)
+    assert.ok(member.json().skills.includes("upload"))
+    assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
+    const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
+    assert.equal((await call(upload)).json().status, "pending_review")
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    role = "proxy_admin"
+    assert.ok((await call(discovery)).json().skills.includes("delete"))
+    role = "internal_user_viewer"
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.equal((await call(upload)).statusCode, 403)
+    role = "proxy_admin"
+    assert.equal((await call(remove)).json().status, "success")
+    assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.deepEqual(writes, ["/skill-hub/skills/upload", "/skill-hub/skills/notes"])
+  })
+
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
     const key = makeKeyPair("RS256", "rsa-e2e")
     const revokedTokens: string[] = []
@@ -1294,7 +1372,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-password"] as const) it(
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-management", "slack-password"] as const) it(
   mode.startsWith("slack")
     ? `preserves the sender revision for a queued ${mode} turn`
     : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
@@ -1306,11 +1384,11 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
   const login = new OidcLogin(oidcWithGatewayConfig, store)
   const settings = new GatewaySettings(config, store)
-  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: "service-account", revision: "gateway-revision" }))
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: mode === "slack-management" ? "token-exchange" : "service-account", revision: "gateway-revision" }))
   const accountLogin = new AccountLogin(config, store, {
     startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
   }, settings)
-  const gateway = new LiteLLMGateway(config, accountLogin)
+  const gateway = new LiteLLMGateway(config, accountLogin, settings)
   const fromSlack = mode.startsWith("slack")
   const withSkill = mode === "skill" || mode === "skill-slack"
   const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
@@ -1336,6 +1414,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
   let nonce = ""
   let submitted = false
   let slackGranted = false
+  let managementGranted = false
   t.mock.method(gateway, "directModelMetadata", async () => undefined)
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1351,7 +1430,9 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     }
     if (url === `${sandboxEndpoint}/turns`) {
       submitted = true
-      slackGranted = Boolean(JSON.parse(String(init?.body)).slackToken)
+      const turn = JSON.parse(String(init?.body))
+      slackGranted = Boolean(turn.slackToken)
+      managementGranted = Boolean(turn.skills?.management)
       return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
     }
     throw new Error(`Unexpected fetch: ${url}`)
@@ -1410,6 +1491,7 @@ for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack
     assert.equal(completed?.status, "completed", completed?.error ?? undefined)
     assert.equal(submitted, true)
     assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    assert.equal(managementGranted, mode === "slack-management")
     if (mode === "skill") {
       await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
     }
