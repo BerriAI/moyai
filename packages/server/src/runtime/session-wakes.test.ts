@@ -137,7 +137,7 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
-it("verifies an unconfirmed close as the watch owner and retries without waking an open PR", async () => {
+it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
   const pr = { repository: "example/project", prNumber: 19 }
@@ -156,7 +156,7 @@ it("verifies an unconfirmed close as the watch owner and retries without waking 
   await wakes.watch(session, run, "Unrelated", { ...pr, prNumber: 20, event: "pr_comment" })
   await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
   const rows = () => store.sessionWakes({ sessionId: session.id })
-  const verify = () => wakes.notify({ ...pr, event: "verify_closed", detail: "Close", deliveryId: randomUUID() })
+  const verify = () => wakes.notify({ ...pr, event: "verify_closed", detail: "Close", deliveryId: "same-close" })
   owners.length = 0
   await verify()
   const now = new Date()
@@ -170,7 +170,9 @@ it("verifies an unconfirmed close as the watch owner and retries without waking 
   await wakes.tick(retry)
   assert.deepEqual((await rows()).map(row => row.dueAt), [null, null, null])
   live.state = "closed"
+  // A publish can invalidate the tracked status update but keep the same close check pending.
   await verify()
+  assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 2)
   await wakes.tick()
   assert.deepEqual((await rows()).map(row => row.watch?.prNumber), [20])
 })

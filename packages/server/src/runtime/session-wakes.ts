@@ -216,9 +216,9 @@ export class SessionWakes {
           return
         }
         matched.add(sessionId)
-        // Commit the receipt and every matching watch together. A later failure
-        // in another session can release the outer delivery claim.
-        if (!await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
+        // Only signals that can start a turn need a receipt. A retried close
+        // must recheck watches that saw the PR open on the previous attempt.
+        if (event.event !== "verify_closed" && !await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
         const { head, detail, deliveryId } = event
         for (const wake of rows) {
           // A delayed close may refer to a reopened PR. Check it as the watch
