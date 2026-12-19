@@ -136,18 +136,18 @@ export function SessionView({
   const [artifact, setArtifact] = React.useState<string>()
   const latest = timeline.artifacts[0]
   const latestEvent = latest?.[1]
-  const autoOpened = React.useRef<string | undefined>(undefined)
+  // SessionView is keyed by session. Only a new publish should open over chat.
+  const lastArtifactEvent = React.useRef(latestEvent)
   const [mediaOpen, setMediaOpen] = React.useState(false)
   const [filesOpen, setFilesOpen] = React.useState(false)
   React.useEffect(() => {
+    const changed = lastArtifactEvent.current !== latestEvent
+    lastArtifactEvent.current = latestEvent
     if (!latestEvent || !session || computer.open || filesOpen || mediaOpen || botChat.view === "settings") {
       setArtifact(undefined)
       return
     }
-    if (latestEvent !== autoOpened.current) {
-      autoOpened.current = latestEvent
-      setArtifact(latest[0])
-    }
+    if (changed) setArtifact(latest[0])
   }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, botChat.view])
   const [filesExpanded, setFilesExpanded] = React.useState(false)
   const [mediaExpanded, setMediaExpanded] = React.useState(false)
@@ -457,7 +457,7 @@ export function SessionView({
             }}>
             <FileText /> Artifacts ({timeline.artifacts.length})
           </Button>}
-          <SessionMediaButton media={computer.state?.media ?? []} open={mediaOpen}
+          <SessionMediaButton prCount={session.pullRequests?.length ?? 0} media={computer.state?.media ?? []} open={mediaOpen}
             onToggle={() => {
               if (!mediaOpen && computer.open) computer.show(false)
               setFilesOpen(false)
