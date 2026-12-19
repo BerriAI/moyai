@@ -1,4 +1,5 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+  slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
@@ -55,6 +56,14 @@ const slackClasses = new Set<string>(slackToolErrorClasses)
 for (const name of Object.values(slackToolNames)) {
   toolClasses.set("mcp__slack__" + name, slackClasses)
   toolClasses.set("slack: " + name, slackClasses)
+}
+
+const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
+for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
+  for (const { name } of feature.tools) {
+    toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
+    toolClasses.set("orchestration: " + name, orchestrationClasses)
+  }
 }
 
 const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
