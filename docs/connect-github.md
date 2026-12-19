@@ -27,6 +27,14 @@ Select **Disconnect** to remove the GitHub account link from Moyai. To revoke au
 
 To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Choose **Generate secret**, then copy the new secret into your GitHub App before closing the dialog. Moyai encrypts it and won't show it again. If your GitHub App already has a signing secret, choose **Use an existing secret** instead. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
 
+## Subscribe to GitHub issues
+
+1. In your GitHub App, grant **Issues** read access, subscribe to the **Issues** event and approve the permission change for each installation. Select the repositories the app may access.
+2. As an admin, open **Settings > GitHub** at `/settings/github` and confirm the existing GitHub webhook is configured. If needed, follow the setup steps above.
+3. Open **Manage subscriptions** and check the repositories whose issues may trigger bots. Changes save immediately. Uncheck a repository to stop future triggers.
+
+Subscriptions are off by default and tied to the repository and installation IDs. After reinstalling the app, select the repositories again. If the list is empty, check the installation, Issues permission and repository selection. Archived repositories are excluded.
+
 ## Optional deployment overrides
 
 Leave the Helm `github` values empty to configure your existing app in Settings. Existing deployments can retain these optional overrides:
