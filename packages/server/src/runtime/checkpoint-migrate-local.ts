@@ -121,7 +121,7 @@ async function main() {
       let checkpointMaxBytes = DEFAULT_CHECKPOINT_MAX_BYTES
       try {
         const { rows: [row] } = await db.query<{ value?: { checkpointMaxBytes?: unknown } }>(
-          "SELECT value FROM settings WHERE key = $1",
+          "SELECT value FROM app_settings WHERE key = $1",
           [RUNTIME_SETTINGS_KEY],
         )
         const stored = row?.value?.checkpointMaxBytes

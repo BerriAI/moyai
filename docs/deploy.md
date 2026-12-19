@@ -74,10 +74,10 @@ TEMPORAL_DB_PASSWORD='<password>' \
 bash install.sh \
   --public-url https://moyai.example.com \
   --temporal-db-addr postgres.example.com:5432 --temporal-db-user temporal \
-  --gateway-url https://gateway.example.com --default-model my-model
+  --gateway-url https://gateway.example.com
 ```
 
-Then set up HTTPS with your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin. See [Size a production deployment](#size-a-production-deployment) before adding teams.
+Then set up HTTPS with your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin, then configure the default model and other application settings under **Settings**. See [Size a production deployment](#size-a-production-deployment) before adding teams.
 
 The script runs the Helm steps below. Follow them by hand instead if you manage releases yourself: install Temporal and OpenSandbox as separate Helm releases, then Moyai.
 
