@@ -208,6 +208,14 @@ export const appSettingsTable = pgTable("app_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
+export const agentPoliciesTable = pgTable("agent_policies", {
+  scopeType: text("scope_type").notNull(),
+  scopeId: text("scope_id").notNull(),
+  kind: text("kind").notNull(),
+  subjectId: text("subject_id").notNull(),
+  allowed: boolean("allowed").notNull(),
+}, table => [primaryKey({ columns: [table.scopeType, table.scopeId, table.kind, table.subjectId] })])
+
 // Each statement runs in its own implicit transaction. A single multi-statement
 // batch would hold every acquired lock until the whole batch commits; its
 // ALTER/CREATE INDEX statements then deadlock against application transactions
@@ -301,6 +309,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   UNIQUE (user_id, name)
 )`,
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS team_id TEXT`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS litellm_project_id TEXT`,
+`ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS created_by TEXT`,
+`CREATE TABLE IF NOT EXISTS agent_policies (
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  allowed BOOLEAN NOT NULL,
+  PRIMARY KEY (scope_type, scope_id, kind, subject_id)
+)`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,

@@ -9,11 +9,14 @@ import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { slackVisibleText, summarizeFeedback } from "@moyai/shared"
 import type {
+  AgentPolicy,
   Approval,
   Automation,
   Bot,
   Connection,
   FeedbackStatus,
+  PolicyKind,
+  PolicyScopeType,
   UserRole,
   Run,
   Session,
@@ -24,6 +27,7 @@ import type {
   SessionPullRequestSummary,
 } from "@moyai/shared"
 import {
+  agentPoliciesTable,
   approvalsTable,
   automationsTable,
   sessionFeedbackTable,
@@ -194,9 +198,14 @@ export interface Store {
   createSession(session: Session): Promise<Session>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listFolders(userId: string): Promise<SessionFolder[]>
+  /** Folders attached to any team, for admin governance across owners. */
+  listTeamFolders(): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
-  saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
+  saveFolder(userId: string, name: string, id?: string, teamId?: string | null): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
+  listAgentPolicies(): Promise<AgentPolicy[]>
+  /** Replaces every row for the (scopeType, scopeId, kind) slice with `allowed = false` rows for `disabledSubjectIds`. */
+  setAgentPolicies(scopeType: PolicyScopeType, scopeId: string, kind: PolicyKind, disabledSubjectIds: string[]): Promise<void>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
@@ -1099,8 +1108,31 @@ export class PostgresStore implements Store {
   }
 
   async listFolders(userId: string) {
-    return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault"
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault", team_id AS "teamId"
       FROM session_folders WHERE user_id = ${userId} ORDER BY name`)).rows
+  }
+
+  async listTeamFolders() {
+    return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault", team_id AS "teamId"
+      FROM session_folders WHERE team_id IS NOT NULL ORDER BY name`)).rows
+  }
+
+  async listAgentPolicies(): Promise<AgentPolicy[]> {
+    return (await this.db.select().from(agentPoliciesTable)) as AgentPolicy[]
+  }
+
+  async setAgentPolicies(scopeType: PolicyScopeType, scopeId: string, kind: PolicyKind, disabledSubjectIds: string[]) {
+    await this.db.transaction(async tx => {
+      await tx.delete(agentPoliciesTable).where(and(
+        eq(agentPoliciesTable.scopeType, scopeType),
+        eq(agentPoliciesTable.scopeId, scopeId),
+        eq(agentPoliciesTable.kind, kind),
+      ))
+      if (disabledSubjectIds.length) {
+        await tx.insert(agentPoliciesTable).values(disabledSubjectIds.map(subjectId =>
+          ({ scopeType, scopeId, kind, subjectId, allowed: false })))
+      }
+    })
   }
 
   async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
@@ -1118,11 +1150,14 @@ export class PostgresStore implements Store {
     })
   }
 
-  async saveFolder(userId: string, name: string, id?: string) {
+  async saveFolder(userId: string, name: string, id?: string, teamId?: string | null) {
     try {
+      const team = teamId === undefined ? sql`team_id` : sql.param(teamId)
       const { rows } = await this.db.execute<SessionFolder>(id
-        ? sql`UPDATE session_folders SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name, is_default AS "isDefault"`
-        : sql`INSERT INTO session_folders (id, user_id, name) VALUES (${randomUUID()}, ${userId}, ${name}) RETURNING id, name, is_default AS "isDefault"`)
+        ? sql`UPDATE session_folders SET name = ${name}, team_id = ${team} WHERE id = ${id} AND user_id = ${userId}
+          RETURNING id, name, is_default AS "isDefault", team_id AS "teamId"`
+        : sql`INSERT INTO session_folders (id, user_id, name, team_id, created_by) VALUES (${randomUUID()}, ${userId}, ${name}, ${teamId ?? null}, ${userId})
+          RETURNING id, name, is_default AS "isDefault", team_id AS "teamId"`)
       if (rows.length) await this.notifyUserSessions(this.db, userId)
       return rows[0] ?? null
     } catch (error) {
@@ -2099,10 +2134,32 @@ export class PostgresStore implements Store {
 
 export class MemoryStore implements Store {
   private folders = new Map<string, SessionFolder & { userId: string }>()
+  private agentPolicies = new Map<string, AgentPolicy>()
 
   async listFolders(userId: string) {
     return [...this.folders.values()].filter(folder => folder.userId === userId)
-      .map(({ id, name, isDefault }) => ({ id, name, isDefault: Boolean(isDefault) })).sort((a, b) => a.name.localeCompare(b.name))
+      .map(({ id, name, isDefault, teamId }) => ({ id, name, isDefault: Boolean(isDefault), teamId: teamId ?? null }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async listTeamFolders() {
+    return [...this.folders.values()].filter(folder => folder.teamId)
+      .map(({ id, name, isDefault, teamId }) => ({ id, name, isDefault: Boolean(isDefault), teamId }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async listAgentPolicies(): Promise<AgentPolicy[]> {
+    return [...this.agentPolicies.values()]
+  }
+
+  async setAgentPolicies(scopeType: PolicyScopeType, scopeId: string, kind: PolicyKind, disabledSubjectIds: string[]) {
+    for (const [key, policy] of this.agentPolicies) {
+      if (policy.scopeType === scopeType && policy.scopeId === scopeId && policy.kind === kind) this.agentPolicies.delete(key)
+    }
+    for (const subjectId of disabledSubjectIds) {
+      this.agentPolicies.set(`${scopeType}\u0000${scopeId}\u0000${kind}\u0000${subjectId}`,
+        { scopeType, scopeId, kind, subjectId, allowed: false })
+    }
   }
 
   async setDefaultFolder(userId: string, folderId: string | null, scopedId?: string) {
@@ -2117,12 +2174,16 @@ export class MemoryStore implements Store {
     return true
   }
 
-  async saveFolder(userId: string, name: string, id?: string) {
-    if (id && this.folders.get(id)?.userId !== userId) return null
+  async saveFolder(userId: string, name: string, id?: string, teamId?: string | null) {
+    const existing = id ? this.folders.get(id) : undefined
+    if (id && existing?.userId !== userId) return null
     for (const folder of this.folders.values()) {
       if (folder.userId === userId && folder.name === name && folder.id !== id) return null
     }
-    const folder = { id: id ?? randomUUID(), name, isDefault: Boolean(id && this.folders.get(id)?.isDefault) }
+    const folder = {
+      id: id ?? randomUUID(), name, isDefault: Boolean(existing?.isDefault),
+      teamId: teamId === undefined ? existing?.teamId ?? null : teamId,
+    }
     this.folders.set(folder.id, { ...folder, userId })
     this.notifyUserSessions(userId)
     return folder

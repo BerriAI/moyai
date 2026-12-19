@@ -41,7 +41,8 @@ export const SessionPullRequestSummarySchema = z.object({
 })
 export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummarySchema>
 
-export type SessionFolder = { id: string; name: string; isDefault?: boolean }
+// "Folder" is the storage name; the product calls this entity a project.
+export type SessionFolder = { id: string; name: string; isDefault?: boolean; teamId?: string | null }
 
 export const SessionSchema = z.object({
   id: z.string(),
