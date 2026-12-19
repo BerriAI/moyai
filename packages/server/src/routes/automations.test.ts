@@ -9,6 +9,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./automations.js"
+import { AutomationService } from "../runtime/automation-service.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
 function automation(patch: Partial<Automation> = {}) {
@@ -184,6 +185,29 @@ describe("automation management", () => {
     await fire()
     assert.equal(context.calls.length, 1)
     assert.equal(context.calls[0].operationKey, "tick")
+  })
+
+  it("stamps the owner's team on create and lists team automations read-only for teammates", async t => {
+    const { app, store, scheduler, close } = setup()
+    t.after(close)
+    const created = await app.inject({
+      method: "POST", url: "/api/automations",
+      payload: { name: "Team cost report", prompt: "Summarize spend", cronExpression: "0 9 * * *" },
+    })
+    assert.equal(created.statusCode, 201)
+    const auto = created.json().automation
+    assert.equal(auto.teamId, "team-default")
+    const list = await app.inject({ method: "GET", url: "/api/automations" })
+    assert.equal(list.json().viewerId, "user-dev")
+    const service = new AutomationService(loadConfig({ MOYAI_AUTH_MODE: "dev" }), store, scheduler)
+    const teammate = await service.listForUser("user-teammate", "team-default")
+    assert.deepEqual(teammate.automations.map(a => a.id), [auto.id])
+    assert.equal(teammate.automations[0].webhookToken, null)
+    assert.equal((await service.listForUser("user-outsider", "team-other")).automations.length, 0)
+    assert.equal((await service.listForUser("user-teammate", null)).automations.length, 0)
+    await assert.rejects(service.update("user-teammate", auto.id, { enabled: false }), /Automation not found/)
+    await assert.rejects(service.runNow("user-teammate", auto.id, "team-default"), /Automation not found/)
+    await assert.rejects(service.remove("user-teammate", auto.id), /Automation not found/)
   })
 
   it("rejects an invalid schedule before storing it", async () => {

@@ -919,8 +919,8 @@ export class SessionOrchestrator {
       if (requestedAutomation && (!automation || automation.updatedAt !== requestedAutomation.updatedAt)) return null
       const userId = automation?.ownerId ?? input.userId
       const teamId = automation
-        ? this.config.authMode === "proxy" ? proxyTeamId(this.config)
-          : this.config.authMode === "dev" ? "team-default" : (await findDirectoryUser(store, userId))?.teamId ?? null
+        ? automation.teamId ?? (this.config.authMode === "proxy" ? proxyTeamId(this.config)
+          : this.config.authMode === "dev" ? "team-default" : (await findDirectoryUser(store, userId))?.teamId ?? null)
         : account ? account.user.teamId : input.teamId ?? null
       const key = input.prepared?.taskKey ?? taskKey({ ...input, userId })
       if (bot && bot.ownerId !== userId) throw taskError(404, "Bot not found")

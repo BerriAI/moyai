@@ -166,6 +166,7 @@ export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
   ownerId: z.string(),
+  teamId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
