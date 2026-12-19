@@ -2,7 +2,8 @@ import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
-import { botContext, wakePrefix } from "../runtime/tasks.js"
+import { wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
@@ -81,7 +82,7 @@ function namedIn(text: string, room: Room) {
 }
 
 async function personalChat(store: Store, session: Session) {
-  if (session.botId) return (await botContext(store, session))?.personal === true
+  if (session.botId) return (await BotPolicy.load(store, session))?.isPrivateChat === true
   return !session.botId && !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
 }
 

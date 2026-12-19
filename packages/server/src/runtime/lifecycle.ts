@@ -64,8 +64,9 @@ import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/mes
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, ownerBotTurn, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
+import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1009,7 +1010,7 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const initiator = !background ? input.initiator : undefined
-      const interactive = !!initiator && (await botContext(store, session))?.personal === true
+      const interactive = !!initiator && (await BotPolicy.load(store, session))?.isPrivateChat === true
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
@@ -1079,7 +1080,7 @@ export class SessionOrchestrator {
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
     const connectorTask = params.taskOrigin?.delegateMcp && params.mentions?.every(item => item.kind === "connector")
-    if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
+    if (session.botId && params.mentions?.length && !connectorTask && !(await BotPolicy.load(store, session))?.isPrivateChat) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
     await assertHarnessEnabled(store, session.harnessId)
@@ -1808,16 +1809,14 @@ export class SessionOrchestrator {
     const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
-    const context = await botContext(this.store, session)
-    const bot = context?.bot
+    const policy = await BotPolicy.load(this.store, session)
+    const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
-    // The bot owner's own turns in a managed-bot thread get the same tools as their
-    // other Slack threads, still limited to the bot's selected MCP tools below.
-    const allowTools = !!userId && interactive && (!session.botId || ownerBotTurn(context, userId))
+    const allowTools = !!userId && interactive && (!session.botId || policy?.canUseTools(userId) === true)
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
-      && (!session.botId || bot?.ownerId === run.initiatorUserId)
+      && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1835,7 +1834,7 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? (context?.ownerThread && ownerBotTurn(context, userId) ? "owner-task" : "task") : undefined,
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -1857,7 +1856,7 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const manual = Array.isArray(bot?.mcpAccess) ? bot.mcpAccess : undefined
+    const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     const gatewayMcpScope = gatewayMcpToken && manual
       ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
@@ -1907,7 +1906,7 @@ export class SessionOrchestrator {
     const originalRequester = toolBinding && !repositories.promptPrefix
       ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
-    const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
+    const delegationPayload = toolBinding && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", {
         ...toolBinding, repositories: repositories.repositories ?? [],
@@ -1922,9 +1921,9 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && context?.memory ? this.config.hindsightMcp?.[userId]?.[context.bot.id] : undefined
+    const hindsight = userId === session.userId && policy?.hasMemory ? this.config.hindsightMcp?.[userId]?.[policy.bot.id] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
+    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
@@ -1954,7 +1953,7 @@ export class SessionOrchestrator {
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
-        session.isBotChat && context?.personal && userId === session.userId
+        session.isBotChat && policy?.isPrivateChat && userId === session.userId
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
@@ -3034,7 +3033,7 @@ export class SessionOrchestrator {
     // timers minted by background turns or system wakes carry no owner authority,
     // so those wakes stay restricted.
     const personal = !session.taskKey && !session.automationId && !session.parentSessionId
-      && (session.botId ? (await botContext(tx, session))?.personal === true : !session.isBotChat)
+      && (session.botId ? (await BotPolicy.load(tx, session))?.isPrivateChat === true : !session.isBotChat)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return

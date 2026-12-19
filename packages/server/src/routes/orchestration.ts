@@ -9,7 +9,8 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { botContext, ownerBotTurn, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -122,18 +123,15 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
-    // The bot owner's own turn in their bot thread hands its principal to the
-    // background tasks it starts, like delegation from the web. Tasks still
-    // get only the bot's selected MCP tools and cannot pass this on again.
-    const ownerThreadTurn = async (session: Session, userId: string) => {
-      const context = await botContext(store, session)
-      return !!context?.ownerThread && ownerBotTurn(context, userId)
+    // A bot owner's own live turn may hand its principal to the tasks it starts
+    // (see BotPolicy.canDelegateOwnerAccess). Background, participant-steered
+    // and task turns never pass it on.
+    const ownerTask = async () => {
+      const source = run.initiatorSource
+      if (background || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
+      if (!(await BotPolicy.load(store, caller))?.canDelegateOwnerAccess(principal)) return {}
+      return { delegateMcp: true, initiator: { source, userId: principal } }
     }
-    const ownerTask = async () => !background && !shared && !turn?.taskOrigin && !!caller.botId
-      && (run.initiatorSource === "web" || run.initiatorSource === "slack")
-      && await ownerThreadTurn(caller, principal)
-        ? { delegateMcp: true, initiator: { source: run.initiatorSource, userId: principal } }
-        : {}
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
@@ -462,7 +460,7 @@ export function registerOrchestration(
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !background && (!target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true))
+        const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
         if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
