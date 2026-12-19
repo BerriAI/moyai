@@ -1245,12 +1245,14 @@ describe("organization GitHub App access", () => {
     })
     await store.init()
     const { privateKey } = generateKeyPairSync("ed25519")
-    const configured = loadConfig({
-      MOYAI_TEMPORAL_ENABLED: "true",
-      DATABASE_URL: databaseUrl,
-      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "portable-default": ["printf setup"] }),
-    })
+    const configured = {
+      ...loadConfig({
+        MOYAI_TEMPORAL_ENABLED: "true",
+        DATABASE_URL: databaseUrl,
+        MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      }),
+      blueprintPrepareCommands: { "portable-default": ["printf setup"] },
+    }
     const scope = "fixture-admission-scope"
     const endpoint = "http://fixture-runner"
     const sandboxes = {
