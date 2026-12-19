@@ -1,5 +1,5 @@
 import React from "react"
-import type { SkillDetail, SkillOperation } from "@moyai/shared"
+import type { Skill, SkillDetail, SkillOperation } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { gatewayAction, useGatewayTask } from "./gatewayActions"
@@ -104,7 +104,9 @@ export function SkillSubmissions({ actions, done, close }: Props) {
         select(undefined); setReason(""); clearError(); setPage(undefined); reload()
       }}>Back to submissions</Button>
       <strong>{selected.skill_name} · {selected.status.replaceAll("_", " ")}</strong>
-      <p>{selected.proposal.description}</p>
+      <p>{selected.proposal.description === "[private link omitted]"
+        ? "This description contains a private link. Review the submission in Skills Hub before approving."
+        : selected.proposal.description}</p>
       <small>Submitted by {selected.submitted_by} · Revision {selected.revision}</small>
       {selected.rejection_reason && <p>{selected.rejection_reason}</p>}
       {selected.has_archive && <Button variant="outline" disabled={busy} onClick={() => void run(async () => {
@@ -130,8 +132,7 @@ export function SkillSubmissions({ actions, done, close }: Props) {
   </ManagementDialog>
 }
 
-export function SkillOptions({ detail, actions, done, close }: Props & { detail: SkillDetail }) {
-  const { skill } = detail
+export function SkillOptions({ skill, actions, done, close }: Props & { skill: Skill }) {
   const { name } = skill
   const [versions, setVersions] = React.useState<Version[]>([])
   const [offset, setOffset] = React.useState<number | null>(0)
@@ -155,7 +156,7 @@ export function SkillOptions({ detail, actions, done, close }: Props & { detail:
         })}>{confirm === "delete" ? "Confirm deletion" : "Restore version"}</Button>
         <Button variant="ghost" onClick={() => setConfirm(undefined)}>Cancel</Button>
       </> : <>
-        <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await skillAction({ action: "download", name }) })}>Download ZIP</Button>
+        {skill.portable && <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await skillAction({ action: "download", name }) })}>Download ZIP</Button>}
         {versions.map(v => <div className="management-row" key={v.id}>
           <span className="management-row-copy">{v.version || v.id}<small>{v.published_at && new Date(v.published_at).toLocaleString()}</small></span>
           {v.content_kind === "stored_archive" && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(async () => {

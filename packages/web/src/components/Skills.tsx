@@ -21,9 +21,11 @@ interface SkillsProps {
 export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, onPreviewChange }: SkillsProps) {
   const actions = useGatewayActions()?.skills
   const [submissions, setSubmissions] = React.useState(false)
+  const [managing, setManaging] = React.useState<Skill>()
   const [message, setMessage] = React.useState("")
   const done = (message: string) => {
     setMessage(message)
+    setManaging(undefined)
     setAdding(false)
     setSubmissions(false)
     onPreviewChange(null)
@@ -62,6 +64,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
           <span className="management-muted">Type / in chat</span>
         </div>
+        {actions && managing && <SkillOptions skill={managing} actions={actions} done={done} close={() => setManaging(undefined)} />}
         <div className="skill-library">
           {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
             <BookOpen size={19} aria-hidden />
@@ -72,6 +75,8 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
               </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>
+            {actions?.includes("download") && <Button variant="ghost" size="sm" aria-label={`Manage ${skill.name}`}
+              onClick={() => setManaging(skill)}>Manage</Button>}
             {skill.portable && <Button variant="ghost" size="sm" aria-label={`Use ${skill.name} in chat`}
               onClick={() => attach(skill)}>Use in chat</Button>}
           </div>)}
@@ -111,7 +116,7 @@ function SkillPreview({ name, onBack, onUse, actions, done }: { actions: string[
       <Button disabled={!detail} onClick={() => detail && onUse(detail.skill)}>Use in chat</Button>
     </PanelHeader>
     {detail && dialog === "edit" && <SkillEditor detail={detail} actions={actions} done={done} close={() => show(undefined)} />}
-    {detail && dialog === "options" && <SkillOptions detail={detail} actions={actions} done={done} close={() => show(undefined)} />}
+    {detail && dialog === "options" && <SkillOptions skill={detail.skill} actions={actions} done={done} close={() => show(undefined)} />}
     {detail ? <div className="skill-preview">
       <div className="skill-files">
         {detail.skill.version && <span>v{detail.skill.version.replace(/^v/, "")}</span>}
