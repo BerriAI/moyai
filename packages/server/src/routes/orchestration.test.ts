@@ -80,7 +80,7 @@ function toolCaller(
 
 function parseJson(result: ToolResult | undefined) {
   assert.ok(result, "Expected MCP tool result")
-  return JSON.parse(result.content[0].text)
+  return JSON.parse(result.content[result.isError ? 1 : 0].text)
 }
 
 describe("control plane orchestration MCP", () => {
@@ -316,6 +316,8 @@ describe("control plane orchestration MCP", () => {
     assert.match(JSON.stringify(foreignRead.result), /Moyai tool error: orchestration\.not_found_or_inaccessible/)
     const missingRead = await call("run-parent", undefined, "get_session", { sessionId: "missing-session" })
     assert.deepEqual(missingRead.result, foreignRead.result)
+    assert.match(missingRead.result?.content.map(block => block.text.trimEnd()).join("\n") ?? "",
+      /^Moyai tool error: orchestration\.not_found_or_inaccessible\n\{/)
     assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
