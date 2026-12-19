@@ -112,6 +112,8 @@ export class SlackTools {
       || (!participant && run.initiatorUserId !== session.userId)) return
     if (participant && !profile.allowChannelTools) return
     if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
+    if (sender.success && actor.interactive && run.operationKey.startsWith(wakePrefix)
+      && origin?.channel.startsWith("D") && !owner.allowTools) return
     const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
       teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
@@ -141,7 +143,7 @@ export class SlackTools {
     // Scheduled wakes keep destination validation and, in channel threads,
     // origin-scoped Slack tools (read the originating thread and post top-level
     // messages to the originating channel) without broader channel/DM tools.
-    if (run.operationKey.startsWith(wakePrefix)) {
+    if (run.operationKey.startsWith(wakePrefix) && !actor.interactive) {
       if (!inChannel) return { instructions: "Reply only in the originating Slack conversation." }
       const wakeGrant: Grant = { ...grant, wake: true }
       const instructions = [

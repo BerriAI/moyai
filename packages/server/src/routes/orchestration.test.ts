@@ -699,7 +699,9 @@ describe("bot child sessions", () => {
 
 describe("session scheduling tools", () => {
   for (const kind of ["chat", "bot", "child"]) {
-    it(`resumes the same ${kind} once after a busy period with no interactive grants`, async t => {
+    // A timer wake in the owner's own chat keeps the chat's interactive grants;
+    // a child session's wake stays restricted.
+    it(`resumes the same ${kind} once after a busy period with the originating chat's grants`, async t => {
       const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
       t.after(close)
       const call = toolCaller(app, config, store)
@@ -710,6 +712,8 @@ describe("session scheduling tools", () => {
           payload: { name: "Reviewer", systemPrompt: "Look for regressions." } })).json().bot.id + "/chat",
       })).json().session : await orchestrator.createSession({ userId, parentSessionId: kind === "child" ? other.id : undefined })
       await activeRun(store, session.id, "owner")
+      // Timers keep owner access only when scheduled from an owner-authored turn.
+      await store.appendEvent(session.id, "owner", "user_message", { userId, text: "orchestrate" })
       await activeRun(store, other.id, "other")
       const invoke = (name: string, args: Record<string, unknown>) => call("owner", undefined, name, args)
       const turns: RunnerTurnRequest[] = []
@@ -752,13 +756,18 @@ describe("session scheduling tools", () => {
       assert.equal(turns[0].sessionId, session.id)
       assert.ok(turns[0].prompt.includes(prompt))
       if (kind === "bot") assert.ok(turns[0].prompt.includes("Look for regressions."))
-      assert.equal(turns[0].sessionLookup, undefined)
-      assert.equal(turns[0].computerKey, undefined)
-      assert.equal(turns[0].initiatorUserId, null)
-      assert.equal(turns[0].orchestration, undefined)
+      const personal = kind !== "child"
+      assert.equal(turns[0].sessionLookup !== undefined, personal)
+      assert.equal(turns[0].computerKey !== undefined, personal)
+      assert.equal(turns[0].initiatorUserId, personal ? userId : null)
+      assert.equal(turns[0].orchestration !== undefined, personal)
       const wakeRun = turns[0].runId
-      assert.equal((await call(wakeRun, undefined, "get_session", { sessionId: other.id })).statusCode, 403)
-      assert.equal((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).statusCode, 403)
+      const lookup = await call(wakeRun, undefined, "get_session", { sessionId: other.id })
+      if (personal) assert.equal(lookup.result?.isError, true)
+      else {
+        assert.equal(lookup.statusCode, 403)
+        assert.equal((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).statusCode, 403)
+      }
       assert.equal(turns.length, 1)
       release()
       for (let i = 0; i < 200 && (await store.listSessions()).some(s => s.status === "running"); i++) {
