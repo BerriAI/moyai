@@ -1,6 +1,12 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
 
+export const slackToolErrorClasses = [
+  "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
+  "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+] as const
+export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
+
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]

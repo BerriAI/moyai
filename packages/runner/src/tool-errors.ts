@@ -1,4 +1,4 @@
-import { imageFailureReasons } from "@moyai/shared"
+import { imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent, slackToolErrorClasses } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -15,10 +15,14 @@ const toolClasses = new Map([
   ["images: generate_image", imageClasses],
 ])
 
-const prefix = "Moyai tool error: "
+const slackClasses = new Set<string>(slackToolErrorClasses)
+for (const name of ["read_thread", "search_messages", "send_message", "list_channels", "find_user", "read_channel_history", "request_connector_auth"]) {
+  toolClasses.set("mcp__slack__" + name, slackClasses)
+  toolClasses.set("slack: " + name, slackClasses)
+}
 
 export function failedTool(errorClass: ImageErrorClass, message: string) {
-  return { isError: true, content: [{ type: "text" as const, text: prefix + errorClass + "\n" + message }] }
+  return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
 export function readToolErrorClass(name: string, text: string | undefined) {
