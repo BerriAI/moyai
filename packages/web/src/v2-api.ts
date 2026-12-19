@@ -8,11 +8,15 @@ import type {
   ComputerAction,
   ComputerState,
   GatewayMcpServer,
+  GatewayOptionsInput,
+  GatewayOptionsView,
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  HindsightEntryInput,
+  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
   Run,
@@ -195,6 +199,15 @@ export const api = {
   saveRuntimeSettings: (body: RuntimeSettingsInput) =>
     req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "PUT", body: JSON.stringify(body) }),
   resetRuntimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "DELETE" }),
+  gatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options"),
+  saveGatewayOptions: (body: GatewayOptionsInput) =>
+    req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
+  resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
+  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
+  saveHindsightEntry: (body: HindsightEntryInput) =>
+    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
+  deleteHindsightEntry: (userId: string, botId: string) =>
+    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {

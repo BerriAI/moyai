@@ -53,6 +53,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
+import type { HindsightSettings } from "./hindsight-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -373,6 +374,7 @@ export class SessionOrchestrator {
     workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
     private readonly runtimeSettings?: RuntimeSettings,
+    private readonly hindsightSettings?: HindsightSettings,
   ) {
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
     if (DEFAULT_BLUEPRINTS.some(blueprint => this.prepareCommands(blueprint).length > 0)) {
@@ -1940,7 +1942,9 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && context?.memory ? this.config.hindsightMcp?.[userId]?.[context.bot.id] : undefined
+    const hindsight = userId === session.userId && context?.memory
+      ? (await this.hindsightSettings?.lookup(userId, context.bot.id) ?? this.config.hindsightMcp?.[userId]?.[context.bot.id])
+      : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
