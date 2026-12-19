@@ -6,6 +6,7 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from "n
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { agentDirectoryMode, agentFileMode, agentIsolation } from "./agent-isolation.js"
+import { configuredServer } from "./relay.js"
 
 const scopedTokensKey = "MOYAI_GITHUB_REPO_TOKENS"
 const scopedFileKey = "MOYAI_GITHUB_CREDENTIAL_FILE"
@@ -404,6 +405,9 @@ export class GitHubCredentialLease {
   }
 
   private startApiRelay(relay: { baseUrl: string; token: string }): Promise<void> {
+    const serverRoot = configuredServer()
+    if (!serverRoot) return Promise.resolve()
+    const baseHref = `${serverRoot}/api/internal/github/api/`
     if (!lstatSync(this.apiRelayCert, { throwIfNoEntry: false })) {
       execFileSync("openssl", [
         "req", "-x509", "-newkey", "rsa:2048", "-keyout", this.apiRelayKey, "-out", this.apiRelayCert,
@@ -412,7 +416,6 @@ export class GitHubCredentialLease {
       chmodSync(this.apiRelayKey, 0o600)
       chmodSync(this.apiRelayCert, agentFileMode)
     }
-    const base = new URL(relay.baseUrl)
     const server = createHttpsServer({
       key: readFileSync(this.apiRelayKey),
       cert: readFileSync(this.apiRelayCert),
@@ -431,7 +434,6 @@ export class GitHubCredentialLease {
           res.end(JSON.stringify({ message: "Invalid GitHub API relay path" }))
           return
         }
-        const baseHref = base.href
         const safePath = `/${rawSegments.map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/")}${incoming.search}`
         const chunks: Buffer[] = []
         for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
