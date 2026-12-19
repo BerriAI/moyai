@@ -176,13 +176,11 @@ opensandbox-server:
         template:
           spec:
             restartPolicy: Never
-            tolerations:
-              - operator: Exists
             imagePullSecrets:
               - name: regcred
 ```
 
-If you already use a custom template, add only `spec.template.spec.imagePullSecrets` to the file configured by `[kubernetes].batchsandbox_template_file`. Apply the OpenSandbox Helm upgrade before creating new runners. The template applies to new BatchSandbox pods, not pods that already exist.
+If you already use a custom template, add `spec.template.spec.imagePullSecrets` to the file configured by `[kubernetes].batchsandbox_template_file`. On dedicated sandbox nodes, add a toleration for the regular sandbox taint if needed. When using `sandboxImagePrepull.startupTaintKey`, remove any catch-all toleration from the runner template and do not tolerate the startup taint, or runner pods can schedule before the pre-pull finishes. Apply the OpenSandbox Helm upgrade before creating new runners. The template applies to new BatchSandbox pods, not pods that already exist.
 
 ### Install Moyai
 
