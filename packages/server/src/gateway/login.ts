@@ -208,14 +208,17 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   readonly startPath = "/api/auth/litellm/start"
   readonly callbackPath = "/auth/litellm/callback"
   private readonly callback: string
-  private readonly issuer: string
-  private readonly key: Buffer
+  private readonly defaultIssuer: string
+  private readonly sessionSecret: string
+  private issuer: string
+  private key: Buffer
   private readonly configured?: Registration
   private readonly subjects: SubjectIndex
   private cached?: { registration: Registration; until: number }
 
   constructor(config: AppConfig, private readonly store: Store, private readonly options?: GatewayAppOptions) {
     if (config.sessionSecret.trim().length < 32) throw new Error("LiteLLM sign-in requires MOYAI_SESSION_SECRET with at least 32 characters.")
+    this.sessionSecret = config.sessionSecret
     this.publicUrl = signInEndpoint(config.publicUrl, "MOYAI_PUBLIC_URL")
     this.sessionCookie = this.publicUrl.startsWith("https:") ? "__Host-moyai_session" : "moyai_session"
     this.callback = `${this.publicUrl}/auth/litellm/callback`
@@ -230,9 +233,39 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       }
       this.configured = registration
     }
+    this.defaultIssuer = issuer
     this.issuer = issuer
-    this.key = Buffer.from(hkdfSync("sha256", config.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, this.issuer, this.callback]), 32))
+    this.key = this.deriveKey(issuer)
     this.subjects = new SubjectIndex(store, this)
+    this.syncRegistration(options?.snapshot().gatewayLoginRegistration)
+    options?.onChange(effective => this.syncRegistration(effective.gatewayLoginRegistration))
+  }
+
+  private deriveKey(issuer: string): Buffer {
+    return Buffer.from(hkdfSync("sha256", this.sessionSecret, "moyai-gateway-v2", JSON.stringify([this.root, issuer, this.callback]), 32))
+  }
+
+  private setIssuer(issuer: string): void {
+    if (issuer === this.issuer) return
+    this.issuer = issuer
+    this.key = this.deriveKey(issuer)
+  }
+
+  private syncRegistration(raw?: string): void {
+    if (!raw) {
+      this.setIssuer(this.defaultIssuer)
+      return
+    }
+    try {
+      const registration = Registration.parse(JSON.parse(raw))
+      const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
+      if (registration.gateway === this.root && registration.callback === this.callback
+        && registration.authorize === `${issuer}/authorize`) {
+        this.setIssuer(issuer)
+      }
+    } catch {
+      // Ignore invalid stored registration here; registration() will surface the error on sign-in.
+    }
   }
 
   seal(purpose: string, value: object): string {
@@ -271,6 +304,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
         || registration.authorize !== `${issuer}/authorize`) {
         throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
       }
+      this.setIssuer(issuer)
       return registration
     }
     if (this.configured) return this.configured

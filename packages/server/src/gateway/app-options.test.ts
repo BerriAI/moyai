@@ -47,7 +47,7 @@ test("GatewayAppOptions persists tags and encrypts login registration", async ()
     issuer: "https://gw.example.com",
     authorize: "https://gw.example.com/authorize",
     client_id: "client-123",
-    callback: "https://moyai.example.com/auth/litellm/callback",
+    callback: "http://127.0.0.1:4100/auth/litellm/callback",
   })
   const saved = await options.save({
     requestTagsEnabled: true,
@@ -71,9 +71,19 @@ test("GatewayAppOptions persists tags and encrypts login registration", async ()
   await options.save({ requestTagsEnabled: false })
   assert.deepEqual(gatewayIdentityHeaders(options.snapshot(), "claude-code"), {})
 
-  // Invalid tags and registration JSON are rejected
+  // Invalid tags and registration JSON (including mismatched callback) are rejected
   await assert.rejects(() => options.save({ extraRequestTags: ["bad,tag"] }), GatewayOptionsError)
+  await assert.rejects(() => options.save({ extraRequestTags: ["café"] }), GatewayOptionsError)
   await assert.rejects(() => options.save({ loginRegistration: "not-json" }), GatewayOptionsError)
+  await assert.rejects(() => options.save({
+    loginRegistration: JSON.stringify({
+      gateway: "https://gw.example.com",
+      issuer: "https://gw.example.com",
+      authorize: "https://gw.example.com/authorize",
+      client_id: "client-123",
+      callback: "https://wrong.example.com/auth/litellm/callback",
+    }),
+  }), GatewayOptionsError)
 
   const reset = await options.reset()
   assert.equal(reset.requestTagsEnabled, true)
