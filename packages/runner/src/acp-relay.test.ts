@@ -178,6 +178,64 @@ it("reconnects a stateful MCP stream when GET is the first request of a new turn
   ])
 })
 
+for (const [reconnect, code, message] of [
+  [false, "auth_expired", "LiteLLM MCP authentication expired. Sign in again before retrying."],
+  [true, "auth_expired", "LiteLLM MCP authentication expired. Sign in again before retrying."],
+  [true, "credential_rejected", "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying."],
+] as const) {
+  it(`returns terminal gateway MCP auth as a tool error (${reconnect ? "reconnect" : "direct"}, ${code})`, async t => {
+    let expired = false
+    let rejected = 0
+    const upstream = createServer(async (request, reply) => {
+      if (request.method === "DELETE") { reply.writeHead(204).end(); return }
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (expired) {
+        rejected++
+        reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": code })
+          .end(JSON.stringify({ error: message, code, retryable: false }))
+      } else {
+        assert.equal(method, "initialize")
+        reply.writeHead(200, { "mcp-session-id": "gateway-session" }).end("{}")
+      }
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const session = relay.open(await relay.listen())
+    const servers = [{ type: "http" as const, name: "litellm",
+      url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/gateway/mcp`, headers: [],
+    }]
+    const [local] = session.localMcp(servers)
+    assert.ok("url" in local)
+    const signal = AbortSignal.timeout(3000)
+    const post = (method: string, id: number, sessionId?: string) => fetch(local.url, {
+      method: "POST", headers: { "content-type": "application/json", ...(sessionId && { "mcp-session-id": sessionId }) },
+      body: JSON.stringify({ jsonrpc: "2.0", method, id }), signal,
+    })
+    session.begin(undefined, servers, {}, signal)
+    const initialized = await post("initialize", 0)
+    const sessionId = initialized.headers.get("mcp-session-id")
+    assert.ok(sessionId)
+    await initialized.text()
+    if (reconnect) {
+      await session.end()
+      session.begin(undefined, servers, {}, signal)
+    }
+    expired = true
+    for (const id of [1, 2]) {
+      const result = await post("tools/call", id, sessionId)
+      assert.equal(result.status, 200)
+      assert.deepEqual(await result.json(), { jsonrpc: "2.0", id,
+        result: { isError: true, content: [{ type: "text", text: message }] },
+      })
+    }
+    assert.equal(rejected, 1)
+  })
+}
+
 it("binds script requests to the active turn and keeps them off the harness and MCP routes", async t => {
   const calls: Array<[string | undefined, string | undefined]> = []
   const upstream = createServer((req, reply) => {

@@ -50,7 +50,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
       userId, harnessId: "codex", blueprintId,
       ...(botId ? { botId, isBotChat: true, title: botId } : {}),
     })
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "run tests" })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "run tests", initiator: { source: "web", userId } })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     assert.equal((await store.getRun(run.id))?.status, "completed")
     return turns.at(-1)!.env

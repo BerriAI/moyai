@@ -236,7 +236,7 @@ export function IntegrationsPanel({
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />
           {actions ? <ConnectorControls key={selectedServer.id} actions={actions} server={selectedServer} done={done} edit={() => show("edit")} />
-            : <small>Available tools depend on your agent and LiteLLM permissions.</small>}
+            : <small>Available tools depend on your harness and LiteLLM permissions.</small>}
         </div>}
       </ManagementDialog>
 
