@@ -9,7 +9,10 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
-import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
+import {
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessSettingsInput,
+  readDisabledHarnesses, readHarnessSettings,
+} from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
@@ -54,11 +57,12 @@ export function registerSettingsRoutes(
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"
-    const harnessesView = (disabled: ReadonlySet<string>) => ({
-      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({ id, name, description, disabled: disabled.has(id) })),
+    const harnessesView = (disabled: ReadonlySet<string>, settings: Record<string, Record<string, unknown>>) => ({
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description, settingsFile }) =>
+        ({ id, name, description, disabled: disabled.has(id), settings: settings[id] ?? null, settingsFile: settingsFile ?? null })),
       disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => disabled.has(id)).map(({ id }) => id),
     })
-    routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store)))
+    routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store), await readHarnessSettings(store)))
     routes.put(harnessesPath, async (request, reply) => {
       const input = DisabledHarnessesInput.parse(request.body)
       const disabled = new Set(input.disabledHarnessIds)
@@ -66,7 +70,29 @@ export function registerSettingsRoutes(
         return reply.code(400).send({ error: "At least one harness must stay enabled." })
       }
       await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
-      return harnessesView(disabled)
+      return harnessesView(disabled, await readHarnessSettings(store))
+    })
+    routes.put(`${harnessesPath}/:harnessId/settings`, async (request, reply) => {
+      const { harnessId } = request.params as { harnessId: string }
+      const harness = DEFAULT_HARNESSES.find(entry => entry.id === harnessId)
+      if (!harness) {
+        return reply.code(404).send({ error: `Unknown harness '${harnessId}'` })
+      }
+      const input = HarnessSettingsInput.parse(request.body)
+      // Clearing a document is always allowed, so a harness that stops
+      // supporting settings cannot strand a stale document.
+      if (input.settings && Object.keys(input.settings).length > 0 && !harness.settingsFile) {
+        return reply.code(400).send({ error: `The ${harness.name} harness does not apply settings yet.` })
+      }
+      const documents = await store.withDirectoryLock(async tx => {
+        const current = Object.fromEntries(Object.entries(await readHarnessSettings(tx))
+          .map(([id, settings]) => [id, { settings }]))
+        if (input.settings && Object.keys(input.settings).length > 0) current[harnessId] = { settings: input.settings }
+        else delete current[harnessId]
+        await tx.putSetting(HARNESS_SETTINGS_KEY, Object.keys(current).length ? current : null)
+        return readHarnessSettings(tx)
+      })
+      return harnessesView(await readDisabledHarnesses(store), documents)
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))

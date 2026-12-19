@@ -804,7 +804,7 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
-async function repositoryCwd(workspace: string): Promise<string> {
+export async function repositoryCwd(workspace: string): Promise<string> {
   const repositories = join(workspace, "repositories")
   try {
     if (!(await lstat(repositories)).isDirectory()) return workspace
