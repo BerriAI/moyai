@@ -90,10 +90,55 @@ function refreshGrant(app: AppKey, grants: { installation: Installation; issued:
   return { expiresAt: Math.min(...grants.map(grant => grant.issued.expires)), scopes }
 }
 
+// Workspace Git credentials and per-operation API credentials have separate scopes.
 function installationScope(installation: Installation): InstallationScope {
-  const contents = permission(installation.permissions.contents)
-  const pullRequests = permission(installation.permissions.pull_requests)
-  return { permissions: { contents, ...(pullRequests !== "none" ? { pull_requests: pullRequests } : {}) } }
+  const permissions: Record<string, string> = {}
+  for (const key of ["contents", "pull_requests"]) {
+    const level = permission(installation.permissions[key])
+    if (level !== "none") permissions[key] = level
+  }
+  return { permissions }
+}
+
+type GraphqlWrite = "pull_requests" | "auto-merge"
+type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
+  "contents" | "issues" | "actions"
+
+function repositoryPermissions(installation: Installation, access: RepositoryAccess): Record<string, string> {
+  const granted = installation.permissions
+  const requested: Record<string, string> = {}
+  if (access === "api-read") {
+    for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
+      if (permission(granted[key]) !== "none") requested[key] = "read"
+    }
+    if (!Object.keys(requested).length) throw pullRequestError(403)
+  } else if (access === "git-read" || access === "pr-read") {
+    const key = access === "git-read" ? "contents" : "pull_requests"
+    if (permission(granted[key]) === "none") throw pullRequestError(403)
+    requested[key] = "read"
+  } else {
+    const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
+    const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
+    for (const key of keys) {
+      if (granted[key] !== "write") throw pullRequestError(403)
+      requested[key] = "write"
+    }
+  }
+  return requested
+}
+
+// Only the write operations supported by the GitHub tools are exposed to the CLI.
+function apiOperation(method: string, resource: string): RepositoryAccess {
+  if (method === "GET") return "api-read"
+  const route = `${method} ${resource}`
+  if (/^POST actions\/(runs\/\d+\/rerun(-failed-jobs)?|workflows\/[^/]+\/dispatches)$/.test(route)) return "actions"
+  // GitHub documents only Contents write for the REST merge endpoint.
+  // https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request
+  if (/^(POST releases|PUT pulls\/\d+\/merge)$/.test(route)) return "contents"
+  if (/^(PATCH pulls\/\d+|POST pulls\/\d+\/(reviews|requested_reviewers|comments(\/\d+\/replies)?)|(PATCH|DELETE) pulls\/comments\/\d+)$/.test(route)) return "pull_requests"
+  if (/^(POST issues|PATCH issues\/\d+)$/.test(route)) return "issues"
+  if (/^(POST labels|POST issues\/\d+\/(labels|comments)|(POST|DELETE) issues\/\d+\/assignees|DELETE issues\/\d+\/labels\/[^/]+|(PATCH|DELETE) issues\/comments\/\d+)$/.test(route)) return "comment"
+  throw new GitHubAccessError("This GitHub operation is not supported by the API relay.", 403)
 }
 
 function permissionKey(permissions: Record<string, string>): string {
@@ -123,6 +168,8 @@ const UserInstallationsSchema = z.object({
     suspended_at: z.string().nullable().optional(),
   })),
 })
+
+export type GitHubWriteMode = "linked-user" | "user-or-app"
 
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
@@ -297,11 +344,15 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
-  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean, gitRead = false) {
+  async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    return this.connections.isRegisteredGitHubLogin(login)
+  }
+
+  private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess, mode: GitHubWriteMode = "user-or-app") {
     const settings = await this.connections.settings()
-    const link = await this.connections.token(userId, this.connections.client(settings))
+    const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
+    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
     const app = this.connections.app(settings)
-    if (write && !link) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
     if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
@@ -318,9 +369,8 @@ export class GitHubAccess {
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
         throw pullRequestError(404)
       }
-      if (gitRead ? !hasContentsAccess(installation.data) : permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
       return this.createInstallationToken(app!, installation.data.id, {
-        repositories: [name!], permissions: gitRead ? { contents: "read" } : { pull_requests: "read" },
+        repositories: [name!], permissions: repositoryPermissions(installation.data, access),
       })
     }
     const token = link?.token ?? await installationToken()
@@ -328,8 +378,75 @@ export class GitHubAccess {
     return { link, repoPath, token, prUrl, owner: owner! }
   }
 
-  async gitReadAccess(userId: string, repository: string) {
-    return (await this.sessionPullRequestAccess(userId, repository, false, true)).token
+  async apiRequest(
+    userId: string | undefined,
+    path: string,
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<Response> {
+    const { repository, method = "GET" } = options
+    const pathname = path.split("?")[0]!
+    // Validate segments before fetch can normalize the path. Keep query values opaque.
+    // Inspect encoded separators and dot segments without changing valid literal
+    // percent signs in label names and branch refs on the outbound request.
+    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
+        decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
+      throw new GitHubAccessError("Invalid GitHub API path.", 403)
+    }
+    const prefix = `/repos/${repository}`
+    const graphql = path === "/graphql" && method === "POST"
+    if (!graphql && pathname !== prefix && !pathname.startsWith(prefix + "/")) {
+      throw new GitHubAccessError("A matching GitHub repository is required.", 403)
+    }
+    const resource = pathname.slice(prefix.length + 1)
+    const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
+    const { token } = await this.repositoryCredential(userId, repository, access)
+    const headers: Record<string, string> = {
+      accept: "application/vnd.github+json",
+      "user-agent": "moyai",
+      "x-github-api-version": "2022-11-28",
+      ...options.headers,
+      authorization: `Bearer ${token}`,
+    }
+    if (options.body && !headers["content-type"] && !headers["Content-Type"]) {
+      headers["content-type"] = "application/json"
+    }
+    return this.fetcher(`https://api.github.com${path}`, {
+      method,
+      // Only the GitHub job log download uses a redirect. Never follow repository moves.
+      redirect: method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error",
+      headers,
+      body: options.body ?? undefined,
+      signal: options.signal ?? AbortSignal.timeout(30_000),
+    })
+  }
+
+  async graphql<T = unknown>(
+    userId: string | undefined,
+    query: string,
+    variables: Record<string, unknown>,
+    repository: string,
+    mutation?: GraphqlWrite,
+  ): Promise<T> {
+    const response = await this.apiRequest(userId, "/graphql", {
+      repository, graphqlMutation: mutation,
+      method: "POST",
+      body: JSON.stringify({ query, variables }),
+    })
+    const payload = await this.readJson(response) as { data?: T; errors?: Array<{ message?: string }> }
+    if (!response.ok) {
+      const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
+      throw new GitHubAccessError(msg, response.status >= 400 && response.status < 500 ? response.status : 502)
+    }
+    if (payload?.errors?.length) {
+      throw new GitHubAccessError(payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error", 422)
+    }
+    if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
+    return payload.data
+  }
+
+  async gitReadAccess(userId: string | undefined, repository: string) {
+    return (await this.repositoryCredential(userId, repository, "git-read")).token
   }
 
   private async openPullRequestsForHead(repoPath: string, token: string, owner: string, branch: string, base?: string) {
@@ -341,7 +458,7 @@ export class GitHubAccess {
   }
 
   async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
-    const { repoPath, token, prUrl, owner } = await this.sessionPullRequestAccess(userId, repository, false)
+    const { repoPath, token, prUrl, owner } = await this.repositoryCredential(userId, repository, "pr-read")
     const [defaultBranch, openPullRequest] = await Promise.all([
       this.sessionDefaultBranch(repoPath, token, repository).catch(() => undefined),
       this.findSessionPullRequest(repoPath, token, owner, branch, prUrl).catch(() => undefined),
@@ -381,7 +498,7 @@ export class GitHubAccess {
   }
 
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
-    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
+    const { repoPath, token } = await this.repositoryCredential(userId, repository, "pr-read")
     const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
     if (!response.ok) throw await pullRequestLookupError(response)
     const parsed = z.object({
@@ -402,18 +519,19 @@ export class GitHubAccess {
     }
   }
 
-  async gitWriteAccess(userId: string, repository: string, branch: string) {
-    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
+  async gitWriteAccess(userId: string | undefined, repository: string, branch: string, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token } = await this.repositoryCredential(userId, repository, "contents", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const repo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() }).parse(await this.readJson(response))
-    if (repo.permissions?.push !== true || repo.archived || repo.default_branch === branch
+    if ((link && repo.permissions?.push !== true) || repo.archived || repo.default_branch === branch
       || `${repo.owner.login}/${repo.name}`.toLowerCase() !== repository.toLowerCase()) return
     return token
   }
 
-  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>, assertActive?: () => Promise<void>) {
-    const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
+  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
+    assertActive?: () => Promise<void>, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
@@ -717,7 +835,7 @@ export class GitHubAccess {
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "To open a pull request, use only open_pull_request on the moyai MCP server. Do not use gh pr create or other paths to push or publish. GitHub access from the shell is read-only.",
+        "To open a pull request from a local branch, use open_pull_request on the moyai MCP server. You also have structured github_* MCP tools (PRs, reviews, threads, checks, CI logs, issues, labels, repos, branch protection, releases, workflows) and an authenticated gh CLI backed by the server-side GitHub API relay.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",

@@ -16,6 +16,7 @@ export interface PullRequestDetails {
 /** The minimal GitHub operations needed by webhook handling and session watches. */
 export interface PullRequestGateway {
   appSlug(): Promise<string | null>
+  isRegisteredGitHubLogin(login: string): Promise<boolean>
   sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
 }
 
@@ -86,7 +87,7 @@ function truncate(text: string): string {
 export class GitHubWebhookHandler {
   constructor(
     private readonly store: Store,
-    private readonly github: Pick<PullRequestGateway, "appSlug">,
+    private readonly github: Pick<PullRequestGateway, "appSlug" | "isRegisteredGitHubLogin">,
     private readonly watches?: { notify(event: WatchEvent): Promise<Set<string>> },
   ) {}
 
@@ -165,6 +166,7 @@ export class GitHubWebhookHandler {
 
     const appSlug = await this.github.appSlug().catch(() => null)
     if (appSlug && author === `${appSlug.toLowerCase()}[bot]`) return { handled: false }
+    if (!await this.github.isRegisteredGitHubLogin(author)) return { handled: false }
 
     const repo = repository.full_name.toLowerCase()
     const woke = (await this.watches?.notify({

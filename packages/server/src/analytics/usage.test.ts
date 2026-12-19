@@ -493,7 +493,10 @@ describe("GitHubWebhookHandler merged PR status", () => {
       repository: "Example/project", prNumber: 42, sessionId: "sess-merge", branch: "feat/x", headSha: sha,
       status: "open",
     })
-    const webhooks = new GitHubWebhookHandler(store, { appSlug: async () => "moyai" })
+    const webhooks = new GitHubWebhookHandler(store, {
+      appSlug: async () => "moyai",
+      isRegisteredGitHubLogin: async () => true,
+    })
 
     const mergedResult = await webhooks.handleWebhook("pull_request", {
       action: "closed",
