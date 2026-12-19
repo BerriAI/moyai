@@ -30,15 +30,29 @@ describe("project policy", () => {
       new Map([["codex", "org"]]))
   })
 
-  it("ignores a combined harness policy that would disable every harness", async () => {
+  it("drops only the scope whose harness rows would disable every harness", async () => {
     const store = new MemoryStore()
     const ids = DEFAULT_HARNESSES.map(harness => harness.id)
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ids.slice(0, 1) })
     await store.setAgentPolicies("team", "team-alpha", "harness", ids.slice(1))
-    assert.deepEqual(await resolveDisabledSubjects(store, "harness", scope), new Map())
+    // The team rows cross the floor, so they are ignored; the org disable stands.
+    assert.deepEqual(await resolveDisabledSubjects(store, "harness", scope), new Map([[ids[0], "org"]]))
     // Sandbox images have no such floor: disabling all of them stands.
     await store.setAgentPolicies("team", "team-alpha", "sandbox_image", DEFAULT_BLUEPRINTS.map(blueprint => blueprint.id))
     assert.equal((await resolveDisabledSubjects(store, "sandbox_image", scope)).size, DEFAULT_BLUEPRINTS.length)
+  })
+
+  it("applies the policy of the team a project is attached to, whoever the caller is", async () => {
+    const store = new MemoryStore()
+    const folder = await store.saveFolder("user-1", "Bank Leumi", undefined, "team-beta")
+    assert.ok(folder)
+    await store.setAgentPolicies("team", "team-beta", "harness", ["codex"])
+    // A caller from another team (or with none) still gets the project team's locks.
+    const disabled = await resolveDisabledSubjects(store, "harness", { teamId: null, projectId: folder.id })
+    assert.equal(disabled.get("codex"), "team")
+    await assert.rejects(
+      assertAgentAllowed(store, { teamId: "team-alpha", projectId: folder.id, harnessId: "codex" }),
+      /disabled by your team's policy/)
   })
 
   it("names the disabling scope when an agent or image is rejected", async () => {

@@ -200,6 +200,8 @@ export interface Store {
   listFolders(userId: string): Promise<SessionFolder[]>
   /** Folders attached to any team, for admin governance across owners. */
   listTeamFolders(): Promise<SessionFolder[]>
+  /** The team a folder is attached to, or null when unattached or unknown. */
+  getFolderTeamId(id: string): Promise<string | null>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
   saveFolder(userId: string, name: string, id?: string, teamId?: string | null): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
@@ -1115,6 +1117,12 @@ export class PostgresStore implements Store {
   async listTeamFolders() {
     return (await this.db.execute<SessionFolder>(sql`SELECT id, name, is_default AS "isDefault", team_id AS "teamId"
       FROM session_folders WHERE team_id IS NOT NULL ORDER BY name`)).rows
+  }
+
+  async getFolderTeamId(id: string) {
+    const { rows } = await this.db.execute<{ teamId: string | null }>(
+      sql`SELECT team_id AS "teamId" FROM session_folders WHERE id = ${id}`)
+    return rows[0]?.teamId ?? null
   }
 
   async listAgentPolicies(): Promise<AgentPolicy[]> {
@@ -2146,6 +2154,10 @@ export class MemoryStore implements Store {
     return [...this.folders.values()].filter(folder => folder.teamId)
       .map(({ id, name, isDefault, teamId }) => ({ id, name, isDefault: Boolean(isDefault), teamId }))
       .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async getFolderTeamId(id: string) {
+    return this.folders.get(id)?.teamId ?? null
   }
 
   async listAgentPolicies(): Promise<AgentPolicy[]> {

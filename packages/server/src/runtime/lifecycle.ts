@@ -67,7 +67,7 @@ import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-acces
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
-import { assertAgentAllowed } from "../project-policy.js"
+import { assertAgentAllowed, resolveDisabledSubjects } from "../project-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
@@ -849,12 +849,27 @@ export class SessionOrchestrator {
     }
   }
 
+  // Every session create path (web, harness switch, bot children, tasks,
+  // automations) funnels through here, so team and project agent policy is
+  // enforced once: an explicit harness or image that policy disables is
+  // rejected, and a defaulted harness falls back to one the scope allows.
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
     if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
-    if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
-    const defaults = await resolveSessionDefaults(store, this.config)
-    return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
+    const scope = { teamId: params.teamId, projectId: params.folderId }
+    const assertAllowed = (resolvedHarnessId: string) => assertAgentAllowed(store, {
+      ...scope, harnessId: resolvedHarnessId, blueprintId: this.getBlueprint(params.blueprintId).id,
+    })
+    if (harnessId !== undefined && modelId !== undefined) {
+      await assertAllowed(harnessId)
+      return { ...params, harnessId, modelId }
+    }
+    const disabled = harnessId === undefined
+      ? new Set((await resolveDisabledSubjects(store, "harness", scope)).keys()) : undefined
+    const defaults = await resolveSessionDefaults(store, this.config, disabled)
+    const resolvedHarnessId = harnessId ?? defaults.harnessId
+    await assertAllowed(resolvedHarnessId)
+    return { ...params, harnessId: resolvedHarnessId, modelId: modelId ?? defaults.modelId }
   }
 
   private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {

@@ -118,6 +118,14 @@ export function registerSessionRoutes(
         if (input.teamId && user.role !== "admin" && input.teamId !== user.teamId) {
           return reply.code(403).send({ error: "You can only attach a project to your own team." })
         }
+        if (id && input.teamId !== undefined && user.role !== "admin") {
+          // A team-attached project is under governance; only an admin may
+          // detach or move it, or its policies become invisible yet enforced.
+          const current = (await store.listFolders(user.id)).find(folder => folder.id === id)
+          if (current?.teamId && input.teamId !== current.teamId) {
+            return reply.code(403).send({ error: "Only an admin can detach a project from its team." })
+          }
+        }
         const folder = await store.saveFolder(user.id, input.name, id, input.teamId)
         if (!folder) return reply.code(409).send({ error: "Project name already in use or project no longer available." })
         return { folder }

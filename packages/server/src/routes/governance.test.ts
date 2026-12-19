@@ -61,6 +61,15 @@ describe("governance routes", () => {
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json().policies,
       [{ scopeType: "team", scopeId: "team-alpha", kind: "harness", subjectId: "codex", allowed: false }])
+
+    // A slice that is fine alone still cannot disable the last harness an org policy left open.
+    const [first, ...rest] = everyHarness
+    assert.equal((await call("PUT", "/api/admin/governance/policies", admin,
+      { scopeType: "org", kind: "harness", disabledSubjectIds: [first] })).statusCode, 200)
+    const combined = await call("PUT", "/api/admin/governance/policies", admin,
+      { scopeType: "team", scopeId: "team-alpha", kind: "harness", disabledSubjectIds: rest })
+    assert.equal(combined.statusCode, 400)
+    assert.match(combined.json().error, /At least one harness must stay enabled/)
   })
 
   it("resolves availability for the member's team and enforces policy at session create", async (t) => {
@@ -96,6 +105,44 @@ describe("governance routes", () => {
     const elsewhere = await call("POST", "/api/sessions", member, { title: "Outside", harnessId: "claude-code", modelId: "claude" })
     assert.equal(elsewhere.statusCode, 201)
     t.after(() => store.deleteSession(elsewhere.json().session.id))
+  })
+
+  it("enforces the project's team for callers outside it and falls back from a team-disabled default harness", async (t) => {
+    const { call, admin, member, store } = await moyai(t)
+
+    // The admin has no team, yet a project attached to team-beta carries that team's locks.
+    const project = (await call("POST", "/api/session-folders", admin, { name: "Factory", teamId: "team-beta" })).json().folder
+    await call("PUT", "/api/admin/governance/policies", admin,
+      { scopeType: "team", scopeId: "team-beta", kind: "harness", disabledSubjectIds: ["codex"] })
+    const scoped = (await call("GET", `/api/governance/availability?projectId=${project.id}`, admin)).json().availability
+    assert.equal(scoped.find((row: { id: string }) => row.id === "codex").lockedBy, "team")
+    const blocked = await call("POST", "/api/sessions", admin, { title: "Blocked", harnessId: "codex", modelId: "gpt-5", folderId: project.id })
+    assert.equal(blocked.statusCode, 400)
+    assert.match(blocked.json().error, /disabled by your team's policy/)
+
+    // A defaulted create falls back to a harness the member's team allows instead of failing.
+    await call("PUT", "/api/admin/governance/policies", admin,
+      { scopeType: "team", scopeId: "team-alpha", kind: "harness", disabledSubjectIds: ["claude-code"] })
+    const defaulted = await call("POST", "/api/sessions", member, { title: "Defaulted" })
+    assert.equal(defaulted.statusCode, 201)
+    assert.notEqual(defaulted.json().session.harnessId, "claude-code")
+    t.after(() => store.deleteSession(defaulted.json().session.id))
+  })
+
+  it("lets only admins detach a project from its team", async (t) => {
+    const { call, admin, member } = await moyai(t)
+    const project = (await call("POST", "/api/session-folders", member, { name: "Governed", teamId: "team-alpha" })).json().folder
+
+    const detached = await call("PATCH", `/api/session-folders/${project.id}`, member, { name: "Governed", teamId: null })
+    assert.equal(detached.statusCode, 403)
+    assert.match(detached.json().error, /Only an admin can detach/)
+    // A rename without touching the team still works for the member.
+    assert.equal((await call("PATCH", `/api/session-folders/${project.id}`, member, { name: "Still governed" })).statusCode, 200)
+
+    const adminProject = (await call("POST", "/api/session-folders", admin, { name: "Admin owned", teamId: "team-beta" })).json().folder
+    const adminDetach = await call("PATCH", `/api/session-folders/${adminProject.id}`, admin, { name: "Admin owned", teamId: null })
+    assert.equal(adminDetach.statusCode, 200)
+    assert.equal(adminDetach.json().folder.teamId, null)
   })
 
   it("keeps name-only project creation working and guards team attachment", async (t) => {

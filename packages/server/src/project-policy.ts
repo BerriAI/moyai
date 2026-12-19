@@ -4,7 +4,7 @@ import { readDisabledHarnesses } from "./harness-policy.js"
 
 export type PolicyScope = { teamId?: string | null; projectId?: string | null }
 
-type PolicyStore = Pick<Store, "getSetting" | "listAgentPolicies">
+type PolicyStore = Pick<Store, "getSetting" | "listAgentPolicies" | "getFolderTeamId">
 
 const SUBJECTS: Record<PolicyKind, Array<{ id: string; name: string }>> = {
   harness: DEFAULT_HARNESSES.map(({ id, name }) => ({ id, name })),
@@ -18,10 +18,12 @@ export function knownSubjectIds(kind: PolicyKind): Set<string> {
 /**
  * Subjects of `kind` disabled for a session scope, mapped to the widest scope
  * that disabled them. Resolution is tighten-only: org, team, and project rows
- * can each only remove subjects, and no scope grants anything back. Unknown
- * subject ids are dropped, and a harness policy set that would disable every
- * harness is ignored entirely so a bad write can never leave a team or
- * project without any usable harness.
+ * can each only remove subjects, and no scope grants anything back. The team
+ * scope covers both the caller's team and the team the project is attached
+ * to, so moving a user between teams never loosens a project's policy.
+ * Unknown subject ids are dropped, and a scope's harness rows are ignored
+ * when applying them would leave every harness disabled, so a bad write can
+ * only void its own scope and never an outer one.
  */
 export async function resolveDisabledSubjects(
   store: PolicyStore, kind: PolicyKind, scope: PolicyScope,
@@ -32,16 +34,23 @@ export async function resolveDisabledSubjects(
     for (const id of await readDisabledHarnesses(store)) disabled.set(id, "org")
   }
   const policies = await store.listAgentPolicies()
+  const projectTeamId = scope.projectId ? await store.getFolderTeamId(scope.projectId) : null
+  const teamIds = new Set([scope.teamId, projectTeamId].filter((id): id is string => Boolean(id)))
   for (const scopeType of ["org", "team", "project"] as const) {
-    const scopeId = scopeType === "org" ? "" : scopeType === "team" ? scope.teamId : scope.projectId
-    if (scopeType !== "org" && !scopeId) continue
+    const added: string[] = []
     for (const policy of policies) {
-      if (policy.kind !== kind || policy.allowed || policy.scopeType !== scopeType || policy.scopeId !== scopeId) continue
-      if (!known.has(policy.subjectId) || disabled.has(policy.subjectId)) continue
+      if (policy.kind !== kind || policy.allowed || policy.scopeType !== scopeType) continue
+      const inScope = scopeType === "org" ? policy.scopeId === ""
+        : scopeType === "team" ? teamIds.has(policy.scopeId)
+          : policy.scopeId === scope.projectId
+      if (!inScope || !known.has(policy.subjectId) || disabled.has(policy.subjectId)) continue
       disabled.set(policy.subjectId, scopeType)
+      added.push(policy.subjectId)
+    }
+    if (kind === "harness" && disabled.size >= known.size) {
+      for (const id of added) disabled.delete(id)
     }
   }
-  if (kind === "harness" && disabled.size >= known.size) return new Map()
   return disabled
 }
 
