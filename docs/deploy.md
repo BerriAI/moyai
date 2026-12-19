@@ -165,6 +165,8 @@ If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and rela
 
 Set `global.imageRegistry` in the **Moyai** values to use a shared mirror for chart images, including the runner. For a custom runner, set `opensandbox.sandboxImage` to a path relative to that mirror or a full image reference that names its own registry. Create the registry Secret in the sandbox workload namespace (`opensandbox` by default), even if a Secret with the same name already exists in the Moyai release namespace.
 
+When upgrading an existing Moyai release to use a mirror, use `helm upgrade --reset-then-reuse-values` rather than `--reuse-values`. This takes the new chart defaults while keeping explicitly configured values. Helm's `--reuse-values` also carries the previous chart's defaults forward, and the chart cannot distinguish an old fully qualified repository from an explicit override. If you must use that flag, set `image.repository` or `sandboxImagePrepull.pauseImage` to an empty string for any inherited image you want the mirror to replace.
+
 For the default OpenSandbox 1.3.1 Helm installation (BatchSandbox), add the same secret names to its workload template. For example, add this to your **OpenSandbox** values:
 
 ```yaml
