@@ -92,7 +92,8 @@ export class GitHubCredentials {
     }
   }
 
-  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
+  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal,
+    onFailure?: (kind: "github_access" | "upstream_timeout" | "upstream_fetch") => void) {
     const parsed = parseRepository(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
     if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
@@ -105,7 +106,10 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch)
+    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch).catch(error => {
+      onFailure?.("github_access")
+      throw error
+    })
     if (!token || !await active(this.store)) return
     if (body) {
       let admitted = false
@@ -121,7 +125,10 @@ export class GitHubCredentials {
     const headers = new Headers({ authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` })
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
-    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" })
+    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" }).catch(error => {
+      onFailure?.(signal.aborted || (error instanceof DOMException && error.name === "TimeoutError") ? "upstream_timeout" : "upstream_fetch")
+      throw error
+    })
   }
 
   async originalRequester(sessionId: string) {

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { promisify } from "node:util"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
@@ -113,6 +116,48 @@ exec "$(dirname "$0")/real-git" "$@"
     }
   `, root, git("rev-parse", "HEAD")], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
   assert.deepEqual(JSON.parse(stdout), { statusCode: 409, reason: "non_fast_forward" })
+})
+
+it("correlates a rejected Git HTTP push without recording response content", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-relay-failure-"))
+  let traceparent: string | undefined
+  const relay = createServer((request, response) => {
+    traceparent = request.headers.traceparent as string | undefined
+    response.writeHead(413).end("private response body")
+  })
+  t.after(async () => {
+    await new Promise<void>(resolve => relay.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+    await provider.shutdown()
+    trace.disable()
+  })
+  await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+  const { port } = relay.address() as { port: number }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "feature")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  await trace.getTracer("test").startActiveSpan("POST /git/push", async span => {
+    try {
+      await assert.rejects(pushWorkspaceBranch(root, {
+        sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project",
+        branch: "feature", commit: git("rev-parse", "HEAD"),
+        relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project.git`, capability: "<TEST_CAPABILITY>" },
+      }), { statusCode: 502 })
+      const { traceId, spanId } = span.spanContext()
+      assert.equal(traceparent, `00-${traceId}-${spanId}-01`)
+    } finally {
+      span.end()
+    }
+  })
+  assert.deepEqual(exporter.getFinishedSpans()[0]?.attributes, {
+    "moyai.git.push.relay_status": 413,
+    "moyai.git.push.error_class": "request_body_limit",
+  })
+  assert.deepEqual(exporter.getFinishedSpans()[0]?.events, [])
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {

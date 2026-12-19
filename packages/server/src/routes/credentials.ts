@@ -1,4 +1,5 @@
 import { Readable } from "node:stream"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
@@ -47,22 +48,33 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           const headers = new Headers()
           if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
           if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
+          let failureClass = "relay_internal"
           try {
             const signal = AbortSignal.timeout(120_000)
             const repo = repository.data.slice(0, -4)
-            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
+            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal,
+              kind => { failureClass = kind })
               : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
               method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
               signal,
             })
             if (!response) return reply.code(403).send()
             if (!response.ok || !response.body) {
+              if (receive) {
+                trace.getActiveSpan()?.setAttributes({
+                  "moyai.git.relay.upstream_status": response.status,
+                  "moyai.git.relay.error_class": response.ok ? "upstream_missing_body" : "upstream_http",
+                })
+              }
               await response.body?.cancel()
               return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
             }
             reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
             return reply.send(Readable.fromWeb(response.body))
           } catch (error) {
+            if (receive) {
+              trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", failureClass)
+            }
             return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
           }
         },

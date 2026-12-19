@@ -1,10 +1,15 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { test } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import Fastify from "fastify"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { GitHubAccess } from "../github.js"
+import { registerCredentialRoutes } from "../routes/credentials.js"
+import { registerHttpTelemetry } from "../telemetry.js"
 import { CredentialBroker } from "./broker.js"
 import { allowedGitPush } from "./github.js"
 import { activeCredentialGrant } from "./grants.js"
@@ -40,7 +45,7 @@ async function fixture(github?: Partial<Pick<GitHubAccess, "gitReadAccess" | "gi
     return run
   }
   const finish = (id: string) => store.updateRun(id, { status: "completed", finishedAt: new Date().toISOString() })
-  return { broker, store, session, turn, finish }
+  return { broker, config, store, session, turn, finish }
 }
 
 test("a turn bundle uses the run principal, not the session owner", async () => {
@@ -130,6 +135,51 @@ test("the Git receive-pack relay uses the principal token server-side and consum
   await finish(run.id)
   assert.equal(await broker.github.gitWrite(capability, input.repository, undefined, signal), undefined)
   assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("the Git push relay records upstream status and safe failure classes", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const app = Fastify()
+  t.after(async () => {
+    await app.close()
+    await provider.shutdown()
+    trace.disable()
+  })
+  let accessError = false
+  const { broker, config, session, turn } = await fixture({
+    async gitWriteAccess() {
+      if (accessError) throw new Error("private error detail")
+      return "test"
+    },
+  })
+  registerHttpTelemetry(app)
+  registerCredentialRoutes(app, config, broker)
+  const run = await turn("relay-trace", "bob")
+  const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
+  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const inject = () => app.inject({
+    url: "/api/internal/git/org/repo.git/info/refs?service=git-receive-pack",
+    headers: { authorization: `Bearer ${capability}` },
+  })
+  let outcome: () => Response = () => new Response("private response body", { status: 503 })
+  t.mock.method(globalThis, "fetch", async () => outcome())
+  const expectFailure = async (errorClass: string, upstreamStatus?: number) => {
+    assert.equal((await inject()).statusCode, 502)
+    const span = exporter.getFinishedSpans().at(-1)!
+    assert.equal(span.attributes["moyai.git.relay.error_class"], errorClass)
+    assert.equal(span.attributes["moyai.git.relay.upstream_status"], upstreamStatus)
+    assert.deepEqual(span.events, [])
+    assert.doesNotMatch(JSON.stringify(span.attributes), /private|authorization/i)
+  }
+  await expectFailure("upstream_http", 503)
+  outcome = () => { throw new DOMException("private timeout detail", "TimeoutError") }
+  await expectFailure("upstream_timeout")
+  outcome = () => { throw new TypeError("private network detail") }
+  await expectFailure("upstream_fetch")
+  accessError = true
+  await expectFailure("github_access")
 })
 
 test("A → B → A validates only the current run and its principal", async () => {
