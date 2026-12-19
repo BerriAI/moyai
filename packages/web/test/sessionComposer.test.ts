@@ -479,7 +479,12 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
   const open = t.mock.fn()
   await render(false, session, [], undefined, [], { onSelectSession: open })
-  await clickButton(container, "Workspace")
+  const workspace = container.querySelector<HTMLButtonElement>('button[aria-label="Files and diff"]')!
+  await act(async () => workspace.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close workspace"]')!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(window.document.activeElement, workspace)
+  await act(async () => workspace.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
   await clickButton(container, "Needs you1")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)

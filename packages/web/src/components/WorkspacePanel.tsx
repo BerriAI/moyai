@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronDown, ChevronRight, File, Folder, FolderGit2, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
+import { ChevronDown, ChevronRight, File, Folder, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
 import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -8,17 +8,6 @@ import { SearchSelect } from "./SearchSelect"
 import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
 import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
-
-export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: (opener: HTMLElement) => void }) {
-  if (!session.sandboxId) return null
-  const ready = canUseSessionGit(session.status)
-  return (
-    <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} disabled={!ready && !open}
-      title={ready || open ? "Browse the workspace files and diff" : "The workspace is not ready"} onClick={event => onToggle(event.currentTarget)}>
-      <FolderGit2 /> Workspace
-    </Button>
-  )
-}
 
 const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
   added: { letter: "A", label: "Added" },
