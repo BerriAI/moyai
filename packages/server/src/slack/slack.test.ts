@@ -4,7 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
-import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient } from "@slack/web-api"
+import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -4033,6 +4033,19 @@ test("!agent and !model render pickers whose staged choice applies on Save", asy
   await workspace.handleInteraction(save("1701.003", `moyai_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
   assert.equal(starts.length, 1)
+})
+
+test("a thread owner's mentioned !model includes large catalog options without a suggestion request", async t => {
+  const ids = Array.from({ length: 125 }, (_, i) => `models/model-${i}`)
+  const { send, reply, delivered, root } = await sharedThread(t,
+    async () => ids.map(id => ({ id, provider: "litellm" })))
+  await send(reply("1700.101", "!model", "U2"))
+  const blocks = delivered.at(-1)?.blocks as KnownBlock[] | undefined
+  const actions = blocks?.find(block => block.type === "actions" && block.block_id === `moyai_pick_model:${root}`)
+  assert.equal(actions?.type, "actions")
+  const select = actions.elements[0]
+  assert.equal(select.type, "static_select")
+  assert.deepEqual(new Set(select.option_groups?.flatMap(group => group.options.map(option => option.value))), new Set(ids))
 })
 
 test("a mentioned !model opens the thread's session and shows the picker", async t => {
