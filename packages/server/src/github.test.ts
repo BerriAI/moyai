@@ -905,11 +905,13 @@ describe("organization GitHub App access", () => {
     const store = new MemoryStore()
     const runnerKeys = generateKeyPairSync("ed25519")
     const commands = ["printf setup"]
-    const configured = loadConfig({
-      MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_RUNNER_BIND_PRIVATE_KEY: runnerKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      MOYAI_BLUEPRINT_PREPARE_COMMANDS: JSON.stringify({ "portable-default": commands }),
-    })
+    const configured = {
+      ...loadConfig({
+        MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_RUNNER_BIND_PRIVATE_KEY: runnerKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      }),
+      blueprintPrepareCommands: { "portable-default": commands },
+    }
     const scope = "fixture-admission-scope"
     const fetched: RunnerTurnRequest[] = []
     let legacyRunner = false

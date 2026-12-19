@@ -37,12 +37,28 @@ it("renders the advertised A2A base URL only when configured", () => {
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })
 
-it("renders default and operator-configured gateway attribution", () => {
-  assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
-  const deployment = renderDeployment(["gateway.requestTagsEnabled=false", "gateway.extraRequestTags={env:qa,project:moyai}"])
-  assert.match(deployment, /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "false"/)
-  assert.match(deployment, /name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS\n\s+value: "env:qa,project:moyai"/)
+it("keeps app-level settings out of the Deployment env so the admin UI owns them", () => {
+  const deployment = renderDeployment(["auth.mode=accounts"])
+  for (const name of [
+    "MOYAI_DEFAULT_MODEL",
+    "MOYAI_GATEWAY_REQUEST_TAGS_ENABLED",
+    "MOYAI_GATEWAY_EXTRA_REQUEST_TAGS",
+    "MOYAI_GATEWAY_LOGIN_REGISTRATION",
+    "MOYAI_HINDSIGHT_MCP",
+    "MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS",
+    "MOYAI_OPENSANDBOX_WARM_POOL_SIZE",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MIN",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MAX",
+    "MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES",
+    "MOYAI_BLUEPRINT_RESOURCES",
+    "MOYAI_BLUEPRINT_PREPARE_COMMANDS",
+    "MOYAI_BLUEPRINT_IDLE_TIMEOUTS",
+    "MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN",
+    "MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS",
+    "MOYAI_CHECKPOINT_MAX_BYTES",
+  ]) {
+    assert.doesNotMatch(deployment, new RegExp(`name: ${name}\\b`))
+  }
 })
 
 it("references an existing runner bind signing Secret only when configured", () => {
@@ -61,20 +77,6 @@ it("makes strict OpenSandbox runner identity opt-in", () => {
   assert.match(renderDeployment([domain]), /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "false"/)
   assert.match(renderDeployment([domain, "opensandbox.requireRunnerSandboxId=true"]),
     /name: MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID\n\s+value: "true"/)
-})
-
-it("renders blueprint idle timeouts including zero", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IDLE_TIMEOUTS/)
-  assert.match(
-    renderDeployment(["opensandbox.blueprintIdleTimeouts.portable-default=0"]),
-    /name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS\n\s+value: "\{\\"portable-default\\":0\}"/,
-  )
-})
-
-it("makes immediate task sandbox release opt-in", () => {
-  assert.match(renderDeployment([]), /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "false"/)
-  assert.match(renderDeployment(["opensandbox.releaseTaskSandboxesAfterTurn=true"]),
-    /name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN\n\s+value: "true"/)
 })
 
 it("mounts only the configured PostgreSQL CA bundle read-only in the server", () => {
@@ -499,11 +501,6 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 })
 describe("Moyai Helm chart gateway env wiring", () => {
-  it("defaults the model to Anthropic Fable 5 and supports overriding it", () => {
-    assert.match(renderDeployment(["auth.mode=accounts"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "anthropic\/claude-fable-5"/)
-    assert.match(renderDeployment(["auth.mode=accounts", "gateway.defaultModel=openai/gpt-5.4"]), /name: MOYAI_DEFAULT_MODEL\n\s+value: "openai\/gpt-5\.4"/)
-  })
-
   it("forwards SSO users to LITELLM_API_URL in accounts mode and keeps the key for password accounts", () => {
     const accountsWithGatewayAndSecret = renderDeployment([
       "auth.mode=accounts",

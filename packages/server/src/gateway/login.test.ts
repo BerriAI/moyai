@@ -22,15 +22,17 @@ import type { Store } from "../db/store.js"
 const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
-const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
-  MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
-  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+const config = {
+  ...loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "litellm", MOYAI_PUBLIC_URL: publicUrl, LITELLM_API_URL: issuer,
+    MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long", LITELLM_API_KEY: "deployment-key",
+  }),
+  gatewayLoginRegistration: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "test-client",
   }),
-})
+}
 const token = {
   token_type: "DPoP", access_token: "access-one", refresh_token: "refresh-one", expires_in: 600,
   user_id: "one", user_alias: "Test", user_role: "internal_user", team_id: "engineering",
