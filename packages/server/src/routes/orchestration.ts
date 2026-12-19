@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, toolErrorContent, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -13,6 +13,7 @@ import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/ta
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
+import { SessionWakeError } from "../runtime/session-wakes.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -32,10 +33,11 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
-function textResult(data: unknown, isError = false) {
+function textResult(data: unknown, errorClass?: OrchestrationToolErrorClass) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-    ...(isError ? { isError: true } : {}),
+    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) },
+      ...(errorClass ? [toolErrorContent(errorClass, "")] : [])],
+    ...(errorClass ? { isError: true } : {}),
   }
 }
 
@@ -134,7 +136,10 @@ export function registerOrchestration(
     const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
     async function scheduled(action: () => Promise<unknown>) {
       try { return textResult(await action()) }
-      catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
+      catch (error) {
+        return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." },
+          error instanceof SessionWakeError ? error.errorClass : "orchestration.operation_failed")
+      }
     }
 
     if (automations && turn) {
@@ -255,7 +260,9 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!await connections.webhookSecret()) throw new Error("Configure the GitHub webhook before adding watches.")
+      if (!await connections.webhookSecret()) {
+        throw new SessionWakeError("orchestration.webhook_unconfigured", "Configure the GitHub webhook before adding watches.")
+      }
       return wakes.watch(caller, run, prompt, watch)
     }))
 
@@ -292,7 +299,7 @@ export function registerOrchestration(
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
-            return textResult({ error: "This turn cannot start background tasks." }, true)
+            return textResult({ error: "This turn cannot start background tasks." }, "orchestration.scope_denied")
           }
           if (!prompt) {
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
@@ -302,7 +309,7 @@ export function registerOrchestration(
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
             bot, child: settings, prompt, operationKey,
           })
-          if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
+          if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
             ...(started.deduplicated && { deduplicated: true }),
@@ -320,14 +327,14 @@ export function registerOrchestration(
           if (!sameChildSettings(child, settings)) {
             return textResult({
               error: `operationKey "${operationKey}" was already used with different create_session parameters.`,
-            }, true)
+            }, "orchestration.operation_conflict")
           }
           if (!prompt) {
             const existingRuns = await store.listRuns(child.id)
             if (existingRuns.some((r) => r.operationKey === `orch-create:${operationKey}`)) {
               return textResult({
                 error: `operationKey "${operationKey}" was already used with a prompt.`,
-              }, true)
+              }, "orchestration.operation_conflict")
             }
           }
         }
@@ -347,7 +354,7 @@ export function registerOrchestration(
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
               return textResult({
                 error: `operationKey "${operationKey}" was already used with a different prompt.`,
-              }, true)
+              }, "orchestration.operation_conflict")
             }
             initialRun = { id: started.run.id, status: started.run.status }
             deduplicated = started.deduplicated
@@ -366,7 +373,7 @@ export function registerOrchestration(
         return textResult({
           error: error instanceof Error ? error.message : String(error),
           ...(child && operationKey ? { session: summarizeSession(child) } : {}),
-        }, true)
+        }, "orchestration.operation_failed")
       }
     })
 
@@ -408,7 +415,7 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
@@ -441,12 +448,12 @@ export function registerOrchestration(
       },
     }, async ({ sessionId, prompt, steerIfRunning = true, operationKey }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot send a message to the calling session itself." }, true)
+        return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
@@ -479,7 +486,7 @@ export function registerOrchestration(
           interactive, background,
         })
         if (!started) {
-          return textResult({ error: "Could not start a turn on the target session." }, true)
+          return textResult({ error: "Could not start a turn on the target session." }, "orchestration.operation_failed")
         }
         return textResult({
           delivery: "started",
@@ -487,7 +494,7 @@ export function registerOrchestration(
           run: { id: started.run.id, status: started.run.status },
         })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
 
@@ -503,7 +510,7 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const events = (await store.listEvents(target.id)).filter(
         (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq),
@@ -542,12 +549,12 @@ export function registerOrchestration(
       },
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot interrupt the calling session itself." }, true)
+        return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const interrupted = await orchestrator.interruptSession(target.id)
       return textResult({ sessionId: target.id, interrupted })
@@ -561,18 +568,18 @@ export function registerOrchestration(
       },
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot delete the calling session itself." }, true)
+        return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       try {
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
 
@@ -605,7 +612,7 @@ export function registerOrchestration(
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId) {
-        return textResult({ error: "Bot not found or disabled." }, true)
+        return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
       }
       try {
         const started = await orchestrator.startTask({
@@ -617,7 +624,7 @@ export function registerOrchestration(
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
         })
         if (!started) {
-          return textResult({ error: "Could not delegate task to bot." }, true)
+          return textResult({ error: "Could not delegate task to bot." }, "orchestration.operation_failed")
         }
         return textResult({
           botId: bot.id,
@@ -627,7 +634,7 @@ export function registerOrchestration(
           deduplicated: started.deduplicated,
         })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
 

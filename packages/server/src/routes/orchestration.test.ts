@@ -313,6 +313,10 @@ describe("control plane orchestration MCP", () => {
     // Cross-user isolation
     const foreignRead = await call("run-parent", undefined, "get_session", { sessionId: foreign.id })
     assert.equal(foreignRead.result?.isError, true)
+    assert.match(JSON.stringify(foreignRead.result), /Moyai tool error: orchestration\.not_found_or_inaccessible/)
+    const missingRead = await call("run-parent", undefined, "get_session", { sessionId: "missing-session" })
+    assert.deepEqual(missingRead.result, foreignRead.result)
+    assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
     await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
