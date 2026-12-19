@@ -156,6 +156,7 @@ export function workspacePreparationPayload(
 }
 
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
+export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"

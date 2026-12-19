@@ -5,12 +5,12 @@ import { createServer } from "node:http"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
-import { OpenSandboxProvider } from "./opensandbox.js"
+import { OpenSandboxProvider, WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -66,9 +66,10 @@ interface PodRunner {
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-async function incidentFixture(t: TestContext, durable = false) {
+async function incidentFixture(t: TestContext, durable = false, warmEndpoints = false) {
   const config = loadConfig({
-    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    OPENSANDBOX_DOMAIN: warmEndpoints ? undefined : "opensandbox.example.internal",
+    MOYAI_SANDBOX_ENDPOINTS: warmEndpoints ? "http://pod-1.test" : undefined,
     MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_TEMPORAL_ENABLED: String(durable),
@@ -133,7 +134,8 @@ async function incidentFixture(t: TestContext, durable = false) {
     throw new Error(`Unexpected request ${url}`)
   })
   const storage = createCheckpointStorage(config)
-  const sessions = new SessionOrchestrator(config, store, provider, storage, new LiteLLMGateway(config))
+  const sandboxes = warmEndpoints ? new WarmEndpointPoolProvider(["http://pod-1.test"]) : provider
+  const sessions = new SessionOrchestrator(config, store, sandboxes, storage, new LiteLLMGateway(config))
   const userId = "owner"
   const session = await sessions.createSession({ userId })
   const beforeStoreClose: Array<() => Promise<unknown>> = []
@@ -252,6 +254,40 @@ test("does not checkpoint an idle workspace after an in-place runner restart", a
   assert.equal(session?.sandboxId, null)
   assert.ok((await f.store.listEvents(f.session.id)).some(event => event.kind === "status" &&
     event.payload.code === "sandbox_restarted"))
+
+  const replacement = f.healthy("sandbox-2")
+  f.pods.set("http://pod-2.test", replacement)
+  assert.equal((await f.turn("Resume after idle reaping")).status, "completed")
+  assert.match(replacement.turns[0], /The sandbox restarted.*\n\nResume after idle reaping$/)
+  assert.equal((await f.turn("Follow-up")).status, "completed")
+  assert.equal(replacement.turns[1], "Follow-up")
+})
+
+test("detects an in-place restart on a non-durable warm endpoint without a checkpoint", async t => {
+  const f = await incidentFixture(t, false, true)
+  const original = f.healthy("sandbox-1")
+  const restarted = f.healthy("sandbox-1")
+  original.activity.bootId = randomUUID()
+  restarted.activity.bootId = randomUUID()
+  f.pods.set("http://pod-1.test", original)
+  const fetchImpl = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/reset")) return Response.json({ ok: true })
+    const response = await fetchImpl(input, init)
+    if (String(input).endsWith("/turns")) {
+      response.headers.set(RUNNER_BOOT_ID_HEADER, String(f.pods.get("http://pod-1.test")?.activity.bootId))
+    }
+    return response
+  })
+
+  assert.equal((await f.turn("First warm turn")).status, "completed")
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxBootId, original.activity.bootId)
+  f.pods.set("http://pod-1.test", restarted)
+  assert.equal((await f.turn("Turn after warm restart")).status, "completed")
+  assert.match(restarted.turns[0], /The workspace was lost.*\n\nTurn after warm restart$/)
+  assert.equal((await f.store.getSession(f.session.id))?.sandboxBootId, restarted.activity.bootId)
+  assert.equal((await f.turn("Follow-up on warm endpoint")).status, "completed")
+  assert.equal(restarted.turns[1], "Follow-up on warm endpoint")
 })
 
 test("reports an in-place runner restart between the activity probe and turn admission", async t => {

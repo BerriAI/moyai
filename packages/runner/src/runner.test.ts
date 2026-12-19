@@ -9,7 +9,7 @@ import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
-  DEFAULT_HARNESSES, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  DEFAULT_HARNESSES, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
@@ -882,6 +882,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
     }
     const first = await app.inject({ method: "POST", url: "/turns", payload })
+    assert.equal(first.headers[RUNNER_BOOT_ID_HEADER], (await app.inject("/activity")).json().bootId)
     assert.equal(first.json().type, "error")
     assert.match(first.json().message, /\[REDACTED\]/)
     assert.ok(!first.body.includes(payload.gatewayMcpToken))

@@ -35,6 +35,8 @@ import {
   type SessionEventKind,
   Mentions,
   Upload,
+  RunnerActivitySchema,
+  RUNNER_BOOT_ID_HEADER,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
@@ -1706,7 +1708,9 @@ export class SessionOrchestrator {
       if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
         throw new LostOwnership()
       }
-      const unbound = await store.updateSession(session.id, lostWorkspace(current))
+      const unbound = await store.updateSession(session.id, {
+        ...lostWorkspace(current), ...(restartNotice && { workspaceRestartNotice: restartNotice }),
+      })
       if (restartNotice) {
         await this.record(store, session.id, run.id, "status", { code: "sandbox_restarted", message: restartNotice })
       }
@@ -1716,6 +1720,17 @@ export class SessionOrchestrator {
     const unbound = await (recovery ? this.writeRun(run, recovery, clear) : this.store.withSession(session.id, clear))
     if (release) this.releaseStaleSandbox(session)
     return unbound
+  }
+
+  private async rememberRunnerBoot(run: Run, recovery: Recovery | undefined, session: Session, bootId: string) {
+    await this.writeRun(run, recovery, async store => {
+      const current = await store.getSession(session.id)
+      if (current?.sandboxId !== session.sandboxId || current?.writerEpoch !== session.writerEpoch ||
+          (current?.sandboxBootId && current.sandboxBootId !== bootId)) {
+        throw new LostOwnership()
+      }
+      if (current.sandboxBootId !== bootId) await store.updateSession(session.id, { sandboxBootId: bootId })
+    })
   }
 
   private releaseStaleSandbox(session: Session) {
@@ -1745,7 +1760,6 @@ export class SessionOrchestrator {
     admission: {
       scope?: string | null
       activity?: RunnerActivity
-      workspaceNotice?: string
       probe: () => Promise<{ activity: RunnerActivity; restoreUrl: string | null }>
     },
     recovery?: Recovery,
@@ -1902,7 +1916,7 @@ export class SessionOrchestrator {
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
-        cloudAccessHint, pendingHint, connectorHint, admission.workspaceNotice, handoff.prompt,
+        cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
@@ -2072,6 +2086,13 @@ export class SessionOrchestrator {
               released = session
             }
           }
+          if (status === "completed" && boundSession?.workspaceRestartNotice) {
+            const session = await store.getSession(sessionId)
+            if (session?.sandboxId === boundSession.sandboxId && session?.writerEpoch === boundSession.writerEpoch &&
+                session.workspaceRestartNotice === boundSession.workspaceRestartNotice) {
+              await store.updateSession(sessionId, { workspaceRestartNotice: null })
+            }
+          }
           followup = await this.finishRun(store, current, status, text, { ...completion, submitted })
           return true
         }
@@ -2100,11 +2121,11 @@ export class SessionOrchestrator {
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
         let restoreUrl: string | null
         let activity: RunnerActivity | undefined
-        let restartNotice: string | undefined
         for (let replacement = false; ; replacement = true) {
           sessionBeforeBinding = current
           boundSession = undefined
           boundFreshly = false
+          activity = undefined
           try {
             workspace = await this.bindWorkspace(current, blueprint, run, span.spanContext().traceId, recovery)
             boundSession = workspace.session
@@ -2113,7 +2134,7 @@ export class SessionOrchestrator {
             restoreUrl = restore && session.latestCheckpointKey
               ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
               : null
-            if (openSandbox || checkAdmission || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
+            if (openSandbox || checkAdmission || session.sandboxBootId || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
               activity = await withPreSubmitSpan("activity_probe", () =>
                 checkAdmission && !recovery ? probe().catch(probe) : probe()).catch(error => {
@@ -2142,13 +2163,7 @@ export class SessionOrchestrator {
               }
               const bootId = activity.bootId
               if (!submitted && bootId && bootId !== session.sandboxBootId) {
-                await this.writeRun(run, recovery, async store => {
-                  const current = await store.getSession(session.id)
-                  if (current?.sandboxId !== session.sandboxId || current?.writerEpoch !== session.writerEpoch) {
-                    throw new LostOwnership()
-                  }
-                  await store.updateSession(session.id, { sandboxBootId: bootId })
-                })
+                await this.rememberRunnerBoot(run, recovery, session, bootId)
               }
             }
             break
@@ -2156,7 +2171,7 @@ export class SessionOrchestrator {
             const candidate = boundSession ?? current
             if (submitted || replacement || !candidate.sandboxId || !isUnusableSandbox(error)) throw error
             recovery?.signal.throwIfAborted()
-            if (error instanceof SandboxRestarted) restartNotice = sandboxRestartMessage(candidate)
+            const restartNotice = error instanceof SandboxRestarted ? sandboxRestartMessage(candidate) : undefined
             const release = !(error instanceof StaleRunnerIdentity) && (openSandbox || !(error instanceof SandboxRestarted))
             current = await this.clearStaleBinding(candidate, run, release, recovery, restartNotice)
           }
@@ -2195,7 +2210,7 @@ export class SessionOrchestrator {
           const effectiveRestoreUrl = await restoreForActivity(activity)
           const request = await withPreSubmitSpan("build_request",
             () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, githubContext!, {
-              scope: admissionScope, activity, workspaceNotice: restartNotice, probe: async () => {
+              scope: admissionScope, activity, probe: async () => {
                 const probed = await probeAdmission()
                 return { activity: probed, restoreUrl: await restoreForActivity(probed) }
               },
@@ -2335,6 +2350,10 @@ export class SessionOrchestrator {
               throw new Error(
                 `Runner error (${response.status}): ${redactTokens(await response.text().catch(() => ""), ...secrets)}`,
               )
+            }
+            if (!activity?.bootId && !session.sandboxBootId) {
+              const bootId = RunnerActivitySchema.shape.bootId.safeParse(response.headers.get(RUNNER_BOOT_ID_HEADER))
+              if (bootId.success && bootId.data) await this.rememberRunnerBoot(run, recovery, session, bootId.data)
             }
             const streamedSegments: string[] = []
             const seenToolCalls = new Set<string>()
@@ -2828,12 +2847,17 @@ export class SessionOrchestrator {
             throw new SessionBusy()
           }
           if (idleReap && await tx.hasUnfinishedRun(sessionId)) throw new SessionHasUnfinishedRun()
-          await tx.updateSession(sessionId, { ...lostWorkspace(current), status: "paused" })
-          if (restarted) {
-            await tx.appendEvent(sessionId, null, "status", { code: "sandbox_restarted", message: sandboxRestartMessage(current) })
+          const restartNotice = restarted ? sandboxRestartMessage(current) : undefined
+          await tx.updateSession(sessionId, {
+            ...lostWorkspace(current), status: "paused", ...(restartNotice && { workspaceRestartNotice: restartNotice }),
+          })
+          if (restartNotice) {
+            await tx.appendEvent(sessionId, null, "status", { code: "sandbox_restarted", message: restartNotice })
           }
         })
-        await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
+        if (!restarted || this.config.openSandboxDomain) {
+          await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
+        }
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })
         const followup = await this.store.withSession(sessionId, (tx, current) => this.enqueueTaskFollowup(tx, current))
         this.dispatchTaskFollowup(followup)

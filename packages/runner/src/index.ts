@@ -14,6 +14,7 @@ import {
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_BOOT_ID_HEADER,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -744,6 +745,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (state.sessionId !== parsed.sessionId || state.writerEpoch !== parsed.writerEpoch) {
         throw new StaleWriterError("Workspace ownership changed")
       }
+      reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
       turn.attach(reply.raw, 0)
       return reply.hijack()
     }
@@ -800,6 +802,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     steering = input
     turn = stream
     reply.hijack()
+    reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
     const hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0

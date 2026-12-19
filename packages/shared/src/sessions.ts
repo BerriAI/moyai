@@ -71,6 +71,7 @@ export const SessionSchema = z.object({
   sandboxId: z.string().nullable().default(null),
   sandboxEndpoint: z.string().nullable().default(null),
   sandboxBootId: z.string().uuid().nullable().optional(),
+  workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
