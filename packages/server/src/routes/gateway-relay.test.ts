@@ -22,18 +22,20 @@ const issuer = "https://sse-relay.example.test"
 const publicUrl = "https://moyai-sse.example.test"
 const callback = `${publicUrl}/auth/litellm/callback`
 
-const config = loadConfig({
-  MOYAI_CHECKPOINT_STORAGE: "local",
-  MOYAI_TEMPORAL_ENABLED: "false",
-  MOYAI_AUTH_MODE: "litellm",
-  MOYAI_PUBLIC_URL: publicUrl,
-  LITELLM_API_URL: issuer,
-  MOYAI_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
-  LITELLM_API_KEY: "<API_KEY>",
-  MOYAI_GATEWAY_LOGIN_REGISTRATION: JSON.stringify({
+const config = {
+  ...loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_AUTH_MODE: "litellm",
+    MOYAI_PUBLIC_URL: publicUrl,
+    LITELLM_API_URL: issuer,
+    MOYAI_SESSION_SECRET: "<SESSION_SECRET>".repeat(3),
+    LITELLM_API_KEY: "<API_KEY>",
+  }),
+  gatewayLoginRegistration: JSON.stringify({
     issuer, gateway: issuer, callback, authorize: `${issuer}/authorize`, client_id: "sse-client",
   }),
-})
+}
 
 const token = {
   token_type: "DPoP", access_token: "sse-access", refresh_token: "sse-refresh", expires_in: 600,

@@ -435,10 +435,15 @@ describe("bot customization and delegation", () => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_HINDSIGHT_MCP: JSON.stringify({ alex: { reviewer: endpoint } }),
     })
     const { app, store, orchestrator, close } = await createServer({ config })
     t.after(close)
+    const savedMemory = await app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/hindsight",
+      payload: { userId: "alex", botId: "reviewer", url: endpoint.url, token: endpoint.token },
+    })
+    assert.equal(savedMemory.statusCode, 200)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
     const bot = created.json().bot
     await store.upsertBot({ ...bot, ownerId: "alex" })

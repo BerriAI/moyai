@@ -3,7 +3,7 @@ import { after, before, describe, it } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
-import { loadConfig } from "../config.js"
+import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
@@ -25,17 +25,18 @@ describe("gateway request identity", () => {
       agents.push(headers.get("user-agent"))
       return Response.json({ data: [] })
     })
-    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ MOYAI_AUTH_MODE: "dev", ...env }))
-    const extra = { MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , moyai, env:qa, project:tools " }
+    const build = (overrides: Partial<AppConfig> = {}) => new LiteLLMGateway({ ...loadConfig({ MOYAI_AUTH_MODE: "dev" }), ...overrides })
+    const extra = { gatewayExtraRequestTags: ["env:qa", "moyai", "env:qa", "project:tools"] }
     await build(extra).listModels()
-    await build({ ...extra, MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
-    await build({ ...extra, LITELLM_API_BASE: "https://api.openai.com/v1" }).listModels()
+    await build({ ...extra, gatewayRequestTagsEnabled: false }).listModels()
+    await build({ ...extra, litellmApiBase: "https://api.openai.com/v1" }).listModels()
     assert.deepEqual(tags, ["moyai,env:qa,project:tools", null, null])
     assert.deepEqual(agents, ["Moyai", null, null])
   })
 
-  it("rejects tags that cannot be sent in an HTTP header", () => {
-    assert.throws(() => loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
+  it("ignores removed gateway request tag env vars in loadConfig", () => {
+    const parsed = loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" })
+    assert.deepEqual(parsed.gatewayExtraRequestTags, [])
   })
 })
 

@@ -38,12 +38,6 @@
         "backend": { "enum": ["", "postgres", "s3", "local"] }
       }
     },
-    "opensandbox": {
-      "type": "object",
-      "properties": {
-        "releaseTaskSandboxesAfterTurn": { "type": "boolean" }
-      }
-    },
     "sandboxImagePrepull": {
       "type": "object",
       "properties": {
