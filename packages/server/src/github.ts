@@ -339,6 +339,24 @@ export class GitHubAccess {
     })
   }
 
+  async issueRepositories() {
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app) return []
+    const installations = this.connections.legacyApp
+      ? [await this.findInstallation()]
+      : await Promise.all((settings?.installations ?? []).map(item => this.refreshInstallation(app, item)))
+    const catalogs = await Promise.all(installations.map(async installation => {
+      if (!installation || installation.suspended_at || permission(installation.permissions.issues) === "none") return []
+      const token = await this.createInstallationToken(app, installation.id, { permissions: { issues: "read" } })
+      const repositories = await this.installationRepositories(token, installation, false)
+      return repositories.filter(repo => !repo.archived).map(repo => ({
+        id: repo.id, name: repo.fullName, installationId: installation.id,
+      }))
+    }))
+    return catalogs.flat().sort((a, b) => a.name.localeCompare(b.name))
+  }
+
   async repositoryCatalog(userId?: string) {
     const { repositories, scopeLabel } = await this.repositoryAccess(userId)
     return { organization: scopeLabel, repositories }

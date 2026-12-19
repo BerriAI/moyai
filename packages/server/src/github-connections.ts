@@ -31,6 +31,7 @@ type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string 
 type Link = { clientId: string; login: string; linkId?: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
+const subscriptionsKey = "workspace:github:issue-subscriptions"
 const webhookKey = "workspace:github:webhook"
 const developmentSecret = randomBytes(32).toString("base64url")
 
@@ -112,6 +113,20 @@ export class GitHubConnections {
 
   async settings(): Promise<AppSettings | null> {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
+  }
+
+  async issueSubscriptions() {
+    const raw = await this.store.getGatewayGrant(subscriptionsKey)
+    return this.decode<Record<string, number>>(subscriptionsKey, raw) ?? {}
+  }
+
+  async subscribeToIssues(repositoryId: string, installationId: number | null) {
+    await this.store.updateGatewayGrant(subscriptionsKey, async raw => {
+      const subscriptions = this.decode<Record<string, number>>(subscriptionsKey, raw) ?? {}
+      if (installationId === null) delete subscriptions[repositoryId]
+      else subscriptions[repositoryId] = installationId
+      return this.box.seal(subscriptionsKey, subscriptions)
+    })
   }
 
   async webhookSecret(): Promise<string | null> {

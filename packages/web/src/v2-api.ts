@@ -205,6 +205,10 @@ export const api = {
   saveGitHubApp: (credentials: { clientId: string; clientSecret: string; privateKey: string }) => req<{ ok: true }>("/api/admin/integrations/github", {
     method: "PUT", body: JSON.stringify(credentials),
   }),
+  githubIssueSubscriptions: () => req<{ repositories: { id: string; name: string; subscribed: boolean }[] }>("/api/admin/integrations/github/issues"),
+  setGitHubIssueSubscription: (id: string, subscribed: boolean) => req<{ id: string; subscribed: boolean }>("/api/admin/integrations/github/issues", {
+    method: "PUT", body: JSON.stringify({ id, subscribed }),
+  }),
   githubWebhookSettings: () => req<{ configured: boolean; url: string }>("/api/admin/integrations/github/webhook"),
   generateGitHubWebhookSecret: () => req<{ configured: true; url: string; secret: string }>("/api/admin/integrations/github/webhook", {
     method: "POST",
