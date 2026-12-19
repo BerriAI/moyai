@@ -10,7 +10,8 @@ import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
 import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, SlackProfiles, type SlackClick } from "./profiles.js"
+import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
+import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
@@ -342,7 +343,7 @@ export class SlackWorkspace {
   readonly interactiveUrl: string
   readonly redirectUrl: string
   private readonly commands: SlackSessionCommands
-  private readonly profiles: SlackProfiles
+  private readonly profiles: ProfileStore
   private readonly box: SecretBox
   private readonly sessionSecret: string
   private readonly publicUrl: string
@@ -377,7 +378,7 @@ export class SlackWorkspace {
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
-    this.profiles = new SlackProfiles(store, this.box)
+    this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
       listModels, this.profiles)
@@ -1004,7 +1005,7 @@ export class SlackWorkspace {
       settings.signingSecret !== verified.signingSecret || settings.workspaceId !== search.teamId) return { options: [] }
     const owner = await this.pickerOwner(settings.installation, search)
     if (typeof owner === "string") return { options: [] }
-    return this.commands.suggestions(settings.installation, owner.sender, search.control.kind, search.query)
+    return this.commands.suggestions(owner.sender, search.control.kind, search.query)
   }
 
   private async applyInteraction(installation: string, click: SlackClick) {
@@ -1018,7 +1019,7 @@ export class SlackWorkspace {
     const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
-      const profile = await this.profiles.get(settings.installation, sender.account.userId, click.name)
+      const profile = await this.profiles.get(sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
       return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
     }
