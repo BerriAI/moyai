@@ -6,6 +6,7 @@ import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
+import { slackInteractionBodyLimit } from "../slack/profiles.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
 import { managerCallback, slackEventsPath, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
@@ -61,7 +62,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     hooks.post(events, { bodyLimit: 131_072 }, receive)
     hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
     // Actions echo the entire picker, including all dropdown options.
-    hooks.post(interactive, { bodyLimit: 1_048_576 }, receive)
+    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit }, receive)
 
     async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
