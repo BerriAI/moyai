@@ -235,7 +235,7 @@ export function IntegrationsPanel({
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />
-          {actions ? <ConnectorControls key={selectedServer.id} actions={actions} server={selectedServer} done={done} edit={() => show("edit")} />
+          {actions ? <ConnectorControls key={selectedServer.id} actions={actions} server={selectedServer} done={done} refresh={refreshTools} edit={() => show("edit")} />
             : <small>Available tools depend on your harness and LiteLLM permissions.</small>}
         </div>}
       </ManagementDialog>

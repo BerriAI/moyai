@@ -28,7 +28,7 @@ export class GatewayCredentials {
     const creator = mcp === "task" && await automationMcpCreator(this.store, run, session)
     if (!creator) return service
     try {
-      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, false, undefined, undefined, "task")
+      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, false, undefined, undefined, "automation")
       return access.teamId === creator.teamId ? { ...service, gatewayMcpToken: access.gatewayMcpToken } : service
     } catch (error) {
       if (error instanceof SignInRequired) return service

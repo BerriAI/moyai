@@ -95,8 +95,8 @@ export function ConnectorReviews({ done, close, canReview }: DialogProps & { can
   </ManagementDialog>
 }
 
-export function ConnectorControls({ server, actions, edit, done }: {
-  server: GatewayMcpServer; actions: string[]; edit: () => void; done: Done
+export function ConnectorControls({ server, actions, edit, done, refresh }: {
+  server: GatewayMcpServer; actions: string[]; edit: () => void; done: Done; refresh: () => void
 }) {
   const { busy, run, error } = useGatewayTask()
   const [tools, setTools] = React.useState<{ name: string }[]>()
@@ -105,7 +105,10 @@ export function ConnectorControls({ server, actions, edit, done }: {
   const server_id = server.id
   const controls = React.useRef<HTMLDivElement>(null)
   // A late response must not close a different connector's dialog.
-  const finish = (message: string) => { if (controls.current) done(message) }
+  const finish = (message: string) => {
+    if (controls.current) done(message)
+    else refresh()
+  }
   return <div ref={controls} className="gateway-form">
     {server.byok && actions.includes("disconnect") && <form className="gateway-form" onSubmit={e => {
       e.preventDefault()
