@@ -64,7 +64,11 @@ export class SandboxRegistry {
 
   async refreshIfStale(): Promise<void> {
     if (Date.now() - this.lastLoadedAt >= this.refreshTtlMs) {
-      await this.load()
+      try {
+        await this.load()
+      } catch (error) {
+        console.warn(`Could not refresh sandbox plugins: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 
