@@ -728,7 +728,7 @@ it("rejects automatic rebase when local history has a merge commit with merge-on
   await writeFile(join(checkout, "local.txt"), "local\n")
   git(checkout, "add", "local.txt")
   commit(checkout, "Local commit")
-  git(checkout, "merge", "--no-commit", "--no-ff", "side")
+  git(checkout, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "merge", "--no-commit", "--no-ff", "side")
   await writeFile(join(checkout, "merge-only.txt"), "evil merge edit\n")
   git(checkout, "add", "merge-only.txt")
   commit(checkout, "Merge side with merge-only edit")
