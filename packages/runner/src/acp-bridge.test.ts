@@ -665,6 +665,22 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("reports a long wait when narration deltas are withheld on a personal-secret turn", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    await app.listen({ host: "localhost", port: 0 })
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), prompt: "wait after narration", streamMessages: false,
+      personalSecrets: { EXAMPLE: randomUUID() },
+    } })
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    assert.ok(!events.some(event => event.type === "delta" || event.type === "message"))
+    const status = events.findIndex(event => event.type === "status" && event.code === "long_wait")
+    assert.ok(status >= 0 && status < events.length - 1)
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("authenticates Antigravity and relays native Gemini streaming for the selected model", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
