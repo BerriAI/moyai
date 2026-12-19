@@ -310,12 +310,12 @@ export function normalizePluginSecurity(
   const merged = SandboxSecuritySchema.parse({
     ...(base ?? {}),
     ...(override ?? {}),
-    ...(override?.allowSudo === false && override.allowPrivilegeEscalation === undefined
+    ...(override?.allowSudo === false && !override?.runAsRoot && override.allowPrivilegeEscalation === undefined
       ? { allowPrivilegeEscalation: false }
       : {}),
   })
-  if (!merged.allowSudo && merged.allowPrivilegeEscalation) {
-    throw Object.assign(new Error("allowSudo: false requires allowPrivilegeEscalation: false."), { statusCode: 400 })
+  if (!merged.allowSudo && !merged.runAsRoot && merged.allowPrivilegeEscalation) {
+    throw Object.assign(new Error("allowSudo: false requires allowPrivilegeEscalation: false (unless runAsRoot is true)."), { statusCode: 400 })
   }
   return merged
 }

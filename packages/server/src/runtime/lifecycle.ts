@@ -813,7 +813,8 @@ export class SessionOrchestrator {
     const harness = this.getHarness(resolved.harnessId)
     const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
     const effectiveTeamId = account ? account.user.teamId : params.teamId
-    const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: params.isAdmin })
+    const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
+    const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
     return withSpan(
       "moyai.session.create",
       {

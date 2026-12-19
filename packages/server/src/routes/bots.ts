@@ -196,7 +196,7 @@ export function registerBotRoutes(
     const bot = await store.getBot(id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
-    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId })
+    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
     return { session }
   })
 
