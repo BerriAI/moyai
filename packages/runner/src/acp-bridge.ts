@@ -27,6 +27,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -291,6 +292,19 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
     output.append(text.startsWith("```\n") && text.endsWith("\n```") ? text.slice(4, -4) : text)
     const preview = output.preview()
     if (preview?.trim()) return preview
+  }
+}
+
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
+  const raw = update.rawOutput
+  for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readToolErrorClass(name, textField(value, "text"))
+      if (errorClass) return errorClass
+    }
   }
 }
 
@@ -1880,7 +1894,9 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool, denial)
+                  const errorClass = !denial ? toolCallErrorClass(update, tool.name) : undefined
+                  if (errorClass) tool.span.setAttribute("moyai.tool.error.type", errorClass)
+                  const reason = errorClass ?? toolCallFailureReason(update, tool, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
