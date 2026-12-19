@@ -8,7 +8,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
-import { useStaleQuery } from "./useStaleQuery"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import "./bots.css"
 
 const templates = [
@@ -292,12 +292,28 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   const botId = bot.id
   const routerLocation = useLocation()
   const routerNavigate = useNavigate()
-  const query = useStaleQuery(`bot-slack:${botId}`, () => api.botSlack(botId))
+  const queryClient = useQueryClient()
+  const query = useQuery({ queryKey: ["bot-slack", botId], queryFn: () => api.botSlack(botId) })
   const status = query.data
-  const setStatus = (value: NonNullable<typeof query.data>) => query.update(() => value)
-  const [busy, setBusy] = React.useState(false)
-  const [actionError, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const error = actionError || query.error
+  const setStatus = React.useCallback((value: NonNullable<typeof query.data>) =>
+    queryClient.setQueryData(["bot-slack", botId], value), [queryClient, botId])
+  const [urlError, setUrlError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
+  const addMutation = useMutation({
+    mutationFn: async () => {
+      if (!status?.available) throw new Error("Ask an admin to connect Slack to Commit first.")
+      return api.addBotToSlack(botId, sessionId)
+    },
+    onSuccess: result => {
+      if ("url" in result) {
+        const popup = window.open(result.url, "_blank")
+        if (popup) popup.opener = null
+        else window.location.assign(result.url)
+      } else if (status) setStatus({ ...status, ...result, reauthorize: false, migrating: false })
+    },
+  })
+  const busy = addMutation.isPending
+  const asyncError = addMutation.error ?? query.error
+  const error = urlError || (asyncError ? errorMessage(asyncError) : "")
   React.useEffect(() => {
     const params = new URLSearchParams(routerLocation.search)
     if (params.has("bot_slack_error") || params.has("bot_slack")) {
@@ -322,33 +338,18 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
     else window.addEventListener("focus", refresh)
     return () => { active = false; clearTimeout(timer); window.removeEventListener("focus", refresh) }
   }, [botId, status])
-  async function add() {
-    setBusy(true)
-    setError("")
-    try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
-      const result = await api.addBotToSlack(botId, sessionId)
-      if ("url" in result) {
-        const popup = window.open(result.url, "_blank")
-        if (popup) popup.opener = null
-        else window.location.assign(result.url)
-      }
-      else setStatus({ ...status, ...result, reauthorize: false, migrating: false })
-    } catch (e) { setError(errorMessage(e)) }
-    finally { setBusy(false) }
-  }
   return <div className="bot-general">
     {status?.migrating && <p className="management-muted" role="status">Updating Slack app…</p>}
-    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); query.refresh() }}>Try again</Button></ErrorNotice>}
+    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setUrlError(""); addMutation.reset(); void query.refetch() }}>Try again</Button></ErrorNotice>}
     {!status && !error ? <p className="management-muted loading-hint" role="status">Checking Slack connection…</p>
       : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
         <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
-        {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
+        {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => addMutation.mutate()}>
           <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
         </Button>}</>
         : <><strong>Not connected</strong>
           {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
-            : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
+            : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => addMutation.mutate()}>
               <Slack />{busy ? "Connecting…" : status.reauthorize ? "Reauthorize in Slack" : "Connect Slack"}</Button></div>
               : <p>Only the owner can connect this bot to Slack.</p>}</>)}
   </div>

@@ -3,11 +3,14 @@ import type { Automation, Bot, Session } from "@moyai/shared"
 import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
-import { useStaleQuery } from "./useStaleQuery"
 import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
+
+type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
+const automationsKey = ["automations"] as const
 
 type Trigger = "schedule" | "slack" | "webhook"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
@@ -72,11 +75,10 @@ export function BotSchedules({
   const setSearch = onSearchChange ?? setLocalSearch
   const setFilter = onFilterChange ?? setLocalFilter
   const clearFilters = onClearFilters ?? (() => { setLocalSearch(""); setLocalFilter("all") })
-  const automations = useStaleQuery("automations", api.listAutomations)
+  const queryClient = useQueryClient()
+  const automations = useQuery({ queryKey: automationsKey, queryFn: () => api.listAutomations() })
   const [bots, setBots] = React.useState<Bot[]>([])
-  const [actionError, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
-  const [busy, setBusy] = React.useState<{ id: string; action: "run" | "toggle" }>()
   const [open, setOpen] = React.useState(false)
   const [editing, setEditing] = React.useState<Automation | undefined>()
   const [name, setName] = React.useState("")
@@ -87,11 +89,8 @@ export function BotSchedules({
   const [time, setTime] = React.useState("09:00")
   const [day, setDay] = React.useState("1")
   const [cron, setCron] = React.useState("0 9 * * 1-5")
-  const [saving, setSaving] = React.useState(false)
   const [formError, setFormError] = React.useState("")
   const [removing, setRemoving] = React.useState<Automation>()
-  const [removeBusy, setRemoveBusy] = React.useState(false)
-  const [removeError, setRemoveError] = React.useState("")
   const [history, setHistory] = React.useState<Automation>()
   const [botsError, setBotsError] = React.useState("")
   const errorRef = React.useRef<HTMLDivElement>(null)
@@ -103,23 +102,71 @@ export function BotSchedules({
     return () => clearTimeout(timer)
   }, [notice])
 
-  const load = automations.refresh
+  const load = React.useCallback(
+    () => queryClient.invalidateQueries({ queryKey: automationsKey }), [queryClient])
   const loading = !automations.data
   const items = React.useMemo(
     () => (automations.data?.automations ?? []).filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"),
     [automations.data, scopedBot?.id],
   )
   const setItems = React.useCallback((mutate: (previous: Automation[]) => Automation[]) =>
-    automations.update(previous => ({ ...previous, automations: mutate(previous.automations) })), [automations.update])
+    queryClient.setQueryData<AutomationList>(automationsKey, previous =>
+      previous && { ...previous, automations: mutate(previous.automations) }), [queryClient])
   const timezone = automations.data?.schedulerTimezone ?? ""
   const nextRuns = automations.data?.nextRuns ?? {}
-  const error = actionError || automations.error
+
+  const toggleMutation = useMutation({
+    mutationFn: (item: Automation) => api.updateAutomation(item.id, { enabled: !item.enabled }),
+    onMutate: () => setNotice(""),
+    onSuccess: ({ automation }, item) => {
+      setItems(previous => previous.map(value => value.id === item.id ? automation : value))
+      setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
+      void load()
+    },
+  })
+  const runMutation = useMutation({
+    mutationFn: async (item: Automation) => {
+      const { sessionId } = await api.runAutomation(item.id)
+      if (!sessionId) throw new Error("Task limit reached. Try again when a session finishes.")
+      return sessionId
+    },
+    onMutate: () => setNotice(""),
+    onSuccess: id => onOpenSession(id),
+  })
+  const busy = toggleMutation.isPending ? { id: toggleMutation.variables.id, action: "toggle" as const }
+    : runMutation.isPending ? { id: runMutation.variables.id, action: "run" as const } : undefined
+  const actionError = toggleMutation.error ?? runMutation.error ?? automations.error
+  const error = actionError ? errorMessage(actionError) : ""
+  const saveMutation = useMutation({
+    mutationFn: (body: Partial<Automation>) =>
+      editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
+    onSuccess: result => {
+      setItems(previous => editing ? previous.map(item => item.id === result.automation.id ? result.automation : item) : [result.automation, ...previous])
+      setOpen(false)
+      setNotice(`${result.automation.name} ${editing ? "updated" : "created"}.`)
+      clearFilters()
+      void load()
+    },
+  })
+  const saving = saveMutation.isPending
+  const resetSave = saveMutation.reset
+  const formIssue = formError || (saveMutation.error ? errorMessage(saveMutation.error) : "")
+  const removeMutation = useMutation({
+    mutationFn: (item: Automation) => api.deleteAutomation(item.id),
+    onSuccess: (_result, item) => {
+      setItems(previous => previous.filter(value => value.id !== item.id))
+      setRemoving(undefined)
+    },
+  })
+  const removeBusy = removeMutation.isPending
+  const removeError = removeMutation.error ? errorMessage(removeMutation.error) : ""
   React.useEffect(() => {
     if (!scopedBot) void api.listBots("mine").then(({ bots }) => setBots(bots)).catch(() => setBotsError("Bots could not be loaded. You can still use the default harness."))
   }, [scopedBot?.id])
-  React.useEffect(() => { if (formError) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formError])
+  React.useEffect(() => { if (formIssue) errorRef.current?.scrollIntoView({ block: "nearest" }) }, [formIssue])
 
   const openEditor = React.useCallback((auto?: Automation, preset?: "slack" | "webhook") => {
+    resetSave()
     const schedule = initialSchedule(auto)
     setEditing(auto)
     setName(auto?.name ?? "")
@@ -133,7 +180,7 @@ export function BotSchedules({
     setFormError("")
     setNotice("")
     setOpen(true)
-  }, [])
+  }, [resetSave])
   React.useEffect(() => {
     if (initialTrigger) { openEditor(undefined, initialTrigger); onInitialTriggerConsumed?.() }
   }, [initialTrigger, onInitialTriggerConsumed, openEditor])
@@ -150,65 +197,22 @@ export function BotSchedules({
   const shown = items.filter((item) => (filter === "all" || item.enabled === (filter === "active")) && `${item.name} ${item.prompt}`.toLowerCase().includes(search.toLowerCase().trim()))
   const activeCount = items.filter((item) => item.enabled).length
 
-  async function save(event: React.FormEvent) {
+  function save(event: React.FormEvent) {
     event.preventDefault()
     if (saving) return
     if (!name.trim() || !prompt.trim()) { setFormError("Add a name and instructions for this automation."); return }
     if (trigger === "schedule" && (frequency !== "custom" && !/^\d{2}:\d{2}$/.test(time) || frequency === "custom" && !cron.trim())) {
       setFormError("Choose a time or enter a custom cron expression."); return
     }
-    setSaving(true)
     setFormError("")
-    const body = {
+    saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), botId: scopedBot?.id ?? (botId || null),
-      triggerType: trigger === "schedule" ? "cron" as const : "webhook" as const,
+      triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
       webhookProvider: trigger === "schedule" ? null : trigger,
       enabled: editing?.enabled ?? true,
-    }
-    try {
-      const result = editing ? await api.updateAutomation(editing.id, body) : await api.createAutomation(body)
-      setItems((previous) => editing ? previous.map((item) => item.id === result.automation.id ? result.automation : item) : [result.automation, ...previous])
-      setOpen(false)
-      setNotice(`${result.automation.name} ${editing ? "updated" : "created"}.`)
-      clearFilters()
-      void load()
-    } catch (cause) { setFormError(errorMessage(cause)) }
-    finally { setSaving(false) }
-  }
-  async function toggle(item: Automation) {
-    setBusy({ id: item.id, action: "toggle" })
-    setError("")
-    setNotice("")
-    try {
-      const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
-      setItems((previous) => previous.map((value) => value.id === item.id ? automation : value))
-      setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
-      void load()
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(undefined) }
-  }
-  async function remove() {
-    if (!removing || removeBusy) return
-    setRemoveBusy(true); setRemoveError("")
-    try {
-      await api.deleteAutomation(removing.id)
-      setItems(items => items.filter(item => item.id !== removing.id))
-      setRemoving(undefined)
-    } catch (cause) { setRemoveError(errorMessage(cause)) }
-    finally { setRemoveBusy(false) }
-  }
-  async function run(item: Automation) {
-    setBusy({ id: item.id, action: "run" })
-    setError("")
-    setNotice("")
-    try {
-      const result = await api.runAutomation(item.id)
-      if (result.sessionId) onOpenSession(result.sessionId)
-      else setError("Task limit reached. Try again when a session finishes.")
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(undefined) }
+    })
   }
 
   const botOptions = bots.filter(bot => bot.enabled || bot.id === botId).map(bot => ({
@@ -222,7 +226,7 @@ export function BotSchedules({
     <div className="panel-content">
       {scopedBot ? <div className="bot-work-heading"><h2>Schedules</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New schedule</Button></div>
         : <PanelHeader title="Automations"><Button onClick={() => openEditor()}><Plus />New automation</Button></PanelHeader>}
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { toggleMutation.reset(); runMutation.reset(); void load() }}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
         <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
@@ -259,17 +263,17 @@ export function BotSchedules({
               </details>
             </div>
             <div className="management-actions">
-              <Button variant="ghost" size="sm" disabled={Boolean(busy) || scopedBot?.enabled === false} onClick={() => void run(item)}>
+              <Button variant="ghost" size="sm" disabled={Boolean(busy) || scopedBot?.enabled === false} onClick={() => runMutation.mutate(item)}>
                 {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
               </Button>
               <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
-                aria-label={`${toggleLabel} ${item.name}`} onClick={() => void toggle(item)}>
+                aria-label={`${toggleLabel} ${item.name}`} onClick={() => toggleMutation.mutate(item)}>
                 {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
               </Button>
               <Button size="icon" variant="ghost" title="Edit automation" aria-label={`Edit ${item.name}`}
                 onClick={() => openEditor(item)}><Pencil /></Button>
               {scopedBot && <><Button variant="ghost" size="sm" onClick={() => setHistory(item)}>View runs</Button>
-                <Button variant="ghost" size="sm" onClick={() => { setRemoveError(""); setRemoving(item) }}>Remove</Button></>}
+                <Button variant="ghost" size="sm" onClick={() => { removeMutation.reset(); setRemoving(item) }}>Remove</Button></>}
             </div>
           </article>
         })}</div>}
@@ -333,7 +337,7 @@ export function BotSchedules({
             options={[{ value: "", label: "Default harness" }, ...botOptions]} />
         </Field>}
         {botsError && <small role="status">{botsError}</small>}
-        {formError && <div ref={errorRef}><ErrorNotice>{formError}</ErrorNotice></div>}
+        {formIssue && <div ref={errorRef}><ErrorNotice>{formIssue}</ErrorNotice></div>}
         {editing && !editing.enabled && <small>Saving keeps this automation paused.</small>}
       </form>
     </ManagementDialog>
@@ -345,7 +349,7 @@ export function BotSchedules({
     </ManagementDialog>}
     {removing && <ManagementDialog open title="Remove schedule?" onOpenChange={open => { if (!open && !removeBusy) setRemoving(undefined) }}
       footer={<><Button variant="ghost" disabled={removeBusy} onClick={() => setRemoving(undefined)}>Cancel</Button>
-        <Button variant="destructive" disabled={removeBusy} onClick={() => void remove()}>{removeBusy ? "Removing…" : "Remove schedule"}</Button></>}>
+        <Button variant="destructive" disabled={removeBusy} onClick={() => removing && removeMutation.mutate(removing)}>{removeBusy ? "Removing…" : "Remove schedule"}</Button></>}>
       <p>Existing runs will stay in your session history.</p>{removeError && <ErrorNotice>{removeError}</ErrorNotice>}
     </ManagementDialog>}
   </div>

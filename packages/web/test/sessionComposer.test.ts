@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { createServer } from "vite"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
@@ -47,8 +48,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
+  const mount = (element: React.ReactElement) => act(() => root.render(
+    React.createElement(QueryClientProvider, { client: queryClient }, element)))
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
-    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(
+    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => mount(
     React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
       key: session?.id,
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
@@ -61,10 +65,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onDecideApproval: async () => {},
       ...overrides,
     })),
-  ))
+  )
   const form = () => container.querySelector("form.composer")!
-  const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
+  const renderCatalog = () => mount(React.createElement(MemoryRouter, null,
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop })))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,

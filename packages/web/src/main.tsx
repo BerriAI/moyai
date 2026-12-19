@@ -1,6 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
 import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
@@ -1076,10 +1077,18 @@ const slackReturn = readSlackReturn(slackFragment)
 // The private token must not stay in the address bar.
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
+// Retries and focus refetches stay off: the app surfaces errors inline with
+// explicit retry buttons, and some views poll or refetch on focus themselves.
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+})
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
-    <BrowserRouter>
-      <Root initialSlack={slackReturn} />
-    </BrowserRouter>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <Root initialSlack={slackReturn} />
+      </BrowserRouter>
+    </QueryClientProvider>
   </ErrorBoundary>,
 )
