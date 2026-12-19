@@ -7,6 +7,8 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 const localSecret = randomBytes(32)
 
+type InternalMcpGrant = CredentialGrant & { repositories?: string[] }
+
 type InternalMcpKind = "delegation" | "session-lookup" | "orchestration"
 
 function internalMcpBox(config: AppConfig) {
@@ -14,7 +16,7 @@ function internalMcpBox(config: AppConfig) {
   return new SecretBox(typeof secret === "string" ? secret : secret.toString("base64url"), "moyai-internal-mcp-v1")
 }
 
-export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<CredentialGrant, "expires">) {
+export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<InternalMcpGrant, "expires">) {
   const token = internalMcpBox(config).seal(kind, { ...binding, expires: Date.now() + RUN_CREDENTIAL_TTL_MS })
   const url = new URL(`/api/internal/${kind}/${encodeURIComponent(binding.runId)}`, config.internalUrl).toString()
   return { url, token }
@@ -22,7 +24,7 @@ export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, bind
 
 export function internalMcpGrant(config: AppConfig, kind: InternalMcpKind, runId: string, authorization?: string) {
   if (!authorization?.startsWith("Bearer ")) return
-  const grant = internalMcpBox(config).open<CredentialGrant>(kind, authorization.slice(7))
+  const grant = internalMcpBox(config).open<InternalMcpGrant>(kind, authorization.slice(7))
   if (grant?.runId === runId && grant.userId) return grant
 }
 

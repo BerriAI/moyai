@@ -7,6 +7,7 @@ import type { Store } from "../db/store.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
+import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, type CredentialGrant } from "./grants.js"
 
 function parseRepository(repository: string) {
@@ -75,19 +76,25 @@ export class GitHubCredentials {
     const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("github-api", token)
     if (!grant?.userId || !grant.repositories?.length || !await activeCredentialGrant(this.store, grant)) return
     if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
-    let normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`
-    if (normalized.startsWith("/api/v3/")) normalized = normalized.slice("/api/v3".length)
-    else if (normalized === "/api/v3") normalized = "/"
-    else if (normalized === "/api/graphql" || normalized.startsWith("/api/graphql?")) normalized = normalized.slice("/api".length)
-    const [pathname] = normalized.split(/[?#]/)
-    if (!pathname || pathname.includes("..") || pathname.includes("//") || pathname.includes("\\")) return
-    const repoMatch = /^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(pathname)
-    let repository: string | undefined
-    if (repoMatch) {
-      const candidate = `${decodeURIComponent(repoMatch[1]!)}/${decodeURIComponent(repoMatch[2]!)}`
-      const parsed = parseRepository(candidate)
+    // Accept the two GitHub Enterprise prefixes emitted by gh. Only forward a
+    // repository REST path or a validated, single-repository GraphQL read.
+    let normalized = apiPath.replace(/^\/api\/v3\//, "/")
+    let repository: string
+    let body: string | Uint8Array | undefined
+    if (normalized === "/graphql" || normalized === "/api/graphql") {
+      if (init.method !== "POST") return
+      const query = relayGraphql(init.body, grant.repositories)
+      if (!query) return
+      normalized = "/graphql"
+      repository = query.repository
+      body = query.body
+    } else {
+      const pathname = normalized.split("?")[0]!
+      const match = /^\/repos\/([\w-]+\/[\w.-]+)(?:\/|$)/.exec(pathname)
+      const parsed = match && parseRepository(match[1]!)
       if (!parsed || !grant.repositories.includes(parsed.key)) return
-      repository = candidate
+      repository = match[1]!
+      body = init.body ? new Uint8Array(init.body) : undefined
     }
     const safeHeaders: Record<string, string> = {}
     for (const [key, value] of Object.entries(init.headers ?? {})) {
@@ -96,11 +103,12 @@ export class GitHubCredentials {
         safeHeaders[lower] = value
       }
     }
+    if (normalized === "/graphql") safeHeaders["content-type"] = "application/json"
     const response = await this.github.apiRequest(grant.userId, normalized, {
       repository,
       method: init.method,
       headers: safeHeaders,
-      body: init.body ? new Uint8Array(init.body) : undefined,
+      body,
       signal: init.signal,
     })
     if (!await activeCredentialGrant(this.store, grant)) {

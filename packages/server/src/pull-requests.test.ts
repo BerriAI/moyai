@@ -46,7 +46,7 @@ it("falls back to the GitHub App for Git writes when unlinked and never grants w
   const { github, actorToken } = await setup()
   assert.equal(await github.gitWriteAccess(user.id, input.repository, "main"), undefined)
   assert.equal(await github.gitWriteAccess(user.id, input.repository, input.branch), actorToken)
-  const { github: unlinked, scoped } = await setup(200, "", { appFallback: true })
+  const { github: unlinked, scoped } = await setup(200, "", { appFallback: true, gitWrite: true })
   assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, "main"), undefined)
   assert.equal(await unlinked.gitWriteAccess("another-user", input.repository, input.branch), scoped)
 })
@@ -107,6 +107,14 @@ it("reads the current stacked base and head commit from GitHub with a read-only 
     openPullRequest: { url: "https://github.com/Example/project/pull/19", baseBranch: stackedBase, commit: input.commit },
   })
   assert.deepEqual(calls, ["installation", "grant", "repository", "existing"])
+})
+
+it("reads PR status without requesting Contents on a PR-only installation", async () => {
+  const { github, calls } = await setup(200, "", { appFallback: true, openPR: true, readOnly: true, withoutContents: true })
+  const status = await github.sessionPullRequestStatus("another-user", input.repository, input.branch)
+  assert.equal(status.openPullRequest?.commit, input.commit)
+  await assert.rejects(github.gitReadAccess("another-user", input.repository), { statusCode: 403 })
+  assert.equal(calls.filter(call => call === "grant").length, 1)
 })
 
 it("reports permission and validation failures without exposing GitHub response bodies", async () => {
@@ -170,7 +178,7 @@ it("accepts the active environment App installation even with an older stored Ap
 })
 
 async function setup(status = 200, validation = "", {
-  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false,
+  storedApp = false, installationAppId = installation.app_id, appFallback = false, base = "main", baseStatus = 200, openPR = false, readOnly = false, draft = false, gitRead = false, gitWrite = false, withoutContents = false,
 } = {}) {
   const token = randomBytes(32).toString("base64url")
   const scoped = randomBytes(32).toString("base64url")
@@ -207,11 +215,11 @@ async function setup(status = 200, validation = "", {
         }) : Response.json({}, { status })
       case "/repos/Example/project/installation":
         calls.push("installation")
-        return Response.json({ ...installation, app_id: installationAppId })
+        return Response.json({ ...installation, app_id: installationAppId, ...(withoutContents ? { permissions: { pull_requests: "read" } } : {}) })
       case "/app/installations/17/access_tokens":
         calls.push("grant")
         assert.deepEqual(JSON.parse(String(init?.body)),
-          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : readOnly ? { contents: "read", pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
+          { repositories: ["project"], permissions: gitRead ? { contents: "read" } : gitWrite ? { contents: "write" } : readOnly ? { pull_requests: "read" } : { contents: "write", pull_requests: "write" } })
         return Response.json({ token: scoped, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
       case `/repos/Example/project/branches/${encodeURIComponent(base)}`:
         calls.push("base")

@@ -56,9 +56,14 @@ async function fetchChecksSnapshot(github: GitHubAccess, userId: string, reposit
     github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository }),
     github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, { repository }),
   ])
-  const runs = runsRes.ok ? await runsRes.json() as { check_runs?: Array<Record<string, unknown>> } : { check_runs: [] }
-  const status = statusRes.ok ? await statusRes.json() as { state?: string; statuses?: Array<Record<string, unknown>> } : { state: "unknown", statuses: [] }
-  const checkRuns = (runs.check_runs ?? []).map(r => ({
+  const [runs, status] = await Promise.all([
+    readApiJson<{ check_runs: Array<Record<string, unknown>> }>(runsRes),
+    readApiJson<{ state: string; statuses: Array<Record<string, unknown>> }>(statusRes),
+  ])
+  if (!Array.isArray(runs?.check_runs) || !Array.isArray(status?.statuses) || !status.state) {
+    throw new GitHubAccessError("GitHub returned incomplete check runs or commit statuses.")
+  }
+  const checkRuns = runs.check_runs.map(r => ({
     id: r.id,
     name: r.name,
     status: r.status,
@@ -67,7 +72,7 @@ async function fetchChecksSnapshot(github: GitHubAccess, userId: string, reposit
     startedAt: r.started_at,
     completedAt: r.completed_at,
   }))
-  const commitStatuses = (status.statuses ?? []).map(s => ({
+  const commitStatuses = status.statuses.map(s => ({
     context: s.context,
     state: s.state,
     description: s.description,
@@ -76,7 +81,7 @@ async function fetchChecksSnapshot(github: GitHubAccess, userId: string, reposit
   const pending = checkRuns.some(c => c.status !== "completed") || commitStatuses.some(s => s.state === "pending")
   const failed = checkRuns.some(c => ["failure", "timed_out", "cancelled", "action_required", "startup_failure"].includes(String(c.conclusion ?? "")))
     || commitStatuses.some(s => s.state === "failure" || s.state === "error")
-  return { ref, combinedStatus: status.state ?? "unknown", pending, failed, checkRuns, commitStatuses }
+  return { ref, combinedStatus: status.state, pending, failed, checkRuns, commitStatuses }
 }
 
 async function pollChecks(
@@ -100,9 +105,65 @@ async function pollChecks(
   }
 }
 
-export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string): void {
+type ReviewThreadPage = {
+  nodes: Array<{ id: string }>
+  pageInfo: { hasNextPage: boolean; endCursor: string | null }
+}
+
+async function reviewThreadPage(
+  github: GitHubAccess, userId: string, repository: string, prNumber: number, after?: string, includeComments = true,
+) {
+  const data = await github.graphql<{
+    repository?: { pullRequest?: { reviewThreads?: ReviewThreadPage } }
+  }>(userId, `query($owner:String!,$name:String!,$number:Int!,$after:String,$includeComments:Boolean!){
+    repository(owner:$owner,name:$name){
+      pullRequest(number:$number){
+        reviewThreads(first:50,after:$after){
+          pageInfo{ hasNextPage endCursor }
+          nodes{
+            id isResolved isOutdated path line
+            comments(first:10) @include(if:$includeComments){
+              pageInfo{ hasNextPage }
+              nodes{ id databaseId body author{login} createdAt }
+            }
+          }
+        }
+      }
+    }
+  }`, { ...splitRepo(repository), number: prNumber, after, includeComments }, repository)
+  const page = data.repository?.pullRequest?.reviewThreads
+  if (!Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean" ||
+      (page.pageInfo.hasNextPage && !page.pageInfo.endCursor)) {
+    throw new GitHubAccessError("GitHub returned an incomplete review thread page.")
+  }
+  return page
+}
+
+// The mutation only takes a global node ID. Verify it under the granted PR before writing anything.
+async function requireReviewThread(
+  github: GitHubAccess, userId: string, repository: string, prNumber: number, threadId: string,
+) {
+  const seen = new Set<string>()
+  let after: string | undefined
+  for (;;) {
+    const page = await reviewThreadPage(github, userId, repository, prNumber, after, false)
+    if (page.nodes.some(thread => thread.id === threadId)) return
+    const { hasNextPage, endCursor } = page.pageInfo
+    if (!hasNextPage || !endCursor || seen.has(endCursor)) break
+    seen.add(endCursor)
+    after = endCursor
+  }
+  throw new GitHubAccessError("Review thread does not belong to this pull request.", 403)
+}
+
+export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
+  const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const wrap = <T>(fn: (input: T) => Promise<unknown>) => async (input: T) => {
     try {
+      if (input && typeof input === "object" && "repository" in input &&
+          (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
+        throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+      }
       return ok(await fn(input))
     } catch (error) {
       return fail(error)
@@ -120,9 +181,8 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   }, wrap(async ({ query, limit }) => {
     const catalog = await github.repositoryCatalog(userId)
     const needle = query?.trim().toLowerCase()
-    const filtered = needle
-      ? catalog.repositories.filter(r => r.fullName.toLowerCase().includes(needle) || r.description.toLowerCase().includes(needle))
-      : catalog.repositories
+    const filtered = catalog.repositories.filter(r => allowed.has(r.fullName.toLowerCase()) &&
+      (!needle || r.fullName.toLowerCase().includes(needle) || r.description.toLowerCase().includes(needle)))
     return {
       organization: catalog.organization,
       total: filtered.length,
@@ -234,37 +294,24 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   }))
 
   server.registerTool("github_view_pr", {
-    description: "Inspect a pull request: metadata, mergeability, reviews, comments, unresolved review threads (with GraphQL thread IDs), and CI checks.",
+    description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
       prNumber: z.number().int().positive(),
       includeChecks: z.boolean().optional().default(true),
       includeThreads: z.boolean().optional().default(true),
+      threadsAfter: z.string().min(1).optional(),
     },
-  }, wrap(async ({ repository, prNumber, includeChecks, includeThreads }) => {
+  }, wrap(async ({ repository, prNumber, includeChecks, includeThreads, threadsAfter }) => {
     const base = repoPath(repository)
     const prRes = await github.apiRequest(userId, `${base}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<Record<string, unknown>>(prRes)
     const headSha = (pr.head as { sha?: string })?.sha ?? ""
-    const [commentsRes, reviewsRes, checks, threads] = await Promise.all([
+    const [commentsRes, reviewsRes, checks, threadPage] = await Promise.all([
       github.apiRequest(userId, `${base}/issues/${prNumber}/comments?per_page=50`, { repository }),
       github.apiRequest(userId, `${base}/pulls/${prNumber}/reviews?per_page=50`, { repository }),
-      includeChecks && headSha ? fetchChecksSnapshot(github, userId, repository, headSha).catch(() => null) : Promise.resolve(null),
-      includeThreads ? github.graphql<{
-        repository?: { pullRequest?: { id?: string; reviewThreads?: { nodes?: Array<Record<string, unknown>> } } }
-      }>(userId, `query($owner:String!,$name:String!,$number:Int!){
-        repository(owner:$owner,name:$name){
-          pullRequest(number:$number){
-            id
-            reviewThreads(first:50){
-              nodes{
-                id isResolved isOutdated path line
-                comments(first:10){ nodes{ id databaseId body author{login} createdAt } }
-              }
-            }
-          }
-        }
-      }`, { ...splitRepo(repository), number: prNumber }, repository).catch(() => null) : Promise.resolve(null),
+      includeChecks && headSha ? fetchChecksSnapshot(github, userId, repository, headSha) : null,
+      includeThreads ? reviewThreadPage(github, userId, repository, prNumber, threadsAfter) : null,
     ])
     const comments = commentsRes.ok ? await commentsRes.json() as Array<Record<string, unknown>> : []
     const reviews = reviewsRes.ok ? await reviewsRes.json() as Array<Record<string, unknown>> : []
@@ -290,7 +337,8 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       htmlUrl: pr.html_url,
       comments: comments.map(c => ({ id: c.id, author: (c.user as { login?: string } | null)?.login, body: c.body, createdAt: c.created_at })),
       reviews: reviews.map(r => ({ id: r.id, author: (r.user as { login?: string } | null)?.login, state: r.state, body: r.body, submittedAt: r.submitted_at })),
-      reviewThreads: threads?.repository?.pullRequest?.reviewThreads?.nodes ?? [],
+      reviewThreads: threadPage?.nodes ?? [],
+      reviewThreadsPageInfo: threadPage?.pageInfo ?? null,
       checks,
     }
   }))
@@ -347,8 +395,13 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       `mutation($id:ID!){ markPullRequestReadyForReview(input:{pullRequestId:$id}){ pullRequest{ number isDraft url } } }`,
       { id: pr.node_id },
       repository,
+      true,
     )
-    return data.markPullRequestReadyForReview?.pullRequest ?? { number: prNumber, isDraft: false }
+    const updated = data.markPullRequestReadyForReview?.pullRequest
+    if (updated?.number !== prNumber || updated.isDraft !== false) {
+      throw new GitHubAccessError("GitHub did not confirm the pull request is ready for review.")
+    }
+    return updated
   }))
 
   server.registerTool("github_convert_pr_to_draft", {
@@ -362,8 +415,13 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       `mutation($id:ID!){ convertPullRequestToDraft(input:{pullRequestId:$id}){ pullRequest{ number isDraft url } } }`,
       { id: pr.node_id },
       repository,
+      true,
     )
-    return data.convertPullRequestToDraft?.pullRequest ?? { number: prNumber, isDraft: true }
+    const updated = data.convertPullRequestToDraft?.pullRequest
+    if (updated?.number !== prNumber || updated.isDraft !== true) {
+      throw new GitHubAccessError("GitHub did not confirm the pull request is a draft.")
+    }
+    return updated
   }))
 
   server.registerTool("github_close_pr", {
@@ -412,8 +470,13 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         }`,
         { id: pr.node_id, method: mergeMethod.toUpperCase() },
         repository,
+        true,
       )
-      return data.enablePullRequestAutoMerge?.pullRequest ?? { number: prNumber, autoMerge: true }
+      const updated = data.enablePullRequestAutoMerge?.pullRequest
+      if (updated?.number !== prNumber || !updated.autoMergeRequest) {
+        throw new GitHubAccessError("GitHub did not confirm auto-merge was enabled.")
+      }
+      return updated
     }
     const res = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}/merge`, {
       repository,
@@ -529,6 +592,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   }, wrap(async ({ repository, prNumber, body, inReplyTo, path, line, startLine, side, commitId, resolveThreadId }) => {
     const base = repoPath(repository)
     const out: Record<string, unknown> = {}
+    if (resolveThreadId) await requireReviewThread(github, userId, repository, prNumber, resolveThreadId)
     if (body) {
       if (inReplyTo) {
         const res = await github.apiRequest(userId, `${base}/pulls/${prNumber}/comments/${inReplyTo}/replies`, {
@@ -571,8 +635,13 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
         `mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ id isResolved } } }`,
         { id: resolveThreadId },
         repository,
+        true,
       )
-      out.resolvedThread = data.resolveReviewThread?.thread ?? { id: resolveThreadId, isResolved: true }
+      const thread = data.resolveReviewThread?.thread
+      if (thread?.id !== resolveThreadId || thread.isResolved !== true) {
+        throw new GitHubAccessError("GitHub did not confirm the thread was resolved.")
+      }
+      out.resolvedThread = thread
     }
     return out
   }))

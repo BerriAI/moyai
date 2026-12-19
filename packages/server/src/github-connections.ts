@@ -42,6 +42,7 @@ export function githubDeploymentSecret(config: AppConfig, store: Store): string 
 }
 const linkKey = (userId: string) => `workspace:github:link:${userId}`
 const loginKey = (login: string) => `workspace:github:login:${login.toLowerCase()}`
+const loginIndexVersion = "workspace:github:login-index:v1"
 const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
 const callbackPath = "/api/github/oauth/callback"
@@ -59,6 +60,7 @@ export class GitHubAccessError extends Error {
 export class GitHubConnections {
   private readonly secret: string
   private readonly box: SecretBox
+  private loginIndexReady?: Promise<void>
 
   constructor(
     private readonly config: AppConfig,
@@ -253,15 +255,9 @@ export class GitHubConnections {
       return true
     }
     const profile = await this.request(`${api}/user`, OAuthUserSchema, { headers: { authorization: `Bearer ${response.access_token}` } })
-    const key = linkKey(user.id)
-    const previous = this.decode<Link>(key, await this.store.getGatewayGrant(key))
-    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom({
+    await this.saveLink(user.id, this.linkFrom({
       clientId: client.id, login: profile.login, linkId: randomUUID(),
-    }, response)))
-    if (previous && previous.login.toLowerCase() !== profile.login.toLowerCase()) {
-      await this.removeLoginIndex(previous.login, user.id)
-    }
-    await this.addLoginIndex(profile.login, user.id)
+    }, response))
     return false
   }
 
@@ -307,33 +303,55 @@ export class GitHubConnections {
   }
 
   async disconnect(userId: string): Promise<void> {
-    const key = linkKey(userId)
-    const previous = this.decode<Link>(key, await this.store.getGatewayGrant(key))
-    await this.store.updateGatewayGrant(key, async () => null)
-    if (previous) await this.removeLoginIndex(previous.login, userId)
+    await this.saveLink(userId, null)
   }
 
-  private async addLoginIndex(login: string, userId: string): Promise<void> {
-    const key = loginKey(login)
-    await this.store.updateGatewayGrant(key, async raw => {
-      const existing = this.decode<{ userIds: string[] }>(key, raw)?.userIds ?? []
-      if (existing.includes(userId)) return raw
-      return this.box.seal(key, { userIds: [...existing, userId] })
+  // Older deployments only stored links by user ID. The grant lock serializes
+  // the first scan across replicas and commits its marker with the index.
+  private ensureLoginIndex(): Promise<void> {
+    return this.loginIndexReady ??= this.store.updateGatewayGrant(loginIndexVersion, async (raw, store) => {
+      if (this.box.open(loginIndexVersion, raw)) return raw
+      const prefix = linkKey("")
+      for (const { key, encrypted } of await store.listGatewayGrants(prefix)) {
+        const link = this.box.open<Link>(key, encrypted)
+        if (link?.login) await this.updateLoginIndex(store, link.login, key.slice(prefix.length), true)
+      }
+      return this.box.seal(loginIndexVersion, { ready: true })
+    }).catch(error => {
+      this.loginIndexReady = undefined
+      throw error
     })
   }
 
-  private async removeLoginIndex(login: string, userId: string): Promise<void> {
+  private async saveLink(userId: string, next: Link | null): Promise<void> {
+    this.requireSecret()
+    await this.ensureLoginIndex()
+    const key = linkKey(userId)
+    await this.store.updateGatewayGrant(key, async (raw, store) => {
+      const previous = this.box.open<Link>(key, raw)?.login.toLowerCase()
+      const current = next?.login.toLowerCase()
+      // Lock both logins in the same order even when two users swap accounts.
+      for (const login of [...new Set([previous, current])].sort()) {
+        if (login) await this.updateLoginIndex(store, login, userId, login === current)
+      }
+      return next && this.box.seal(key, next)
+    })
+  }
+
+  private async updateLoginIndex(store: Store, login: string, userId: string, add: boolean): Promise<void> {
     const key = loginKey(login)
-    await this.store.updateGatewayGrant(key, async raw => {
+    await store.updateGatewayGrant(key, async raw => {
       const existing = this.decode<{ userIds: string[] }>(key, raw)?.userIds ?? []
-      const next = existing.filter(id => id !== userId)
+      if (existing.includes(userId) === add) return raw
+      const next = add ? [...existing, userId] : existing.filter(id => id !== userId)
       return next.length ? this.box.seal(key, { userIds: next }) : null
     })
   }
 
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
     const normalized = login.trim().toLowerCase()
-    if (!normalized) return false
+    if (!normalized || !this.secret) return false
+    await this.ensureLoginIndex()
     const key = loginKey(normalized)
     let indexed: { userIds: string[] } | null
     try {

@@ -602,7 +602,7 @@ describe("organization GitHub App access", () => {
     }
   })
 
-  it("denies installation review comments and finds matching comments from the configured actor", async () => {
+  it("posts installation review comments and finds matching comments from the configured actor", async () => {
     const bodies: string[] = []
     const github = new GitHubAccess(config, async (input, init) => {
       const url = new URL(String(input))

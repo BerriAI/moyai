@@ -7,6 +7,8 @@ import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { isActiveDirectoryUser } from "../auth/accounts.js"
+import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -33,11 +35,13 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     const { run, session: parent } = live
     if (!parent || !run.initiatorUserId) return reply.code(403).send()
 
+    if (usesDirectory(config) && !await isActiveDirectoryUser(store, run.initiatorUserId)) return reply.code(403).send()
+
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the current requester's linked GitHub account without returning credentials to the session.",
+      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
       inputSchema: {
         path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
         repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
@@ -54,7 +58,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
-        const result = await sessions.openPullRequestFromRun(run, parsed)
+        const result = await sessions.openPullRequestFromRun(run, parsed, grant.repositories ?? [])
         if ("code" in result) return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
           content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
         return { content: [{ type: "text", text: result.url }] }
@@ -73,7 +77,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }))
 
-    if (github) registerGitHubTools(server, github, run.initiatorUserId)
+    if (github && grant.repositories?.length) registerGitHubTools(server, github, run.initiatorUserId, grant.repositories)
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {

@@ -1571,8 +1571,8 @@ export class SessionOrchestrator {
    * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
    */
   async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest) {
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, repositories?: string[]): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
+  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, repositories?: string[]) {
     const span = trace.getActiveSpan()
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
@@ -1603,6 +1603,9 @@ export class SessionOrchestrator {
         await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
+    }
+    if (repositories && !repositories.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
     }
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
@@ -1898,7 +1901,7 @@ export class SessionOrchestrator {
     const canRequestHandoff = originalRequester && originalRequester !== userId
     const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
-      ? internalMcpAccess(this.config, "delegation", toolBinding) : undefined
+      ? internalMcpAccess(this.config, "delegation", { ...toolBinding, repositories: repositories.repositories ?? [] }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const fileToken = uploads && uploadToken(this.config, run.id)

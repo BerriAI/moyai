@@ -20,7 +20,9 @@ const { privateKey } = generateKeyPairSync("rsa", {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
-async function createLiveFixture() {
+type GraphqlBody = { query?: string; variables?: Record<string, unknown> }
+
+async function createLiveFixture(respond?: (path: string, body: GraphqlBody) => Response | undefined) {
   const secret = randomBytes(32).toString("base64url")
   const config = {
     ...loadConfig({ MOYAI_SESSION_SECRET: secret }),
@@ -33,6 +35,7 @@ async function createLiveFixture() {
   }
   const store = new MemoryStore()
   const requests: Array<{ method: string; path: string; body?: unknown }> = []
+  const scopes = new Map<string, { repositories?: string[]; permissions?: Record<string, string> }>()
   const installToken = randomBytes(24).toString("base64url")
   const github = new GitHubAccess(config, async (input, init) => {
     const url = new URL(String(input))
@@ -52,7 +55,7 @@ async function createLiveFixture() {
         },
       }])
     }
-    if (url.pathname === "/repos/Example/repo-1/installation" || url.pathname === "/orgs/Example/installation") {
+    if (url.pathname.toLowerCase() === "/repos/example/repo-1/installation" || url.pathname === "/orgs/Example/installation") {
       return json({
         id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
         permissions: {
@@ -62,13 +65,36 @@ async function createLiveFixture() {
       })
     }
     if (url.pathname === "/app/installations/17/access_tokens") {
-      return json({ token: installToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+      const issued = `${installToken}-${scopes.size}`
+      scopes.set(`Bearer ${issued}`, parsedBody ?? {})
+      return json({ token: issued, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+    }
+    if (url.pathname.startsWith("/repos/") || url.pathname === "/graphql") {
+      const scope = scopes.get(new Headers(init?.headers).get("authorization") ?? "")
+      assert.deepEqual(scope?.repositories, ["repo-1"])
+      const permissions = scope?.permissions ?? {}
+      const body = (parsedBody ?? {}) as GraphqlBody
+      const write = url.pathname === "/graphql" ? body.query?.trim().startsWith("mutation") : method !== "GET"
+      if (write) {
+        const permission = url.pathname.includes("/actions/") ? "actions"
+          : url.pathname.includes("/issues") || url.pathname.includes("/labels") ? "issues"
+          : url.pathname.includes("/releases") || url.pathname.endsWith("/merge") ? "contents"
+          : "pull_requests"
+        assert.equal(permissions[permission], "write", `Missing ${permission} write access`)
+      } else {
+        assert.ok(Object.keys(permissions).length > 0 && Object.values(permissions).every(level => level === "read"))
+      }
+      const override = respond?.(url.pathname, body)
+      if (override) return override
     }
     if (url.pathname === "/installation/repositories") {
       return json({
-        total_count: 1,
+        total_count: 2,
         repositories: [{
           id: 1, name: "repo-1", owner: { login: "Example" }, description: "Main repo",
+          default_branch: "main", private: true, archived: false,
+        }, {
+          id: 2, name: "other", owner: { login: "Example" }, description: "Outside this run",
           default_branch: "main", private: true, archived: false,
         }],
       })
@@ -178,8 +204,12 @@ async function createLiveFixture() {
       const q = String((parsedBody as { query?: string })?.query ?? "")
       if (q.includes("markPullRequestReadyForReview")) return json({ data: { markPullRequestReadyForReview: { pullRequest: { number: 10, isDraft: false, url: "https://github.com/Example/repo-1/pull/10" } } } })
       if (q.includes("convertPullRequestToDraft")) return json({ data: { convertPullRequestToDraft: { pullRequest: { number: 10, isDraft: true, url: "https://github.com/Example/repo-1/pull/10" } } } })
-      if (q.includes("resolveReviewThread")) return json({ data: { resolveReviewThread: { thread: { id: "PRRT_1", isResolved: true } } } })
-      return json({ data: { repository: { pullRequest: { id: "PR_kwDO10", reviewThreads: { nodes: [{ id: "PRRT_1", isResolved: false, path: "a.ts", line: 1, comments: { nodes: [] } }] } } } } })
+      if (q.includes("resolveReviewThread")) return json({ data: { resolveReviewThread: { thread: { id: (parsedBody as GraphqlBody).variables?.id, isResolved: true } } } })
+      if (q.includes("enablePullRequestAutoMerge")) return json({ data: { enablePullRequestAutoMerge: { pullRequest: { number: 10, autoMergeRequest: { mergeMethod: "SQUASH" } } } } })
+      return json({ data: { repository: { pullRequest: { reviewThreads: {
+        nodes: [{ id: "PRRT_1", isResolved: false, path: "a.ts", line: 1, comments: { nodes: [] } }],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      } } } } })
     }
     return json({ message: `Unmocked path: ${method} ${url.pathname}` }, 404)
   }, Date.now, store)
@@ -201,12 +231,12 @@ async function createLiveFixture() {
   }))
   const { token: mcpToken } = internalMcpAccess(config, "delegation", {
     runId: run.id, sessionId: session.id, userId: "alice", sandboxId: "sandbox-1",
-    writerEpoch: 1,
+    writerEpoch: 1, repositories: ["Example/repo-1"],
   })
   return { app, broker, store, github, session, run, mcpToken, requests, installToken }
 }
 
-async function callMcpTool(app: ReturnType<typeof Fastify>, runId: string, token: string, name: string, args: Record<string, unknown>) {
+async function callMcpTool(app: ReturnType<typeof Fastify>, runId: string, token: string, name: string, args: Record<string, unknown>, expectedError?: RegExp) {
   const res = await app.inject({
     method: "POST",
     url: `/api/internal/delegation/${runId}`,
@@ -227,6 +257,11 @@ async function callMcpTool(app: ReturnType<typeof Fastify>, runId: string, token
     ? JSON.parse(res.body.split("\n").find((l: string) => l.startsWith("data:"))!.slice(5))
     : res.json()
   assert.ok(!body.error, `JSON-RPC error for ${name}: ${JSON.stringify(body.error)}`)
+  if (expectedError) {
+    assert.equal(body.result?.isError, true, `Expected tool failure for ${name}`)
+    assert.match(body.result.content[0].text, expectedError)
+    return
+  }
   assert.ok(!body.result?.isError, `Tool error for ${name}: ${JSON.stringify(body.result)}`)
   return JSON.parse(body.result.content[0].text)
 }
@@ -252,6 +287,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       assert.equal((await callMcpTool(app, run.id, mcpToken, "github_close_pr", { repository: repo, prNumber: 10 })).state, "closed")
       assert.equal((await callMcpTool(app, run.id, mcpToken, "github_reopen_pr", { repository: repo, prNumber: 10 })).state, "open")
       assert.equal((await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { repository: repo, prNumber: 10, mergeMethod: "squash" })).merged, true)
+      assert.equal((await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { repository: repo, prNumber: 10, autoMerge: true })).autoMergeRequest.mergeMethod, "SQUASH")
 
       assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_add_labels", { repository: repo, number: 10, labels: ["bug"] })).labels, ["bug"])
       assert.deepEqual((await callMcpTool(app, run.id, mcpToken, "github_remove_labels", { repository: repo, number: 10, labels: ["bug"] })).removed, ["bug"])
@@ -286,8 +322,81 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("limits repository listings and MCP writes to the run's GitHub grant", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture()
+    t.after(() => app.close())
+    const catalog = await callMcpTool(app, run.id, mcpToken, "github_list_repos", {})
+    assert.equal(catalog.total, 1)
+    assert.equal(catalog.repositories[0].fullName, "Example/repo-1")
+    const branchChecks = await callMcpTool(app, run.id, mcpToken, "github_commit_checks",
+      { repository: "Example/repo-1", ref: "feature/example" })
+    assert.equal(branchChecks.pending, false)
+    const before = requests.length
+    await callMcpTool(app, run.id, mcpToken, "github_close_pr",
+      { repository: "Example/other", prNumber: 10 }, /outside the run's GitHub grant/)
+    assert.equal(requests.length, before)
+  })
+
+  it("fails polling when either check source is unreadable, even if the other is green", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && !path.includes("/missing/")) return json({ message: "Forbidden" }, 403)
+      if (path.endsWith("/missing/status")) return json({ message: "Missing commit" }, 404)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" }, /403.*Forbidden/)
+    await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository, ref: "missing", wait: "all" }, /404.*Missing commit/)
+    await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 10 }, /403.*Forbidden/)
+  })
+
+  it("requires GraphQL mutation confirmation and rejects errors alongside partial data", async t => {
+    const { app, run, mcpToken } = await createLiveFixture((path, { query }) => {
+      if (path !== "/graphql" || !query?.startsWith("mutation")) return
+      if (query.includes("resolveReviewThread")) {
+        return json({ data: { resolveReviewThread: null }, errors: [{ message: "Resolution denied" }] })
+      }
+      return json({ data: { markPullRequestReadyForReview: null, convertPullRequestToDraft: null, enablePullRequestAutoMerge: null } })
+    })
+    t.after(() => app.close())
+    const pr = { repository: "Example/repo-1", prNumber: 10 }
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { ...pr, resolveThreadId: "PRRT_1" }, /Resolution denied/)
+    await callMcpTool(app, run.id, mcpToken, "github_mark_pr_ready", pr, /did not confirm/)
+    await callMcpTool(app, run.id, mcpToken, "github_convert_pr_to_draft", pr, /did not confirm/)
+    await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { ...pr, autoMerge: true }, /did not confirm/)
+  })
+
+  it("pages past resolved threads and validates the thread against the granted PR before writing", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture((path, { query, variables }) => {
+      if (path !== "/graphql" || !query?.includes("reviewThreads")) return
+      assert.equal(variables?.owner, "Example")
+      assert.equal(variables?.name, "repo-1")
+      assert.equal(variables?.number, 10)
+      assert.match(query, /after:\s*\$after/)
+      assert.match(query, /pageInfo\s*\{\s*hasNextPage\s+endCursor/)
+      const next = variables?.after === "page-1"
+      const nodes = next ? [{ id: "PRRT_51", isResolved: false }]
+        : Array.from({ length: 50 }, (_, i) => ({ id: `PRRT_${i + 1}`, isResolved: true }))
+      const pageInfo = { hasNextPage: !next, endCursor: next ? "page-2" : "page-1" }
+      return json({ data: { repository: { pullRequest: { reviewThreads: { nodes, pageInfo } } } } })
+    })
+    t.after(() => app.close())
+    const pr = { repository: "Example/repo-1", prNumber: 10 }
+    const first = await callMcpTool(app, run.id, mcpToken, "github_view_pr", pr)
+    assert.equal(first.reviewThreads.length, 50)
+    assert.equal(first.reviewThreadsPageInfo.hasNextPage, true)
+    const last = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { ...pr, threadsAfter: first.reviewThreadsPageInfo.endCursor })
+    assert.equal(last.reviewThreadsPageInfo.hasNextPage, false)
+    assert.equal(last.reviewThreads[0].id, "PRRT_51")
+    const resolved = await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { ...pr, resolveThreadId: last.reviewThreads[0].id })
+    assert.equal(resolved.resolvedThread.id, "PRRT_51")
+    const before = requests.length
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr",
+      { ...pr, body: "Example", resolveThreadId: "PRRT_other" }, /does not belong/)
+    assert.ok(!requests.slice(before).some(r => r.path.endsWith("/comments") || (r.body as GraphqlBody)?.query?.startsWith("mutation")))
+  })
+
   it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
-    const { app, broker, store, session, run, installToken } = await createLiveFixture()
+    const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
     try {
       const relay = broker.github.apiRelay(session, run, ["Example/repo-1"])!
       assert.ok(!relay.token.includes(installToken))
@@ -309,6 +418,24 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         payload: JSON.stringify({ query: "{ viewer { login } }" }),
       })
       assert.equal(gqlRes.statusCode, 200)
+
+      const relayRequest = (path: string, payload?: object) => app.inject({
+        method: payload ? "POST" : "GET",
+        url: "/api/internal/github/api/",
+        headers: { authorization: `Bearer ${relay.token}`, "x-moyai-github-path": path },
+        payload,
+      })
+      const query = "query($repo:String!){repository(owner:\"Example\",name:$repo){name}}"
+      assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "repo-1" } })).statusCode, 200)
+      assert.equal((await relayRequest("/repos/Example/repo-1/issues/10/comments", { body: "Done" })).statusCode, 201)
+      const beforeDenied = requests.length
+      for (const path of ["/search/issues", "/orgs/Example/repos", "/user", "/installation/repositories",
+        "/repos/Example/other", "/repos/Example/repo-1/../other", "/repos/Example/repo-1/%2e%2e/other"]) {
+        assert.equal((await relayRequest(path)).statusCode, 403, path)
+      }
+      assert.equal((await relayRequest("/api/graphql", { query, variables: { repo: "other" } })).statusCode, 403)
+      assert.equal((await relayRequest("/repos/Example/repo-1/git/refs", {})).statusCode, 403)
+      assert.equal(requests.length, beforeDenied)
 
       // Unauthorized repo is rejected with 403
       const denied = await app.inject({

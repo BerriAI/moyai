@@ -103,6 +103,10 @@ async function setup(options: {
   const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
 
   const store = new MemoryStore()
+  await store.createUser({
+    id: "user-1", email: "member@example.test", name: "Member", role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
 
   const session: Session = {
     id: "sess-pr-test",
@@ -242,6 +246,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
   registerDelegation(app, config, store, sessions)
   t.after(async () => { await app.close(); runnerServer.close() })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
@@ -255,6 +260,10 @@ it("traces MCP pull request failures before push and on push conflict without ch
     return response.json().result
   }
 
+  const denied = await call({ ...prInput, repository: "Example/other" })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /outside the run's GitHub grant/)
+  assert.equal(githubCalls.length, 0)
   const invalidBranch = await call({ ...prInput, branch: "main" })
   assert.equal(invalidBranch.isError, true)
   assert.match(invalidBranch.content[0].text, /Create a feature branch/)
@@ -272,12 +281,13 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
   assert.deepEqual(spans.map(span => span.status), [
+    { code: SpanStatusCode.ERROR, message: "HTTP 403" },
     { code: SpanStatusCode.ERROR, message: "HTTP 422" },
     { code: SpanStatusCode.ERROR, message: "HTTP 409" },
     { code: SpanStatusCode.OK },
   ])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "push", "publish"])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined])
 })
 
 it("records a filtered exception for an unexpected MCP pull request failure", async t => {
@@ -299,6 +309,7 @@ it("records a filtered exception for an unexpected MCP pull request failure", as
     return getSession(id)
   })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
