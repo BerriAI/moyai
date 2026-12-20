@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, Check, Clock3, Copy, Download, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
@@ -138,17 +138,19 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "user_message") {
             const queuedRunId = event.runId
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
-            return <article key={id} className="message user-message" aria-label="You">
+            const queueSize = followUpRuns?.length ?? 0
+            return <article key={id} className={`message user-message${queuePos >= 0 ? " is-queued" : ""}`} aria-label="You">
               <MessageText text={text} mentions={payload.mentions} />
               {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
-              {queuePos >= 0 && <span className="queue-badge" role="status">
-                Queued · {queuePos + 1} of {followUpRuns?.length}
+              {queuePos >= 0 && <div className="queue-badge">
+                <span role="status"><Clock3 size={12} aria-hidden />Queued{queueSize > 1 && ` · ${queuePos + 1} of ${queueSize}`}</span>
                 {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
+                  type="button"
                   className="send-now-action"
                   onClick={() => onSendNow(activeRunId, queuedRunId)}
-                  aria-label="Send now"
-                >Send now</button>}
-              </span>}
+                  title="Stop the current turn and send this message now"
+                ><ArrowUp size={12} aria-hidden />Send now</button>}
+              </div>}
             </article>
           }
           if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {

@@ -169,11 +169,21 @@
 .approval-diff [data-change="-"] { color: var(--ui-danger); }
 .approval-diff [data-change="+"] { color: var(--ui-success); }
 
+.user-message.is-queued { margin-bottom: 26px; }
+.user-message.is-queued > :not(.queue-badge) { opacity: .62; }
 .queue-badge {
-  position: absolute; inset-inline-end: 8px; inset-block-start: calc(100% + 1px);
-  display: inline-flex; align-items: baseline; gap: 8px;
-  font-size: 13px; line-height: 1; color: var(--ui-muted); white-space: nowrap;
+  position: absolute; inset-inline-end: 0; inset-block-start: calc(100% + 6px);
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; line-height: 1; color: var(--ui-muted); white-space: nowrap;
 }
+.queue-badge > span { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.send-now-action {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 9px 0 7px;
+  border-radius: 999px; background: var(--ui-secondary); color: var(--ui-foreground);
+  font-size: 12px; font-weight: 500; transition: background-color .12s ease;
+}
+.send-now-action:hover { background: var(--ui-selection); }
+.send-now-action:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 45%, transparent); }
 .compaction-elapsed { font-variant-numeric: tabular-nums; }
 
 .chat .composer-wrap { width: calc(100% - 2 * var(--ui-gutter)); padding: 8px 0 24px; }
