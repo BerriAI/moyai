@@ -632,6 +632,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           })
           let response: Response
           let publishFallback: ArtifactPublishFallback | undefined
+          const sendMcp = (headers: Headers, body?: string) => context.with(relayCtx, async () => {
+            const send = access.perUser ? login.connectorRequest.bind(login)
+              : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
+            const revision = access.runRevision
+              ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+            if (revision === null) throw new SignInRequired()
+            return send(access.userId, path, {
+              method: request.method, headers, body,
+              // Give MCP DELETE a bounded chance to finish even after disconnect.
+              signal: closing ? AbortSignal.timeout(4000) : abort.signal,
+            }, revision)
+          })
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -641,18 +653,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // A connector continuation has only the newly authorized server, with the owner's grant.
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
-            const sendMcp = access.perUser ? login.connectorRequest.bind(login)
-              : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, async () => {
-              const revision = access.runRevision
-                ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
-              if (revision === null) throw new SignInRequired()
-              return sendMcp(access.userId, path, {
-                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-                // Give MCP DELETE a bounded chance to finish even after disconnect.
-                signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-              }, revision)
-            })
+            response = await sendMcp(headers, closing ? undefined : JSON.stringify(request.body))
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
@@ -706,11 +707,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 if (firstSessionId && !retryHeaders.has("mcp-session-id")) {
                   retryHeaders.set("mcp-session-id", firstSessionId)
                 }
-                const sendMcp = access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-                const retryResponse = await context.with(relayCtx, () => sendMcp(access.userId, path, {
-                  method: request.method, headers: retryHeaders, body: publishFallback.retryBody,
-                  signal: abort.signal,
-                }, access.revision))
+                const retryResponse = await sendMcp(retryHeaders, publishFallback.retryBody)
                 response = retryResponse
                 relaySpan.setAttribute("http.response.status_code", retryResponse.status)
                 if (!retryResponse.ok) {
@@ -755,6 +752,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               reply.header("mcp-session-id", sameSession ? mcpSession : login.seal(purpose, { id }))
             }
           }
+          if (response.body && access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
+            (rpc.params?.name === "litellm_publish_artifact" || rpc.params?.name === "litellm_publish_files")) {
+            const publishResponse = bufferedBody || passthroughStream
+              ? new Response(bufferedBody ? Uint8Array.from(bufferedBody) : Readable.toWeb(passthroughStream!),
+                { headers: response.headers })
+              : response
+            const message = await publishedArtifact(publishResponse, rpc.id, login.publicUrl, async artifactId => {
+              await store.appendEvent(session.id, run.id, "gateway_artifact", { artifactId })
+            })
+            endSpan()
+            return reply.send(message)
+          }
           if (bufferedBody) {
             const contentType = response.headers.get("content-type") || "application/json"
             const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
@@ -769,14 +778,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply.send()
-          }
-          if (access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
-            (rpc.params?.name === "litellm_publish_artifact" || rpc.params?.name === "litellm_publish_files")) {
-            const message = await publishedArtifact(response, rpc.id, login.publicUrl, async artifactId => {
-              await store.appendEvent(session.id, run.id, "gateway_artifact", { artifactId })
-            })
-            endSpan()
-            return reply.send(message)
           }
           if (manual && rpc?.method === "tools/list") {
             const message = await selectedToolList(response, manual, rpc.id)
