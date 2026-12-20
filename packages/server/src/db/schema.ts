@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -27,6 +27,7 @@ export const sessionsTable = pgTable("sessions", {
   blueprintId: text("blueprint_id").notNull(),
   modelId: text("model_id").notNull(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
+  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("yolo"),
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
@@ -318,6 +319,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,

@@ -710,7 +710,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const same = decisions.get(approvalId) === body.approved
       return reply.status(same ? 200 : 409).send({ ok: same })
     }
-    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason, body.always)
     if (resolved) decisions.set(approvalId, body.approved)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })

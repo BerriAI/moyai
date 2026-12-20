@@ -56,6 +56,7 @@ interface SessionViewProps {
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
   queuesFollowUps?: boolean
+  yoloAllowed?: boolean
   followUpRuns?: Array<{ id: string }>
   runningRunId?: string
   compactionStartedAt?: string
@@ -78,7 +79,7 @@ interface SessionViewProps {
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
-  onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
@@ -101,6 +102,7 @@ export function SessionView({
   queued = false,
   activeRunId = null,
   queuesFollowUps,
+  yoloAllowed = true,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -461,7 +463,8 @@ export function SessionView({
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
-                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
+                yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
               <div className="backlog-draft-header">

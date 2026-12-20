@@ -120,6 +120,8 @@ export const RunnerTurnRequestSchema = z.object({
   priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
+  // Absent means "yolo", so older control planes get the same default.
+  permissionMode: z.enum(["yolo", "ask"]).optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
@@ -218,6 +220,8 @@ export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 export const RunnerApprovalDecisionSchema = z.object({
   approvalId: z.string(),
   approved: z.boolean(),
+  // Approve this request and every later one in the turn without asking.
+  always: z.boolean().optional(),
   reason: z.string().optional(),
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>

@@ -10,7 +10,7 @@ import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { readHarnessPolicy } from "../harness-policy.js"
+import { readHarnessPolicy, readYoloAllowed } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -29,6 +29,7 @@ export function registerCatalogRoutes(
       harnesses: await orchestrator.listEnabledHarnesses(disabled),
       defaults: await resolveSessionDefaults(store, config, disabled),
       queuesFollowUps: orchestrator.queuesFollowUps,
+      yoloAllowed: await readYoloAllowed(store),
     }
   })
 

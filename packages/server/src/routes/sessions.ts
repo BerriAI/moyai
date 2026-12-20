@@ -6,6 +6,7 @@ import {
   CreateSessionInputSchema,
   GeneratedImageName,
   ManualBoardStageSchema,
+  PermissionModeSchema,
   OpenSessionPullRequest,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
@@ -25,6 +26,7 @@ import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
+import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -138,12 +140,16 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ permissionMode: PermissionModeSchema }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input) {
+    } else if ("pinned" in input || "boardStage" in input || "permissionMode" in input) {
+      if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
+        return reply.code(403).send({ error: new YoloDisabledError().message })
+      }
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
@@ -589,9 +595,10 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const body = (request.body ?? {}) as { approved: boolean; reason?: string }
+    const body = (request.body ?? {}) as { approved: boolean; always?: boolean; reason?: string }
     if (typeof body.approved !== "boolean") return reply.status(400).send({ error: "Expected a boolean approval decision" })
-    const updated = await orchestrator.decideApproval(id, body.approved, user.id, body.reason)
+    if (body.always !== undefined && typeof body.always !== "boolean") return reply.status(400).send({ error: "Expected a boolean always flag" })
+    const updated = await orchestrator.decideApproval(id, body.approved, user.id, body.reason, body.always === true)
     return { approval: updated }
   })
 }

@@ -9,7 +9,10 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
-import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HarnessRoleScope, readHarnessSettings, sameHarnessRole } from "../harness-policy.js"
+import {
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_PERMISSIONS_KEY, HarnessPermissionsInput, HarnessRoleScope,
+  readHarnessSettings, readYoloAllowed, sameHarnessRole,
+} from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
@@ -90,6 +93,15 @@ export function registerSettingsRoutes(
         return reply.code(400).send({ error: "At least one harness must stay enabled. Check the global and team role settings." })
       }
       return saved
+    })
+
+    const permissionsPath = "/api/admin/settings/harness-permissions"
+    routes.get(permissionsPath, async () => ({ allowYolo: await readYoloAllowed(store) }))
+    routes.put(permissionsPath, async request => {
+      const { allowYolo } = HarnessPermissionsInput.parse(request.body)
+      // The default needs no stored row.
+      await store.putSetting(HARNESS_PERMISSIONS_KEY, allowYolo ? null : { allowYolo })
+      return { allowYolo }
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))

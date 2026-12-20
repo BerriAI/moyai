@@ -58,17 +58,18 @@ function ApprovalInput({ input }: { input: Approval["input"] }) {
   </>
 }
 
-export function ApprovalRequest({ approval, onDecide }: {
+export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
   approval: Approval
-  onDecide: (approvalId: string, approved: boolean) => Promise<void>
+  yoloAllowed?: boolean
+  onDecide: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
 }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  async function decide(approved: boolean) {
+  async function decide(approved: boolean, always = false) {
     if (busy) return
     setBusy(true)
     setError("")
-    try { await onDecide(approval.id, approved) }
+    try { await onDecide(approval.id, approved, always) }
     catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
@@ -88,6 +89,8 @@ export function ApprovalRequest({ approval, onDecide }: {
     {error && <ErrorNotice>{error}</ErrorNotice>}
     <div className="management-actions">
       <Button disabled={busy} onClick={() => void decide(true)}>Allow once</Button>
+      {yoloAllowed && <Button disabled={busy} variant="outline" title="Approve this and switch the session to YOLO mode, so it stops asking"
+        onClick={() => void decide(true, true)}>Always allow (YOLO)</Button>}
       <Button disabled={busy} variant="outline" onClick={() => void decide(false)}>Deny</Button>
     </div>
   </section>

@@ -474,7 +474,35 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
+    <HarnessPermissions onChanged={onChanged} />
   </section>
+}
+
+function HarnessPermissions({ onChanged }: { onChanged: () => Promise<void> }) {
+  const { data, setData, error } = useLoad(api.harnessPermissions)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(allowYolo: boolean) {
+    setBusy(true); setSaveError("")
+    try {
+      setData(await api.saveHarnessPermissions(allowYolo))
+      await onChanged()
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <>
+    <PanelHeader title="Governance"
+      description="YOLO mode auto-approves every harness's tool and command requests. Turn it off to make every session ask before tools run, and to hide Always allow." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.allowYolo} disabled={busy}
+          aria-label="Allow YOLO mode" onChange={event => void toggle(event.target.checked)} />
+        {data.allowYolo ? "YOLO mode allowed (default)" : "YOLO mode disabled: sessions ask for approval"}
+      </label>
+    </div>}
+  </>
 }
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {

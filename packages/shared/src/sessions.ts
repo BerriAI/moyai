@@ -43,6 +43,10 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
+// "yolo" auto-approves every harness permission request; "ask" surfaces them for a decision.
+export const PermissionModeSchema = z.enum(["yolo", "ask"])
+export type PermissionMode = z.infer<typeof PermissionModeSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -64,6 +68,8 @@ export const SessionSchema = z.object({
   blueprintId: z.string(),
   modelId: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
+  // Absent means "yolo".
+  permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),

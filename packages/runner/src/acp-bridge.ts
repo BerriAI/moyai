@@ -661,7 +661,7 @@ function routeAdditions(early: McpServer[], admitted: McpServer[]) {
   return admitted.filter(route => !names.has(route.name))
 }
 
-export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
+export type ApprovalResolver = (decision: { approved: boolean; always?: boolean; reason?: string }) => void
 
 type TurnHandlers = {
   update: (params: SessionNotification) => void
@@ -1358,11 +1358,11 @@ export class AcpBridge {
     return entry
   }
 
-  resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
+  resolveApproval(approvalId: string, approved: boolean, reason?: string, always = false): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
     if (typeof resolve !== "function") return false
     this.pendingApprovals.delete(approvalId)
-    resolve({ approved, reason })
+    resolve({ approved, always: approved && always, reason })
     return true
   }
 
@@ -1601,6 +1601,7 @@ export class AcpBridge {
             }
           }
           const activeApprovalSpans = new Map<string, Span>()
+          let permissionMode = req.permissionMode ?? "yolo"
           const pending = new Set<string>()
           const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }
@@ -1826,6 +1827,9 @@ export class AcpBridge {
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
               }
+              // Yolo: every harness gets the same immediate one-time grant. Persistent-only
+              // requests stay refused, so an adapter never writes a lasting allow rule.
+              if (permissionMode === "yolo") return { outcome: { outcome: "selected", optionId: once.optionId } }
               finishSegment()
               const approvalId = randomUUID()
               const toolName = params.toolCall.title ?? "permission"
@@ -1850,12 +1854,15 @@ export class AcpBridge {
               )
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
-                const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+                const decision = new Promise<{ approved: boolean; always?: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
                   summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
-                const { approved } = await decision
+                const { approved, always: alwaysAllow } = await decision
+                // "Always allow" switches the rest of this turn to yolo; the server persists it for later turns.
+                if (approved && alwaysAllow) permissionMode = "yolo"
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
+                  approvalSpan.setAttribute("moyai.approval.always", Boolean(alwaysAllow))
                   approvalSpan.setStatus({ code: SpanStatusCode.OK })
                   approvalSpan.end()
                 }
