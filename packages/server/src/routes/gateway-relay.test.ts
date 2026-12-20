@@ -1012,7 +1012,31 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     assert.equal(otherErrRes.json().result.isError, true)
   })
 
-  it("forwards the private retry reply when it errors or exceeds the inspection buffer", async (t) => {
+  it("keeps the original MCP refusal when the private retry fails at HTTP level", async t => {
+    const refusal = "Team sharing needs an artifact published with a key that belongs to a team"
+    const original = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: refusal }], isError: true } }
+    const calls: unknown[] = []
+    const { app, mcpToken } = await setupMcpRun(t, body => {
+      const visibility = (body.params as { arguments: { visibility: string } }).arguments.visibility
+      calls.push(visibility)
+      return visibility === "private"
+        ? Response.json({ error: "Service unavailable" }, { status: 503 })
+        : Response.json(original)
+    })
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "litellm_publish_artifact", arguments: { visibility: "team" } },
+      },
+    })
+    assert.deepEqual(calls, ["team", "private"])
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(response.json(), original)
+  })
+
+  it("forwards the private retry reply when it returns an MCP error or exceeds the inspection buffer", async (t) => {
     const quotaError = "Artifact quota exceeded for this user"
     const oversizedPayload = JSON.stringify({
       artifact_id: "art-large", url: "https://gw.example.test/a/art-large", visibility: "private", padding: "x".repeat(70 * 1024),
