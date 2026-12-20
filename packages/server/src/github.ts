@@ -519,36 +519,6 @@ export class GitHubAccess {
     }
   }
 
-  async commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void> {
-    const { repoPath, token } = await this.repositoryCredential(userId, repository, "comment")
-    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST",
-      JSON.stringify({ body }))
-    if (!response.ok) throw Object.assign(pullRequestError(response.status), {
-      commentRejected: [400, 401, 403, 404, 422, 429].includes(response.status),
-    })
-  }
-
-  async latestSessionPullRequestTrigger(userId: string, repository: string, prNumber: number, body: string): Promise<number> {
-    const { repoPath, token, link } = await this.repositoryCredential(userId, repository, "pr-read")
-    const appSlug = link ? null : await this.appSlug()
-    const actor = link?.login ?? (appSlug && `${appSlug}[bot]`)
-    if (!actor) throw new GitHubAccessError("GitHub review trigger actor is unavailable.")
-    const schema = z.array(z.object({ id: z.number().int().positive(), body: z.string().nullable(), user: z.object({ login: z.string() }).nullable() }))
-    let latest = 0
-    for (let page = 1; ; page++) {
-      const response = await this.request(`${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`, token)
-      if (!response.ok) throw pullRequestError(response.status)
-      const parsed = schema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid pull request comment list.")
-      for (const comment of parsed.data) {
-        if (comment.body === body && comment.user?.login.toLowerCase() === actor.toLowerCase()) {
-          latest = Math.max(latest, comment.id)
-        }
-      }
-      if (parsed.data.length < 100) return latest
-    }
-  }
-
   async gitWriteAccess(userId: string | undefined, repository: string, branch: string, mode: GitHubWriteMode = "user-or-app") {
     const { link, repoPath, token } = await this.repositoryCredential(userId, repository, "contents", mode)
     const response = await this.request(repoPath, token)
