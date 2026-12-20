@@ -93,6 +93,7 @@ test("startMemoryMonitor warns on upward crossings, with hysteresis, cooldown an
   sample(72)
   sample(92)
   assert.deepEqual(warnings.map(w => w.thresholdPct), [75, 85, 92])
+  sample(72)
   t.mock.timers.tick(1000)
   sample(72)
   sample(75)
@@ -103,6 +104,28 @@ test("startMemoryMonitor warns on upward crossings, with hysteresis, cooldown an
   monitor.stop()
   sample(95)
   assert.equal(warnings.length, 4)
+})
+
+test("startMemoryMonitor reports a sustained re-crossing once cooldown expires", t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+  const dir = fixture(t)
+  const warnings: unknown[] = []
+  writeCgroup(dir, 75)
+  const monitor = startMemoryMonitor({
+    cgroupDir: dir, procDir: dir, intervalMs: 100, cooldownMs: 500,
+    logger: { warn: fields => warnings.push(fields.thresholdPct) },
+  })
+  t.after(monitor.stop)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 69)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 75)
+  t.mock.timers.tick(300)
+  assert.deepEqual(warnings, [75])
+  t.mock.timers.tick(100)
+  assert.deepEqual(warnings, [75, 75])
+  t.mock.timers.tick(500)
+  assert.deepEqual(warnings, [75, 75])
 })
 
 test("startMemoryMonitor emits one warning for a jump above multiple thresholds", t => {
