@@ -4,9 +4,11 @@ import { AlertCircle, Check, Copy, Search, X, type LucideIcon } from "lucide-rea
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
-export function ManagementDialog({ open, onOpenChange, title, description, children, footer, wide = false }: {
+export function ManagementDialog({ open, onOpenChange, title, description, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: string;
   children: React.ReactNode; footer?: React.ReactNode; wide?: boolean;
+  onEscapeKeyDown?: React.ComponentProps<typeof Dialog.Content>["onEscapeKeyDown"];
+  onOpenAutoFocus?: React.ComponentProps<typeof Dialog.Content>["onOpenAutoFocus"];
 }) {
   const descriptionId = React.useId()
   const returnFocus = React.useRef<HTMLElement | null>(null)
@@ -18,6 +20,7 @@ export function ManagementDialog({ open, onOpenChange, title, description, child
       <Dialog.Overlay className="management-overlay" />
       <Dialog.Content className={`management-dialog ${wide ? "management-dialog-wide" : ""}`}
         aria-describedby={description ? descriptionId : undefined}
+        onEscapeKeyDown={onEscapeKeyDown} onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus.current?.focus() }}>
         <header className="management-dialog-header">
           <div><Dialog.Title>{title}</Dialog.Title>{description && <Dialog.Description id={descriptionId}>{description}</Dialog.Description>}</div>
@@ -60,6 +63,16 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 }
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
+
+export function useLoad<T>(load: () => Promise<T>) {
+  const [data, setData] = React.useState<T>()
+  const [error, setError] = React.useState("")
+  const refresh = React.useCallback(async () => {
+    try { setData(await load()); setError("") } catch (err) { setError(errorMessage(err)) }
+  }, [load])
+  React.useEffect(() => { void refresh() }, [refresh])
+  return { data, setData, error, refresh }
+}
 
 export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {
   const [copied, setCopied] = React.useState(false)

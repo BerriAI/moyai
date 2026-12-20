@@ -57,7 +57,7 @@ test("a settings save that persisted but failed to refresh reports the stale cat
   reload.reject(failure)
   await assert.rejects(save, error => {
     assert.ok(error instanceof Error)
-    assert.match(error.message, /Settings were saved, but the agent catalog could not be refreshed/)
+    assert.match(error.message, /Settings were saved, but the harness catalog could not be refreshed/)
     assert.equal(error.cause, failure)
     return true
   })

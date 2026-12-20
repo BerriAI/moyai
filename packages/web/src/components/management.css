@@ -64,6 +64,8 @@
 .management-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px var(--inset) var(--inset); }
 .management-dialog-header, .management-dialog-footer { flex: none; }
 .management-form { display: grid; gap: 18px; }
+.gateway-form { display: grid; gap: 16px; overflow-wrap: anywhere; }
+.gateway-form textarea { font: 13px/1.6 var(--ui-font-mono); }
 .management-field { min-width: 0; font-size: 14px; font-weight: 510; }
 .management-field :is(input:not([type="checkbox"],[type="hidden"]), textarea), .management-input {
   display: block; width: 100%; min-width: 0; min-height: var(--ui-control-height); padding: 9px 12px;

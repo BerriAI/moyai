@@ -6,12 +6,13 @@ import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { acpPeerToken, validOrchestration } from "../runtime/delegation-access.js"
-import { hookVerificationRequired } from "./integrations.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
+import type { GitHubConnections } from "../github-connections.js"
+import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
-import { PlatformToolRegistry, resolveCallerRole } from "../runtime/platform-tools.js"
+import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -27,7 +28,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
-  "Use schedule_task for a requested short-lived follow-up in this session and watch for GitHub events. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -95,15 +96,18 @@ export function registerOrchestration(
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
+  connections: GitHubConnections,
   automations?: AutomationService,
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validOrchestration(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const caller = await store.getSession(run.sessionId)
-    if (!caller) return reply.code(403).send()
+    const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: caller } = live
+    const principal = run.initiatorUserId
+    if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -119,10 +123,10 @@ export function registerOrchestration(
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole)
+    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
-      { instructions: ORCHESTRATION_INSTRUCTIONS },
+      { instructions: registry.allows("watch") ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },
     )
     const registerTool = registry.registrar(server)
 
@@ -209,7 +213,7 @@ export function registerOrchestration(
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         const automation = await automations.update(caller.userId, id, patch)
-        return { automation }
+        return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
 
       registerTool("delete_automation", {
@@ -226,7 +230,7 @@ export function registerOrchestration(
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
-      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id)))
+      }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
     }
 
     registerTool("schedule_task", {
@@ -251,7 +255,7 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!config.githubWebhookSecret && hookVerificationRequired(config)) throw new Error("Configure the GitHub webhook before adding watches.")
+      if (!await connections.webhookSecret()) throw new Error("Configure the GitHub webhook before adding watches.")
       return wakes.watch(caller, run, prompt, watch)
     }))
 
@@ -287,7 +291,7 @@ export function registerOrchestration(
       try {
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
-          if (!bot?.enabled || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
+          if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
             return textResult({ error: "This turn cannot start background tasks." }, true)
           }
           if (!prompt) {
@@ -409,11 +413,13 @@ export function registerOrchestration(
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
       const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
-      const acp = !background && endpoint && target.writerEpoch > 0
+      const peer = open?.run
+      const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
+        && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId
         ? {
             url: `${endpoint}/acp`,
             eventsUrl: `${endpoint}/acp/events`,
-            token: acpPeerToken(config, target.id, target.writerEpoch),
+            token: acpPeerToken(config, target.id, target.writerEpoch, peer.id, principal),
           }
         : null
       return textResult({
@@ -576,7 +582,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled)
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId)
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -598,7 +604,7 @@ export function registerOrchestration(
       },
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
-      if (!bot || !bot.enabled) {
+      if (!bot?.enabled || bot.ownerId !== caller.userId) {
         return textResult({ error: "Bot not found or disabled." }, true)
       }
       try {

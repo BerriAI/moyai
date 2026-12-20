@@ -18,6 +18,7 @@ import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, t
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -33,12 +34,17 @@ import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerCredentialRoutes } from "./routes/credentials.js"
+import { ProfileStore } from "./profiles.js"
+import { registerProfileRoutes } from "./routes/profiles.js"
+import { SecretBox } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
@@ -132,6 +138,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.warmSlots(config.internalUrl)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxRegistry = new SandboxRegistry(store)
+  await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -140,6 +148,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
     workloadIdentity,
+    sandboxRegistry,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -149,7 +158,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       (userId, revision) => gateway.listModels(userId, revision, "sender"),
     )
     : undefined
-  if (slack) tools = new SlackTools(store, config.sessionSecret, slack)
+  if (slack) {
+    tools = new SlackTools(store, config.sessionSecret, slack)
+    orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+  }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
     : undefined
@@ -220,8 +232,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
   }
   let drainingHttp = false
-  app.addHook("onSend", async (_request, reply, payload) => {
+  app.addHook("onSend", async (request, reply, payload) => {
     if (drainingHttp) reply.header("connection", "close")
+    const path = request.url.split("?", 1)[0]
+    if ((path === "/api" || path.startsWith("/api/")) && reply.getHeader("cache-control") === undefined) {
+      reply.header("cache-control", "no-store")
+    }
     return payload
   })
   if (checkpoints) {
@@ -263,23 +279,26 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
+  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   const automationService = new AutomationService(config, store, scheduler)
-  registerDelegation(app, config, store, orchestrator)
-  registerOrchestration(app, config, store, orchestrator, automationService)
+  registerDelegation(app, config, store, orchestrator, github)
+  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
-  registerPlatformToolCatalogRoutes(app, config)
-  registerA2ARoutes(app, config, store, orchestrator)
+  registerPlatformToolCatalogRoutes(app, config, github.connections)
+  registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
-  registerSlackRoutes(app, config, slack)
+  registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
       registerSlackTools(app, tools, connectorFlow)
@@ -289,7 +308,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {

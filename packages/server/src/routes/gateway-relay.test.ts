@@ -10,9 +10,11 @@ import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
@@ -41,6 +43,119 @@ const token = {
 const delegated = (login: GatewayLogin, store: Store) =>
   new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
 
+for (const serviceAccount of [true, false]) {
+  it(`stops retrying a rejected configured MCP credential (${serviceAccount ? "service account" : "password fallback"})`, async t => {
+    const options = { ...config, authMode: "accounts" as const, gatewayLoginRegistration: undefined,
+      litellmApiUrl: serviceAccount ? undefined : issuer, litellmSeedBase: issuer }
+    const store = new MemoryStore()
+    const server = await createServer({ config: options, store })
+    t.after(() => server.close())
+    const settings = new GatewaySettings(options, store)
+    const login = new AccountLogin(options, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(options, login, settings)
+    const user = await new Accounts(options, store).setup({
+      name: "MCP Tester", email: "tester@example.test", password: "<TEST_PASSWORD>",
+    })
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const sandboxId = "credential-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "credential-run", sessionId: session.id, operationKey: "credential", status: "running", prompt: "use a tool",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayMcpToken)
+    const fetchActual = globalThis.fetch
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${options.litellmApiKey}`)
+      if (++calls === 1) return Response.json({ detail: "Unauthorized" }, {
+        status: 401, headers: { "www-authenticate": "Bearer" },
+      })
+      const message = "Authentication Error - Expired Key. Key Expiry time 2025-01-01 and current time 2025-01-02"
+      return Response.json(serviceAccount ? { detail: message } : { error: { type: "expired_key", message } }, { status: 401 })
+    })
+    const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const relaySession = relay.open(await relay.listen())
+    const servers = [{ type: "http" as const, name: "litellm", url: serverUrl + "/api/internal/gateway/mcp",
+      headers: [{ name: "x-api-key", value: access.gatewayMcpToken }] }]
+    const [local] = relaySession.localMcp(servers)
+    assert.ok("url" in local)
+    const signal = AbortSignal.timeout(3000)
+    relaySession.begin(undefined, servers, {}, signal)
+    const call = (id: number) => fetch(local.url, { method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } }) })
+    const connector = await call(1)
+    assert.equal(connector.status, 401)
+    assert.deepEqual(await connector.json(), { error: "LiteLLM could not complete this MCP request." })
+    for (const id of [2, 3]) {
+      const response = await call(id)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { jsonrpc: "2.0", id, result: { isError: true, content: [{
+        type: "text", text: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+      }] } })
+    }
+    assert.equal(calls, 2)
+  })
+}
+
+it("denies inline MCP for all service turns and applies the service model policy", async t => {
+  const { app, store, orchestrator, close } = await createServer({ config })
+  t.after(close)
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const upstream = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${config.litellmApiKey}`)
+    if (url === `${issuer}/model/info`) {
+      return Response.json({ data: [{ model_name: session.modelId, model_info: { max_output_tokens: 1024 } }] })
+    }
+    assert.ok([`${issuer}/v1/messages`, `${issuer}/v1/messages/count_tokens`].includes(url))
+    return Response.json(JSON.parse(String(init.body)))
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  const sandboxId = "service-sandbox"
+  await store.updateSession(session.id, { sandboxId })
+  for (const initiatorSource of ["system", "slack", "automation"] as const) {
+    const run = await store.createRun({
+      id: initiatorSource, sessionId: session.id, operationKey: initiatorSource, status: "running", prompt: "Read",
+      initiatorUserId: initiatorSource === "automation" ? session.userId : null, initiatorSource,
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(null, run.id, "trace")
+    const send = (payload: object, suffix = "") => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages" + suffix,
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` }, payload,
+    })
+    const calls = upstream.mock.callCount()
+    for (const inline of [
+      { mcp_servers: [{ name: "files" }] },
+      { tools: [{ type: "mcp" }] },
+      { tools: [{ type: "mcp_toolset" }] },
+    ]) {
+      assert.equal((await send(inline)).statusCode, 403)
+    }
+    assert.equal(upstream.mock.callCount(), calls)
+    const counted = await send({ max_tokens: 4096 }, "/count_tokens")
+    assert.equal(counted.statusCode, 200, counted.body)
+    assert.equal(counted.json().max_tokens, 4096)
+    assert.equal(upstream.mock.callCount(), calls + 1)
+    const generated = await send({ max_tokens: 4096 })
+    assert.equal(generated.statusCode, 200, generated.body)
+    assert.equal(generated.json().max_tokens, 1024)
+  }
+  assert.equal(upstream.mock.calls.filter(call => call.arguments[0] === `${issuer}/model/info`).length, 1)
+})
+
 it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {
   const server = await createServer({ config })
   t.after(() => server.close())
@@ -58,10 +173,13 @@ it("preserves upstream media types, parameters and bytes for script transcriptio
   const { url, flow } = await login.begin()
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
   const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "audio-sandbox" })
   const run = await store.createRun({
     id: "audio-run", sessionId: session.id, operationKey: "audio", status: "running", prompt: "transcribe",
-    harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "audio-sandbox", writerEpoch: session.writerEpoch,
     traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
   })
   const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
@@ -231,7 +349,9 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
   const session = await server.orchestrator.createSession({ userId: user.id })
+  Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
   const run = await store.createRun({
+    initiatorUserId: user.id, initiatorSource: "web",
     id: "gemini-run", sessionId: session.id, operationKey: "gemini-op", status: "running", prompt: "stream",
     harnessId: "antigravity", modelId: "gemini-4-neon", sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
     traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -288,9 +408,11 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "approval-sandbox" })
     const run = await store.createRun({
       id: "approval-run", sessionId: session.id, operationKey: "approval-op", status: "running", prompt: "edit",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "approval-sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "approval-traceparent")
@@ -357,7 +479,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-1", sessionId: session.id, operationKey: "sse-op-1", status: "running", prompt: "stream",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -416,7 +540,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-2", sessionId: session.id, operationKey: "sse-op-2", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -458,7 +584,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-3", sessionId: session.id, operationKey: "sse-op-3", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -498,7 +626,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-4", sessionId: session.id, operationKey: "sse-op-4", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
@@ -555,7 +685,9 @@ describe("gateway-relay SSE stream timing", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
     const run = await store.createRun({
+      initiatorUserId: user.id, initiatorSource: "web",
       id: "sse-run-5", sessionId: session.id, operationKey: "sse-op-5", status: "running", prompt: "s",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,

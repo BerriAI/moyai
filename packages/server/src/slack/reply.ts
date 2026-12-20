@@ -1,9 +1,10 @@
-import type { Run, Session, SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, hasVisibleText, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
+import { canSyncTo, postWebMessage } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 
@@ -23,6 +24,8 @@ export interface Destination {
   cursor: number
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
+  /** Sequences of the composer's own messages in a web-synced session. Only these are shared, never the answers. */
+  webMessages?: number[]
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
@@ -110,7 +113,7 @@ function repliesToDirections(events: SessionEvent[], direction = 0) {
   for (const event of events) {
     if (event.kind === "user_message" && event.payload.steered) direction = event.seq
     // The runner omits empty segments, so whitespace alone cannot start a reply.
-    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()) started ??= event.seq
+    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)) started ??= event.seq
     if (event.kind !== "assistant_segment") continue
     if (direction) {
       const answered = (started ?? event.seq) > direction
@@ -135,13 +138,13 @@ export async function replyInPlace(
   // Send the opening live. Only completion distinguishes the answer (which can
   // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
-    .filter(message => typeof message.text === "string" && message.text.trim())
+    .filter(message => typeof message.text === "string" && hasVisibleText(message.text))
   const replies = repliesToDirections(events, watch.pendingDirection)
   // Claude can look up tools before acknowledging the request. Once work
   // starts, keep progress private even if the agent hasn't spoken yet.
   const first = events.find(event => (event.kind === "tool_call" && event.payload.name !== "ToolSearch")
     || event.kind === "assistant_segment"
-    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
+    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined
   for (const message of messages) {
@@ -190,5 +193,44 @@ export async function replyInPlace(
       watch.pendingDirection = replies.get(seq) === "pending" ? seq : undefined
       watch.through = seq
     } else watch.legacyOffset = index + 1
+  }
+}
+
+// Each message is checked against the thread as it stands when it is sent. One
+// that cannot be shared stays in Moyai, and the owner is told in the web chat.
+export async function shareWebMessages(
+  store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
+  renew: () => Promise<void>,
+) {
+  const { target, installation } = watch
+  const { channel, threadTs, senderId } = target
+  // Returns what to tell the owner, or nothing once the message is posted.
+  const share = async (seq: number, text: string) => {
+    try {
+      const bot = await workspace.botClient(installation)
+      const workspaceId = (await workspace.current())?.workspaceId
+      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
+        || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
+        return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
+      }
+      if (await workspace.steering.asleep(installation, channel, threadTs)) {
+        return "Your web message stayed in Moyai. Replies are paused in the Slack thread. Mention Moyai there to resume."
+      }
+      await renew()
+      const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
+        () => postWebMessage(bot, target, text))
+      if (sent.ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+    } catch (error) {
+      if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError)) throw error
+      return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
+    }
+  }
+  for (const seq of watch.webMessages?.filter(seq => seq > (watch.through ?? 0)) ?? []) {
+    const { text, uploads } = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
+    // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
+    const typed = typeof text === "string" && !(uploads && text === ATTACHMENT_PROMPT) && text.trim()
+    const kept = typed && await share(seq, typed)
+    if (kept) await store.appendEvent(session.id, run.id, "status", { code: "web_message_kept", message: kept })
+    watch.through = seq
   }
 }

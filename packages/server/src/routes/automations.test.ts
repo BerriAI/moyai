@@ -32,6 +32,28 @@ function setup(onStart?: () => Promise<void>) {
 }
 
 describe("automation management", () => {
+  it("lets owners pause schedules linked to missing or foreign bots without granting access", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const foreignBot = await store.upsertBot(BotSchema.parse({
+      id: "bot-foreign", name: "Foreign bot", ownerId: "other-user", harnessId: "codex",
+      modelId: "selected-model", blueprintId: "portable-default", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    for (const botId of ["bot-missing", foreignBot.id]) {
+      const auto = automation({ id: "auto-" + botId, botId })
+      await store.upsertAutomation(auto)
+      const url = "/api/automations/" + auto.id
+      const patch = (payload: object) => app.inject({ method: "PATCH", url, payload })
+      assert.equal((await patch({ enabled: false, botId: "bot-other-missing" })).statusCode, 404)
+      const paused = await patch({ enabled: false })
+      assert.equal(paused.statusCode, 200)
+      assert.equal(paused.json().automation.botId, botId)
+      assert.equal(paused.json().automation.enabled, false)
+      assert.equal((await patch({ enabled: true })).statusCode, 404)
+      assert.equal((await app.inject({ method: "POST", url: url + "/run" })).statusCode, 404)
+    }
+  })
+
   it("registers instants in UTC and recurring schedules in their own zone", () => {
     const zone = "America/New_York"
     assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {
@@ -43,6 +65,32 @@ describe("automation management", () => {
     assert.deepEqual(scheduleSpec("30 10 * * *", zone), {
       cronExpressions: ["0 30 10 * * * *"], timezone: zone,
     })
+  })
+
+  it("preserves an explicit timezone across edits and validates deliveries in that timezone", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1) })
+    const { app, scheduler, calls, close } = setup()
+    t.after(close)
+    const create = (timezone?: string) => app.inject({
+      method: "POST", url: "/api/automations",
+      payload: { name: "Daily review", prompt: "Review CI", cronExpression: "0 9 * * *", timezone },
+    })
+    assert.equal((await create("Imaginary/City")).statusCode, 400)
+    const defaultZone = (await create()).json().automation
+    assert.equal(defaultZone.timezone, "UTC")
+    assert.equal(scheduler.nextRun(defaultZone.id), "2026-06-01T09:00:00.000Z")
+    const created = await create("America/New_York")
+    assert.equal(created.statusCode, 201)
+    const { id } = created.json().automation
+    const renamed = await app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload: { name: "Renamed review" } })
+    assert.equal(renamed.statusCode, 200)
+    const { automation: adjusted } = renamed.json()
+    assert.equal(adjusted.timezone, "America/New_York")
+    assert.equal(scheduler.nextRun(id), "2026-06-01T13:00:00.000Z")
+    await scheduler.fire(id, adjusted.updatedAt, "too-early", new Date("2026-06-01T09:00:00Z"))
+    await scheduler.fire(id, adjusted.updatedAt, "correct-time", new Date("2026-06-01T13:00:00Z"))
+    assert.deepEqual(calls.map(call => call.operationKey), ["correct-time"])
+    assert.deepEqual(scheduleExpressions("2026-06-01T13:00:00Z", adjusted.timezone), ["0 0 13 1 6 * 2026"])
   })
 
   it("keeps Croner second and day-of-week semantics for Temporal", () => {
@@ -313,8 +361,8 @@ describe("automation management", () => {
     assert.match(saved?.lastRunError ?? "", /bot is unavailable/)
     await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "succeeded" })
     const response = await context.app.inject({ method: "POST", url: `/api/automations/${auto.id}/run` })
-    assert.equal(response.statusCode, 400)
-    assert.match(response.json().error, /bot is unavailable/)
+    assert.equal(response.statusCode, 404)
+    assert.equal(response.json().error, "Bot not found")
     assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
 
     await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "running", lastRunSessionId: "active" })
@@ -358,6 +406,51 @@ describe("automation management", () => {
         assert.equal((await context.store.getAutomation(auto.id))?.lastRunError, "attempt 1")
       } finally { await context.close() }
     }
+  })
+
+  it("tracks a late admission and preserves a later request's failure in either order", async () => {
+    for (const failureFirst of [true, false]) {
+      const store = new MemoryStore()
+      const auto = automation()
+      await store.upsertAutomation(auto)
+      const earlier = await store.nextAutomationAttempt()
+      const later = await store.nextAutomationAttempt()
+      const start = () => store.recordAutomationOutcome(auto.id, {
+        attempt: earlier, lastRunSessionId: "live", lastRunStatus: "running",
+      })
+      if (!failureFirst) await start()
+      await store.recordAutomationOutcome(auto.id, failureFirst
+        ? { attempt: later, lastRunStatus: "failed", lastRunError: "Unavailable" }
+        : { attempt: later, lastRunStatus: "running", lastStartError: "Unavailable" })
+      if (failureFirst) await start()
+      const saved = await store.getAutomation(auto.id)
+      assert.equal(saved?.lastRunSessionId, "live")
+      assert.equal(saved?.lastStartError, "Unavailable")
+    }
+  })
+
+  it("does not report a concurrency skip as a start failure", async () => {
+    const store = new MemoryStore()
+    const auto = automation()
+    await store.upsertAutomation(auto)
+    const earlier = await store.nextAutomationAttempt()
+    await store.recordAutomationOutcome(auto.id, { lastRunStatus: "skipped_concurrency", lastRunError: "Busy" })
+    await store.recordAutomationOutcome(auto.id, {
+      attempt: earlier, lastRunStatus: "running", lastRunSessionId: "live",
+    })
+    assert.equal((await store.getAutomation(auto.id))?.lastStartError, null)
+  })
+
+  it("keeps a pending completion linked across a skip and a failed start", async t => {
+    const context = setup(async () => { throw new SignInRequired() })
+    t.after(context.close)
+    const auto = automation({ lastRunStatus: "skipped_concurrency", lastRunSessionId: "finishing" })
+    await context.store.upsertAutomation(auto)
+    await context.scheduler.trigger(auto, undefined, "retry", true)
+    await context.store.recordAutomationOutcome(auto.id, { expectedSessionId: "finishing", lastRunStatus: "succeeded" })
+    const saved = await context.store.getAutomation(auto.id)
+    assert.equal(saved?.lastRunStatus, "succeeded")
+    assert.match(saved?.lastStartError ?? "", /Sign in/)
   })
 
   it("keeps a newer completed run when an earlier start fails late", async t => {

@@ -1,5 +1,5 @@
 @media (min-width: 1001px) {
-  .workspace:not(.files-expanded):has(.workspace-panel) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+  .workspace:not(.files-expanded):has(.workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
 }
 .workspace.files-expanded .chat { display: none; }
 
@@ -7,37 +7,41 @@
   min-width: 0; min-height: 0; display: flex; flex-direction: column;
   overflow: hidden;
   color: var(--ui-foreground);
-  background: var(--ui-subtle);
+  background: var(--ui-canvas);
+  border-left: 1px solid var(--ui-border);
   font-size: 13px;
 }
+.workspace.files-expanded .workspace-panel { border-left: 0; }
 
-.workspace-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 10px 12px 6px; }
+.workspace-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; min-height: 44px; padding: 6px 8px; }
+.workspace-toolbar [data-slot="button"] { width: 28px; height: 28px; min-height: 0; color: var(--ui-muted); }
 .workspace-tabs {
   display: inline-flex; gap: 2px; margin-right: auto;
-  background: var(--ui-secondary); border-radius: var(--ui-radius); padding: 2px;
 }
 .workspace-tabs button {
-  border: 0; background: none; padding: 4px 14px; border-radius: 6px;
-  color: var(--ui-muted); font: inherit; font-weight: 500; cursor: pointer;
+  border: 0; background: none; height: 26px; padding: 0 10px; border-radius: 6px;
+  color: var(--ui-muted); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
 }
-.workspace-tabs button[aria-selected="true"] { background: var(--ui-background); color: var(--ui-foreground); }
+.workspace-tabs button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.workspace-tabs button[aria-selected="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
 
-.workspace-body { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 16px; }
+.workspace-body { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 16px; }
 .workspace-note { display: flex; align-items: center; gap: 6px; color: var(--ui-muted); padding: 10px 14px; }
 .workspace-error { color: var(--ui-danger); padding: 10px 14px; overflow-wrap: anywhere; }
 
-.workspace-context { display: flex; align-items: center; gap: 8px; padding: 4px 2px 8px; }
-.workspace-repo { margin-right: auto; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-context { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 4px 8px; font-size: 12px; color: var(--ui-muted); }
+.workspace-repo { margin-right: auto; font-weight: 500; color: var(--ui-foreground); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .workspace-changes, .workspace-entries { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .workspace-change-row {
   display: flex; align-items: center; gap: 7px; width: 100%;
   border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
-  padding: 6px 6px; border-radius: 6px; min-height: 32px;
+  padding: 0 8px 0 6px; border-radius: 6px; min-height: 32px;
+  position: sticky; top: 0; z-index: 1; background: var(--ui-canvas);
 }
-.workspace-change-row:hover { background: var(--ui-hover); }
+.workspace-change-row:hover { box-shadow: inset 3px 0 color-mix(in srgb, var(--ui-foreground) 22%, transparent); }
 .workspace-change-file { font-family: var(--ui-font-mono); font-size: 12px; overflow-wrap: anywhere; }
-.workspace-change-counts { margin-left: auto; font-family: var(--ui-font-mono); font-size: 12px; white-space: nowrap; }
+.workspace-change-counts { margin-left: auto; font-family: var(--ui-font-mono); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .diff-added { color: var(--ui-success); }
 .diff-removed { color: var(--ui-danger); }
 
@@ -51,13 +55,13 @@
 .workspace-status.status-renamed { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); }
 
 .workspace-diff, .workspace-code {
-  font-family: var(--ui-font-mono); font-size: 12px; line-height: 1.5;
-  background: var(--ui-background);
-  border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
-  margin: 2px 0 10px; overflow-x: auto;
+  font-family: var(--ui-font-mono); font-size: 12px; line-height: 20px;
+  background: color-mix(in srgb, var(--ui-canvas) 97%, var(--ui-foreground));
+  border-radius: var(--ui-radius);
+  margin: 2px 0 12px; overflow-x: auto;
 }
-.diff-hunk { color: var(--ui-muted); background: var(--ui-secondary); padding: 3px 10px; white-space: pre; }
-.workspace-diff .diff-hunk:not(:first-child) { border-top: 1px solid var(--ui-border); }
+.diff-hunk { color: color-mix(in srgb, var(--ui-foreground) 50%, transparent); background: color-mix(in srgb, var(--ui-canvas) 92%, var(--ui-foreground)); min-height: 24px; padding: 2px 12px; font-family: var(--ui-font); font-size: 11px; white-space: pre; }
+
 .diff-line, .code-line { display: flex; white-space: pre; min-width: fit-content; }
 .diff-gutter {
   flex: none; inline-size: 34px; padding-right: 8px; text-align: right;
@@ -65,8 +69,10 @@
 }
 .diff-sign { flex: none; inline-size: 16px; text-align: center; user-select: none; }
 .diff-text { padding-right: 12px; }
-.diff-line.diff-add { background: color-mix(in srgb, var(--ui-success) 13%, transparent); }
-.diff-line.diff-del { background: color-mix(in srgb, var(--ui-danger) 13%, transparent); }
+.diff-line.diff-add { background: color-mix(in srgb, var(--ui-success) 16%, transparent); box-shadow: inset 2px 0 var(--ui-success); }
+.diff-line.diff-del { background: color-mix(in srgb, var(--ui-danger) 16%, transparent); box-shadow: inset 2px 0 var(--ui-danger); }
+.diff-line.diff-add .diff-gutter { color: var(--ui-success); }
+.diff-line.diff-del .diff-gutter { color: var(--ui-danger); }
 
 .workspace-crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 6px 2px 10px; color: var(--ui-muted); }
 .workspace-crumbs button {

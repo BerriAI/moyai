@@ -18,10 +18,13 @@ import {
 import type { AppConfig } from "../config.js"
 import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import type { Store } from "../db/store.js"
+import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
+import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
+import { pullRequestApprovalId } from "../credentials/github.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -59,6 +62,7 @@ export function registerSessionRoutes(
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
   authenticate: Authenticator,
+  slack?: SlackWorkspace,
 ): void {
   const eventStreams = new Set<ServerResponse>()
   let draining = false
@@ -77,6 +81,12 @@ export function registerSessionRoutes(
     const session = sessionId && await store.getSession(sessionId)
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
+    }
+    if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
+      const bot = await store.getBot(session.botId)
+      if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
+        return reply.status(404).send({ error: "Bot not found" })
+      }
     }
     if (request.method === "DELETE" && (session.taskKey || session.isBotChat)) {
       const runs = await store.listRuns(session.id)
@@ -255,6 +265,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
+    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+      return reply.code(404).send({ error: "Bot not found" })
+    }
     const uploads = input.uploadIds
     // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
     if (uploads && !(input.prompt?.trim() && input.operationKey)) return reply.code(400).send({ error: "Expected a message and an operation key." })
@@ -276,6 +289,7 @@ export function registerSessionRoutes(
       conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
+      isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -292,6 +306,7 @@ export function registerSessionRoutes(
           interactive: true, uploads,
           sessionId: session.id,
           prompt: input.prompt, userAuthored: true,
+          initiator: { source: "web", userId: user.id },
           ...selection,
           modelId: input.modelId,
           operationKey: input.operationKey,
@@ -413,12 +428,16 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const steered = !uploads && !input.mentions?.length && await orchestrator.steerWebTurn({
+    const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
+    const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId,
+      modelId: input.modelId, onQueued: shared?.onQueued,
     })
     if (steered) {
-      if (steered.outcome === "injected") return reply.status(202).send({ run: steered.activeRun, steered: true })
+      if (steered.outcome === "injected") {
+        shared?.publish(steered.activeRun.id)
+        return reply.status(202).send({ run: steered.activeRun, steered: true })
+      }
       if (steered.outcome === "uncertain") return reply.status(202).send({ deduplicated: true })
     }
 
@@ -426,6 +445,8 @@ export function registerSessionRoutes(
       interactive: true, uploads,
       sessionId: id,
       prompt: input.content, userAuthored: true,
+      initiator: { source: "web", userId: user.id },
+      onQueued: shared?.onQueued,
       ...selection,
       modelId: input.modelId,
       operationKey,
@@ -437,6 +458,7 @@ export function registerSessionRoutes(
       const [run] = visibleRuns([result.run], await store.listEvents(id))
       return reply.status(202).send({ run, deduplicated: true })
     }
+    shared?.publish(result.run.id)
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
@@ -484,14 +506,17 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SwitchHarnessInputSchema.parse(request.body)
-    const linked = await orchestrator.switchHarness({
+    const session = await orchestrator.switchHarness({
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      isAdmin: user.role === "admin",
+      preserveBotChat: true,
     })
-    return reply.status(201).send({ session: linked })
+    return reply.status(session.id === id ? 200 : 201).send({ session })
   })
 
   /**

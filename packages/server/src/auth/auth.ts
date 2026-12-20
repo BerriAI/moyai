@@ -107,6 +107,9 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
     // The workload identity token endpoint authenticates its own sealed per-turn capability.
     if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
@@ -135,6 +138,10 @@ export function validateDeploymentAuth(config: AppConfig): void {
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
+export function proxyTeamId(config: AppConfig): string {
+  return config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default"
+}
+
 function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   const supplied = request.headers["x-moyai-auth-secret"]
   const expected = config.authProxySecret
@@ -152,7 +159,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     emailVerified: true,
     name: email.split("@")[0],
     role: "member",
-    teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
+    teamId: proxyTeamId(config),
   }
 }
 
