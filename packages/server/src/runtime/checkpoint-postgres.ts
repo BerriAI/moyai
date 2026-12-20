@@ -7,6 +7,7 @@ import { verifyCheckpointSignature } from "./checkpoint-auth.js"
 
 const DEFAULT_CHECKPOINT_MAX_BYTES = 1024 ** 3
 export const CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+const READ_BATCH_CHUNKS = 8
 /** Transfers use their own small pool so slow clients cannot take connections from queries and turns. */
 export const CHECKPOINT_MAX_TRANSFERS = 4
 export { CHECKPOINT_TRANSFER_TIMEOUT_MS }
@@ -207,25 +208,35 @@ export class PostgresCheckpointStore {
       }
       let seq = 0
       let reading = false
+      const queue: Buffer[] = []
       const conn = client
       stream = new Readable({
         read() {
           if (reading) return
+          const next = queue.shift()
+          if (next !== undefined) { this.push(next); return }
           if (seq >= manifest.chunks) { this.push(null); return }
+          const batchStart = seq
+          const batchEnd = Math.min(batchStart + READ_BATCH_CHUNKS, manifest.chunks)
           reading = true
-          conn.query<{ data: Buffer }>(
-            "SELECT data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq = $3",
-            [key, manifest.generation, seq],
+          conn.query<{ seq: number; data: Buffer }>(
+            "SELECT seq, data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq >= $3 AND seq < $4 ORDER BY seq ASC",
+            [key, manifest.generation, batchStart, batchEnd],
           ).then(result => {
             reading = false
             if (this.destroyed) return
-            const row = result.rows[0]
-            if (!row) { this.destroy(new Error("Checkpoint is incomplete.")); return }
-            seq++
-            this.push(row.data)
+            const rows = result.rows
+            if (rows.length !== batchEnd - batchStart || rows.some((row, index) => row.seq !== batchStart + index)) {
+              this.destroy(new Error("Checkpoint is incomplete."))
+              return
+            }
+            seq = batchEnd
+            queue.push(...rows.slice(1).map(row => row.data))
+            this.push(rows[0].data)
           }, err => { reading = false; this.destroy(err) })
         },
         destroy(err, callback) {
+          queue.length = 0
           void finish().then(() => callback(err), () => callback(err))
         },
       })

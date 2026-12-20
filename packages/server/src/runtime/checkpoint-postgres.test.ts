@@ -2,6 +2,7 @@ import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
+import { EventEmitter, once } from "node:events"
 import { request } from "node:http"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -97,6 +98,75 @@ describe("checkpoint migration CLI", () => {
     assert.ifError(result.error)
     assert.equal(result.status, 1)
     assert.match(result.stderr, /Usage: DATABASE_URL=/)
+  })
+})
+
+describe("PostgreSQL checkpoint read batches", () => {
+  const key = "checkpoints/session/epoch-1.tar.gz"
+  const fixture = (chunks: number, getRows: (start: number, end: number) => Array<{ seq: number; data: Buffer }>) => {
+    const ranges: number[][] = []
+    const client = Object.assign(new EventEmitter(), {
+      release: () => { releases++ },
+      async query(sql: string, args: [string, string, number, number]) {
+        if (sql.startsWith("SELECT generation")) return { rows: [{ generation: "generation", bytes: String(chunks), chunks }] }
+        if (sql.startsWith("BEGIN") || sql === "ROLLBACK") return { rows: [] }
+        assert.equal(sql, "SELECT seq, data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq >= $3 AND seq < $4 ORDER BY seq ASC")
+        const [actualKey, generation, start, end] = args
+        assert.deepEqual([actualKey, generation], [key, "generation"])
+        ranges.push([start, end])
+        return { rows: getRows(start, end) }
+      },
+    })
+    let releases = 0
+    const pool = { connect: async () => client } as unknown as pg.Pool
+    return { store: new PostgresCheckpointStore(pool), ranges, releases: () => releases }
+  }
+  const rows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({ seq: start + index, data: Buffer.from([start + index]) }))
+
+  it("reads ordered batches and caps the last batch at the archive length", async () => {
+    const { store, ranges, releases } = fixture(19, rows)
+    const archive = await store.open(key)
+    assert.ok(archive)
+    assert.deepEqual(await read(archive.stream), Buffer.from(rows(0, 19).map(row => row.seq)))
+    assert.deepEqual(ranges, [[0, 8], [8, 16], [16, 19]])
+    assert.equal(releases(), 1)
+  })
+
+  it("rejects missing or out-of-order chunks before yielding the batch", async () => {
+    for (const corrupt of [() => rows(0, 3).slice(1), () => rows(0, 3).reverse()]) {
+      const { store, releases } = fixture(3, corrupt)
+      const archive = await store.open(key)
+      assert.ok(archive)
+      const seen: Buffer[] = []
+      archive.stream.on("data", chunk => seen.push(chunk))
+      await assert.rejects(once(archive.stream, "close"), { message: "Checkpoint is incomplete." })
+      assert.deepEqual(seen, [])
+      assert.equal(releases(), 1)
+    }
+  })
+
+  it("emits nothing for an empty archive and releases its connection", async () => {
+    const { store, ranges, releases } = fixture(0, rows)
+    const archive = await store.open(key)
+    assert.ok(archive)
+    assert.deepEqual(await read(archive.stream), Buffer.alloc(0))
+    assert.deepEqual(ranges, [])
+    assert.equal(releases(), 1)
+  })
+
+  it("stops emitting queued chunks and releases the connection on destroy", async () => {
+    const { store, ranges, releases } = fixture(19, rows)
+    const archive = await store.open(key)
+    assert.ok(archive)
+    const seen: Buffer[] = []
+    archive.stream.on("data", chunk => {
+      seen.push(chunk)
+      archive.stream.destroy()
+    })
+    await once(archive.stream, "close")
+    assert.deepEqual(seen, [Buffer.from([0])])
+    assert.deepEqual(ranges, [[0, 8]])
+    assert.equal(releases(), 1)
   })
 })
 
