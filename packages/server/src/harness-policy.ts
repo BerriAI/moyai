@@ -24,6 +24,7 @@ export interface HarnessSubject {
   userId: string
   teamId?: string | null
   isAdmin?: boolean
+  automationId?: string | null
 }
 
 export function sameHarnessRole(a: z.infer<typeof HarnessRoleScope>, b: z.infer<typeof HarnessRoleScope>): boolean {
@@ -54,10 +55,15 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject) 
   const { global, roleRules } = await readHarnessSettings(store)
   const disabled = new Set(global)
   if (subject && roleRules.length) {
-    const user = subject.isAdmin === undefined ? await findDirectoryUser(store, subject.userId) : null
+    const user = await findDirectoryUser(store, subject.userId)
+    // SSO sessions use a team-scoped sign-in ID, not the person's directory row ID.
+    const grantTeamId = !subject.automationId && user && user.id !== subject.userId && user.grantIds.includes(subject.userId)
+      ? subject.teamId
+      : undefined
+    const teamId = grantTeamId ?? (user ? user.teamId : subject.teamId)
     const role: UserRole = user?.role ?? (subject.isAdmin ? "admin" : "member")
     for (const rule of roleRules) {
-      if (rule.teamId === subject.teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
+      if (rule.teamId === teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
     }
   }
   return { global, disabled }

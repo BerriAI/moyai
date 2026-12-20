@@ -73,10 +73,7 @@ import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
-interface NewSession {
-  userId: string
-  teamId?: string | null
-  isAdmin?: boolean
+interface NewSession extends HarnessSubject {
   title?: string
   harnessId?: string
   blueprintId?: string
@@ -1022,7 +1019,7 @@ export class SessionOrchestrator {
       const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
-          userId, teamId, parentSessionId, botId: bot?.id,
+          userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
           title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,

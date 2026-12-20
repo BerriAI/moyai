@@ -48,7 +48,14 @@ describe("disabled harness policy", () => {
     const beta = await readHarnessPolicy(store, { userId: "grant-beta", teamId: "team-beta" })
     assert.deepEqual([...alpha.disabled], ["codex"])
     assert.deepEqual([...beta.disabled], ["claude-code"])
-    assert.equal((await readHarnessPolicy(store, { userId: "person", teamId: null })).disabled.size, 0)
+    assert.deepEqual([...(await readHarnessPolicy(store, {
+      userId: "grant-alpha", teamId: "team-alpha", isAdmin: false,
+    })).disabled], ["codex"])
+    assert.deepEqual([...(await readHarnessPolicy(store, { userId: "person", teamId: null })).disabled], ["claude-code"])
+    assert.deepEqual([...(await readHarnessPolicy(store, { userId: "grant-alpha" })).disabled], ["claude-code"])
+    assert.deepEqual([...(await readHarnessPolicy(store, {
+      userId: "grant-alpha", teamId: "team-alpha", automationId: "auto-1",
+    })).disabled], ["claude-code"])
   })
 
   it("omits disabled harnesses from the catalog and rejects creating, switching and running turns on them", async t => {
