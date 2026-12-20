@@ -145,7 +145,7 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
-  private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly metadata = new Map<string, { until?: number; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
 
@@ -184,6 +184,7 @@ export class LiteLLMGateway {
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
     loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "owner-task" | "automation" | "inherited" | { connectorId: string },
+    policyModelId?: string,
   ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
@@ -194,6 +195,7 @@ export class LiteLLMGateway {
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     if (userId === null) {
+      if (policyModelId) void this.modelPolicy(policyModelId, null).catch(() => {})
       return {
         gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
         gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
@@ -212,6 +214,7 @@ export class LiteLLMGateway {
     const perUser = this.config.authMode === "accounts" && (user.subject
       ? connection?.method === "token-exchange"
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
+    if (policyModelId) void this.modelPolicy(policyModelId, userId, revision).catch(() => {})
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
@@ -279,9 +282,15 @@ export class LiteLLMGateway {
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
     const cached = this.metadata.get(key)
-    if (cached && cached.until > now) return cached.result
+    if (cached && (cached.until === undefined || cached.until > now)) return cached.result
     if (cached) this.metadata.delete(key)
-    if (this.metadata.size >= 256) this.metadata.delete(this.metadata.keys().next().value!)
+    if (this.metadata.size >= 256) {
+      for (const [previousKey, entry] of this.metadata) {
+        if (entry.until === undefined) continue
+        this.metadata.delete(previousKey)
+        break
+      }
+    }
     const request = service
       ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(1000) })
       : this.catalog(userId, "/model/info", revision)
@@ -292,11 +301,12 @@ export class LiteLLMGateway {
       }
       return modelCapabilities(await response.json())
     }).catch(() => null)
-    const entry = { until: now + 5 * 60_000, result }
+    if (this.metadata.size >= 256) return result
+    const entry: { until?: number; result: typeof result } = { result }
     this.metadata.set(key, entry)
     void result.then(models => {
       if (!models && this.metadata.get(key) === entry) this.metadata.delete(key)
-      if (models?.size === 0) entry.until = now + 30_000
+      if (models) entry.until = now + (models.size ? 5 * 60_000 : 30_000)
     })
     return result
   }
