@@ -132,6 +132,19 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(snapshot.browser.status, { code: SpanStatusCode.OK })
   assert.deepEqual(snapshot.browser.events, [])
 
+  await t.test("preserves desktop control guidance in the tool result but not the span", async () => {
+    const recovery = "Control changed. Inspect the current screen before acting."
+    agent.mock.mockImplementationOnce(async () => {
+      throw Object.assign(new Error(recovery), { statusCode: 409 })
+    })
+    const rejected = await call("click", { ref: "e1" })
+    const message = "Desktop control unavailable."
+    assert.deepEqual(rejected.result, { content: [{ type: "text", text: recovery }], isError: true })
+    assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "desktop.acquire")
+    assert.deepEqual(rejected.browser.status, { code: SpanStatusCode.ERROR, message })
+    assert.deepEqual(rejected.browser.events.map(event => event.attributes), [{ "exception.message": message }])
+  })
+
   const missingRef = await call("click")
   const hint = "Use a ref from the current browser snapshot."
   assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })

@@ -93,6 +93,10 @@ async function browser(display: Display, input: BrowserInput, target: URL | unde
   }
 }
 
+function isDesktopControlError(error: unknown): error is Error & { statusCode: 409 } {
+  return error instanceof Error && "statusCode" in error && error.statusCode === 409
+}
+
 function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean, operation: string) {
   // Playwright messages and stacks can include browser inputs and process logs.
   if (error instanceof BrowserActionError) return error.message
@@ -104,7 +108,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
     return "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."
   }
-  if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return "Desktop control unavailable."
+  if (isDesktopControlError(error)) return "Desktop control unavailable."
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
@@ -163,7 +167,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     })
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
-    return { ...text(reason), isError: true }
+    return { ...text(isDesktopControlError(error) ? error.message : reason), isError: true }
   } finally {
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
