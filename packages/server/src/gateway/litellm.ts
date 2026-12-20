@@ -302,7 +302,7 @@ export class LiteLLMGateway {
       return modelCapabilities(await response.json())
     }).catch(() => null)
     if (this.metadata.size >= 256) return result
-    const entry = { until: now + 15_000, pending: true, result }
+    const entry = { until: now + 5 * 60_000, pending: true, result }
     this.metadata.set(key, entry)
     void result.then(models => {
       if (this.metadata.get(key) !== entry) return

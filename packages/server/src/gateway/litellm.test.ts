@@ -172,10 +172,14 @@ describe("gateway model metadata", () => {
 
     const original = gateway.modelPolicy("chat", null)
     await started
-    now += 15_000
+    now += 5 * 60_000 - 1
+    const joined = gateway.modelPolicy("chat", null)
+    await Promise.resolve()
+    now++
     assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
     finish(Response.json({ data: [] }))
     assert.equal(await original, undefined)
+    assert.equal(await joined, undefined)
     now += 5 * 60_000 - 1
     assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
     assert.equal(calls, 2)
