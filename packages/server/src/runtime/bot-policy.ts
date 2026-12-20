@@ -100,6 +100,15 @@ export class BotPolicy {
     return this.isOwnerActing(principal) || (ownedTaskGrant && this.isOwnedBy(principal))
   }
 
+  /**
+   * The owner's Slack tools (read the thread, post to channels they are in),
+   * posted through the workspace's Moyai app. The owner's own bot thread gets
+   * the same tools as their other Slack threads; the turn must still be theirs.
+   */
+  canUseSlackTools(principal: string | null | undefined) {
+    return this.isPrivateChat || (this.kind === "owner-thread" && this.isOwnedBy(principal))
+  }
+
   /** Image generation stays limited to the private chat. */
   get canGenerateImages() {
     return this.isPrivateChat
