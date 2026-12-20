@@ -2272,11 +2272,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
       sessionId, userId: owner, prompt, initiator: { userId: participant, source: "slack" },
     })
     await waitForTurn(sessionId, run.id, "completed")
-    const submitted = runnerRequests.get(prompt)
+    const submitted = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
     assert.ok(submitted)
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
     assert.equal(submitted.orchestration, undefined)
+    assert.ok(submitted.prompt.split("\n\n").includes(
+      "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch.",
+    ))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {

@@ -41,7 +41,11 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
+      description: grant.handoffOnly
+        ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
+        : Array.isArray(grant.repositories) && grant.repositories.length === 0
+          ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
       inputSchema: {
         path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
         repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
@@ -49,9 +53,13 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
         title: z.string().trim().min(1).max(256).describe("Pull request title"),
         body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
-        baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+        baseBranch: z.string().trim().min(1).optional().describe(grant.handoffOnly
+          ? "Exact base branch to merge into. Required on handoff-only turns."
+          : "Base branch to merge into (defaults to the repository default branch). Required when asOriginalRequester is true."),
         draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
-        asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
+        asOriginalRequester: z.boolean().optional().describe(grant.handoffOnly
+          ? "Required (true) on this handoff-only turn to request approval from the original requester."
+          : "Request a fresh turn from the original requester when this operation must use their GitHub account."),
         handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
         updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
       },

@@ -1634,7 +1634,7 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
-    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch.", 403)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
@@ -1934,11 +1934,12 @@ export class SessionOrchestrator {
     const originalRequester = toolBinding && !repositories.promptPrefix
       ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
+    const handoffOnly = Boolean(canRequestHandoff && !repositories.repositories?.length)
     const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", {
         ...toolBinding, repositories: repositories.repositories ?? [],
-        ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
+        ...(handoffOnly ? { handoffOnly: true } : {}),
       }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
@@ -1954,6 +1955,9 @@ export class SessionOrchestrator {
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
+    const handoffHint = handoffOnly
+      ? "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch."
+      : undefined
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
@@ -1985,7 +1989,7 @@ export class SessionOrchestrator {
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
-        cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
