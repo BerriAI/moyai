@@ -2693,7 +2693,7 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
-  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+  it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -2719,6 +2719,8 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { content: content("HTTP 503: Security scanning is not configured") } },
       { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },

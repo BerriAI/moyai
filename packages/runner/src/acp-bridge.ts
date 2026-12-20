@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -302,7 +302,7 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
   }
 }
 
-function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailureState) {
+function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -321,10 +321,7 @@ function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailure
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
-  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  return signals.filter((signal): signal is string => !!signal).map(signal =>
-    signal.length > FAILURE_SIGNAL_WINDOW * 2
-      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+  return signals
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
@@ -351,7 +348,19 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   name: string; shell: boolean
 }, permissionDenial?: string): { reason: string; type?: string } {
   if (permissionDenial) return { reason: "permission denied" }
-  const boundedSignals = toolFailureSignals(update, tool)
+  const signals = toolFailureSignals(update)
+  if (tool.name === "mcp__skills__manage_skills" || tool.name === "mcp__skills__manage_mcp") {
+    for (const signal of signals) {
+      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const detail = safeManagementErrorDetail(match?.[2])
+      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+    }
+  }
+  const raw = update.rawOutput
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
+  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+    signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
   if (errorClass) return { reason: errorClass, type: errorClass }
   if (tool.shell) {

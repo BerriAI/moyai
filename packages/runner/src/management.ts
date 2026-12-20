@@ -1,10 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import { mcpOperation, skillOperation } from "@moyai/shared"
+import { mcpOperation, safeManagementErrorDetail, skillOperation } from "@moyai/shared"
 import { readSkillZip } from "@moyai/shared/skill-archive"
 
 const catalog = z.object({ skills: z.array(z.string()), mcp: z.array(z.string()).default([]) })
 const rpc = z.object({ method: z.string(), params: z.object({ name: z.string().optional() }).passthrough().optional() })
+const relayError = z.object({ detail: z.unknown() })
 
 type Save = (name: string, bytes: Buffer) => Promise<string>
 
@@ -16,7 +17,9 @@ async function execute(send: (body: object) => Promise<Response>, body: object, 
   try {
     const response = await send(body)
     if (!response.ok) {
-      await response.body?.cancel()
+      const parsed = relayError.safeParse(await response.json().catch(() => undefined))
+      const detail = parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
+      if (detail) return message(`HTTP ${response.status}: ${detail}`, true)
       const reason = response.status === 409 ? "Reload the latest revision before editing or reviewing."
         : response.status === 403 ? "Check your gateway permissions."
         : response.status === 401 ? "Sign in with SSO again."
