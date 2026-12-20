@@ -11,6 +11,7 @@ import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
+  harnessDefaults,
   hasVisibleText,
   joinTextSegments,
   redactRunnerEvent,
@@ -2002,7 +2003,7 @@ export class SessionOrchestrator {
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       // Governance can turn YOLO off for everyone; the session's own choice applies only when it is allowed.
-      permissionMode: await readYoloAllowed(this.store) ? session.permissionMode ?? "yolo" : "ask",
+      permissionMode: await readYoloAllowed(this.store) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
       steeringKey, uploadToken: fileToken,
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,

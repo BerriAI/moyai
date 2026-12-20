@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -538,22 +538,17 @@ function spawnEnvironment(
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
   const env = { ...inherited, ...overrides }
+  // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
+  // so prewarm and claim environments always match.
+  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+    .filter(([name]) => overrides[name] === undefined && process.env[name] === undefined))
   return {
     ...env,
-    // OpenSandbox still constrains egress; the adapter keeps its approval,
-    // reviewer and filesystem policies when applying this workspace-write default.
-    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
-      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
+    ...defaults,
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
-    // uniformly for all claude-code turns so prewarm and claim envs always match.
-    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
-    ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
-      ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
 }
 
@@ -1601,7 +1596,7 @@ export class AcpBridge {
             }
           }
           const activeApprovalSpans = new Map<string, Span>()
-          let permissionMode = req.permissionMode ?? "yolo"
+          let permissionMode = req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode
           const pending = new Set<string>()
           const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }

@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -120,8 +120,8 @@ export const RunnerTurnRequestSchema = z.object({
   priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
   modelId: z.string(),
-  // Absent means "yolo", so older control planes get the same default.
-  permissionMode: z.enum(["yolo", "ask"]).optional(),
+  // Absent means the harness default, so older control planes get the same behavior.
+  permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),

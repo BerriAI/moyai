@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
-import { RuntimeProfileSchema } from "./catalog.js"
+import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
@@ -43,10 +43,6 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
-// "yolo" auto-approves every harness permission request; "ask" surfaces them for a decision.
-export const PermissionModeSchema = z.enum(["yolo", "ask"])
-export type PermissionMode = z.infer<typeof PermissionModeSchema>
-
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -68,7 +64,7 @@ export const SessionSchema = z.object({
   blueprintId: z.string(),
   modelId: z.string(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
-  // Absent means "yolo".
+  // Absent means the harness default from harnesses.json.
   permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
