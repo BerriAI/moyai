@@ -1,19 +1,29 @@
 import React from "react"
-import { BookOpen, CalendarDays, Github, Plug, Slack } from "lucide-react"
+import { BookMarked, BookOpen, CalendarDays, FileText, HeartPulse, KeyRound, Plug } from "lucide-react"
 import { Mentions, mentionText, type Mention, type MentionRef } from "@moyai/shared"
+import { brandMark, connectorKey } from "./connectorLogos"
 
 export interface MessageDraft { text: string; mentions: Mention[] }
 
-// Local fallbacks for connectors without a gateway logo.
-const icons = new Map([["github", Github], ["slack", Slack], ["calendar", CalendarDays], ["google calendar", CalendarDays]])
+// Generic icons for connectors without a brand mark (connectorLogos.ts) or a
+// gateway logo: no public logo exists, or none could be verified (DeepWiki).
+const icons = new Map([
+  ["calendar", CalendarDays], ["googlecalendar", CalendarDays], ["artifacts", FileText],
+  ["deepwiki", BookMarked], ["licensetrials", KeyRound], ["litecs", HeartPulse],
+])
 
 // logoUrl comes from the gateway's MCP registry; the server only forwards
 // values that resolve to http(s). Anything that fails to load falls back here.
 export function ConnectorIcon({ name, logoUrl }: { name: string; logoUrl?: string }) {
   // Remember which URL failed, not that one did, so a corrected logo retries.
   const [failedUrl, setFailedUrl] = React.useState<string>()
-  const Icon = icons.get(name.toLowerCase()) ?? Plug
-  if (!logoUrl || failedUrl === logoUrl) return <Icon size={16} aria-hidden />
+  if (!logoUrl || failedUrl === logoUrl) {
+    const mark = brandMark(name)
+    if (mark) return <svg width={16} height={16} viewBox={mark.viewBox} aria-hidden>
+      <path fill="currentColor" d={mark.path} /></svg>
+    const Icon = icons.get(connectorKey(name)) ?? Plug
+    return <Icon size={16} aria-hidden />
+  }
   return <img className="connector-logo" src={logoUrl} alt="" referrerPolicy="no-referrer" loading="lazy"
     onError={() => setFailedUrl(logoUrl)} />
 }
