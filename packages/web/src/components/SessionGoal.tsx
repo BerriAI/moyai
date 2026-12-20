@@ -46,7 +46,14 @@ export function SessionGoal({ goal, sessionId }: { goal: Goal; sessionId?: strin
         </summary>
         <div className="goal-body">
           <ul className="goal-criteria" aria-label="Acceptance criteria">
-            {goal.criteria.map(criterion => <li key={criterion}>{criterion}</li>)}
+            {goal.criteria.map((criterion, index) =>
+              <li key={index} data-status={criterion.status}>
+                <span className="goal-criterion-mark" aria-label={criterion.status}>
+                  {criterion.status === "passed" ? "✓" : criterion.status === "failed" ? "✗" : "·"}
+                </span>
+                {criterion.text}
+                {criterion.evidence && <span className="goal-criterion-evidence">{criterion.evidence}</span>}
+              </li>)}
           </ul>
           {goal.note && <p className="goal-note">{goal.note}</p>}
           {sessionId && controls(goal.state).length > 0 && <div className="goal-actions">

@@ -4,6 +4,15 @@ import type { SessionWake } from "./session-wakes.js"
 
 export type GoalState = "active" | "paused" | "blocked" | "done" | "cancelled" | "expired"
 
+export type GoalCriterionStatus = "pending" | "passed" | "failed"
+
+/** An acceptance criterion the goal is verified against, with the external evidence recorded when it passes. */
+export type GoalCriterion = {
+  text: string
+  status: GoalCriterionStatus
+  evidence?: string
+}
+
 /** One persistent goal per session; the session is its executor, the server its ledger. */
 export type Goal = {
   sessionId: string
@@ -13,7 +22,7 @@ export type Goal = {
   originRunId: string
   slack: SessionWake["slack"]
   objective: string
-  criteria: string[]
+  criteria: GoalCriterion[]
   state: GoalState
   /** Latest progress, blocker or completion evidence, written by goal_update. */
   note: string
@@ -27,10 +36,19 @@ export type Goal = {
   updatedAt: string
 }
 
+export type GoalCriterionUpdate = {
+  /** 1-based position in the goal's criteria list, as shown by goal_status and the tick prompt. */
+  index: number
+  status: GoalCriterionStatus
+  /** The external evidence (test run, PR state, file) backing a "passed" status. */
+  evidence?: string
+}
+
 export type GoalUpdate = {
   status: "continue" | "blocked" | "done"
   note: string
   nextCheckSeconds?: number
+  criteria?: GoalCriterionUpdate[]
 }
 
 const LIVE_STATES: GoalState[] = ["active", "paused", "blocked"]
@@ -51,15 +69,37 @@ function clampInterval(seconds: number | undefined, fallback: number) {
   return Math.min(Math.max(Math.trunc(seconds), MIN_INTERVAL_SECONDS), MAX_INTERVAL_SECONDS)
 }
 
+function applyCriterionUpdates(criteria: GoalCriterion[], updates: GoalCriterionUpdate[] | undefined): GoalCriterion[] {
+  if (!updates?.length) return criteria
+  const next = criteria.map(criterion => ({ ...criterion }))
+  for (const update of updates) {
+    const criterion = Number.isInteger(update.index) ? next[update.index - 1] : undefined
+    if (!criterion) throw new Error(`There is no criterion ${update.index}; the goal has ${next.length}. Indexes are 1-based.`)
+    const evidence = update.evidence?.trim().slice(0, 1000)
+    if (update.status === "passed" && !evidence && !criterion.evidence) {
+      throw new Error(`Criterion ${update.index} cannot pass without evidence: cite the external check (test run, PR state, file) that proves it.`)
+    }
+    criterion.status = update.status
+    if (evidence) criterion.evidence = evidence
+    else if (update.status === "pending") delete criterion.evidence
+  }
+  return next
+}
+
+function formatCriterion(criterion: GoalCriterion, index: number): string {
+  const mark = criterion.status === "passed" ? "✓" : criterion.status === "failed" ? "✗" : "·"
+  return `${index + 1}. [${mark}] ${criterion.text}${criterion.evidence ? ` — evidence: ${criterion.evidence}` : ""}`
+}
+
 export function goalTickPrompt(goal: Goal): string {
   return [
     "Persistent goal check for this session.",
     `Objective: ${goal.objective}`,
-    `Acceptance criteria:\n${goal.criteria.map(criterion => `- ${criterion}`).join("\n")}`,
+    `Acceptance criteria:\n${goal.criteria.map(formatCriterion).join("\n")}`,
     goal.note ? `Last note: ${goal.note}` : "",
     goal.state === "blocked"
       ? "This goal is blocked. Re-check whether the blocker cleared (an owner reply, a merged PR, finished CI). If it cleared, continue the work; if not, call goal_update with status \"blocked\" again without repeating the escalation."
-      : "First re-verify every acceptance criterion against external evidence (files, tests, PR state), never against your own notes. If all pass, call goal_update with status \"done\" and the evidence in note.",
+      : "First re-verify every acceptance criterion against external evidence (files, tests, PR state), never against your own notes. Record each verification through goal_update's criteria field ({index, status, evidence}). The server accepts status \"done\" only once every criterion is passed with evidence.",
     "Otherwise do the single next most useful unit of work. Before ending your turn, call goal_update with status \"continue\" (or \"blocked\" and what you need from the owner) and a fresh note. goal_update schedules the next check; do not use schedule_task for this goal.",
   ].filter(Boolean).join("\n\n")
 }
@@ -150,7 +190,8 @@ export class GoalManager {
       const goal: Goal = {
         sessionId: current.id, userId: current.userId, teamId: current.teamId, originRunId: run.id, slack,
         objective: params.objective.trim(),
-        criteria: params.criteria.map(criterion => criterion.trim()).filter(Boolean),
+        criteria: params.criteria.map(criterion => criterion.trim()).filter(Boolean)
+          .map(text => ({ text, status: "pending" as const })),
         state: "active", note: "", ticks: 1,
         maxTicks: params.maxTicks === undefined ? null : Math.min(Math.max(Math.trunc(params.maxTicks), 1), MAX_MAX_TICKS),
         expiresAt: hours === null ? null : new Date(now.getTime() + hours * 60 * 60 * 1000).toISOString(),
@@ -181,8 +222,14 @@ export class GoalManager {
       await goalCaller(tx, current.id, run.id)
       const now = this.now()
       const note = params.note.trim().slice(0, 4000)
-      const base: Goal = { ...goal, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      const criteria = applyCriterionUpdates(goal.criteria, params.criteria)
+      const base: Goal = { ...goal, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
       if (params.status === "done") {
+        const unmet = criteria.map(formatCriterion)
+          .filter((_, index) => criteria[index].status !== "passed" || !criteria[index].evidence)
+        if (unmet.length) {
+          throw new Error(`The goal is not done; these criteria lack a passed status with evidence: ${unmet.join("; ")}. Record each through the criteria field ({index, status, evidence}), or keep working with status "continue".`)
+        }
         await tx.removeWake(current.id, goalWakeId(current.id))
         await tx.saveGoal({ ...base, state: "done" })
         return { ...summary({ ...base, state: "done" }), reminder: "Goal completed. Report the evidence to the owner in your reply." }

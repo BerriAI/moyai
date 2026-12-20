@@ -112,7 +112,13 @@ await tickScheduler("resumed tick 5")
 // ── Final turn: criteria verify, goal completes.
 run = await startRun("goal tick")
 say("agent", `worked turn 5: verified criteria → CI green=${ci.green}, approved=${ci.approved}`)
-update = await goals.update(session, run, { status: "done", note: "CI run 1832 green; PR #41 approved by release manager" })
+update = await goals.update(session, run, {
+  status: "done", note: "CI run 1832 green; PR #41 approved by release manager",
+  criteria: [
+    { index: 1, status: "passed", evidence: "CI run 1832 green" },
+    { index: 2, status: "passed", evidence: "PR #41 approved by release manager" },
+  ],
+})
 await finishRun(run)
 say("server", `goal_update(done) → state=${update.state}; pending wakes: ${(await store.sessionWakes({ sessionId: session.id })).length}`)
 

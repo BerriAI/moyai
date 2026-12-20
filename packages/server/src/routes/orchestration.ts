@@ -304,6 +304,13 @@ export function registerOrchestration(
           .describe("Progress made, the blocker, or the evidence each acceptance criterion passes."),
         nextCheckSeconds: z.number().int().positive().optional()
           .describe("Seconds until the next check when continuing (60..86400). Pick what the work actually needs."),
+        criteria: z.array(z.object({
+          index: z.number().int().min(1).describe("1-based criterion number from goal_status or the tick prompt."),
+          status: z.enum(["pending", "passed", "failed"]),
+          evidence: z.string().trim().min(1).max(1000).optional()
+            .describe("The external check that proves the status (test run, PR state, file). Required to mark a criterion passed."),
+        })).max(30).optional()
+          .describe("Verification results for individual criteria. The server accepts status \"done\" only once every criterion is passed with evidence."),
       },
     }, async (params) => scheduled(() => goals.update(caller, run, params)))
 

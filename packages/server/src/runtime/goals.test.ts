@@ -88,8 +88,19 @@ it("schedules the next check on continue and stops scheduling on done", async ()
   assert.equal(wake.goalId, session.id)
   assert.equal(wake.dueAt, "2026-01-01T00:05:00.000Z")
   assert.match(wake.prompt, /Objective: Get the build green/)
-  const done = await goals.update(session, run, { status: "done", note: "CI run 42 green, no P0 open" })
+  // Completion is evidence-gated: done is refused until every criterion passed with evidence.
+  await assert.rejects(goals.update(session, run, { status: "done", note: "CI run 42 green, no P0 open" }), /not done/)
+  await assert.rejects(goals.update(session, run, {
+    status: "done", note: "CI run 42 green, no P0 open",
+    criteria: [{ index: 1, status: "passed" }, { index: 2, status: "passed", evidence: "issue search empty" }],
+  }), /without evidence/)
+  const done = await goals.update(session, run, {
+    status: "done", note: "CI run 42 green, no P0 open",
+    criteria: [{ index: 1, status: "passed", evidence: "CI run 42 green" }, { index: 2, status: "passed", evidence: "issue search empty" }],
+  })
   assert.equal(done.state, "done")
+  assert.deepEqual(done.criteria.map(criterion => criterion.status), ["passed", "passed"])
+  assert.equal(done.criteria[0].evidence, "CI run 42 green")
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   assert.equal((await store.sessionGoal(session.id))?.note, "CI run 42 green, no P0 open")
   await assert.rejects(goals.update(session, run, { status: "continue", note: "more" }), /already done/)
@@ -282,8 +293,41 @@ it("expires a goal past its tick budget mid-update and tells the agent to wrap u
   assert.match(expired.reminder ?? "", /Budget exhausted/)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   // A final done report is still honoured so a finished goal is never recorded as expired.
-  const done = await goals.update(session, run, { status: "done", note: "verified anyway" })
+  const done = await goals.update(session, run, {
+    status: "done", note: "verified anyway",
+    criteria: [{ index: 1, status: "passed", evidence: "CI run 7 green" }, { index: 2, status: "passed", evidence: "no P0 in tracker" }],
+  })
   assert.equal(done.state, "done")
+})
+
+it("tracks per-criterion verification across turns and validates criterion indexes", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const goals = new GoalManager(store, clockFrom("2026-01-01T00:00:00Z"))
+  const created = await goals.create(session, run, params)
+  assert.deepEqual(created.criteria, [
+    { text: "CI on main passes", status: "pending" },
+    { text: "no open P0 issue", status: "pending" },
+  ])
+  const partial = await goals.update(session, run, {
+    status: "continue", note: "CI fixed", criteria: [{ index: 1, status: "passed", evidence: "CI run 42 green" }],
+  })
+  assert.deepEqual(partial.criteria[0], { text: "CI on main passes", status: "passed", evidence: "CI run 42 green" })
+  assert.equal(partial.criteria[1].status, "pending")
+  // The record persists: the next turn sees the verified criterion in the tick prompt.
+  const [wake] = await store.sessionWakes({ sessionId: session.id })
+  assert.match(wake.prompt, /\[✓\] CI on main passes — evidence: CI run 42 green/)
+  // A regression flips it back without erasing why it once passed.
+  const failed = await goals.update(session, run, {
+    status: "continue", note: "CI broke again", criteria: [{ index: 1, status: "failed" }],
+  })
+  assert.equal(failed.criteria[0].status, "failed")
+  await assert.rejects(goals.update(session, run, {
+    status: "continue", note: "typo", criteria: [{ index: 3, status: "passed", evidence: "x" }],
+  }), /no criterion 3/)
+  await assert.rejects(goals.update(session, run, {
+    status: "continue", note: "typo", criteria: [{ index: 0, status: "passed", evidence: "x" }],
+  }), /no criterion 0/)
 })
 
 it("expires an aged-out goal from the sweep with one wrap-up turn", async () => {

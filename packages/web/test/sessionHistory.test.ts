@@ -129,7 +129,7 @@ test("pinned sessions inside folders surface above folders instead of being hidd
 
 test("the goals list keeps only sessions still working toward a goal, latest progress first", () => {
   const goal = {
-    objective: "Keep main green", criteria: ["CI green"], state: "active" as const, note: "",
+    objective: "Keep main green", criteria: [{ text: "CI green", status: "pending" as const }], state: "active" as const, note: "",
     ticks: 3, maxTicks: null, expiresAt: null, updatedAt: "2026-12-17T10:00:00Z",
   }
   const active = { ...first, id: "active", goal }

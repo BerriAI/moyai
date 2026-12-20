@@ -287,8 +287,11 @@
 .session-goal[open] .goal-chevron { transform: rotate(90deg); }
 .goal-body { padding: 10px 14px 12px; border-top: 1px solid var(--ui-border); display: grid; gap: 8px; }
 .goal-criteria { display: grid; gap: 5px; list-style: none; }
-.goal-criteria li { display: flex; gap: 9px; }
-.goal-criteria li::before { content: ""; flex: none; width: 5px; height: 5px; margin-top: 7px; border-radius: 50%; background: var(--ui-muted); }
+.goal-criteria li { display: flex; flex-wrap: wrap; gap: 6px 9px; }
+.goal-criterion-mark { flex: none; width: 14px; text-align: center; color: var(--ui-muted); }
+.goal-criteria li[data-status=passed] .goal-criterion-mark { color: var(--ui-success); }
+.goal-criteria li[data-status=failed] .goal-criterion-mark { color: var(--ui-danger); }
+.goal-criterion-evidence { flex-basis: 100%; margin-left: 23px; color: var(--ui-muted); font-size: 12.5px; }
 .goal-note { color: var(--ui-muted); }
 .goal-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
 .goal-error { color: var(--ui-danger); font-size: 12.5px; }

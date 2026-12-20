@@ -387,6 +387,14 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    // A live goal is a standing commitment; deleting the session ends it silently.
+    const { force } = request.query as { force?: string }
+    if (force !== "true") {
+      const goal = await store.sessionGoal(id)
+      if (goal && (goal.state === "active" || goal.state === "paused" || goal.state === "blocked")) {
+        return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
+      }
+    }
     const deleted = await orchestrator.deleteSession(id)
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
   })

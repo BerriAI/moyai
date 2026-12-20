@@ -11,7 +11,10 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
 
 const goal: SessionGoal = {
   objective: "Fix failing CI on main and get the release approved",
-  criteria: ["CI on main is green", "release PR is approved"],
+  criteria: [
+    { text: "CI on main is green", status: "passed", evidence: "CI run 1832 green" },
+    { text: "release PR is approved", status: "pending" },
+  ],
   state: "active",
   note: "CI green; waiting on approval",
   ticks: 3,
@@ -47,8 +50,13 @@ test("the goal card shows the objective and state, and expands to criteria and t
   assert.match(card.querySelector(".goal-objective")!.textContent!, /Fix failing CI/)
   assert.equal(card.querySelector(".goal-state")!.textContent, "Active")
   assert.equal(card.querySelector(".goal-budget")!.textContent, "3 turns")
-  const criteria = [...card.querySelectorAll(".goal-criteria li")].map(item => item.textContent)
-  assert.deepEqual(criteria, ["CI on main is green", "release PR is approved"])
+  const items = [...card.querySelectorAll<HTMLLIElement>(".goal-criteria li")]
+  assert.deepEqual(items.map(item => item.dataset.status), ["passed", "pending"])
+  assert.match(items[0].textContent!, /CI on main is green/)
+  assert.match(items[0].querySelector(".goal-criterion-mark")!.textContent!, /✓/)
+  assert.equal(items[0].querySelector(".goal-criterion-evidence")!.textContent, "CI run 1832 green")
+  assert.match(items[1].textContent!, /release PR is approved/)
+  assert.equal(items[1].querySelector(".goal-criterion-evidence"), null)
   assert.equal(card.querySelector(".goal-note")!.textContent, "CI green; waiting on approval")
 
   await render({ ...goal, state: "blocked", note: "need release manager approval on PR #41" })

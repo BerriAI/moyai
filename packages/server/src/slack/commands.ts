@@ -596,7 +596,8 @@ function withLink(link: string | undefined) {
 function formatGoal(goal: GoalSummary) {
   return [
     `Goal (${goal.state}): ${goal.objective}`,
-    `Done when:\n${goal.criteria.map(criterion => `• ${criterion}`).join("\n")}`,
+    `Done when:\n${goal.criteria.map(criterion =>
+      `• ${criterion.status === "passed" ? "✅" : criterion.status === "failed" ? "❌" : "⬜"} ${criterion.text}${criterion.evidence ? ` — ${criterion.evidence}` : ""}`).join("\n")}`,
     goal.note ? `Latest note: ${goal.note}` : "",
     `Working turns used: ${goal.maxTicks === null ? goal.ticks : `${goal.ticks}/${goal.maxTicks}`}${goal.expiresAt === null ? "" : ` · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`}`,
   ].filter(Boolean).join("\n")

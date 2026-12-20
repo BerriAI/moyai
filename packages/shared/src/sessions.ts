@@ -43,9 +43,16 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
+export const SessionGoalCriterionSchema = z.object({
+  text: z.string(),
+  status: z.enum(["pending", "passed", "failed"]),
+  evidence: z.string().optional(),
+})
+export type SessionGoalCriterion = z.infer<typeof SessionGoalCriterionSchema>
+
 export const SessionGoalSchema = z.object({
   objective: z.string(),
-  criteria: z.array(z.string()),
+  criteria: z.array(SessionGoalCriterionSchema),
   state: z.enum(["active", "paused", "blocked", "done", "cancelled", "expired"]),
   note: z.string(),
   ticks: z.number().int().min(0),
