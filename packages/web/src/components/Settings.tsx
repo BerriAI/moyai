@@ -1,8 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, Check, ChevronDown, Cloud, Download, Github, Slack, KeyRound, Landmark, Lock, MessageSquareWarning, Minus, MoreHorizontal, Plus, Search, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import { Popover } from "radix-ui"
-import type { AgentPolicy, FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, PolicyKind, PolicyScopeType, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -10,10 +9,12 @@ import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeade
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
+import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
@@ -26,13 +27,17 @@ const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
+  profiles?: SessionProfiles
+  profileError: string
+  onProfilesChange: (profiles: SessionProfiles) => void
+  onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
@@ -51,12 +56,12 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const organization: Array<[SettingsSection, string, LucideIcon]> = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["governance", "Governance", Landmark] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["sandboxes", "Sandboxes", Box],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
@@ -64,7 +69,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
-      ["profile", "Profile", UserRound], ["secrets", "Secrets", KeyRound],
+      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
@@ -86,8 +91,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     </SidebarPane>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+        {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "secrets" && <PersonalSecrets />}
+        {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
+          onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
@@ -99,13 +107,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
-        {active === "governance" && admin && <GovernanceSettings />}
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && account?.mode === "accounts" &&
-          <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
+          <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
@@ -280,7 +288,6 @@ function TeamSettings() {
         </tr>)}</tbody>
       </table>
     </div>}
-    {team?.id && <TeamAvailability />}
   </section>
 }
 
@@ -540,164 +547,6 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
   </tr>
 }
 
-const POLICY_KIND_LABEL: Record<PolicyKind, string> = { harness: "Agents", sandbox_image: "Sandbox images" }
-const LOCK_LABEL: Record<PolicyScopeType, string> = { org: "org", team: "team", project: "project" }
-
-function disabledAt(policies: AgentPolicy[], scopeType: PolicyScopeType, scopeId: string, kind: PolicyKind): Set<string> {
-  return new Set(policies.filter(policy =>
-    policy.kind === kind && !policy.allowed && policy.scopeType === scopeType && policy.scopeId === scopeId,
-  ).map(policy => policy.subjectId))
-}
-
-function PolicyMultiSelect({ kind, scopeLabel, subjects, disabled, locks, busy, onChange }: {
-  kind: PolicyKind
-  scopeLabel: string
-  subjects: Array<{ id: string; name: string }>
-  disabled: Set<string>
-  /** Subjects a wider scope already disabled, so this scope cannot grant them back. */
-  locks: Map<string, PolicyScopeType>
-  busy: boolean
-  onChange: (disabledSubjectIds: string[]) => void
-}) {
-  const [open, setOpen] = React.useState(false)
-  const [query, setQuery] = React.useState("")
-  const selected = subjects.filter(subject => !disabled.has(subject.id) && !locks.has(subject.id))
-  const shown = subjects.filter(subject => subject.name.toLowerCase().includes(query.trim().toLowerCase()))
-  const lastSelected = kind === "harness" && selected.length === 1
-
-  function toggle(id: string, enable: boolean) {
-    const next = new Set(disabled)
-    if (enable) next.delete(id)
-    else next.add(id)
-    onChange([...next])
-  }
-
-  return <Popover.Root open={open} onOpenChange={next => { setOpen(next); setQuery("") }}>
-    <Popover.Trigger className="policy-select" disabled={busy} aria-label={`${POLICY_KIND_LABEL[kind]} for ${scopeLabel}`}>
-      {selected.length
-        ? selected.map(subject => <span key={subject.id} className="policy-chip">
-            {kind === "harness" && <HarnessLogo harnessId={subject.id} size={13} />}{subject.name}
-          </span>)
-        : <span className="management-muted">None allowed</span>}
-      <ChevronDown size={14} className="policy-select-caret" />
-    </Popover.Trigger>
-    <Popover.Portal>
-      <Popover.Content className="policy-menu" align="start" sideOffset={4}>
-        <label className="policy-menu-search"><Search size={13} />
-          <input autoFocus value={query} placeholder={`Search ${POLICY_KIND_LABEL[kind].toLowerCase()}…`}
-            onChange={event => setQuery(event.target.value)} />
-        </label>
-        {shown.map(subject => {
-          const lock = locks.get(subject.id)
-          const checked = !disabled.has(subject.id) && !lock
-          const keepOne = lastSelected && checked
-          return <label key={subject.id} className={lock ? "policy-option policy-option-locked" : "policy-option"}
-            title={lock ? `Disabled by the ${LOCK_LABEL[lock]} policy.` : keepOne ? "At least one agent must stay enabled." : undefined}>
-            <input type="checkbox" checked={checked} disabled={busy || Boolean(lock) || keepOne}
-              onChange={event => toggle(subject.id, event.target.checked)} />
-            {kind === "harness" && <HarnessLogo harnessId={subject.id} size={14} />}
-            <span>{subject.name}</span>
-            {lock && <span className="policy-lock"><Lock size={12} /> {LOCK_LABEL[lock]}</span>}
-          </label>
-        })}
-        {!shown.length && <p className="management-muted policy-menu-empty">No matches.</p>}
-      </Popover.Content>
-    </Popover.Portal>
-  </Popover.Root>
-}
-
-function GovernanceSettings() {
-  const { data, setData, error } = useLoad(api.governance)
-  const { data: teamData } = useLoad(api.listTeams)
-  const [tab, setTab] = React.useState<"teams" | "projects">("teams")
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const policies = data?.policies ?? []
-  const teams = teamData?.teams ?? []
-  const projects = data?.projects ?? []
-  const orgHarnessLocks = new Map<string, PolicyScopeType>([
-    ...data?.orgDisabledHarnessIds.map(id => [id, "org"] as const) ?? [],
-    ...[...disabledAt(policies, "org", "", "harness")].map(id => [id, "org"] as const),
-  ])
-
-  async function save(scopeType: PolicyScopeType, scopeId: string, kind: PolicyKind, disabledSubjectIds: string[]) {
-    setBusy(true); setSaveError("")
-    try {
-      const saved = await api.saveGovernancePolicies({ scopeType, scopeId, kind, disabledSubjectIds })
-      setData(current => current && { ...current, policies: saved.policies })
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  function locksFor(kind: PolicyKind, teamId: string | null | undefined, scopeType: "team" | "project"): Map<string, PolicyScopeType> {
-    const locks = new Map<string, PolicyScopeType>(kind === "harness" ? orgHarnessLocks : undefined)
-    for (const id of disabledAt(policies, "org", "", kind)) if (!locks.has(id)) locks.set(id, "org")
-    if (scopeType === "project" && teamId) {
-      for (const id of disabledAt(policies, "team", teamId, kind)) if (!locks.has(id)) locks.set(id, "team")
-    }
-    return locks
-  }
-
-  const row = (scopeType: "team" | "project", scopeId: string, teamId: string | null | undefined) =>
-    (["harness", "sandbox_image"] as const).map(kind => <td key={kind}>
-      {data && <PolicyMultiSelect kind={kind} scopeLabel={scopeId} subjects={data.subjects[kind]} busy={busy}
-        disabled={disabledAt(policies, scopeType, scopeId, kind)} locks={locksFor(kind, teamId, scopeType)}
-        onChange={disabledSubjectIds => void save(scopeType, scopeId, kind, disabledSubjectIds)} />}
-    </td>)
-
-  return <section className="settings-section">
-    <PanelHeader title="Governance"
-      description="Pick the agents and sandbox images each team and project may use. Changes save immediately and apply to new sessions and harness switches. Models and MCP access stay governed by the LiteLLM team." />
-    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    <div className="settings-tabs" role="tablist">
-      {(["teams", "projects"] as const).map(id => <button key={id} type="button" role="tab" aria-selected={tab === id}
-        className="settings-tab" onClick={() => setTab(id)}>{id === "teams" ? "By team" : "By project"}</button>)}
-    </div>
-    {!data && !error && <p role="status">Loading governance…</p>}
-    {data && tab === "teams" && (teams.length ? <div className="settings-card">
-      <table className="settings-table settings-governance">
-        <thead><tr><th>Team</th><th>Agents</th><th>Sandbox images</th></tr></thead>
-        <tbody>{teams.map(team => <tr key={team.id}>
-          <td><span className="settings-team">{team.alias ?? team.id}
-            {team.alias && <small className="settings-team-id">{team.id}</small>}</span></td>
-          {row("team", team.id, team.id)}
-        </tr>)}</tbody>
-      </table>
-    </div> : <EmptyState icon={Tag} title="No teams yet"
-      description="Teams appear here once a user belongs to one, from SSO or from the Users page." />)}
-    {data && tab === "projects" && (projects.length ? <div className="settings-card">
-      <table className="settings-table settings-governance">
-        <thead><tr><th>Project</th><th>Agents</th><th>Sandbox images</th></tr></thead>
-        <tbody>{projects.map(project => <tr key={project.id}>
-          <td><span className="settings-team">{project.name}
-            <small className="settings-team-id">team {project.teamId}</small></span></td>
-          {row("project", project.id, project.teamId)}
-        </tr>)}</tbody>
-      </table>
-    </div> : <EmptyState icon={Landmark} title="No team projects yet"
-      description="Projects show up here once someone attaches a sidebar project to a team." />)}
-  </section>
-}
-
-function TeamAvailability() {
-  const { data, error } = useLoad(api.governanceAvailability)
-  const rows = data?.availability.filter(row => row.kind === "harness") ?? []
-  if (error || !rows.length) return null
-  return <>
-    <h3 className="settings-subheading">Agents you can use</h3>
-    <div className="settings-card">
-      <table className="settings-table">
-        <tbody>{rows.map(row => <tr key={row.id} className={row.allowed ? undefined : "settings-disabled"}>
-          <td><div className="settings-person"><HarnessLogo harnessId={row.id} label={`${row.name} logo`} size={18} />
-            <span><strong>{row.name}</strong></span></div></td>
-          <td>{row.allowed
-            ? <span className="settings-tag">Available</span>
-            : <span className="settings-tag settings-tag-danger"><Lock size={11} /> Disabled by {LOCK_LABEL[row.lockedBy ?? "org"]}</span>}</td>
-        </tr>)}</tbody>
-      </table>
-    </div>
-  </>
-}
-
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -820,7 +669,49 @@ function FeedbackSettings() {
   </section>
 }
 
-function GatewaySettings({ onSave, signedInWithSso }: {
+function PersonalGateway({ accountId }: { accountId: string }) {
+  const { data, error } = useLoad(api.personalGateway)
+  const [busy, setBusy] = React.useState(false)
+  const [problem, setProblem] = React.useState("")
+  const [key, setKey] = React.useState("")
+  if (error) return <ErrorNotice>{error}</ErrorNotice>
+  if (!data?.enabled) return null
+  const change = async (value?: string) => {
+    setBusy(true)
+    setProblem("")
+    try {
+      await api.changeGatewayKey(accountId, data.revision, value)
+      // Drop all catalog and session data associated with the previous key.
+      window.location.reload()
+    } catch (e) {
+      setProblem(errorMessage(e))
+      setBusy(false)
+    }
+  }
+  return <section className="settings-section">
+    <PanelHeader title="Personal virtual key">
+      {data.connected && <span className="management-status active">Key saved</span>}
+    </PanelHeader>
+    <form className="settings-card" onSubmit={event => {
+      event.preventDefault()
+      if (key.trim()) void change(key.trim())
+    }}>
+      <div className="settings-card-body">
+        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". Use a personal key, never the gateway master key."}>
+          <input type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
+        </Field>
+        {problem && <ErrorNotice>{problem}</ErrorNotice>}
+      </div>
+      <footer className="settings-card-footer">
+        {data.connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change()}>Disconnect</Button>}
+        <Button type="submit" disabled={busy || !key.trim()}>{busy ? "Checking…" : data.connected ? "Replace key" : "Connect"}</Button>
+      </footer>
+    </form>
+  </section>
+}
+
+function GatewaySettings({ accountId, onSave, signedInWithSso }: {
+  accountId: string
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
 }) {
@@ -831,6 +722,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
       {settings?.url && <span className="management-status active">Configured</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
+    {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
   </section>
@@ -879,7 +771,8 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="url" type="url" required defaultValue={settings.url} placeholder="https://gateway.example.com" />
         </Field>
         <Field label="Authentication method">
-          <select className="management-input" value={method} onChange={event => setMethod(event.target.value === "token-exchange" ? "token-exchange" : "service-account")}>
+          <select className="management-input" value={method} onChange={event => setMethod(event.target.value as GatewayAuthMethod)}>
+            <option value="personal-key">Personal virtual keys</option>
             <option value="service-account">Service account token</option>
             <option value="token-exchange">Token exchange</option>
           </select>
@@ -890,6 +783,9 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
           <input className="management-input" name="token" type="password" autoComplete="new-password" required={!settings.hasToken} />
         </Field>}
       </div>
+      {method === "personal-key" && <p className="management-muted">
+        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
+      </p>}
       {method === "token-exchange" && <p className="management-muted">
         Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
@@ -898,8 +794,8 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
     <footer className="settings-card-footer">
       <span role="status" className="management-muted">{status || (saved ? "Gateway settings saved." : "")}</span>
       <Button type="submit" disabled={busy}>Save changes</Button>
-      <Button type="button" variant="outline" onClick={testSavedConnection}
-        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>
+      {settings.method !== "personal-key" && <Button type="button" variant="outline" onClick={testSavedConnection}
+        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
     </footer>
   </form>
 }

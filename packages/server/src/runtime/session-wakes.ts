@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
 import type { Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
-import type { Store } from "../db/store.js"
+import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
@@ -14,8 +14,7 @@ export type Watch = {
   once?: boolean
 }
 export type WatchEvent = {
-  repository: string; prNumber?: number; event: Watch["event"] | "closed"
-  trackedSessionId?: string
+  repository: string; prNumber?: number; event: Watch["event"] | "closed" | "verify_closed"
   head?: string; checkName?: string; detail: string; deliveryId: string
 }
 export type SessionWake = {
@@ -25,7 +24,7 @@ export type SessionWake = {
   teamId: string | null
   originRunId: string
   connectorId?: string
-  slack: false | { linkId: string; senderId: string }
+  slack: false | { linkId: string; senderId: string; channel?: string; threadTs?: string }
   prompt: string
   dueAt: string | null
   cron?: string
@@ -33,6 +32,8 @@ export type SessionWake = {
   timezone?: string
   watch?: Watch
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
+  /** The scheduling turn carried the owner's authority, so the timer may keep the conversation's access. */
+  authorized?: boolean
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
@@ -90,7 +91,10 @@ export class SessionWakes {
     await this.checks
   }
 
-  private async edit<T>(caller: Session, run: Run, fn: (tx: Store, rows: SessionWake[], slack: SessionWake["slack"]) => Promise<T>) {
+  private async edit<T>(
+    caller: Session, run: Run,
+    fn: (tx: Store, rows: SessionWake[], slack: SessionWake["slack"], authorized: boolean) => Promise<T>,
+  ) {
     return this.store.withSession(caller.id, async (tx, current) => {
       const live = await tx.getRun(run.id)
       if (!live || live.sessionId !== current.id || live.finishedAt || current.status === "archived" ||
@@ -105,14 +109,29 @@ export class SessionWakes {
       // An owner in the web chat can also stop their Slack timers. Neither
       // a Slack turn nor an unattended turn may reach across destinations.
       const ownerChat = !!turn && !source && !turn.background && !turn.taskOrigin
-      const slack = source ? { linkId: source.linkId, senderId: source.senderId } : false
+      const slack = source ? {
+        linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
+      } : false
+      // Background wakes and delegated followups may schedule timers, but only a
+      // turn the owner started can mint a timer that keeps the owner's access.
+      const authorized = !!turn && !turn.background && !turn.taskOrigin
+        && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
         if (ownerChat) return true
         if (!slack || !w.slack) return !slack && !w.slack
         return w.slack.linkId === slack.linkId && w.slack.senderId === slack.senderId
       })
-      return fn(tx, visible, slack)
+      if (!slack) return fn(tx, visible, slack, authorized)
+      const sameThread: SessionWake[] = []
+      for (const wake of visible) {
+        // Older timers only stored the link and sender. Resolve their original
+        // destination before allowing a duplicate, cancellation or upgrade.
+        const target = wake.slack && wake.slack.channel ? wake.slack
+          : (await tx.turnStart(current.id, wake.originRunId))?.source as Record<string, string> | undefined
+        if (target && target.channel === slack.channel && target.threadTs === slack.threadTs) sameThread.push(wake)
+      }
+      return fn(tx, sameThread, slack, authorized)
     })
   }
 
@@ -149,23 +168,31 @@ export class SessionWakes {
   }
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
-    return this.edit(session, run, async (tx, rows, slack) => {
+    return this.edit(session, run, async (tx, rows, slack, authorized) => {
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
           !!w.watch.once === !!trigger.watch.once : !w.watch && (trigger.cron || w.dueAt === trigger.dueAt ||
             (trigger.delaySeconds && trigger.delaySeconds === w.delaySeconds && w.originRunId === run.id))))
-      if (existing) return summary(existing)
+      if (existing) {
+        // Re-requesting a timer first minted by a background turn upgrades it to
+        // the owner's authority; a background duplicate never downgrades one.
+        if (authorized && !existing.authorized) {
+          existing.authorized = true
+          existing.originRunId = run.id
+          await tx.saveWake(existing)
+        }
+        return summary(existing)
+      }
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
-        originRunId: run.id, slack, prompt, ...trigger,
+        originRunId: run.id, slack, prompt, ...trigger, ...(authorized && { authorized }),
       }
       await tx.saveWake(wake)
       return summary(wake)
     })
   }
 
-  // The existing GitHub handler filters signatures, contributors and stale reviews.
   // Coalesce per head. A late event from a superseded commit must never
   // erase a current event while the session is busy.
   async notify(event: WatchEvent) {
@@ -176,13 +203,9 @@ export class SessionWakes {
     if (!event.prNumber && (event.event !== "ci_completed" || !event.head)) return matched
     const query = event.prNumber ? { pullRequest: repository + "#" + event.prNumber } : { ciRepository: repository }
     const candidates = await this.store.sessionWakes(query)
-    const matching = candidates.filter(row => event.event === "closed" ||
+    const matching = candidates.filter(row => event.event === "closed" || event.event === "verify_closed" ||
       (row.watch?.event === event.event && row.watch.checkName === event.checkName))
     const key = (sessionId: string) => `watch:${sessionId}:${event.prNumber ?? "fork"}:${event.deliveryId}`
-    // A one-shot watch might already be gone when the outer webhook retries.
-    if (event.trackedSessionId && await this.store.hasWebhookDelivery(key(event.trackedSessionId))) {
-      matched.add(event.trackedSessionId)
-    }
     const ids = new Set(matching.map(row => row.id))
     for (const sessionId of new Set(matching.map(row => row.sessionId))) {
       await this.store.withSession(sessionId, async (tx, current) => {
@@ -193,12 +216,15 @@ export class SessionWakes {
           return
         }
         matched.add(sessionId)
-        // Commit the receipt and every matching watch together. A later failure
-        // in another session can release the outer delivery claim.
-        if (!await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
+        // Only signals that can start a turn need a receipt. A retried close
+        // must recheck watches that saw the PR open on the previous attempt.
+        if (event.event !== "verify_closed" && !await tx.recordWebhookDelivery(key(sessionId), "github-watch")) return
         const { head, detail, deliveryId } = event
         for (const wake of rows) {
-          const pending = [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
+          // A delayed close may refer to a reopened PR. Check it as the watch
+          // owner without turning the close into a comment or CI signal.
+          const pending = event.event === "verify_closed" ? wake.pending :
+            [{ head, detail, deliveryId }, ...(wake.pending ?? []).filter(signal => signal.head !== head)]
           await tx.saveWake({ ...wake, dueAt: new Date().toISOString(), pending })
         }
       })
@@ -217,10 +243,18 @@ export class SessionWakes {
     // calls are drained at shutdown, never the rest of the backlog.
     if (!this.checks && !this.stopping) {
       const queue = rows.filter(row => row.watch).values()
+      const closes = this.store.duePullRequestCloses(now.toISOString()).then(rows => rows.values()).catch(() => {
+        console.warn("Could not load pending pull request checks.")
+        return []
+      })
       const worker = async () => {
         for (const row of queue) {
           if (this.stopping) return
           await this.deliver(row, now)
+        }
+        for (const pr of await closes) {
+          if (this.stopping) return
+          await this.checkClose(pr, now)
         }
       }
       this.checks = Promise.all(Array.from({ length: 4 }, worker)).then(() => { this.checks = undefined })
@@ -228,6 +262,37 @@ export class SessionWakes {
     for (const row of rows) {
       if (this.stopping) return
       if (!row.watch) await this.deliver(row, now)
+    }
+  }
+
+  private async checkClose(row: SessionPullRequest, now: Date) {
+    const { repository, prNumber } = row
+    try {
+      const owner = await this.store.getSession(row.sessionId)
+      const live = owner && await this.github.sessionPullRequestDetails(owner.userId, repository, prNumber)
+        .catch(error => {
+          if (error instanceof GitHubAccessError && [401, 403, 404, 410].includes(error.statusCode)) return null
+          throw error
+        })
+      if (live?.state === "open") {
+        await this.store.updateSessionPullRequest(repository, prNumber, {
+          status: live.headSha === row.headSha && row.status === "clean" ? "clean" : "open",
+          headSha: live.headSha, closeCheckAt: null,
+        }, row)
+        return
+      }
+      // A reopen can precede its webhook. Persist a fresh check for each watch
+      // before clearing this retry, even when the tracking owner has lost access.
+      await this.notify({
+        repository, prNumber, event: "verify_closed", detail: "",
+        deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
+      })
+      await this.store.updateSessionPullRequest(repository, prNumber,
+        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
+    } catch {
+      await this.store.updateSessionPullRequest(repository, prNumber, {
+        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+      }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
 

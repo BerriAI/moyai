@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -25,6 +25,7 @@ const destinations = [
   ["bots", "All Bots", Bot],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
+  ["artifacts", "Artifacts", PanelsTopLeft],
   ["integrations", "Integrations", Plug],
 ] as const
 
@@ -240,7 +241,7 @@ export function Sidebar({
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
+          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
@@ -279,7 +280,7 @@ export function Sidebar({
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
-      <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New folder" })}>
+      <button className="new-folder" title="New folder" aria-label="New folder" onClick={() => setAction({ kind: "New folder" })}>
         <FolderPlus size={16} />
       </button></div>}>
       <label className="sidebar-link sidebar-search">
@@ -302,7 +303,7 @@ export function Sidebar({
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={() => { clearAction(); onSelectTab("integrations") }} />
-      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity="project" account={account} onClose={clearAction}
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
@@ -328,15 +329,11 @@ export function Sidebar({
   </aside>
 }
 
-function OrganizeDialog({ action, folders, entity = "folder", account, onClose, onSaved }: {
-  action: OrganizationAction; folders: SessionFolder[]; entity?: "folder" | "project"
-  account?: GatewayAccount; onClose(): void; onSaved(): Promise<void>
+function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; entity?: "folder" | "project"; onClose(): void; onSaved(): Promise<void>
 }) {
   const [name, setName] = React.useState("folder" in action ? action.folder.name :
     action.kind === "Rename session" ? action.session.title : "")
-  // Creation stays a single name field: the team attach is optional, behind a disclosure.
-  const teamChoice = account?.teamId && action.kind === "New folder"
-  const [attachTeam, setAttachTeam] = React.useState(false)
   const current = action.kind === "Move to folder" ? action.session.folderId : null
   const [destination, setDestination] = React.useState(current ?? (folders.length ? "" : "new"))
   const [busy, setBusy] = React.useState(false)
@@ -360,8 +357,7 @@ function OrganizeDialog({ action, folders, entity = "folder", account, onClose, 
       switch (action.kind) {
         case "New folder":
         case "Rename folder":
-          await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined,
-            teamChoice && attachTeam ? account.teamId : undefined)
+          await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined)
           break
         case "Delete folder":
           await api.deleteFolder(action.folder.id)
@@ -408,13 +404,6 @@ function OrganizeDialog({ action, folders, entity = "folder", account, onClose, 
         <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
           maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
       </Field>}
-      {teamChoice && <details className="management-details">
-        <summary>Advanced</summary>
-        <label className="management-check">
-          <input type="checkbox" checked={attachTeam} disabled={busy} onChange={event => setAttachTeam(event.target.checked)} />
-          Attach to team {account.teamAlias ?? account.teamId}, so its governance policies apply
-        </label>
-      </details>}
       {error && <p role="alert">{error}</p>}
     </form>
   </ManagementDialog>

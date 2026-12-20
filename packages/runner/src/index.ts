@@ -14,6 +14,7 @@ import {
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_BOOT_ID_HEADER,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -27,6 +28,7 @@ import {
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
+import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
@@ -104,7 +106,7 @@ function collectTurnSecrets(req: {
   gatewayMcpToken?: string
   gatewayImageToken?: string
   gatewayScriptToken?: string
-  skills?: { token: string }
+  skills?: { token: string; management?: string }
   computerKey?: string
   steeringKey?: string
   slackToken?: string
@@ -133,6 +135,7 @@ function collectTurnSecrets(req: {
   if (req.gatewayImageToken) secrets.push(req.gatewayImageToken)
   if (req.gatewayScriptToken) secrets.push(req.gatewayScriptToken)
   if (req.skills) secrets.push(req.skills.token)
+  if (req.skills?.management) secrets.push(req.skills.management)
   if (req.computerKey) secrets.push(req.computerKey)
   if (req.steeringKey) secrets.push(req.steeringKey)
   if (req.slackToken) secrets.push(req.slackToken)
@@ -180,6 +183,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
   const activity = new ActivityTracker()
+  const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
   const requireSandboxId = process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID === "true"
   if (requireSandboxId && !sandboxId) throw new Error("OpenSandbox did not supply a runner sandbox ID")
@@ -276,6 +280,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return {
       ...state,
+      bootId,
       ...(sandboxId && { sandboxId }),
       turnAdmissionScope,
       ...(publicKey && { supportsWorkspacePreparation: true }),
@@ -638,6 +643,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/checkpoint", async (request, reply) => {
     const receivedAt = performance.now()
+    const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
+    if (scope !== undefined && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed")
+    }
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
@@ -738,6 +747,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       if (state.sessionId !== parsed.sessionId || state.writerEpoch !== parsed.writerEpoch) {
         throw new StaleWriterError("Workspace ownership changed")
       }
+      reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
       turn.attach(reply.raw, 0)
       return reply.hijack()
     }
@@ -794,6 +804,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     steering = input
     turn = stream
     reply.hijack()
+    reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
     const hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
@@ -1008,6 +1019,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 // Start server when run directly
 const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
+  enforceSudoPolicy()
   initRunnerTelemetry()
   const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? "0.0.0.0"

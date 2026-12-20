@@ -31,5 +31,8 @@ export async function avatarPng(bot: Bot) {
   const inset = tint ? 48 : 0
   const background = tint ?? "#00000000"
   const image = sharp(bytes).resize(size - 2 * inset, size - 2 * inset, { fit: "contain", background })
-  return (inset ? image.extend({ top: inset, bottom: inset, left: inset, right: inset, background }) : image).png().toBuffer()
+  const composed = tint
+    ? image.extend({ top: inset, bottom: inset, left: inset, right: inset, background: tint }).flatten({ background: tint })
+    : image
+  return composed.png().toBuffer()
 }

@@ -1,0 +1,20 @@
+.artifact-viewer {
+  display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;
+  background: var(--ui-subtle); color: var(--ui-foreground);
+}
+.artifact-viewer > header {
+  display: flex; align-items: center; gap: 4px; padding: 10px 14px; border-bottom: 1px solid var(--ui-border);
+  font-size: 13px;
+}
+.artifact-viewer > header strong { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.artifact-viewer > header span { color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+.artifact-viewer > iframe { border: none; background: white; color-scheme: light; width: 100%; flex: 1; min-height: 0; }
+.artifact-viewer > article { padding: 32px; overflow: auto; overflow-wrap: anywhere; width: min(100%, 840px); margin-inline: auto; }
+.artifact-viewer > :is(p, .management-error) { margin: 24px; }
+.workspace .artifact-viewer { border-left: 1px solid var(--ui-border); }
+.workspace:has(.artifact-viewer) { grid-template-columns: minmax(345px, 38%) minmax(0, 1fr); }
+@media (max-width: 1000px) {
+  .workspace:has(.artifact-viewer) { grid-template-columns: minmax(0, 1fr); }
+  .workspace:has(.artifact-viewer) .chat { display: none; }
+  .artifact-viewer > header { padding: 8px; gap: 1px; }
+}

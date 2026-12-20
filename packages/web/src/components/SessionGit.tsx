@@ -50,33 +50,34 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
     failed ? "Git status could not be refreshed" : truncated && "Git status is incomplete"].filter(Boolean).join("\n")
   const refreshStatus = () => setRefresh(value => value + 1)
 
+  const state = [repo?.dirty ? "Dirty" : "Clean", repo?.ahead ? `↑${repo.ahead}` : "", failed ? "Stale" : truncated ? "Partial" : ""]
+    .filter(Boolean).join(" · ")
   return <>
-    {!repo && ready && (failed || truncated) && <Button variant="ghost" size="sm" onClick={refreshStatus}
+    {!repo && ready && (failed || truncated) && <button type="button" className="details-row" onClick={refreshStatus}
       title={failed ? "Git status could not be loaded" : "Git status is incomplete"}>
-      <GitBranch size={15} />Retry Git status
-    </Button>}
+      <GitBranch size={16} aria-hidden /><span>Retry Git status</span>
+    </button>}
     {repo && sandboxId && (
       <>
-        {repositories.length > 1 && <SearchSelect compact label="Repository" value={repo.path}
+        {repositories.length > 1 && <div className="details-select"><SearchSelect compact label="Repository" value={repo.path}
           options={repositories.map(item => ({ value: item.path, label: `${item.repository} (${item.path})` }))}
-          onChange={setPath} />}
-        <Button variant="ghost" size="sm" title={`${fullSummary}\nClick to refresh Git status`}
+          onChange={setPath} /></div>}
+        <button type="button" className="details-row" title={`${fullSummary}\nClick to refresh Git status`}
           disabled={!ready} onClick={refreshStatus}>
-          <GitBranch size={15} /><span className="max-w-32 truncate">{repo.repository}</span>
-          <span aria-hidden>·</span><span className="max-w-32 truncate">{branch}</span>
-          <span aria-hidden>·</span><span>{worktree}</span>
-          {(failed || truncated) && <span>· {failed ? "Stale" : "Partial"}</span>}
-        </Button>
-        {matchingPR && <Button asChild variant="ghost" size="sm">
-          <a href={matchingPR.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View PR</a>
-        </Button>}
-        {action && <Button variant="ghost" size="sm" disabled={!canOpen}
+          <GitBranch size={16} aria-hidden />
+          <span className="details-title"><span className="details-repo">{repo.repository}</span>{branch}</span>
+          <span className="details-value">{state}</span>
+        </button>
+        {matchingPR && <a className="details-row" href={matchingPR.url} target="_blank" rel="noreferrer">
+          <ExternalLink size={16} aria-hidden /><span>View pull request</span>
+        </a>}
+        {action && <button type="button" className="details-row details-action" disabled={!canOpen}
           title={!canOpen && ready && !busy ? failed ? "Refresh Git status before opening a pull request"
             : branchGuard ?? "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
-          <GitPullRequest size={15} />{action}
-        </Button>}
-        {action && branchGuard && !failed && <span className="session-git-note" role="note">{branchGuard}</span>}
+          <GitPullRequest size={16} aria-hidden /><span>{action}</span>
+        </button>}
+        {action && branchGuard && !failed && <p className="session-git-note" role="note">{branchGuard}</p>}
       </>
     )}
     {draft && <DraftPullRequest id={id} repo={draftRepo ?? draft} disabled={!ready || busy || failed || !draftRepo}

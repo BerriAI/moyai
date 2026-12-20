@@ -97,37 +97,25 @@ export function registerSessionRoutes(
   })
 
   const name = z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/)
-  const teamId = z.string().trim().min(1).max(255).nullable()
   for (const method of ["POST", "PATCH"] as const) {
     app.route({
       method, url: method === "POST" ? "/api/session-folders" : "/api/session-folders/:id",
       async handler(request, reply) {
         const user = getRequestUser(request, config)
         if (!user) return reply.status(401).send({ error: "Not authenticated" })
-        const rename = z.object({ name, teamId: teamId.optional() }).strict()
+        const rename = z.object({ name }).strict()
         const input = method === "POST" ? rename.parse(request.body)
           : z.union([rename, z.object({ isDefault: z.boolean() }).strict()]).parse(request.body)
         const { id } = request.params as { id?: string }
         if ("isDefault" in input && id) {
           if (!await store.setDefaultFolder(user.id, input.isDefault ? id : null, id)) {
-            return reply.code(404).send({ error: "Project not found" })
+            return reply.code(404).send({ error: "Folder not found" })
           }
           return { ok: true }
         }
-        if (!("name" in input)) return reply.code(400).send({ error: "Project name required" })
-        if (input.teamId && user.role !== "admin" && input.teamId !== user.teamId) {
-          return reply.code(403).send({ error: "You can only attach a project to your own team." })
-        }
-        if (id && input.teamId !== undefined && user.role !== "admin") {
-          // A team-attached project is under governance; only an admin may
-          // detach or move it, or its policies become invisible yet enforced.
-          const current = (await store.listFolders(user.id)).find(folder => folder.id === id)
-          if (current?.teamId && input.teamId !== current.teamId) {
-            return reply.code(403).send({ error: "Only an admin can detach a project from its team." })
-          }
-        }
-        const folder = await store.saveFolder(user.id, input.name, id, input.teamId)
-        if (!folder) return reply.code(409).send({ error: "Project name already in use or project no longer available." })
+        if (!("name" in input)) return reply.code(400).send({ error: "Folder name required" })
+        const folder = await store.saveFolder(user.id, input.name, id)
+        if (!folder) return reply.code(409).send({ error: "Folder name already in use or folder no longer available." })
         return { folder }
       },
     })
@@ -137,7 +125,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Project not found" })
+    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Folder not found" })
     return { ok: true }
   })
 
@@ -288,7 +276,7 @@ export function registerSessionRoutes(
     if (folderId !== null && (folderId !== undefined || !input.botId)) {
       const folders = await store.listFolders(user.id)
       if (folderId !== undefined && !folders.some(folder => folder.id === folderId)) {
-        return reply.code(404).send({ error: "Project not found" })
+        return reply.code(404).send({ error: "Folder not found" })
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
@@ -301,6 +289,7 @@ export function registerSessionRoutes(
       conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
+      isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -517,14 +506,17 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const input = SwitchHarnessInputSchema.parse(request.body)
-    const linked = await orchestrator.switchHarness({
+    const session = await orchestrator.switchHarness({
       sessionId: id,
       harnessId: input.harnessId,
       modelId: input.modelId,
+      fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      isAdmin: user.role === "admin",
+      preserveBotChat: true,
     })
-    return reply.status(201).send({ session: linked })
+    return reply.status(session.id === id ? 200 : 201).send({ session })
   })
 
   /**

@@ -14,30 +14,6 @@ export function BotAvatar({ bot }: { bot: Appearance }) {
   </span>
 }
 
-export async function downloadBotAvatar(bot: Appearance, tint: string) {
-  const image = new Image()
-  image.src = portraitSrc(bot)
-  await image.decode()
-  const canvas = document.createElement("canvas")
-  const size = 512
-  canvas.width = canvas.height = size
-  const context = canvas.getContext("2d")
-  if (!context) throw new Error("Could not create avatar image.")
-  const inset = tint ? 48 : 0
-  if (tint) {
-    context.fillStyle = tint
-    context.fillRect(0, 0, size, size)
-  }
-  const scale = (size - 2 * inset) / Math.max(image.naturalWidth, image.naturalHeight)
-  const width = image.naturalWidth * scale
-  const height = image.naturalHeight * scale
-  context.drawImage(image, (size - width) / 2, (size - height) / 2, width, height)
-  const link = document.createElement("a")
-  link.href = canvas.toDataURL("image/png")
-  link.download = "moyai-bot-avatar.png"
-  link.click()
-}
-
 function label(value: string) {
   return value === "bot" ? "Robot" : value[0].toUpperCase() + value.slice(1)
 }
