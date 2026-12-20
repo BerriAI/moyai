@@ -1770,7 +1770,15 @@ export class AcpBridge {
                 }
                 tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal, tool.stderrBuffer, tool.inlineOutput)
               }
-              if (update.status !== "completed" && update.status !== "failed") {
+              // A steer-promoted command's synthetic "backgrounded" result is
+              // not its outcome: the patched Claude adapter marks it (see
+              // claude-acp-steer-background.mjs) and closes the call later
+              // with the command's real output and exit, on the update that
+              // carries both the marker and a terminal_exit. Keep streaming
+              // until then.
+              const steerBackgroundedInFlight = update._meta?.moyaiSteerBackgrounded === true
+                && update._meta?.terminal_exit === undefined
+              if (steerBackgroundedInFlight || (update.status !== "completed" && update.status !== "failed")) {
                 if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
                   const emitProgress = () => {
                     if (!streamingPrompt || !tool?.details || activeTools.get(callId) !== tool) return
@@ -2156,13 +2164,23 @@ export class AcpBridge {
                     }),
                   })
                   const supported = entry.supportsSteering
+                  // Claude Code delivers an injected steer only at a tool
+                  // boundary, so a blocking foreground command would hold it
+                  // back until the command completes. The patched adapter
+                  // (claude-acp-0.118.0.patch) honors this opt-in by moving
+                  // such commands to the background — they keep running and
+                  // report through task notifications — which opens the
+                  // boundary at once. Other adapters keep their own timing.
+                  const steeringMeta = req.harness.command === "claude-agent-acp" || req.harness.command === "claude-code-acp"
+                    ? { idleBehavior: "promptRequired", foregroundTasks: "background" }
+                    : { idleBehavior: "promptRequired" }
                   // Keep the host in charge if the prompt ended during delivery.
                   // An adapter-started background turn would outlive its grants.
                   if (supported) req.steering?.connect(async (text, images) => {
                     signal.throwIfAborted()
                     resetPromptTimeout()
                     return agent.request<{ outcome: string }>("_session/steering", {
-                      sessionId, prompt: blocks(text, images), _meta: { steering: { idleBehavior: "promptRequired" } },
+                      sessionId, prompt: blocks(text, images), _meta: { steering: steeringMeta },
                     })
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
