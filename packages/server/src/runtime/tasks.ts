@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import { canUseBot } from "./bot-access.js"
+import { BotPolicy } from "./bot-policy.js"
 
 export interface TaskRequest {
   uploads?: string[]
@@ -15,7 +15,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web"; userId: string }
+  initiator?: { source: "web" | "slack"; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
@@ -26,31 +26,6 @@ export interface TaskRequest {
   delegateMcp?: boolean
   mentions?: Mention[]
   loginRevision?: string
-}
-
-// A public session request can supply botId and parentSessionId. Only a
-// server-created chat or task chain establishes private bot context.
-export async function botContext(store: Store, session: Session) {
-  const id = session.botId
-  if (!id || (!session.isBotChat && !session.taskKey)) return
-  const bot = await store.getBot(id)
-  if (!bot?.enabled || !await canUseBot(store, bot, session.userId, session.teamId)) return
-  let root = session
-  const seen = new Set<string>()
-  while (!root.isBotChat && root.taskKey && root.parentSessionId && !root.automationId) {
-    if (seen.has(root.id)) return
-    seen.add(root.id)
-    const parent = await store.getSession(root.parentSessionId)
-    if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
-    if (parent.botId !== id) {
-      const author = await store.getBot(parent.botId)
-      if (!author?.enabled || author.ownerId !== session.userId) break
-    }
-    root = parent
-  }
-  const privateChat = root.isBotChat && !root.automationId
-  const owned = bot.ownerId === session.userId
-  return { bot, personal: privateChat && owned, memory: owned && (privateChat || !!root.automationId) }
 }
 
 // Prepared tasks run under their server-generated task key. The first
@@ -102,8 +77,8 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
     if (parent.botId && parent.botId !== bot?.id) {
       // Explicit delegation to a specialist is allowed from an owner's
       // active chat. A shared bot or an automation cannot route private work.
-      const context = await botContext(store, parent)
-      if (!parentRunId || !context?.personal || !context.bot.maxChildSessions) {
+      const policy = await BotPolicy.load(store, parent)
+      if (!parentRunId || !policy?.isPrivateChat || !policy.bot.maxChildSessions) {
         throw taskError(409, "Choose the bot for this chat.")
       }
     }

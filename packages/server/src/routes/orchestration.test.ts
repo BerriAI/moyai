@@ -683,6 +683,74 @@ describe("bot child sessions", () => {
     })
   }
 
+  it("hands the owner's principal and the bot's MCP selection to workers started from the owner's bot thread", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
+    const userId = "user-dev"
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
+    } })).json().bot
+    // A managed-bot Slack thread: the owner's bot session that is not a private chat.
+    const thread = await orchestrator.createSession({ userId, botId: bot.id })
+    const detail = await app.inject({ method: "GET", url: "/api/sessions/" + thread.id })
+    assert.equal(detail.json().session.botPersonalTools, false)
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Intel gathered." }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 250; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected bot turn did not arrive")
+    }
+    const { run } = await orchestrator.startTurn({ userId, sessionId: thread.id, interactive: true, prompt: "Run the drop",
+      initiator: { source: "slack", userId } })
+    await wait(() => pending.has(run.id))
+    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, undefined, name, args)
+    const created = await invoke("create_session", { prompt: "Collect Linear issues", operationKey: "worker" })
+    assert.ok(!created.result?.isError)
+    const sessionId = parseJson(created.result).session.id
+    await wait(() => turns.length === 2)
+    assert.equal(turns[1].sessionId, sessionId)
+    // The owner's thread turn gets tools; the worker gets only the task MCP grant under the owner.
+    assert.deepEqual(access.mock.calls.map(call => [call.arguments[3], call.arguments[6]]), [[true, undefined], [false, "owner-task"]])
+    const childRun = await store.getRun(turns[1].runId)
+    assert.equal(childRun?.initiatorUserId, userId)
+    assert.equal(childRun?.initiatorSource, "slack")
+    assert.equal(turns[1].computerKey, undefined)
+    assert.equal(turns[1].sessionLookup, undefined)
+    assert.equal(turns[1].steeringKey, undefined)
+    // Workers cannot pass the owner's principal further down.
+    const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
+    if (!nested.result?.isError) {
+      await wait(() => turns.length === 3)
+      assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
+      assert.equal(access.mock.calls[2]?.arguments[6], undefined)
+    }
+    // A worker the thread prepares first and starts later gets the same grant.
+    const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
+    assert.equal(prepared.run, null)
+    const count = turns.length
+    const sent = await invoke("send_message", { sessionId: prepared.session.id, prompt: "Compare models", operationKey: "first" })
+    assert.equal(parseJson(sent.result).delivery, "started")
+    await wait(() => turns.length === count + 1)
+    const preparedTurn = turns[count]
+    assert.equal(preparedTurn.sessionId, prepared.session.id)
+    assert.equal((await store.getRun(preparedTurn.runId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
+    for (const finish of pending.values()) finish()
+    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+  })
+
   it("respects chat-only settings for both immediate and prepared work", async t => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
