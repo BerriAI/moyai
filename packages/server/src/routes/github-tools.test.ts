@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
+import { setTimeout as sleep } from "node:timers/promises"
 import Fastify from "fastify"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -22,7 +23,10 @@ const json = (body: unknown, status = 200) =>
 
 type GraphqlBody = { query?: string; variables?: Record<string, unknown> }
 
-async function createLiveFixture(respond?: (path: string, body: GraphqlBody) => Response | undefined) {
+async function createLiveFixture(
+  respond?: (path: string, body: GraphqlBody, init?: RequestInit) => Response | undefined | Promise<Response>,
+  download?: typeof fetch,
+) {
   const secret = randomBytes(32).toString("base64url")
   const config = {
     ...loadConfig({ MOYAI_SESSION_SECRET: secret }),
@@ -39,6 +43,7 @@ async function createLiveFixture(respond?: (path: string, body: GraphqlBody) => 
   const installToken = randomBytes(24).toString("base64url")
   const github = new GitHubAccess(config, async (input, init) => {
     const url = new URL(String(input))
+    if (download && url.hostname !== "api.github.com") return download(input, init)
     const method = init?.method ?? "GET"
     const rawBody = typeof init?.body === "string" ? init.body : init?.body instanceof Uint8Array ? Buffer.from(init.body).toString("utf8") : undefined
     let parsedBody: unknown
@@ -85,7 +90,7 @@ async function createLiveFixture(respond?: (path: string, body: GraphqlBody) => 
       } else {
         assert.ok(Object.keys(permissions).length > 0 && Object.values(permissions).every(level => level === "read"))
       }
-      const override = respond?.(url.pathname, body)
+      const override = respond?.(url.pathname, body, init)
       if (override) return override
     }
     if (url.pathname === "/installation/repositories") {
@@ -366,6 +371,142 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(view.checks, null)
     assert.deepEqual(view.unavailable, ["checks"])
     assert.equal(view.reviewThreads[0].id, "PRRT_1")
+  })
+
+  it("counts the PR lookup toward the 240-second cap without rejecting longer timeouts", async t => {
+    t.mock.timers.enable({ apis: ["Date"] })
+    const pending = json({ check_runs: [{ status: "in_progress" }] })
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/10")) t.mock.timers.setTime(Date.now() + 240_000)
+      if (path.endsWith("/check-runs") && ++polls === 1) return pending
+    })
+    t.after(() => app.close())
+    const result = await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+      repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 600, pollIntervalSeconds: 2,
+    })
+    assert.equal(result.pending, true)
+    assert.equal(result.timedOut, true)
+    assert.equal(polls, 1)
+  })
+
+  it("returns the pending commit snapshot without starting another poll at the deadline", async t => {
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && ++polls === 1) return json({ check_runs: [{ status: "in_progress" }] })
+    })
+    t.after(() => app.close())
+    const result = await callMcpTool(app, run.id, mcpToken, "github_commit_checks", {
+      repository: "Example/repo-1", ref: "main", wait: "all", timeoutSeconds: 1,
+    })
+    assert.equal(result.pending, true)
+    assert.equal(result.timedOut, true)
+    assert.equal(polls, 1)
+  })
+
+  it("returns the last pending PR snapshot when a subsequent poll stalls", async t => {
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
+      if (!path.endsWith("/check-runs")) return
+      if (++polls === 1) return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+      return sleep(1_500, undefined, { signal: init?.signal ?? undefined }).then(() => {
+        throw new Error("Poll was not aborted within the remaining budget")
+      })
+    })
+    t.after(() => app.close())
+    const result = await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+      repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 3, pollIntervalSeconds: 2,
+    })
+    assert.equal(result.pending, true)
+    assert.equal(result.timedOut, true)
+    assert.equal(result.checkRuns[0].id, 901)
+    assert.equal(polls, 2)
+  })
+
+  describe("GitHub Actions job log downloads", () => {
+    const args = { repository: "Example/repo-1", jobId: 901 }
+    const jobPath = "/repos/Example/repo-1/actions/jobs/901/logs"
+    const downloadUrl = "https://logs.example.com/job.log?sig=redacted-test-token"
+    const redirect = () => Response.redirect(downloadUrl, 302)
+
+    it("fetches the redirected logs without forwarding API authorization", async t => {
+      const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
+        if (path !== jobPath) return
+        assert.equal(init?.redirect, "manual")
+        assert.ok(new Headers(init?.headers).has("authorization"))
+        return redirect()
+      }, async (input, init) => {
+        assert.equal(String(input), downloadUrl)
+        assert.equal(init?.redirect, "error")
+        assert.equal(new Headers(init?.headers).has("authorization"), false)
+        return new Response("start\nPASS")
+      })
+      t.after(() => app.close())
+      const result = await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", { ...args, tailLines: 1 })
+      assert.deepEqual(result, { jobId: 901, totalLines: 2, returnedLines: 1, logs: "PASS" })
+    })
+
+    it("reports network errors on the API hop", async t => {
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path === jobPath) throw new TypeError("fetch failed")
+        return undefined
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API request failed: TypeError: fetch failed/)
+    })
+
+    it("preserves non-redirect GitHub API errors", async t => {
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path === jobPath) return json({ message: "Not Found" }, 404)
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API error \(404\): Not Found/)
+    })
+
+    it("reports network errors on the download hop without exposing signed URLs", async t => {
+      const { app, run, mcpToken } = await createLiveFixture(path => path === jobPath ? redirect() : undefined, async () => {
+        throw new TypeError(`fetch failed for ${downloadUrl}`)
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
+        /^(?!.*(?:job\.log|sig=|redacted-test-token))GitHub job log download failed on logs\.example\.com: TypeError: fetch failed/)
+    })
+
+    it("reports HTTP failures on the download hop without exposing signed URLs", async t => {
+      const { app, run, mcpToken } = await createLiveFixture(path => path === jobPath ? redirect() : undefined, async () =>
+        json({ message: downloadUrl }, 503))
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
+        /^GitHub job log download failed on logs\.example\.com: HTTP 503$/)
+    })
+
+    it("distinguishes API and download body-read failures", async t => {
+      const brokenBody = () => new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError("connection closed")) },
+      }))
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path === jobPath) return brokenBody()
+        if (path.endsWith("/jobs/902/logs")) return redirect()
+      }, async () => brokenBody())
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
+        /^GitHub API request failed: TypeError: connection closed$/)
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", { ...args, jobId: 902 },
+        /^GitHub job log download failed on logs\.example\.com: TypeError: connection closed$/)
+    })
+
+    it("rejects missing, malformed and non-HTTPS redirect locations", async t => {
+      const locations = [null, "/job.log", "http://logs.example.com/job.log"]
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path !== jobPath) return
+        const location = locations.shift()
+        return new Response(null, { status: 302, headers: location ? { location } : undefined })
+      }, async () => assert.fail("Unexpected log download"))
+      t.after(() => app.close())
+      for (let i = 0; i < 3; i++) {
+        await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API returned an invalid job log download URL/)
+      }
+    })
   })
 
   it("keeps PR details and CI results when GitHub cannot return review threads", async t => {
