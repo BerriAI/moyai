@@ -125,23 +125,28 @@ function parseMcpResponsePayload(raw: Buffer, isEventStream: boolean): ParsedMcp
       return
     }
   }
-  const lines = text.split("\n")
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
-    const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line
-    if (!trimmed.startsWith("data:")) continue
-    const jsonText = trimmed.slice("data:".length).trim()
-    if (!jsonText) continue
+  const lines = text.split(/(\r\n|\r|\n)/)
+  let dataLines = new Map<number, string>()
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    const line = i === 0 ? lines[i]!.replace(/^\uFEFF/, "") : lines[i]!
+    if (line === "data" || line.startsWith("data:")) {
+      dataLines.set(i, line.slice(5).replace(/^ /, ""))
+    }
+    if (line !== "" || dataLines.size === 0) continue
+    const eventData = dataLines
+    dataLines = new Map()
     try {
-      const parsed = JSON.parse(jsonText)
+      const parsed = JSON.parse([...eventData.values()].join("\n"))
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("result" in parsed)) continue
-      const suffix = line.endsWith("\r") ? "\r" : ""
       return {
         payload: parsed as Record<string, unknown>,
         encode: (updated) => {
-          const next = lines.slice()
-          next[i] = `data: ${JSON.stringify(updated)}${suffix}`
-          return Buffer.from(next.join("\n"))
+          const first = eventData.keys().next().value
+          return Buffer.from(lines.map((part, index) => {
+            if (index === first) return `${index === 0 && part.startsWith("\uFEFF") ? "\uFEFF" : ""}data: ${JSON.stringify(updated)}`
+            if (eventData.has(index) || (index % 2 === 1 && index - 1 !== first && eventData.has(index - 1))) return ""
+            return part
+          }).join(""))
         },
       }
     } catch {
