@@ -20,7 +20,7 @@ function handoffTimeoutMs() {
 
 const browserInput = z.object({
   action: z.enum(["snapshot", "navigate", "new_tab", "switch_tab", "close_tab", "back", "click", "fill", "select", "press", "scroll"]),
-  url: z.string().optional(),
+  url: z.string().optional().describe("Web address with http:// or https:// scheme, or about:blank"),
   ref: z.string().regex(/^(f\d+)?e\d+$/).optional().describe("Element ref from the latest snapshot"),
   value: z.string().optional().describe("Text, option label, key chord, or scroll direction (up/down)"),
   tab: z.number().int().positive().optional(),
@@ -30,22 +30,32 @@ class BrowserActionError extends Error {}
 class BrowserDeadlineError extends Error {}
 
 type BrowserStep = <T>(name: string, work: () => Promise<T>) => Promise<T>
+type BrowserInput = z.infer<typeof browserInput>
 
-async function browser(display: Display, input: z.infer<typeof browserInput>, signal: AbortSignal, step: BrowserStep) {
+function validateBrowserInput({ action, url, ref }: BrowserInput) {
+  if (action === "navigate" || action === "new_tab") {
+    const target = new URL(url ?? "about:blank")
+    if (target.href !== "about:blank" && !["https:", "http:"].includes(target.protocol)) {
+      throw new BrowserActionError("Use an http:// or https:// web address (or about:blank).")
+    }
+    if (target.username || target.password) throw new BrowserActionError("Ask the user to sign in.")
+    return target
+  }
+  if ((action === "click" || action === "fill" || action === "select") && !ref) {
+    throw new BrowserActionError("Use a ref from the current browser snapshot.")
+  }
+}
+
+async function browser(display: Display, input: BrowserInput, target: URL | undefined, signal: AbortSignal, step: BrowserStep) {
   let page = await step("display.page", () => display.page(signal))
   const ctx = page.context()
-  const { action, url, ref, value } = input
+  const { action, ref, value } = input
   if (action === "switch_tab") {
     const target = input.tab && ctx.pages()[input.tab - 1]
     if (!target) throw new BrowserActionError("Inspect the open tabs first.")
     page = target
     await step("page.bringToFront", () => page.bringToFront())
-  } else if (action === "navigate" || action === "new_tab") {
-    const target = new URL(url ?? "about:blank")
-    if (target.href !== "about:blank" && !["https:", "http:"].includes(target.protocol)) {
-      throw new BrowserActionError("Use a web address.")
-    }
-    if (target.username || target.password) throw new BrowserActionError("Ask the user to sign in.")
+  } else if (target) {
     if (action === "new_tab") page = await step("context.newPage", () => ctx.newPage())
     await step("page.bringToFront", () => page.bringToFront())
     await step("page.goto", () => page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 15_000, signal }))
@@ -59,8 +69,7 @@ async function browser(display: Display, input: z.infer<typeof browserInput>, si
     await step("mouse.wheel", () => page.mouse.wheel(0, value === "up" ? -600 : 600))
   } else if (action === "press") {
     await step("keyboard.press", () => page.keyboard.press(value ?? "Enter"))
-  } else if (action !== "snapshot") {
-    if (!ref) throw new BrowserActionError("Use a ref from the current browser snapshot.")
+  } else if (action !== "snapshot" && ref) {
     const element = page.getByRef(ref)
     if (action === "click") await step("locator.click", () => element.click({ signal }))
     if (action === "fill") {
@@ -90,12 +99,17 @@ async function browser(display: Display, input: z.infer<typeof browserInput>, si
   }
 }
 
-function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean) {
+function browserFailureReason(error: unknown, signal: AbortSignal, started: boolean, operation: string) {
   // Playwright messages and stacks can include browser inputs and process logs.
   if (error instanceof BrowserActionError) return error.message
   if (signal.aborted && error === signal.reason) return "Browser call cancelled."
+  if (error instanceof errors.TimeoutError && operation.startsWith("locator.")) {
+    return "Browser operation timed out waiting for the element. Take a fresh snapshot before retrying."
+  }
   if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return BROWSER_TIMEOUT_MESSAGE
-  if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") return "Invalid browser URL."
+  if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
+    return "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."
+  }
   if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return "Desktop control unavailable."
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
@@ -140,7 +154,7 @@ async function traceComputerCall<T>(
   }
 }
 
-async function callBrowser(computer: Computer, signal: AbortSignal, input: z.infer<typeof browserInput>) {
+async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput) {
   const span = getRunnerTracer().startSpan("moyai.runner.computer.browser", {
     attributes: { "moyai.tool.name": "browser", "moyai.tool.action": input.action },
   })
@@ -148,7 +162,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: z.inf
   const active = AbortSignal.any([signal, deadline.signal])
   const timer = setTimeout(() => deadline.abort(new BrowserDeadlineError(BROWSER_TIMEOUT_MESSAGE)), BROWSER_TIMEOUT_MS)
   let started = false
-  let operation = "desktop.acquire"
+  let operation = "input.validate"
   let listener: ReturnType<typeof addAbortListener> | undefined
   const step: BrowserStep = async (name, work) => {
     active.throwIfAborted()
@@ -158,26 +172,29 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: z.inf
     return result
   }
   try {
+    active.throwIfAborted()
+    const target = validateBrowserInput(input)
+    operation = "desktop.acquire"
     const aborted = new Promise<never>((_, reject) => {
       listener = addAbortListener(active, () => reject(active.reason))
     })
     // Bound the reply, but keep desktop control until any in-flight command settles.
     const task = computer.agent(input.action === "snapshot", active, display => {
       started = true
-      return browser(display, input, active, step)
+      return browser(display, input, target, active, step)
     })
     const result = await Promise.race([task, aborted])
     span.setStatus({ code: SpanStatusCode.OK })
     return result
   } catch (error) {
-    const reason = browserFailureReason(error, signal, started)
+    const reason = browserFailureReason(error, signal, started, operation)
     span.setAttributes({
       "moyai.tool.error.type": computerFailureType(error, signal),
       "moyai.tool.error.operation": operation,
     })
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
-    throw error
+    return { ...text(reason), isError: true }
   } finally {
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
