@@ -790,6 +790,7 @@ describe("session scheduling tools", () => {
       event, prompt: "Report the latest result", repository, prNumber, ...extra,
     })
     let allowed = false
+    t.mock.method(GitHubAccess.prototype, "isRegisteredGitHubLogin", async (login: string) => login === "alice")
     t.mock.method(GitHubAccess.prototype, "sessionPullRequestDetails", async () => {
       if (!allowed) throw new Error("Forbidden")
       return { state: "open", headSha, mergeable: true, mergeableState: "clean" }

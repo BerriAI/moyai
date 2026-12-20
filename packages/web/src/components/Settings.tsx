@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -14,6 +14,7 @@ import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
+import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
@@ -60,6 +61,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["sandboxes", "Sandboxes", Box],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
@@ -111,6 +113,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>

@@ -21,6 +21,10 @@ import type {
   LiveSessionWake,
   ManualBoardStage,
   Run,
+  SandboxPlugin,
+  CreateSandboxPluginInput,
+  InstallGitSandboxPluginInput,
+  UpdateSandboxPluginInput,
   Session,
   SessionProfile,
   SessionProfiles,
@@ -328,6 +332,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ approved }),
     }),
+
+  listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
+  createSandbox: (body: CreateSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),
+  installGitSandbox: (body: InstallGitSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes/install", { method: "POST", body: JSON.stringify(body) }),
+  syncGitSandbox: (id: string) =>
+    req<{ sandbox: SandboxPlugin }>(`/api/admin/sandboxes/${encodeURIComponent(id)}/sync`, { method: "POST" }),
+  updateSandbox: (id: string, body: UpdateSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>(`/api/admin/sandboxes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteSandbox: (id: string, force = false) =>
+    req<{ ok: boolean }>(`/api/admin/sandboxes/${encodeURIComponent(id)}${force ? "?force=true" : ""}`, { method: "DELETE" }),
+  testSandbox: (id: string) =>
+    req<{ ok: boolean; sandboxId: string; imageRef: string; profile: string; durationMs: number; canStartTurn: boolean }>(
+      `/api/admin/sandboxes/${encodeURIComponent(id)}/test`,
+      { method: "POST" },
+    ),
 
   botSlack: (id: string, checkOnly = false) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
   addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(

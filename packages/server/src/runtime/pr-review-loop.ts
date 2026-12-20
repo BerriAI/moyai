@@ -29,6 +29,7 @@ export interface PullRequestDetails {
 /** The GitHub operations the loop needs, implemented by GitHubAccess. */
 export interface PullRequestGateway {
   appSlug(): Promise<string | null>
+  isRegisteredGitHubLogin(login: string): Promise<boolean>
   sessionPullRequestDetails(userId: string, repository: string, prNumber: number): Promise<PullRequestDetails>
   commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void>
   latestSessionPullRequestTrigger(userId: string, repository: string, prNumber: number, body: string): Promise<number>
@@ -363,7 +364,7 @@ export class PullRequestReviewLoop {
       const name = reviewer === "greptile" ? "Greptile" : "Cursor Bugbot"
       return { handled: true, woke: await this.wake(row, eventId, `${name} reported findings:\n${excerpt(body)}`) }
     }
-    // Only repository collaborators may steer the owning session; outside commenters are ignored.
+    // Only repository collaborators who are registered Moyai users may steer the owning session.
     const association = comment?.author_association ?? review?.author_association
     if (!TRUSTED_ASSOCIATIONS.has(association ?? "")) return { handled: false }
     // Ignore our own app and anything carrying the reviewer trigger commands, including our own.
@@ -371,6 +372,7 @@ export class PullRequestReviewLoop {
     if (lowered.includes(GREPTILE_TRIGGER) || lowered.includes(BUGBOT_TRIGGER)) return { handled: false }
     const appSlug = await this.github.appSlug().catch(() => null)
     if (appSlug && author === `${appSlug}[bot]`) return { handled: false }
+    if (!await this.github.isRegisteredGitHubLogin(author)) return { handled: false }
     const detail = `${author} commented:\n${excerpt(body)}`
     const watching = await this.options.notify?.({
       event: "pr_comment", repository: repository.full_name, prNumber, head: commitId, detail, deliveryId: eventId, trackedSessionId: row?.sessionId,

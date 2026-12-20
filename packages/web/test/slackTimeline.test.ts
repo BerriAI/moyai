@@ -164,6 +164,24 @@ test("a retry failing on page two keeps the complete thread until a successful r
   assert.deepEqual(snapshots, [2, 6, 6, 6, 6])
 })
 
+test("mentions resolve through the page's display names in bound and shared messages", () => {
+  const thread = { ...page, users: { U9: "Riley" }, messages: [
+    { ts: "14", senderId: "U3", author: "Jo", text: "ask <@U9> or <@U7>" },
+  ] }
+  const events = [event(13, "user_message", { text: "ping <@U9>", source: { ...source, ts: "13" } })]
+  assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text), ["ping @Riley", "ask @Riley or @U7"])
+})
+
+test("thread pages accumulate mention display names across reads", async () => {
+  let latest: SlackThreadPage | undefined
+  const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {
+    if (!cursor) return { ...page, users: { U9: "Riley" }, nextCursor: "next" }
+    return { ...page, users: { U7: "Sam" } }
+  }, result => { latest = result }, new AbortController().signal)
+  await refresh()
+  assert.deepEqual(latest?.users, { U9: "Riley", U7: "Sam" })
+})
+
 test("a delayed Slack direction stays between its grant and revocation across local updates", () => {
   const events = [
     event(20, "user_message", { text: "check", source }),

@@ -1569,6 +1569,7 @@ test("the runner can resolve 'above' without a keyword, including after a live f
   const { prompt, sessionId, runId } = await start()
   assert.match(prompt, /channel C1, threadTs 1700\.123, message ts 1700\.123/)
   assert.match(prompt, /read_channel_history with no arguments/)
+  assert.match(prompt, /After any live follow-up, .*requestTs/)
   assert.match(prompt, /search_messages/)
   assert.match(prompt, /bare @Moyai .* is a greeting/)
   assert.deepEqual(controls.reads, [])
@@ -1656,7 +1657,9 @@ test("shared turns can post locally but cannot redirect to another channel or DM
   })
   const post = (channel: string) => call(1, "send_message", { channel, text: "The @here example" })
   for (const id of ["C5", "U2", "U3"]) assert.ok((await post(id)).isError)
-  assert.equal((await post("C1")).isError, undefined)
+  // A correction can redirect by name alone, so a local post must cite it.
+  assert.ok((await post("C1")).isError)
+  assert.equal((await call(2, "send_message", { channel: "C1", text: "The @here example", requestTs: "1700.124" })).isError, undefined)
   assert.equal(sends[0].text, "The @here example")
 })
 
@@ -1726,8 +1729,9 @@ test("a channel mentioned for context does not block posting in the current chan
   assert.equal((await call(1, "send_message", { channel: "C1", text: "Summary" })).isError, undefined)
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
   await store.appendEvent(sessionId, runId, "user_message", {
-    source: { ...source, ts: "1700.124" }, text: "Also summarize <#C6> here",
+    source: { ...source, ts: "1700.124" }, text: "Also summarize <#C6> here in dev",
   })
+  assert.ok((await call(2, "send_message", { channel: "C1", text: "Next summary" })).isError)
   const post = (channel: string, requestTs: string) => call(2, "send_message", { channel, text: "Next summary", requestTs })
   assert.ok((await post("C1", "1700.123")).isError)
   assert.ok((await post("C5", "1700.124")).isError)
@@ -1849,6 +1853,89 @@ test("new conversations require owner and app membership in local channels", asy
     assert.ok((await post("C5")).isError)
     controls.channels.clear()
   }
+  assert.deepEqual(sends, [])
+})
+
+for (const question of ["post in team-eng", "Share it in #team-eng please", "Team-Eng gets the PR link", "Post in “#team-eng”."]) {
+  test(`a channel named without a tag can receive a cross-post: ${question}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.equal((await call(1, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+    assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+  })
+}
+
+for (const [question, why] of [
+  ["post in eng", "a partial name"],
+  ["post in team-engineering", "a longer name"],
+  ["post it to the team", "no channel name"],
+  ["post in team-eng and <#C6>", "a tag that names another channel"],
+] as const) {
+  test(`an untagged cross-post is refused for ${why}`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+for (const [question, why] of [
+  ["see https://team-eng.example.com/builds", "a URL"],
+  ["email bob@team-eng.io about it", "an email address"],
+  ["check /opt/team-eng/bin first", "a filesystem path"],
+  ["check team-eng/.github first", "a hidden directory path"],
+  ["check team-eng/../bin first", "a relative path"],
+  ["check team-eng/ first", "a directory name"],
+  ["see https://example.com/?q=team-eng", "a query parameter"],
+  ["curl team-eng:8080 for the status", "a host and port"],
+] as const) {
+  test(`a channel name inside ${why} does not authorize a cross-post`, async t => {
+    const { start, call, controls, sends } = await fixture(t)
+    controls.channels.set("C5", { name: "team-eng" })
+    controls.question = question
+    await start()
+    assert.ok((await call(1, "send_message", { channel: "C5", text: "PR" })).isError)
+    assert.deepEqual(sends, [])
+  })
+}
+
+test("sentence punctuation after a named channel still reads as a request", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.channels.set("C5", { name: "team-eng" })
+  controls.question = "Post the PR in team-eng."
+  await start()
+  assert.equal((await call(1, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+  assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+})
+
+test("a named redirect refuses the post planned for the original channel", async t => {
+  const { start, call, controls, sends, store } = await fixture(t)
+  controls.channels.set("C5", { name: "team-eng" })
+  controls.question = "Post the PR link in this channel."
+  const { sessionId, runId } = await start()
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...source, ts: "1700.124" }, text: "Use team-eng instead.",
+  })
+  // The pending original-channel post must not slip out after the correction.
+  assert.ok((await call(1, "send_message", { channel: "C1", text: "PR" })).isError)
+  assert.equal((await call(2, "send_message", { channel: "C5", text: "PR" })).isError, undefined)
+  // Citing the correction explicitly keeps the original channel reachable.
+  assert.equal((await call(3, "send_message", { channel: "C1", text: "PR", requestTs: "1700.124" })).isError, undefined)
+  assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined], ["C1", undefined]])
+})
+
+test("a named channel still requires app and requester membership", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  controls.channels.set("C3", { name: "team-eng" })
+  controls.channels.set("C2", { name: "private" })
+  controls.question = "post in team-eng, then private"
+  await start()
+  for (const channel of ["C3", "C2"]) assert.ok((await call(1, "send_message", { channel, text: "PR" })).isError)
   assert.deepEqual(sends, [])
 })
 
@@ -2138,7 +2225,8 @@ test("scopes a teammate's Slack grant to their linked account even when the sess
   assert.ok(grant?.slackToken)
   await assert.rejects(tools.forTurn(session, run, { ...actor, interactive: false }, source))
   await store.appendEvent(sessionId, runId, "user_message", { source, text: "Post in this channel" })
-  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update" }, grant.slackToken)
+  // A correction can redirect by name alone, so a local post must cite it.
+  const posted = await rpc(1, "send_message", { channel: "C1", text: "Teammate update", requestTs: "1700.124" }, grant.slackToken)
   assert.equal(posted.statusCode, 200, posted.body)
   assert.equal(posted.json().result.isError, undefined, posted.body)
   assert.equal(sends.at(-1)?.text, "Teammate update")
