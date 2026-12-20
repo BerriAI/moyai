@@ -368,6 +368,21 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(view.reviewThreads[0].id, "PRRT_1")
   })
 
+  it("returns safe classes for pull request checks failures", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/404")) return json({ message: "Not Found" }, 404)
+      if (path.includes("/check-runs")) return json({ message: "Forbidden" }, 403)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" },
+      /^Moyai tool error: github.checks_access_denied\n.*403.*Forbidden/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/other", prNumber: 10 },
+      /^Moyai tool error: github.checks_repo_outside_grant\n.*outside the run's GitHub grant/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 404 },
+      /^Moyai tool error: github.checks_not_found\n.*404.*Not Found/)
+  })
+
   it("keeps PR details and CI results when GitHub cannot return review threads", async t => {
     const { app, run, mcpToken } = await createLiveFixture(path => {
       if (path === "/graphql") return json({ data: { repository: null }, errors: [{ message: "Threads unavailable" }] })
