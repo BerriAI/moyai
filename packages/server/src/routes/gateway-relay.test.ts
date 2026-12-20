@@ -6,8 +6,10 @@ import { after, before, describe, it, type TestContext } from "node:test"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import Fastify from "fastify"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
+import { GatewayCredentials } from "../credentials/gateway.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "../auth/account-login.js"
 import { Accounts } from "../auth/accounts.js"
@@ -16,6 +18,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
+import { registerGatewayRelay } from "./gateway-relay.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
 const issuer = "https://sse-relay.example.test"
@@ -529,6 +532,68 @@ describe("gateway-relay SSE stream timing", () => {
     assert.ok(!spanJson.includes("Hello"), "text_delta content must not appear in telemetry")
     assert.ok(!spanJson.includes("private"), "thinking_delta content must not appear in telemetry")
     assert.ok(!spanJson.includes("sse-access"), "access token must not appear in telemetry")
+  })
+
+  it("prefetches the turn grant's policy without blocking startup or fetching again at relay", { timeout: 5000 }, async t => {
+    const { store, orchestrator, close } = await createServer({ config })
+    t.after(close)
+    const login = new GatewayLogin(config, store)
+    const relayLogin = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, relayLogin)
+    const app = Fastify()
+    t.after(() => app.close())
+    registerGatewayRelay(app, relayLogin, store, gateway)
+
+    let releaseMetadata!: () => void
+    const pending = new Promise<void>(done => { releaseMetadata = done })
+    let startMetadata!: () => void
+    const started = new Promise<void>(done => { startMetadata = done })
+    let metadataCalls = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) {
+        metadataCalls++
+        startMetadata()
+        await pending
+        return Response.json({ data: [{ model_name: run.modelId, model_info: { max_output_tokens: 1024 } }] })
+      }
+      assert.equal(url, `${issuer}/v1/messages`)
+      return Response.json(JSON.parse(String(init?.body)))
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await orchestrator.createSession({ userId: user.id })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+    const run = await store.createRun({
+      id: "prefetch-run", sessionId: session.id, operationKey: "prefetch-op", status: "running", prompt: "Read",
+      initiatorUserId: user.id, initiatorSource: "web", harnessId: session.harnessId, modelId: session.modelId,
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, traceId: null, error: null,
+      startedAt: new Date().toISOString(), finishedAt: null,
+    })
+
+    const access = await new GatewayCredentials(store, gateway).forTurn(run, session, "", false)
+    await started
+    releaseMetadata()
+    const ref = relayLogin.open<{ revision: string }>("run", access.gatewayApiKey)
+    assert.ok(ref)
+    assert.equal((await gateway.modelPolicy(run.modelId, user.id, ref.revision))?.maxOutputTokens, 1024)
+
+    exporter.reset()
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { max_tokens: 4096 },
+    })
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(res.json().max_tokens, 1024)
+    assert.equal(metadataCalls, 1)
+    const spans = exporter.getFinishedSpans()
+    const relay = spans.find(span => span.name === "moyai.gateway.model_request")
+    const policy = spans.find(span => span.name === "moyai.gateway.model_policy")
+    assert.ok(relay && policy)
+    assert.equal(policy.parentSpanId, relay.spanContext().spanId)
+    assert.equal(policy.attributes["moyai.run_id"], run.id)
   })
 
   it("records sse.first_event as the first non-message_start block type when message_start is absent", async (t) => {
