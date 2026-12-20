@@ -55,10 +55,9 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject) 
   const disabled = new Set(global)
   if (subject && roleRules.length) {
     const user = subject.isAdmin === undefined ? await findDirectoryUser(store, subject.userId) : null
-    const teamId = user ? user.teamId : subject.teamId
     const role: UserRole = user?.role ?? (subject.isAdmin ? "admin" : "member")
     for (const rule of roleRules) {
-      if (rule.teamId === teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
+      if (rule.teamId === subject.teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
     }
   }
   return { global, disabled }

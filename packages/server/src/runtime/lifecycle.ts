@@ -820,49 +820,51 @@ export class SessionOrchestrator {
     const { conversation } = params
     await this.sandboxRegistry.refreshIfStale()
     const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-    const effectiveTeamId = account ? account.user.teamId : params.teamId
+    const effectiveTeamId = (account ? account.user.teamId : params.teamId) ?? null
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
-    const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId })
-    const harness = this.getHarness(resolved.harnessId)
-    const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
+    const create = async (store: Store) => {
+      const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId }, store)
+      this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId, isAdmin: effectiveIsAdmin })
+      return store.createSession(this.newSession(resolved))
+    }
     return withSpan(
       "moyai.session.create",
       {
         "moyai.user_id": params.userId,
-        "moyai.harness_id": harness.id,
-        "moyai.blueprint_id": blueprint.id,
-        "moyai.model_id": resolved.modelId,
         ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
       },
       async (span) => {
-        let session = this.newSession({ ...resolved, teamId: effectiveTeamId })
-        if (!conversation) {
-          span.setAttribute("moyai.session_id", session.id)
-          if (session.isBotChat && session.botId) {
-            const botId = session.botId
-            return this.store.withTaskLock(botId, null, async tx => {
-              const bot = await tx.getBot(botId)
-              if (!bot || !await canUseBot(tx, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
-              if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-              return tx.createSession(session)
-            })
-          }
-          return this.store.createSession(session)
+        let session!: Session
+        if (conversation) {
+          // Commit the session and its encrypted conversation mapping under one lock.
+          const { key } = conversation
+          await this.store.updateGatewayGrant(key, async (raw, tx) => {
+            const saved = this.box.open<{ id: string }>(key, raw)
+            const existing = saved && await tx.getSession(saved.id)
+            if (existing && existing.userId === params.userId && existing.teamId === effectiveTeamId) {
+              session = existing
+              return raw
+            }
+            session = await create(tx)
+            return this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
+          })
+        } else if (params.isBotChat && params.botId) {
+          const botId = params.botId
+          session = await this.store.withTaskLock(botId, null, async tx => {
+            const bot = await tx.getBot(botId)
+            if (!bot || !await canUseBot(tx, bot, params.userId, effectiveTeamId)) throw taskError(404, "Bot not found")
+            if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
+            return await tx.reuseBotChat(params.userId, botId, params.title?.trim() || "New session") ?? create(tx)
+          })
+        } else {
+          session = await create(this.store)
         }
-        // Commit the session and its encrypted conversation mapping under one lock.
-        const { key } = conversation
-        await this.store.updateGatewayGrant(key, async (raw, tx) => {
-          const saved = this.box.open<{ id: string }>(key, raw)
-          const existing = saved && await tx.getSession(saved.id)
-          if (existing && existing.userId === session.userId && existing.teamId === session.teamId) {
-            session = existing
-            return raw
-          }
-          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
-          await tx.createSession(session)
-          return reference
+        span.setAttributes({
+          "moyai.session_id": session.id,
+          "moyai.harness_id": session.harnessId,
+          "moyai.blueprint_id": session.blueprintId,
+          "moyai.model_id": session.modelId,
         })
-        span.setAttribute("moyai.session_id", session.id)
         return session
       },
     )
@@ -1010,7 +1012,9 @@ export class SessionOrchestrator {
       }
       let parentSessionId = input.parentSessionId
       if (!parentSessionId && bot) {
-        const chat = await store.createSession(this.newSession(await this.resolveNewSession({ ...chatSettings(bot), userId, teamId }, store)))
+        const settings = chatSettings(bot)
+        const chat = await store.reuseBotChat(userId, bot.id, settings.title.trim() || "New session")
+          ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
       const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
