@@ -196,6 +196,7 @@ export interface Store {
 
   // Sessions
   createSession(session: Session): Promise<Session>
+  reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listFolders(userId: string): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
@@ -1135,6 +1136,15 @@ export class PostgresStore implements Store {
     await insert
     await this.notifyUserSessions(this.db, s.userId)
     return s
+  }
+
+  async reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null> {
+    const [chat] = await this.db.update(sessionsTable)
+      .set({ title: sql`CASE WHEN title_edited THEN title ELSE ${title} END` })
+      .where(and(eq(sessionsTable.userId, userId), eq(sessionsTable.botId, botId), sql`is_bot_chat`)).returning()
+    if (!chat) return null
+    await this.notifyUserSessions(this.db, userId)
+    return mapSession(chat)
   }
 
   async getSession(id: string, lock?: "update"): Promise<Session | null> {
@@ -2392,6 +2402,14 @@ export class MemoryStore implements Store {
     this.notifyUserSessions(s.userId)
     return { ...s }
   }
+  async reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null> {
+    const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === userId && row.botId === botId)
+    if (!chat) return null
+    if (!chat.titleEdited) chat.title = title
+    this.notifyUserSessions(userId)
+    return { ...chat }
+  }
+
   async getSession(id: string): Promise<Session | null> {
     const s = this.sessions.get(id)
     return s ? { ...s } : null

@@ -17,6 +17,7 @@ import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./tel
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
@@ -359,7 +360,7 @@ export class SlackWorkspace {
 
   constructor(
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
@@ -386,7 +387,7 @@ export class SlackWorkspace {
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      listModels, this.profiles)
+      listModels, this.profiles, config)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -487,6 +488,20 @@ export class SlackWorkspace {
     const binding = bindings.find(b => b.sessionId === session.id && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
+    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+  }
+
+  /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
+  async managedThreadFor(session: Pick<Session, "id" | "userId" | "teamId" | "botId">): Promise<SlackThread | null> {
+    if (!session.botId) return null
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return null
+    const prefix = `${session.botId}/`
+    const bindings = await this.messages.conversations(settings.installation, { id: session.userId, teamId: session.teamId })
+    const binding = bindings.find(b => b.sessionId === session.id && b.conversationId.startsWith(prefix))
+    if (!binding) return null
+    const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
+    if (!channel || !threadTs) return null
     return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
   }
 

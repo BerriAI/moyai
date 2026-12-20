@@ -2,7 +2,8 @@ import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
-import { botContext, wakePrefix } from "../runtime/tasks.js"
+import { wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
@@ -80,9 +81,10 @@ function namedIn(text: string, room: Room) {
   return new RegExp(`(?:^|\\s)[("'“‘\`*~]*#?${escaped}[.,!?:;)"'”’\`*~]*(?=\\s|$)`, "i").test(text)
 }
 
-async function personalChat(store: Store, session: Session) {
-  if (session.botId) return (await botContext(store, session))?.personal === true
-  return !session.botId && !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
+// Slack tools act as the person, so only their own conversation qualifies.
+async function slackToolsAllowed(store: Store, session: Session, principal: string | null | undefined) {
+  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(principal) === true
+  return !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
 }
 
 export class SlackTools {
@@ -95,14 +97,15 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!run.initiatorUserId || !await personalChat(this.store, session) || !session.sandboxId
+    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run.initiatorUserId) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
     if (source !== undefined ? !sender.success : !actor.interactive) return
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
     const { installation, workspaceId, botUserId } = settings
-    const origin = await this.workspace.threadFor(session)
+    // A managed bot's own Slack thread first, then a chat synced to Slack.
+    const origin = (session.botId ? await this.workspace.managedThreadFor(session) : null) ?? await this.workspace.threadFor(session)
     if (origin && origin.installation !== installation) return
     const owner = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
     if (!owner) return
@@ -140,14 +143,24 @@ export class SlackTools {
       const managed = parsed.success && await this.workspace.managed.authorize(session, parsed.data).catch(() => undefined)
       if (!managed || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id
         || (actor.loginRevision && managed.sender.loginRevision !== actor.loginRevision)) throw new WorkspaceAccessRevoked()
-      // The app owns delivery only. Do not give the runner workspace read tools or private bot memory.
-      return { instructions: managed.bot.systemPrompt }
+      // The bot's app delivers replies. Only the owner's own turn also gets the
+      // owner's Slack tools (BotPolicy.canUseSlackTools); others get none.
+      const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
+      if (!grant) return { instructions: managed.bot.systemPrompt }
+      const tools = this.toolsFor(grant, run, actor)
+      return { ...tools, instructions: [managed.bot.systemPrompt, tools.instructions].filter(Boolean).join("\n\n") }
     }
     const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
     if (!grant) {
       if (source !== undefined) throw new WorkspaceAccessRevoked()
       return
     }
+    return this.toolsFor(grant, run, actor)
+  }
+
+  private toolsFor(
+    grant: Grant, run: Parameters<WorkspaceTools>[1], actor: Parameters<WorkspaceTools>[2],
+  ): NonNullable<Awaited<ReturnType<WorkspaceTools>>> {
     const inChannel = grant.fromSlack && grant.origin?.threadTs && !grant.origin.channel.startsWith("D")
     // Scheduled wakes keep destination validation and, in channel threads,
     // origin-scoped Slack tools (read the originating thread and post top-level
@@ -213,7 +226,7 @@ export class SlackToolAccess {
       this.workspace.current(),
     ])
     const session = live?.session
-    if (!session || !await personalChat(this.store, session)
+    if (!session || !await slackToolsAllowed(this.store, session, userId)
       || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()

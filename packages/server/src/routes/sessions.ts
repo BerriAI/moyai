@@ -18,7 +18,8 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Goal } from "../runtime/goals.js"
-import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
@@ -353,16 +354,16 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, context, goal] = await Promise.all([
+    const [events, runs, approvals, policy, goal] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
-      botContext(store, session),
+      BotPolicy.load(store, session),
       store.sessionGoal(id),
     ])
     return {
-      session: { ...session, sandboxEndpoint: null, botPersonalTools: context?.personal, goal: goalSummary(goal) },
+      session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal) },
       events, approvals, runs,
     }
   })

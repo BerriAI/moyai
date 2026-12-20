@@ -180,7 +180,7 @@ export class LiteLLMGateway {
 
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
-    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "automation" | { connectorId: string },
+    loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "owner-task" | "automation" | { connectorId: string },
   ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
@@ -210,7 +210,7 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
-    if (mcp === "task" || mcp === "automation") {
+    if (mcp === "task" || mcp === "owner-task" || mcp === "automation") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
@@ -223,7 +223,8 @@ export class LiteLLMGateway {
       gatewayApiKey: login.seal("run", runAccess),
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
-      gatewayScriptToken: delegatedTools && connection?.method !== "service-account"
+      // A task the owner started from their managed-bot thread may call other models for subtasks.
+      gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
       gatewayMcpToken,
       skills: interactive ? {
