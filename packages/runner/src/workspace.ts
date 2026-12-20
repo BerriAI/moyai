@@ -304,6 +304,7 @@ async function extractAsAgent(destination: string, path: string, args: string[] 
 }
 
 async function extractTar(destination: string, source: Readable, args: string[], signal?: AbortSignal) {
+  if (source.errored) throw source.errored
   const tar = isolatedHarness("tar", ["-xzf", "-", "-C", destination, ...args])
   const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
   let bytes = 0
@@ -489,6 +490,17 @@ async function checkpointResponseBody(target: URL, signal?: AbortSignal) {
   return res.body
 }
 
+async function useBundleStream<T>(body: Readable, use: (body: Readable) => Promise<T>): Promise<T> {
+  body.on("error", () => {})
+  try {
+    const result = await use(body)
+    if (body.errored) throw body.errored
+    return result
+  } finally {
+    body.destroy()
+  }
+}
+
 export async function streamBundle<T>(
   url: string,
   allowed: ReadonlySet<string>,
@@ -505,15 +517,11 @@ export async function streamBundle<T>(
     })
     try {
       if (!(await file.stat()).isFile()) throw new Error("Checkpoint is not a regular file.")
-      const body = file.createReadStream()
-      try { return await use(body) }
-      finally { body.destroy() }
+      return await useBundleStream(file.createReadStream(), use)
     } finally { await file.close() }
   }
   const response = await checkpointResponseBody(trustedCheckpointUrl(parsed, allowed), signal)
-  const body = Readable.fromWeb(response)
-  try { return await use(body) }
-  finally { body.destroy() }
+  return useBundleStream(Readable.fromWeb(response), use)
 }
 
 export async function downloadBundle<T>(

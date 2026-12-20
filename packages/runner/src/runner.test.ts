@@ -179,6 +179,31 @@ describe("@moyai/runner", () => {
       assert.deepEqual(await readdir(workspace), ["work.txt"])
     })
 
+    it("rejects an HTTP restore aborted during workspace cleanup", { timeout: 5_000 }, async t => {
+      const { workspace } = await fixture(t)
+      await writeFile(join(workspace, "stale.txt"), "stale")
+      const server = createServer((_req, res) => {
+        res.writeHead(200).flushHeaders()
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      t.after(() => new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }))
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const controller = new AbortController()
+      await assert.rejects(streamBundle(origin, checkpointOrigins([origin]), async body => {
+        await clearWorkspace(workspace, async (path, options) => {
+          const closed = new Promise<void>(resolve => body.once("close", resolve))
+          controller.abort()
+          await closed
+          await rm(path, options)
+        })
+        return extractWorkspaceStream(workspace, body, undefined, controller.signal)
+      }, controller.signal), { name: "AbortError" })
+      assert.deepEqual(await readdir(workspace), [])
+    })
+
     it("handles absent or unauthenticated native state and cleans up the reserved entry", async t => {
       const { source, workspace, path, archive } = await fixture(t)
       const url = pathToFileURL(path).href
