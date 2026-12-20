@@ -23,7 +23,7 @@ function controls(state: Goal["state"]): GoalOp[] {
 }
 
 /** The session's persistent goal: a quiet card above the transcript, collapsed to one line. */
-export function SessionGoal({ goal, sessionId }: { goal: Goal; sessionId?: string }) {
+export function SessionGoal({ goal, sessionId, onChange }: { goal: Goal; sessionId?: string; onChange?: (goal: Goal | null) => void }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string>()
   if (goal.state === "cancelled") return null
@@ -31,6 +31,7 @@ export function SessionGoal({ goal, sessionId }: { goal: Goal; sessionId?: strin
     setBusy(true)
     setError(undefined)
     api.controlGoal(sessionId!, op)
+      .then(res => onChange?.(res.goal))
       .catch(failure => setError(failure instanceof Error ? failure.message : "The goal could not be changed."))
       .finally(() => setBusy(false))
   }

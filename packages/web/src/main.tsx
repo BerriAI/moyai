@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -745,6 +745,23 @@ function App({ account, onAccountChange }: {
   }
 
   const listed = sessions.find(item => item.id === activeSession?.id)
+  React.useEffect(() => {
+    if (!activeSession || !listed) return
+    const current = activeSession.goal
+    const next = listed.goal
+    if (next && (!current || next.updatedAt > current.updatedAt)) {
+      setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
+    } else if (!next && current && ["active", "paused", "blocked"].includes(current.state)) {
+      void refreshAfterSessionChange(activeSession.id)
+    }
+  }, [activeSession, listed])
+
+  const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
+    setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
+    setSessions(current => current.map(item =>
+      item.id === sessionId ? { ...item, goal: goal && ["active", "paused", "blocked"].includes(goal.state) ? goal : undefined } : item,
+    ))
+  }, [])
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -911,6 +928,7 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
             onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {

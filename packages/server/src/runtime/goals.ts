@@ -21,6 +21,8 @@ export type Goal = {
   /** The run that created the goal; its Slack thread binding carries every later tick. */
   originRunId: string
   slack: SessionWake["slack"]
+  /** The creating turn carried the owner's authority, so scheduled ticks may keep the conversation's access. */
+  authorized?: boolean
   objective: string
   criteria: GoalCriterion[]
   state: GoalState
@@ -113,12 +115,19 @@ function wrapUpPrompt(goal: Goal): string {
 }
 
 /** Mirrors SessionWakes.edit: a participant-steered Slack turn may not manage the owner's goal. */
-async function goalCaller(tx: Store, sessionId: string, runId: string): Promise<Goal["slack"]> {
-  const source = (await tx.turnStart(sessionId, runId))?.source as Record<string, string> | undefined
-  if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
+async function goalCaller(tx: Store, current: Session, run: Run): Promise<{ slack: Goal["slack"]; authorized: boolean }> {
+  const turn = await tx.turnStart(current.id, run.id)
+  const source = turn?.source as Record<string, string> | undefined
+  if (
+    (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId))
+    || (await tx.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+  ) {
     throw new Error("Only the originating account can manage this session's goal.")
   }
-  return source ? { linkId: source.linkId, senderId: source.senderId } : false
+  const live = await tx.getRun(run.id)
+  const authorized = !!live && !!turn && !turn.background && !turn.taskOrigin
+    && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
+  return { slack: source ? { linkId: source.linkId, senderId: source.senderId } : false, authorized }
 }
 
 /** What callers may see of a goal; internal identity (userId, Slack link, run ids) stays server-side. */
@@ -184,11 +193,12 @@ export class GoalManager {
       if (existing && LIVE_STATES.includes(existing.state)) {
         throw new Error(`This session already has a ${existing.state} goal. The owner can close it with !goal cancel.`)
       }
-      const slack = await goalCaller(tx, current.id, run.id)
+      const { slack, authorized } = await goalCaller(tx, current, run)
       const now = this.now()
       const hours = params.maxHours === undefined ? null : Math.min(Math.max(params.maxHours, 1 / 60), MAX_MAX_HOURS)
       const goal: Goal = {
         sessionId: current.id, userId: current.userId, teamId: current.teamId, originRunId: run.id, slack,
+        ...(authorized && { authorized: true }),
         objective: params.objective.trim(),
         criteria: params.criteria.map(criterion => criterion.trim()).filter(Boolean)
           .map(text => ({ text, status: "pending" as const })),
@@ -219,7 +229,7 @@ export class GoalManager {
       if (goal.state === "done" || goal.state === "cancelled") {
         throw new Error(`This goal is already ${goal.state}.`)
       }
-      await goalCaller(tx, current.id, run.id)
+      await goalCaller(tx, current, run)
       const now = this.now()
       const note = params.note.trim().slice(0, 4000)
       const criteria = applyCriterionUpdates(goal.criteria, params.criteria)
@@ -240,11 +250,21 @@ export class GoalManager {
         return { ...summary(base), reminder: "This goal is expired. Report the final state to the owner; no further checks will run." }
       }
       if (params.status === "blocked") {
-        // A pause always wins: record the blocker, but never re-arm a paused goal.
-        const next: Goal = { ...base, state: goal.state === "paused" ? "paused" : "blocked" }
+        // A pause always wins: record the blocker, but never spend ticks or re-arm a paused goal.
+        if (goal.state === "paused") {
+          await tx.saveGoal(base)
+          return { ...summary(base), reminder: "Blocker recorded; the goal stays paused by the owner." }
+        }
+        if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
+          || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
+          await tx.removeWake(current.id, goalWakeId(current.id))
+          await tx.saveGoal({ ...base, state: "expired" })
+          return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
+        }
+        const next: Goal = { ...base, state: "blocked", ticks: base.ticks + 1 }
         await tx.saveGoal(next)
-        if (next.state === "blocked") await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
-        return { ...summary(next), reminder: next.state === "blocked" ? "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send !goal resume." : "Blocker recorded; the goal stays paused by the owner." }
+        await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
+        return { ...summary(next), reminder: "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send !goal resume." }
       }
       if (goal.state === "paused") {
         // A pause always wins: record the report without spending ticks or budget.
@@ -323,8 +343,21 @@ export class GoalManager {
       id: goalWakeId(goal.sessionId), sessionId: goal.sessionId, userId: goal.userId, teamId: goal.teamId,
       originRunId: goal.originRunId, slack: goal.slack, goalId: goal.sessionId,
       prompt: goalTickPrompt(goal), dueAt: dueAt.toISOString(),
+      ...(goal.authorized && { authorized: true }),
     }
     await tx.saveWake(wake)
+  }
+
+  private async expireWithWrapUp(tx: Store, live: Goal, now: Date): Promise<Goal> {
+    const expired: Goal = { ...live, state: "expired", updatedAt: now.toISOString() }
+    await tx.saveGoal(expired)
+    await tx.saveWake({
+      id: goalWakeId(expired.sessionId), sessionId: expired.sessionId, userId: expired.userId,
+      teamId: expired.teamId, originRunId: expired.originRunId, slack: expired.slack,
+      goalId: expired.sessionId, prompt: wrapUpPrompt(expired), dueAt: now.toISOString(),
+      ...(expired.authorized && { authorized: true }),
+    })
+    return expired
   }
 
   /**
@@ -340,28 +373,30 @@ export class GoalManager {
           if (!live || (live.state !== "active" && live.state !== "blocked") || current.status === "archived") return
           // A time-boxed goal the owner never unblocks ages out; an unbudgeted one runs until stopped.
           if (live.expiresAt !== null && now.toISOString() >= live.expiresAt) {
-            const expired: Goal = { ...live, state: "expired", updatedAt: now.toISOString() }
-            await tx.saveGoal(expired)
-            await tx.saveWake({
-              id: goalWakeId(expired.sessionId), sessionId: expired.sessionId, userId: expired.userId,
-              teamId: expired.teamId, originRunId: expired.originRunId, slack: expired.slack,
-              goalId: expired.sessionId, prompt: wrapUpPrompt(expired), dueAt: now.toISOString(),
-            })
-            return expired
+            return this.expireWithWrapUp(tx, live, now)
           }
           const pending = (await tx.sessionWakes({ sessionId: current.id }))
             .some(wake => wake.goalId === current.id)
           if (pending || await tx.hasUnfinishedRun(current.id)) return
           if (live.state === "blocked") {
-            await this.arm(tx, live, new Date(now.getTime() + BLOCKED_RECHECK_MS))
+            if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+              return this.expireWithWrapUp(tx, live, now)
+            }
+            const next: Goal = { ...live, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+            await tx.saveGoal(next)
+            await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
             return
           }
           const grace = Math.max(2 * live.intervalSeconds * 1000, MIN_GRACE_MS)
           if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
+          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+            return this.expireWithWrapUp(tx, live, now)
+          }
           // Restart the grace clock so a turn that keeps dying before goal_update
           // costs one re-arm per grace period, not one per sweep.
-          await tx.saveGoal({ ...live, lastTickAt: now.toISOString(), updatedAt: now.toISOString() })
-          await this.arm(tx, live, now)
+          const next: Goal = { ...live, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+          await tx.saveGoal(next)
+          await this.arm(tx, next, now)
         })
         if (expiredGoal) this.changed(expiredGoal.userId)
       } catch {

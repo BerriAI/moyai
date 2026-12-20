@@ -348,3 +348,86 @@ it("expires an aged-out goal from the sweep with one wrap-up turn", async () => 
   await goals.sweep()
   assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1, "the wrap-up wake is delivered once")
 })
+
+it("propagates owner authority to scheduled goal wakes, and denies it to background turns", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  const owner = await sessions.createSession({ userId: randomUUID() })
+  const ownerRun = await store.createRun({
+    id: randomUUID(), sessionId: owner.id, operationKey: randomUUID(), status: "running",
+    prompt: "/goal get the build green", harnessId: owner.harnessId, modelId: owner.modelId,
+    initiatorUserId: owner.userId, initiatorSource: "web",
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  await store.appendEvent(owner.id, ownerRun.id, "user_message", { text: "/goal get the build green" })
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  const created = await goals.create(owner, ownerRun, { ...params, maxHours: 1 })
+  assert.ok(!("authorized" in created), "authorized stays server-side")
+  await goals.update(owner, ownerRun, { status: "continue", note: "working" })
+  const [ownerWake] = await store.sessionWakes({ sessionId: owner.id })
+  assert.equal(ownerWake.authorized, true, "owner-initiated goal wakes keep authority for orchestration tools")
+
+  await store.updateRun(ownerRun.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  clock.advance(2 * 60 * 60_000)
+  await goals.sweep()
+  const [wrapUp] = await store.sessionWakes({ sessionId: owner.id })
+  assert.equal(wrapUp.authorized, true, "wrap-up wakes keep authority so the final turn can call goal_update")
+
+  const bg = await sessions.createSession({ userId: randomUUID() })
+  const bgRun = await store.createRun({
+    id: randomUUID(), sessionId: bg.id, operationKey: randomUUID(), status: "running",
+    prompt: "/goal bg", harnessId: bg.harnessId, modelId: bg.modelId,
+    initiatorUserId: bg.userId, initiatorSource: "web",
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  await store.appendEvent(bg.id, bgRun.id, "user_message", { text: "/goal bg", background: true })
+  await goals.create(bg, bgRun, params)
+  await goals.update(bg, bgRun, { status: "continue", note: "bg" })
+  const [bgWake] = await store.sessionWakes({ sessionId: bg.id })
+  assert.equal(bgWake.authorized, undefined, "background turns must not mint authorized goal wakes")
+})
+
+it("refuses goal writes when a teammate steers an owner-started Slack turn", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  await store.appendEvent(session.id, run.id, "user_message", {
+    text: "/goal get the build green",
+    source: { kind: "slack", linkId: "L1", senderId: "U1", channel: "C1", threadTs: "1.2", delivery: "thread", botUserId: "B1", ts: "1.3" },
+  })
+  const goals = new GoalManager(store, clockFrom("2026-01-01T00:00:00Z"))
+  await goals.create(session, run, params)
+  await store.updateGatewayGrant(`slack:turn:${run.id}:participant:U2`, async () => "encrypted")
+  await assert.rejects(goals.update(session, run, { status: "continue", note: "hijacked" }), /originating account/)
+})
+
+it("enforces maxTicks on blocked reports and watchdog recovery re-arms", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, { ...params, maxTicks: 2 })
+  const blocked = await goals.update(session, run, { status: "blocked", note: "need approval" })
+  assert.equal(blocked.state, "blocked")
+  assert.equal(blocked.ticks, 2)
+  // Another blocked report past maxTicks expires instead of re-arming forever.
+  const expired = await goals.update(session, run, { status: "blocked", note: "still waiting" })
+  assert.equal(expired.state, "expired")
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+
+  // Watchdog recovery also respects maxTicks when turns crash without calling goal_update.
+  const crashed = await setup(store)
+  await goals.create(crashed.session, crashed.run, { ...params, maxTicks: 2 })
+  await store.updateRun(crashed.run.id, { finishedAt: clock.now().toISOString(), status: "failed" })
+  clock.advance(35 * 60_000)
+  await goals.sweep()
+  assert.equal((await store.sessionGoal(crashed.session.id))?.ticks, 2)
+  assert.equal((await store.sessionGoal(crashed.session.id))?.state, "active")
+  // Second crash exceeds maxTicks: expires with a wrap-up wake instead of re-arming again.
+  await store.removeWake(crashed.session.id, goalWakeId(crashed.session.id))
+  clock.advance(35 * 60_000)
+  await goals.sweep()
+  assert.equal((await store.sessionGoal(crashed.session.id))?.state, "expired")
+  const [wrapUp] = await store.sessionWakes({ sessionId: crashed.session.id })
+  assert.match(wrapUp.prompt, /ran out of budget/)
+})
