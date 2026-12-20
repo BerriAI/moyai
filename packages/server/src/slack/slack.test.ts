@@ -598,7 +598,10 @@ test("new Slack threads infer the harness from the effective model unless an adm
 test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
   let offered = ["openai/gpt-5.4"]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async () => offered.map(id => ({ id, provider: "litellm" })))
+    async (_id, _revision, options) => {
+      assert.deepEqual(options, { includeAutoRouterLabels: false })
+      return offered.map(id => ({ id, provider: "litellm" }))
+    })
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   await rememberModel(store, user.subject, "openai/gpt-5.4")
