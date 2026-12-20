@@ -62,7 +62,8 @@ import {
   createWorkspaceBundle,
   downloadBundle,
   extractWorkspaceBundle,
-  restoreNativeState,
+  extractWorkspaceStream,
+  streamBundle,
   uploadBundle,
   checkpointOrigins,
 } from "./workspace.js"
@@ -901,13 +902,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                   restorePending = false
                 }
                 try {
-                  await downloadBundle(parsed.restoreUrl!, allowedOrigins, async bundle => {
-                    span.setAttribute("moyai.checkpoint.bytes", bundle.bytes)
+                  await streamBundle(parsed.restoreUrl!, allowedOrigins, async body => {
                     await restore(async () => {
-                      await extractWorkspaceBundle(workspaceDir, bundle, true)
-                      if (agentIsolation && parsed.nativeSessionId && nativeStateKey) {
-                        nativeRestored = await restoreNativeState(bundle, nativeStateKey)
-                      }
+                      const key = agentIsolation && parsed.nativeSessionId ? nativeStateKey : undefined
+                      const result = await extractWorkspaceStream(workspaceDir, body, key, controller.signal)
+                      span.setAttribute("moyai.checkpoint.bytes", result.bytes)
+                      span.setAttribute("moyai.restore.extract_ms", result.extractMs)
+                      span.setAttribute("moyai.restore.native_ms", result.nativeMs)
+                      nativeRestored = result.nativeRestored
                     })
                   }, controller.signal)
                 } catch (error) {
