@@ -10,6 +10,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { AutomationScheduler } from "./automations.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
 function fixture() {
   return createServer({
@@ -628,6 +629,36 @@ describe("bot customization and delegation", () => {
     await new Promise(resolve => setImmediate(resolve))
     await app.inject({ method: "PATCH", url: `/api/bots/${nextBot.id}`, payload: { enabled: false } })
     assert.equal((await post(`${nextPath}/switch-harness`, { harnessId: "codex" })).statusCode, 409)
+  })
+
+  it("reopens a restricted bot chat but does not create or run new work on its harness", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "codex" })).json()
+    const { bot: newBot } = (await post("/api/bots", { name: "Writer", harnessId: "codex" })).json()
+    const chatPath = `/api/bots/${bot.id}/chat`
+    const first = await post(chatPath)
+    assert.equal(first.statusCode, 200, first.body)
+    const { id } = first.json().session
+    await store.putSetting(DISABLED_HARNESSES_KEY, {
+      disabledHarnessIds: [],
+      roleRules: [{ teamId: "team-default", role: "admin", disabledHarnessIds: ["codex"] }],
+    })
+    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { name: "New name" } })).statusCode, 200)
+    const reopened = await post(chatPath)
+    assert.equal(reopened.statusCode, 200, reopened.body)
+    assert.deepEqual([reopened.json().session.id, reopened.json().session.title], [id, "New name"])
+    for (const response of [
+      await post(`/api/sessions/${id}/messages`, { content: "Continue" }),
+      await post(`/api/bots/${newBot.id}/chat`),
+      await post(`/api/bots/${newBot.id}/delegate`, { prompt: "Review a PR" }),
+    ]) {
+      assert.equal(response.statusCode, 400, response.body)
+      assert.match(response.json().error, /disabled for your role on this team/)
+    }
+    assert.deepEqual((await store.listSessions()).map(session => session.id), [id])
+    assert.deepEqual(await store.listRuns(id), [])
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

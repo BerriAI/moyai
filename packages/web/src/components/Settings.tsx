@@ -3,7 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type ModelItem, type SessionDefaultsView } from "../v2-api"
+import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
@@ -451,7 +451,35 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
 }
 
 function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { data, setData, error } = useLoad(api.harnessSettings)
+  const { data, error } = useLoad(api.listTeams)
+  const [teamId, setTeamId] = React.useState("")
+  const [role, setRole] = React.useState<UserRole>("member")
+  const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
+
+  return <section className="settings-section">
+    <PanelHeader title="Harnesses"
+      description="Choose which harnesses people can use globally or restrict them further for a role on a team. At least one harness stays enabled." />
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {!!data?.teams.length && <div className="settings-person">
+      <Field label="Team">
+        <select className="management-input" value={teamId} onChange={event => setTeamId(event.target.value)}>
+          <option value="">All teams (global)</option>
+          {data.teams.map(team => <option key={team.id} value={team.id}>{team.alias ?? team.id}</option>)}
+        </select>
+      </Field>
+      {scope && <Field label="Role">
+        <select className="management-input" value={role} onChange={event => setRole(event.target.value as UserRole)}>
+          {roles.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+        </select>
+      </Field>}
+    </div>}
+    <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
+  </section>
+}
+
+function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
+  const load = React.useCallback(() => api.harnessSettings(scope), [scope])
+  const { data, setData, error } = useLoad(load)
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
@@ -459,20 +487,19 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
   const enabledCount = rows.filter(harness => !harness.disabled).length
 
   async function toggle(id: string, disabled: boolean) {
-    const next = rows.map(harness => harness.id === id ? { ...harness, disabled } : harness)
+    if (!data) return
+    const next = disabled ? [...data.disabledHarnessIds, id] : data.disabledHarnessIds.filter(value => value !== id)
     setBusy(true); setSaveError(""); setSaved(false)
     try {
       await saveAndRefreshCatalog(
-        () => api.saveHarnessSettings(next.filter(harness => harness.disabled).map(harness => harness.id)),
+        () => api.saveHarnessSettings(next, scope),
         setData, onChanged,
       )
       setSaved(true)
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  return <section className="settings-section">
-    <PanelHeader title="Harnesses"
-      description="Choose which harnesses people can use. A disabled harness disappears from pickers, and new sessions, switches, and turns on it are rejected. At least one harness stays enabled." />
+  return <>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
@@ -485,9 +512,9 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
               <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
             <td>
               <label className="management-check" title={lastEnabled ? "At least one harness must stay enabled." : undefined}>
-                <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled}
+                <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled || harness.inherited}
                   aria-label={`Enable ${harness.name}`} onChange={event => void toggle(harness.id, !event.target.checked)} />
-                {harness.disabled ? "Disabled" : "Enabled"}
+                {harness.inherited ? "Disabled globally" : harness.disabled ? "Disabled" : "Enabled"}
               </label>
             </td>
           </tr>
@@ -495,7 +522,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
       </table>
     </div>}
     <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled harness can no longer run turns." : ""}</span>
-  </section>
+  </>
 }
 
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {

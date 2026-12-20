@@ -17,6 +17,7 @@ import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./tel
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
@@ -359,7 +360,7 @@ export class SlackWorkspace {
 
   constructor(
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
@@ -386,7 +387,7 @@ export class SlackWorkspace {
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      listModels, this.profiles)
+      listModels, this.profiles, config)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)

@@ -18,6 +18,7 @@
   .session-opening :is(.skeleton-row, .skeleton-composer) { border: 1px solid GrayText; }
 }
 .conversation, .chat { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
+.conversation { container: conversation / inline-size; }
 .topbar, .session-heading, .header-controls { display: flex; align-items: center; gap: 12px; }
 .topbar { justify-content: space-between; gap: 6px 14px; min-height: var(--ui-topbar-height); padding: 0 12px 0 20px; }
 .session-heading { min-width: 0; flex: 1 1 180px; }
@@ -250,6 +251,11 @@
   .transcript { padding-inline: 18px; }
   .chat .composer-wrap { width: calc(100% - 24px); padding-bottom: 12px; }
   .user-message { max-width: 95%; }
+}
+@container conversation (max-width: 560px) {
+  .topbar { flex-wrap: wrap; padding-inline: 8px; }
+  .session-heading { flex-basis: 120px; }
+  .header-controls { justify-content: flex-end; margin-left: auto; }
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }

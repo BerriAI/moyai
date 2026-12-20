@@ -31,7 +31,7 @@ function LiveOutputPre({ output, live, label = "Output" }: { output: string; liv
   >{output}</pre>
 }
 
-function EditPreview({ path, oldText, newText, truncated }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
+export function EditPreview({ path, oldText, newText, truncated }: NonNullable<NonNullable<ToolStep["details"]>["edits"]>[number]) {
   const before = oldText ? oldText.split("\n") : []
   const after = newText ? newText.split("\n") : []
   let start = 0
