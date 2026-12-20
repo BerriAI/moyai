@@ -23,7 +23,7 @@ export function registerCatalogRoutes(
   registerArtifacts(app, config, gateway)
   app.get("/api/harnesses", async (request, reply) => {
     const user = getRequestUser(request, config)
-    const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined)
+    const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
     reply.header("cache-control", "private, no-store")
     return {
       harnesses: await orchestrator.listEnabledHarnesses(disabled),

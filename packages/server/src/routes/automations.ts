@@ -180,7 +180,7 @@ export function registerAutomationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     return handleService(reply, async () => {
-      const { disabled } = await readHarnessPolicy(store, { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
+      const { disabled } = await readHarnessPolicy(store, { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" }, config)
       const defaults = await resolveSessionDefaults(store, config, disabled)
       const automation = await service.create(user.id, (request.body ?? {}) as Record<string, unknown>, defaults)
       return reply.status(201).send({ automation, webhookUrl: service.webhookUrl(automation) })

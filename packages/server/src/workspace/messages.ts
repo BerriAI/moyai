@@ -7,7 +7,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
-import { readHarnessPolicy } from "../harness-policy.js"
+import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 
@@ -244,7 +244,7 @@ export class WorkspaceMessages {
   constructor(
     private readonly channel: { id: string; name: string },
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
+    private readonly config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig,
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
@@ -954,7 +954,7 @@ export class WorkspaceMessages {
       let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
-        const { disabled } = await readHarnessPolicy(this.store, { userId, teamId })
+        const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
         const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId

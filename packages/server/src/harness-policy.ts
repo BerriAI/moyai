@@ -1,6 +1,8 @@
 import { DEFAULT_HARNESSES, type HarnessEntry, type UserRole } from "@moyai/shared"
 import { z } from "zod"
 import { findDirectoryUser } from "./auth/accounts.js"
+import { proxyTeamId } from "./auth/auth.js"
+import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"
 
 export const DISABLED_HARNESSES_KEY = "disabled_harnesses"
@@ -19,6 +21,8 @@ export const HarnessRoleScope = z.object({
 }).strict()
 
 const HarnessRoleRule = HarnessRoleScope.merge(DisabledHarnessesInput)
+
+export type HarnessPolicyConfig = Partial<Pick<AppConfig, "authMode" | "githubOrganization">>
 
 export interface HarnessSubject {
   userId: string
@@ -51,7 +55,7 @@ export async function readDisabledHarnesses(store: Pick<Store, "getSetting">): P
   return (await readHarnessSettings(store)).global
 }
 
-export async function readHarnessPolicy(store: Store, subject?: HarnessSubject) {
+export async function readHarnessPolicy(store: Store, subject?: HarnessSubject, config?: HarnessPolicyConfig) {
   const { global, roleRules } = await readHarnessSettings(store)
   const disabled = new Set(global)
   if (subject && roleRules.length) {
@@ -60,7 +64,9 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject) 
     const grantTeamId = !subject.automationId && user && user.id !== subject.userId && user.grantIds.includes(subject.userId)
       ? subject.teamId
       : undefined
-    const teamId = grantTeamId ?? (user ? user.teamId : subject.teamId)
+    const teamId = config?.authMode === "proxy" && subject.teamId != null
+      ? proxyTeamId(config)
+      : grantTeamId ?? (user ? user.teamId : subject.teamId)
     const role: UserRole = user?.role ?? (subject.isAdmin ? "admin" : "member")
     for (const rule of roleRules) {
       if (rule.teamId === teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
@@ -92,6 +98,6 @@ export function assertHarnessAllowed(policy: Awaited<ReturnType<typeof readHarne
   if (policy.disabled.has(harnessId)) throw new HarnessDisabledError(harnessId, !policy.global.has(harnessId))
 }
 
-export async function assertHarnessEnabled(store: Store, harnessId: string, subject: HarnessSubject): Promise<void> {
-  assertHarnessAllowed(await readHarnessPolicy(store, subject), harnessId)
+export async function assertHarnessEnabled(store: Store, harnessId: string, subject: HarnessSubject, config: HarnessPolicyConfig): Promise<void> {
+  assertHarnessAllowed(await readHarnessPolicy(store, subject, config), harnessId)
 }

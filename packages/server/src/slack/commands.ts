@@ -2,7 +2,7 @@ import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileName
 import type { HarnessEntry, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { rememberModel } from "../session-defaults.js"
-import { enabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
+import { enabledHarnesses, readHarnessPolicy, type HarnessPolicyConfig, type HarnessSubject } from "../harness-policy.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { ProfileStore } from "../profiles.js"
@@ -183,6 +183,7 @@ export class SlackSessionCommands {
     private readonly sessionLink: (sessionId: string) => string | undefined,
     private readonly listModels?: SlackModelCatalog,
     private readonly profiles?: ProfileStore,
+    private readonly config?: HarnessPolicyConfig,
   ) {}
 
   private allHarnesses() {
@@ -192,7 +193,7 @@ export class SlackSessionCommands {
   /** Pickers and switches offer only harnesses an admin has not disabled; names still resolve for all. */
   private async harnessCatalog(subject: HarnessSubject): Promise<HarnessCatalog> {
     const all = this.allHarnesses()
-    const { disabled } = await readHarnessPolicy(this.store, subject)
+    const { disabled } = await readHarnessPolicy(this.store, subject, this.config)
     return { all, enabled: await this.sessions.listEnabledHarnesses?.(disabled) ?? enabledHarnesses(all, disabled) }
   }
 

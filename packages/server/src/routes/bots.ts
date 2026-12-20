@@ -131,7 +131,7 @@ export function registerBotRoutes(
     const defaults = body.harnessId == null || body.modelId == null
       ? await resolveSessionDefaults(store, config, (await readHarnessPolicy(store, {
           userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
-        })).disabled)
+        }, config)).disabled)
       : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
