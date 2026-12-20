@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, readMcpToolErrorClass, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, readMcpToolErrorClass, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -295,7 +295,7 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
 }
 
 function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
-  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+  name: string; details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
 }, permissionDenial?: string) {
   if (permissionDenial) return "permission denied"
   const raw = update.rawOutput
@@ -314,6 +314,13 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
   if (Array.isArray(rawContent)) {
     for (const block of rawContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
+    }
+  }
+  if (tool.name === "mcp__skills__manage_skills" || tool.name === "mcp__skills__manage_mcp") {
+    for (const signal of signals) {
+      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const detail = safeManagementErrorDetail(match?.[2])
+      if (match && detail) return `HTTP ${match[1]}: ${redactRunnerText(detail)}`
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
