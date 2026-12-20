@@ -195,7 +195,7 @@ export class LiteLLMGateway {
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     if (userId === null) {
-      if (policyModelId) void this.modelPolicy(policyModelId, null).catch(() => {})
+      if (policyModelId) void this.modelPolicy(policyModelId, null, undefined, { waitForMetadata: false }).catch(() => {})
       return {
         gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
         gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
@@ -214,7 +214,7 @@ export class LiteLLMGateway {
     const perUser = this.config.authMode === "accounts" && (user.subject
       ? connection?.method === "token-exchange"
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
-    if (policyModelId) void this.modelPolicy(policyModelId, userId, revision).catch(() => {})
+    if (policyModelId) void this.modelPolicy(policyModelId, userId, revision, { waitForMetadata: false }).catch(() => {})
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
@@ -253,11 +253,11 @@ export class LiteLLMGateway {
     return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
-  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
+  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
-    const beforeRequest = metadata ? () => AbortSignal.timeout(1000) : onUpstreamRequest && (() => {
+    const beforeRequest = metadata ? () => AbortSignal.timeout(metadataTimeoutMs) : onUpstreamRequest && (() => {
       signal?.throwIfAborted()
       onUpstreamRequest()
     })
@@ -272,7 +272,7 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async modelMetadata(userId?: string | null, revision?: string) {
+  private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
@@ -282,7 +282,9 @@ export class LiteLLMGateway {
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
     const cached = this.metadata.get(key)
-    if (cached && cached.until > now) return cached.result
+    if (cached && cached.until > now) {
+      return waitForMetadata || !cached.pending ? cached.result : new Map<string, ModelCapabilities>()
+    }
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) {
       for (const [previousKey, entry] of this.metadata) {
@@ -291,9 +293,11 @@ export class LiteLLMGateway {
         break
       }
     }
+    if (!waitForMetadata && this.metadata.size >= 256) return new Map<string, ModelCapabilities>()
+    const timeoutMs = waitForMetadata ? 1000 : 5_000
     const request = service
-      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(1000) })
-      : this.catalog(userId, "/model/info", revision)
+      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(timeoutMs) })
+      : this.catalog(userId, "/model/info", revision, undefined, timeoutMs)
     const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
@@ -313,11 +317,13 @@ export class LiteLLMGateway {
       entry.pending = false
       entry.until = Date.now() + 5 * 60_000
     })
-    return result
+    return waitForMetadata ? result : new Map<string, ModelCapabilities>()
   }
 
-  async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId))
+  async modelPolicy(
+    modelId: string, userId?: string | null, revision?: string, { waitForMetadata = true } = {},
+  ): Promise<ModelPolicy | undefined> {
+    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId))
   }
 
   async directModelMetadata(modelId: string) {

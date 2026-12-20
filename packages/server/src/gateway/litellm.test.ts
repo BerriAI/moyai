@@ -39,6 +39,27 @@ it("singleflights in-flight policy metadata for different models at the same sco
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+it("warms cold policy in the background with a five-second deadline", { timeout: 5000 }, async t => {
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, "/model/info")
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  const readPolicy = () => gateway.modelPolicy("chat", null, undefined, { waitForMetadata: false })
+  assert.equal(await readPolicy(), undefined)
+  assert.equal(await readPolicy(), undefined)
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] }))
+  await gateway.modelPolicy("chat", null)
+  assert.equal((await readPolicy())?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
     const tags: (string | null)[] = []

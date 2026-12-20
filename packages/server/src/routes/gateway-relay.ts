@@ -491,7 +491,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                   "moyai.session_id": session.id,
                   "moyai.run_id": run.id,
                   "gen_ai.request.model": modelId,
-                }, () => gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision))
+                }, () => gateway.modelPolicy(
+                  modelId, access.service ? null : access.userId, access.service ? undefined : revision, { waitForMetadata: false },
+                ))
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()

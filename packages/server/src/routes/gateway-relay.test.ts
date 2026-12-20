@@ -108,10 +108,14 @@ for (const serviceAccount of [true, false]) {
 }
 
 it("denies inline MCP for all service turns and applies the service model policy", async t => {
-  const { app, store, orchestrator, close } = await createServer({ config })
+  const { store, orchestrator, close } = await createServer({ config })
   t.after(close)
   const login = new GatewayLogin(config, store)
-  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
   const upstream = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
     assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${config.litellmApiKey}`)
@@ -152,6 +156,7 @@ it("denies inline MCP for all service turns and applies the service model policy
     assert.equal(counted.statusCode, 200, counted.body)
     assert.equal(counted.json().max_tokens, 4096)
     assert.equal(upstream.mock.callCount(), calls + 1)
+    await gateway.modelPolicy(run.modelId, null)
     const generated = await send({ max_tokens: 4096 })
     assert.equal(generated.statusCode, 200, generated.body)
     assert.equal(generated.json().max_tokens, 1024)
@@ -597,7 +602,7 @@ describe("gateway-relay tracing", () => {
     assert.ok(!spanJson.includes("sse-access"), "access token must not appear in telemetry")
   })
 
-  it("prefetches the turn grant's policy without blocking startup or fetching again at relay", { timeout: 5000 }, async t => {
+  for (const prefetch of ["ready", "pending", "cold"] as const) it(`uses cached policy without waiting at relay when prefetch is ${prefetch}`, { timeout: 5000 }, async t => {
     const { store, orchestrator, close } = await createServer({ config })
     t.after(close)
     const login = new GatewayLogin(config, store)
@@ -612,10 +617,14 @@ describe("gateway-relay tracing", () => {
     let startMetadata!: () => void
     const started = new Promise<void>(done => { startMetadata = done })
     let metadataCalls = 0
+    const timeout = AbortSignal.timeout
+    const longDeadline = new AbortController()
+    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? longDeadline.signal : timeout(ms))
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/model/info`) {
         metadataCalls++
+        assert.equal(init?.signal, longDeadline.signal)
         startMetadata()
         await pending
         return Response.json({ data: [{ model_name: run.modelId, model_info: { max_output_tokens: 1024 } }] })
@@ -635,19 +644,28 @@ describe("gateway-relay tracing", () => {
       startedAt: new Date().toISOString(), finishedAt: null,
     })
 
-    const access = await new GatewayCredentials(store, gateway).forTurn(run, session, "", false)
-    await started
-    releaseMetadata()
+    const access = prefetch === "cold"
+      ? await gateway.runnerAccess(user.id, run.id, "")
+      : await new GatewayCredentials(store, gateway).forTurn(run, session, "", false)
+    if (prefetch !== "cold") await started
     const ref = relayLogin.open<{ revision: string }>("run", access.gatewayApiKey)
     assert.ok(ref)
-    assert.equal((await gateway.modelPolicy(run.modelId, user.id, ref.revision))?.maxOutputTokens, 1024)
-
-    exporter.reset()
-    const res = await app.inject({
+    const send = () => app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages",
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
       payload: { max_tokens: 4096 },
     })
+    if (prefetch !== "ready") {
+      const first = await send()
+      assert.equal(first.statusCode, 200, first.body)
+      assert.equal(first.json().max_tokens, 4096)
+      await started
+    }
+    releaseMetadata()
+    assert.equal((await gateway.modelPolicy(run.modelId, user.id, ref.revision))?.maxOutputTokens, 1024)
+
+    exporter.reset()
+    const res = await send()
     assert.equal(res.statusCode, 200, res.body)
     assert.equal(res.json().max_tokens, 1024)
     assert.equal(metadataCalls, 1)
