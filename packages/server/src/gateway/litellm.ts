@@ -281,9 +281,16 @@ export class LiteLLMGateway {
     const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
+    const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)
     if (cached && cached.until > now) {
-      return waitForMetadata || !cached.pending ? cached.result : new Map<string, ModelCapabilities>()
+      if (!cached.pending) return cached.result
+      if (!waitForMetadata) return new Map<string, ModelCapabilities>()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<Map<string, ModelCapabilities>>(resolve => {
+        timer = setTimeout(() => resolve(new Map()), timeoutMs)
+      })
+      return Promise.race([cached.result, timeout]).finally(() => clearTimeout(timer))
     }
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) {
@@ -294,7 +301,6 @@ export class LiteLLMGateway {
       }
     }
     if (!waitForMetadata && this.metadata.size >= 256) return new Map<string, ModelCapabilities>()
-    const timeoutMs = waitForMetadata ? 1000 : 5_000
     const request = service
       ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(timeoutMs) })
       : this.catalog(userId, "/model/info", revision, undefined, timeoutMs)

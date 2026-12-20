@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { after, before, describe, it } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
@@ -56,6 +57,36 @@ it("warms cold policy in the background with a five-second deadline", { timeout:
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
   resolve(Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] }))
   await gateway.modelPolicy("chat", null)
+  assert.equal((await readPolicy())?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+it("limits a metadata waiter to one second without canceling the background warm", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  const readPolicy = () => gateway.modelPolicy("chat", null, undefined, { waitForMetadata: false })
+  assert.equal(await readPolicy(), undefined)
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  let settled = false
+  const waiter = gateway.modelPolicy("chat", null).finally(() => { settled = true })
+  await setImmediate()
+  t.mock.timers.tick(999)
+  await setImmediate()
+  assert.equal(settled, false)
+  t.mock.timers.tick(1)
+  assert.equal(await waiter, undefined)
+  assert.equal(deadline.signal.aborted, false)
+  const next = gateway.modelPolicy("chat", null)
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] }))
+  assert.equal((await next)?.maxOutputTokens, 1024)
   assert.equal((await readPolicy())?.maxOutputTokens, 1024)
   assert.equal(fetch.mock.callCount(), 1)
 })
