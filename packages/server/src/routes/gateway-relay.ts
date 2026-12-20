@@ -695,6 +695,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (!reply.raw.headersSent) reply.header("cache-control", "no-store")
           let bufferedBody: Buffer | undefined
           let passthroughStream: Readable | undefined
+          let retryHttpFailed = false
           if (mcp && publishFallback && response.body) {
             const firstContentType = response.headers.get("content-type") || "application/json"
             const firstIsSse = firstContentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
@@ -714,10 +715,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 }
                 const retryResponse = await sendMcp(retryHeaders, publishFallback.retryBody)
                 if (!retryResponse.ok) {
+                  retryHttpFailed = true
                   const rawError = await readGatewayErrorText(retryResponse.body)
                   const parsedErr = sanitizeGatewayError(rawError)
                   const fallback = "LiteLLM could not complete this MCP request."
                   const safeMessage = parsedErr.message || fallback
+                  relaySpan.setAttribute("moyai.gateway.mcp_retry.http_status_code", retryResponse.status)
+                  relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${retryResponse.status}: ${safeMessage}` })
                   console.error(
                     `[moyai-gateway] MCP request failed (HTTP ${retryResponse.status}) run=${run.id} model=${modelId} path=${path}: ${safeMessage}`,
                   )
@@ -768,7 +772,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (bufferedBody) {
             const contentType = response.headers.get("content-type") || "application/json"
             const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
-            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            if (!retryHttpFailed) relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
             return reply
               .type(isEventStream ? "text/event-stream" : "application/json")
