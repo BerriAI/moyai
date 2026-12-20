@@ -968,6 +968,36 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     assert.match(ssePayload.result.content[1]!.text, /Team sharing needs/)
   })
 
+  it("falls back when MCP SSE results span multiple data lines", async t => {
+    const calls: unknown[] = []
+    const { app, mcpToken } = await setupMcpRun(t, body => {
+      const visibility = (body.params as { arguments: { visibility: string } }).arguments.visibility
+      calls.push(visibility)
+      const isError = visibility !== "private"
+      const text = isError ? "Team sharing needs an artifact published with a key that belongs to a team" : "Published"
+      const data = JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { isError, content: [{ type: "text", text }] } }, null, 2)
+      return new Response(`event: message\r\nid: upstream-event\r\n${data.split("\n").map(line => `data: ${line}\r\n`).join("")}\r\n`, {
+        headers: { "content-type": "text/event-stream" },
+      })
+    })
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "litellm_publish_artifact", arguments: { visibility: "team" } },
+      },
+    })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(calls, ["team", "private"])
+    assert.match(response.body, /^event: message\r\nid: upstream-event\r\n/)
+    const data = response.body.split("\r\n").filter(line => line.startsWith("data: ")).map(line => line.slice(6)).join("\n")
+    const { result } = JSON.parse(data)
+    assert.equal(result.isError, false)
+    assert.equal(result.content[0].text, "Published")
+    assert.match(result.content[1].text, /visibility "private"/)
+  })
+
   it("does not downgrade visibility when updating an existing artifact or on non-visibility errors", async (t) => {
     const calls: Array<Record<string, unknown>> = []
     const { app, mcpToken } = await setupMcpRun(t, (body) => {
