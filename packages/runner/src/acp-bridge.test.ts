@@ -2643,9 +2643,10 @@ describe("ACP process reuse", () => {
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const { name, reason, nonExecutionKind, decisionReasonType } of cases) {
-      const span = spans.find(item => item.attributes["moyai.tool.name"] === name)
+    for (const [index, { name, reason, nonExecutionKind, decisionReasonType }] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === `outcome-${index}`)
       assert.ok(span, name)
+      assert.equal(span.attributes["moyai.tool.name"], name)
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (reason) {
