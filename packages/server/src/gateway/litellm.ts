@@ -145,7 +145,7 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
-  private readonly metadata = new Map<string, { until?: number; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
 
@@ -282,11 +282,11 @@ export class LiteLLMGateway {
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
     const cached = this.metadata.get(key)
-    if (cached && (cached.until === undefined || cached.until > now)) return cached.result
+    if (cached && cached.until > now) return cached.result
     if (cached) this.metadata.delete(key)
     if (this.metadata.size >= 256) {
       for (const [previousKey, entry] of this.metadata) {
-        if (entry.until === undefined) continue
+        if (entry.pending && entry.until > now) continue
         this.metadata.delete(previousKey)
         break
       }
@@ -302,11 +302,16 @@ export class LiteLLMGateway {
       return modelCapabilities(await response.json())
     }).catch(() => null)
     if (this.metadata.size >= 256) return result
-    const entry: { until?: number; result: typeof result } = { result }
+    const entry = { until: now + 15_000, pending: true, result }
     this.metadata.set(key, entry)
     void result.then(models => {
-      if (!models && this.metadata.get(key) === entry) this.metadata.delete(key)
-      if (models) entry.until = now + (models.size ? 5 * 60_000 : 30_000)
+      if (this.metadata.get(key) !== entry) return
+      if (!models?.size) {
+        this.metadata.delete(key)
+        return
+      }
+      entry.pending = false
+      entry.until = Date.now() + 5 * 60_000
     })
     return result
   }

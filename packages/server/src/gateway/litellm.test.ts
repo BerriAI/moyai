@@ -132,6 +132,58 @@ describe("gateway model discovery diagnostics", () => {
 })
 
 describe("gateway model metadata", () => {
+  for (const [name, load] of [
+    ["HTTP failure", () => new Response(null, { status: 503 })],
+    ["timeout", () => { throw new DOMException("Timed out", "TimeoutError") }],
+    ["empty response", () => Response.json({ data: [] })],
+  ] as const) {
+    it(`retries policy metadata after ${name} during startup`, async t => {
+      const gateway = new LiteLLMGateway(config)
+      let calls = 0
+      t.mock.method(globalThis, "fetch", async (url: string) => {
+        assert.equal(new URL(url).pathname, "/model/info")
+        return ++calls === 1 ? load()
+          : Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] })
+      })
+      assert.equal(await gateway.modelPolicy("chat", null), undefined)
+      assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+      assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+      assert.equal(calls, 2)
+    })
+  }
+
+  it("replaces expired in-flight policy metadata and keeps the replacement on late failure", { timeout: 5000 }, async t => {
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    const gateway = new LiteLLMGateway(config)
+    let start!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    let finish!: (response: Response) => void
+    const stalled = new Promise<Response>(resolve => { finish = resolve })
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async () => {
+      if (++calls === 1) {
+        start()
+        return stalled
+      }
+      now += 1000
+      return Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] })
+    })
+
+    const original = gateway.modelPolicy("chat", null)
+    await started
+    now += 15_000
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    finish(Response.json({ data: [] }))
+    assert.equal(await original, undefined)
+    now += 5 * 60_000 - 1
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    assert.equal(calls, 2)
+    now++
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    assert.equal(calls, 3)
+  })
+
   it("filters only known non-chat models and caches conservative deployment capabilities", async t => {
     const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
