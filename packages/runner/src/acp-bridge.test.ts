@@ -2602,13 +2602,19 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "permission-rule",
             toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
       ...["automode-unavailable", "automode-parsing-error"].map(nonExecutionKind => ({
-        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined,
+        name: nonExecutionKind, reason: "permission denied", errorClass: undefined, nonExecutionKind, decisionReasonType: undefined,
         terminal: { content: content(output("Permission denied.")), _meta: { claudeCode: { nonExecutionKind } } },
       })),
       { name: "unstructured-denial", reason: "permission denied",
         terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
+      { name: "mcp__moyai__github_pr_checks", reason: "github.checks_access_denied", errorClass: "github.checks_access_denied",
+        terminal: { content: content("\x60\x60\x60\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n\x60\x60\x60") } },
+      { name: "mcp__slack_files__send_file", reason: "slack.file_unreadable", errorClass: "slack.file_unreadable",
+        terminal: { rawOutput: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } },
+      { name: "mcp__slack_files__send_file", reason: "tool call failed",
+        terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
       { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -2639,16 +2645,17 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const [index, { name, reason, nonExecutionKind, decisionReasonType }] of cases.entries()) {
+    for (const [index, { name, reason, errorClass, nonExecutionKind, decisionReasonType }] of cases.entries()) {
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === `outcome-${index}`)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], name)
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
