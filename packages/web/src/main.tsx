@@ -745,8 +745,10 @@ function App({ account, onAccountChange }: {
   }
 
   const listed = sessions.find(item => item.id === activeSession?.id)
+  const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
-    if (!activeSession || !listed) return
+    if (!activeSession || !listed || syncedListedRef.current === listed) return
+    syncedListedRef.current = listed
     const current = activeSession.goal
     const next = listed.goal
     if (next && (!current || next.updatedAt > current.updatedAt)) {
