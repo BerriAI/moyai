@@ -267,7 +267,8 @@ export function registerHttpTelemetry(
       spans.delete(request)
       span.setAttribute("http.response.status_code", reply.statusCode)
       const detail = httpErrorDetails.get(reply)
-      if (reply.statusCode >= 500 || detail) {
+      if (detail) span.setAttribute("moyai.gateway.error_detail", detail)
+      if (reply.statusCode >= 500) {
         span.setStatus({ code: SpanStatusCode.ERROR, message: detail ? `HTTP ${reply.statusCode}: ${detail}` : `HTTP ${reply.statusCode}` })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
